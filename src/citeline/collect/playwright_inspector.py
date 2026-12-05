@@ -22,6 +22,8 @@ class InspectionConfig:
     min_delay_sec: float = 3.0
     max_delay_sec: float = 7.0
     max_items_per_run: int = 20
+    browser_channel: str | None = "msedge"
+    headless: bool = False
 
 
 @dataclass
@@ -102,9 +104,12 @@ class PlaywrightInspector:
                 context = browser.contexts[0] if browser.contexts else browser.new_context()
             elif self.config.profile_dir:
                 self.config.profile_dir.mkdir(parents=True, exist_ok=True)
+                launch_kwargs: dict[str, Any] = {"headless": self.config.headless}
+                if self.config.browser_channel:
+                    launch_kwargs["channel"] = self.config.browser_channel
                 context = pw.chromium.launch_persistent_context(
                     str(self.config.profile_dir),
-                    headless=False,
+                    **launch_kwargs,
                 )
             else:
                 return InspectionOutcome(
@@ -112,12 +117,16 @@ class PlaywrightInspector:
                     notice="Either cdp_url or profile_dir must be configured.",
                 )
 
-            page = context.new_page()
-            records = extractor(page) if extractor else []
-            limited = records[: self.config.max_items_per_run]
-            items = parse_xhr_records(
-                limited,
-                channel=self.config.channel,
-                source_name=self.config.platform,
-            )
-            return InspectionOutcome(items=items, needs_manual_rescan=False)
+            try:
+                page = context.new_page()
+                records = extractor(page) if extractor else []
+                limited = records[: self.config.max_items_per_run]
+                items = parse_xhr_records(
+                    limited,
+                    channel=self.config.channel,
+                    source_name=self.config.platform,
+                )
+                return InspectionOutcome(items=items, needs_manual_rescan=False)
+            finally:
+                if not self.config.cdp_url:
+                    context.close()

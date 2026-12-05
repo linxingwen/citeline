@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from citeline.collect.adapters import TranscriptResult, normalize_bilinote_payload
 from citeline.schema.models import ActorLevel, UnifiedItem
+
+
+def _infer_platform(media_url: str) -> str:
+    host = (urlparse(media_url).hostname or "").lower()
+    if "douyin" in host:
+        return "douyin"
+    if "kuaishou" in host:
+        return "kuaishou"
+    return "bilibili"
+
+
+def _is_loopback(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
 
 
 class BiliNoteTranscriptAdapter:
@@ -17,27 +33,93 @@ class BiliNoteTranscriptAdapter:
     def __init__(
         self,
         *,
-        base_url: str = "http://localhost:8000",
+        base_url: str = "http://127.0.0.1:8483",
         endpoint: str = "/api/generate_note",
+        model_name: str | None = None,
+        provider_id: str | None = None,
+        quality: str = "fast",
+        poll_interval_sec: float = 2.0,
+        poll_timeout_sec: float = 180.0,
         client: httpx.Client | None = None,
         timeout: float = 120.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.endpoint = endpoint if endpoint.startswith("/") else f"/{endpoint}"
+        self.model_name = model_name
+        self.provider_id = provider_id
+        self.quality = quality
+        self.poll_interval_sec = poll_interval_sec
+        self.poll_timeout_sec = poll_timeout_sec
         self._external_client = client
         self._timeout = timeout
 
+    def _new_client(self) -> httpx.Client:
+        return httpx.Client(
+            timeout=self._timeout,
+            trust_env=not _is_loopback(self.base_url),
+        )
+
+    def _resolve_model(self, client: httpx.Client) -> tuple[str, str]:
+        if self.model_name and self.provider_id:
+            return self.model_name, self.provider_id
+        try:
+            resp = client.get(f"{self.base_url}/api/model_list")
+            if resp.status_code == 200:
+                models = (resp.json().get("data") or [])
+                if models:
+                    return str(models[0]["model_name"]), str(models[0]["provider_id"])
+        except Exception:  # noqa: BLE001 - allow sync mock endpoints without /api/model_list
+            pass
+        return self.model_name or "default", self.provider_id or "default"
+
     def fetch_raw_payload(self, media_url: str) -> dict[str, Any]:
         url = f"{self.base_url}{self.endpoint}"
-        body = {"video_url": media_url}
-        if self._external_client is not None:
-            resp = self._external_client.post(url, json=body)
-            resp.raise_for_status()
-            return dict(resp.json())
-        with httpx.Client(timeout=self._timeout) as client:
+        owns_client = self._external_client is None
+        client = self._external_client or self._new_client()
+        try:
+            model_name, provider_id = self._resolve_model(client)
+            body = {
+                "video_url": media_url,
+                "platform": _infer_platform(media_url),
+                "quality": self.quality,
+                "model_name": model_name,
+                "provider_id": provider_id,
+            }
             resp = client.post(url, json=body)
             resp.raise_for_status()
-            return dict(resp.json())
+            data = dict(resp.json())
+
+            # Synchronous / direct transcript payload (used by tests & simple bridges)
+            if "transcript" in data:
+                return data
+
+            # Async BiliNote v2.4.4 task flow: poll /api/task_status/{task_id}
+            task_id = (data.get("data") or {}).get("task_id") or data.get("task_id")
+            if not task_id:
+                return data
+
+            deadline = time.monotonic() + self.poll_timeout_sec
+            while time.monotonic() < deadline:
+                status_resp = client.get(f"{self.base_url}/api/task_status/{task_id}")
+                status_resp.raise_for_status()
+                status_body = dict(status_resp.json())
+                if status_body.get("code") not in (None, 0):
+                    raise RuntimeError(
+                        f"BiliNote task {task_id} failed: {status_body.get('msg') or status_body}"
+                    )
+                inner = status_body.get("data") or status_body
+                state = str(inner.get("status") or "").upper()
+                if state == "SUCCESS":
+                    result = inner.get("result") or {}
+                    return dict(result) if isinstance(result, dict) else inner
+                if state in ("FAILED", "ERROR"):
+                    raise RuntimeError(f"BiliNote task {task_id} failed: {inner.get('message') or inner}")
+                time.sleep(self.poll_interval_sec)
+
+            raise TimeoutError(f"BiliNote task {task_id} timed out after {self.poll_timeout_sec}s")
+        finally:
+            if owns_client:
+                client.close()
 
     def transcribe(self, media_url: str) -> TranscriptResult:
         """Implement TranscriptAdapter protocol returning verbatim full_text only."""

@@ -43,7 +43,7 @@ class CitelineConfig:
     dailyhot_url: str = "http://localhost:6688"
     wewerss_url: str = "http://localhost:4000"
     rsshub_url: str = "http://localhost:1200"
-    bilinote_url: str = "http://localhost:8000"
+    bilinote_url: str = "http://127.0.0.1:8483"
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
@@ -57,7 +57,7 @@ class CitelineConfig:
             dailyhot_url=os.getenv("CITELINE_DAILYHOT_URL", "http://localhost:6688"),
             wewerss_url=os.getenv("CITELINE_WEWERSS_URL", "http://localhost:4000"),
             rsshub_url=os.getenv("CITELINE_RSSHUB_URL", "http://localhost:1200"),
-            bilinote_url=os.getenv("CITELINE_BILINOTE_URL", "http://localhost:8000"),
+            bilinote_url=os.getenv("CITELINE_BILINOTE_URL", "http://127.0.0.1:8483"),
             llm_base_url=os.getenv("CITELINE_LLM_BASE_URL", ""),
             llm_api_key=os.getenv("CITELINE_LLM_API_KEY", ""),
             llm_model=os.getenv("CITELINE_LLM_MODEL", ""),
