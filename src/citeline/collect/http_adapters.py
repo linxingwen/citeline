@@ -26,8 +26,11 @@ def strip_html(raw: str) -> str:
 def parse_timestamp(value: Any, fallback: datetime) -> datetime:
     """Parse ISO8601, RFC2822, or epoch (s/ms) timestamps safely."""
     if isinstance(value, (int, float)):
-        ts = value / 1000.0 if value > 1e12 else float(value)
-        return datetime.fromtimestamp(ts, tz=timezone.utc)
+        try:
+            ts = value / 1000.0 if value > 1e12 else float(value)
+            return datetime.fromtimestamp(ts, tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return fallback
     if isinstance(value, str) and value.strip():
         s = value.strip()
         try:
