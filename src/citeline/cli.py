@@ -18,6 +18,7 @@ from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, 
 from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
 from citeline.investigate.llm import LLMClient, OpenAICompatibleClient
 from citeline.investigate.renderer import render_brief_markdown
+from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
 from citeline.storage.archive import ArchiveStore
 
@@ -85,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--title", required=True, help="Human-readable investigation title")
     p_inv.add_argument("--keyword", default=None, help="Optional keyword filter on archived raw_text")
     p_inv.add_argument("--max-items", type=int, default=5, help="Maximum archived items passed to LLM (default: 5)")
+    p_inv.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval for L2/L3 gaps")
     p_inv.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_inv.add_argument("--brief-out", type=Path, default=None, help="Optional output brief JSON path")
     p_inv.add_argument("--markdown-out", type=Path, default=None, help="Optional output Markdown path")
@@ -177,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             title=args.title,
             keyword=args.keyword,
             max_items=args.max_items,
+            web_supplement=args.web_supplement,
             brief_out=args.brief_out,
             markdown_out=args.markdown_out,
         )
@@ -242,6 +245,7 @@ def run_investigate_command(
     title: str,
     keyword: str | None = None,
     max_items: int = 5,
+    web_supplement: bool = False,
     brief_out: Path | None = None,
     markdown_out: Path | None = None,
 ) -> int:
@@ -249,12 +253,17 @@ def run_investigate_command(
     items = prefilter_items(store.list_all())
     if keyword:
         items = [it for it in items if keyword in it.raw_text]
+    retriever = (
+        CompositeRetriever([ArchiveRuleRetriever(store), GovWebRetriever()])
+        if web_supplement
+        else ArchiveRuleRetriever(store)
+    )
     outcome = Investigator(store=store, llm=llm, max_retries=1).investigate(
         topic_id=topic_id,
         title=title,
         items=items,
         max_items=max_items,
-        retriever=ArchiveRuleRetriever(store),
+        retriever=retriever,
         detect_shifts=True,
         supplemental_hints=[keyword] if keyword else None,
     )

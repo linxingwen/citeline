@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from urllib.parse import urlparse
 
 from citeline.schema.models import (
@@ -100,6 +101,31 @@ class FactGate:
                     )
                     continue
                 claim_authorities.append(score_source_authority(item.url, item.actor_level))
+
+            if claim_ok and claim_authorities:
+                # Deterministic year-hallucination check: any YYYY年 in statement must appear in cited items
+                stmt_years = set(re.findall(r"(?<!\d)(19\d{2}|20\d{2})年", claim.statement))
+                if stmt_years:
+                    allowed_years: set[str] = set()
+                    for cit in claim.citations:
+                        src_item = self.store.get(cit.item_id)
+                        if src_item is not None:
+                            allowed_years.add(str(src_item.published_at.year))
+                            allowed_years.update(
+                                re.findall(r"(?<!\d)(19\d{2}|20\d{2})(?:年|[-/.])", src_item.raw_text)
+                            )
+                    bad_years = sorted(stmt_years - allowed_years)
+                    if bad_years:
+                        claim_ok = False
+                        violations.append(
+                            GateViolation(
+                                claim_id=claim.claim_id,
+                                reason=(
+                                    f"Year hallucination: statement mentions {bad_years}年, "
+                                    f"absent from cited source(s)"
+                                ),
+                            )
+                        )
 
             if claim_ok and claim_authorities:
                 # L2 (official rules) and L3 (public structural data) cannot rely solely on individual accounts
