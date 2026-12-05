@@ -105,3 +105,94 @@ def test_review_server_state_and_approve_flow(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_run_pipeline_and_multi_brief_switching(tmp_path: Path) -> None:
+    import json
+    from typing import Any
+    from citeline.cli import run_pipeline_command
+
+    store = ArchiveStore(tmp_path)
+    now = datetime(2026, 12, 5, 9, 0, tzinfo=timezone.utc)
+    item1 = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.LOCAL_GOV,
+        source_name="市教育局",
+        published_at=now,
+        collected_at=now,
+        url="https://www.example.gov.cn/1",
+        raw_text="市教育局发布引才补充公告：按规定程序办理聘用手续，保障毕业生权益。",
+    )
+    item2 = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="国务院法制办",
+        published_at=now,
+        collected_at=now,
+        url="https://www.gov.cn/2",
+        raw_text="国务院发布政务数据共享条例：推进政务数据安全有序高效共享利用。",
+    )
+    store.save(item1)
+    store.save(item2)
+
+    class _PipelineMockLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            if "comparing verified factual claims" in system_prompt:
+                return {"stance_shifts": []}
+            if "引才补充公告" in user_prompt:
+                return {
+                    "topic_id": "t1",
+                    "title": "引才专题核查",
+                    "claims": [
+                        {
+                            "claim_id": "C1",
+                            "statement": "市教育局发布引才补充公告。",
+                            "depth_level": "L1_timeline",
+                            "citations": [{"item_id": "S1", "quote": "按规定程序办理聘用手续"}],
+                        }
+                    ],
+                    "stop_reason": "done",
+                }
+            return {
+                "topic_id": "t2",
+                "title": "条例专题核查",
+                "claims": [
+                    {
+                        "claim_id": "C1",
+                        "statement": "国务院发布政务数据共享条例。",
+                        "depth_level": "L2_rules",
+                        "citations": [{"item_id": "S1", "quote": "推进政务数据安全有序高效共享利用"}],
+                    }
+                ],
+                "stop_reason": "done",
+            }
+
+    briefs_dir = tmp_path / "briefs"
+    code = run_pipeline_command(
+        store=store,
+        llm=_PipelineMockLLM(),
+        keywords=("引才", "条例"),
+        briefs_dir=briefs_dir,
+        top_k=2,
+    )
+    assert code == 0
+    assert (briefs_dir / "topic-01.brief.json").is_file()
+    assert (briefs_dir / "topic-02.brief.json").is_file()
+
+    server = create_review_server(store=store, briefs_dir=briefs_dir, port=0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            s1 = client.get(f"http://127.0.0.1:{port}/api/state").json()
+            assert len(s1["available_briefs"]) == 2
+            second_name = s1["available_briefs"][1]["filename"]
+
+            s2 = client.get(f"http://127.0.0.1:{port}/api/state?brief={second_name}").json()
+            assert s2["brief_filename"] == second_name
+            assert s2["brief"]["title"] != s1["brief"]["title"]
+    finally:
+        server.shutdown()
+        server.server_close()
+

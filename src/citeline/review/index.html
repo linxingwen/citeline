@@ -106,7 +106,14 @@
       align-items: center;
     }
     .funnel-list { display: flex; flex-wrap: wrap; gap: 6px; }
-    .funnel-chip {
+    .funnel-chip.active {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+      font-weight: 600;
+    }
+    .funnel-chip { cursor: default; }
+    .funnel-chip.clickable { cursor: pointer; }
+    .funnel-chip.clickable:hover { border-color: var(--primary); }
       font-size: 12px;
       padding: 4px 9px;
       border-radius: 6px;
@@ -256,6 +263,11 @@
 
   <main>
     <section class="pane left-pane" id="left-pane">
+      <div class="section-box" id="briefs-box" style="display:none;">
+        <div class="section-title"><span>待审简报切换</span></div>
+        <div class="funnel-list" id="briefs-list"></div>
+      </div>
+
       <div class="section-box">
         <div class="section-title">
           <span>Funnel 候选共振主题</span>
@@ -439,6 +451,7 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            brief_filename: STATE.brief_filename,
             claims: CLAIMS.map((c) => ({
               claim_id: c.claim_id,
               statement: c.statement,
@@ -452,6 +465,7 @@
           return;
         }
         showToast(`已保存 Approved（保留 ${data.kept_claims} 条陈述）: ${data.approved_json}`);
+        await loadBrief(STATE.brief_filename);
       } catch (err) {
         showToast("请求失败: " + err, true);
       } finally {
@@ -459,15 +473,34 @@
       }
     }
 
-    async function init() {
-      const resp = await fetch("/api/state");
+    async function loadBrief(filename = null) {
+      const url = filename ? `/api/state?brief=${encodeURIComponent(filename)}` : "/api/state";
+      const resp = await fetch(url);
       STATE = await resp.json();
       document.getElementById("brief-title").textContent = STATE.brief.title;
       const badge = document.getElementById("gate-badge");
+      badge.className = "badge" + (STATE.gate.passed ? "" : " warn");
       badge.textContent = STATE.gate.passed
         ? `FactGate PASSED (${STATE.gate.verified_claims}/${STATE.brief.claims.length})`
         : "FactGate BLOCKED";
-      if (!STATE.gate.passed) badge.classList.add("warn");
+
+      const briefsBox = document.getElementById("briefs-box");
+      const briefsList = document.getElementById("briefs-list");
+      if (STATE.available_briefs && STATE.available_briefs.length > 1) {
+        briefsBox.style.display = "block";
+        briefsList.innerHTML = "";
+        STATE.available_briefs.forEach((b) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "funnel-chip clickable" + (b.filename === STATE.brief_filename ? " active" : "");
+          btn.onclick = () => loadBrief(b.filename);
+          const approvedTag = b.approved ? " ✓" : "";
+          btn.innerHTML = `${escapeHtml(b.title)}${approvedTag} <span>(${b.claim_count}条)</span>`;
+          briefsList.appendChild(btn);
+        });
+      } else {
+        briefsBox.style.display = "none";
+      }
 
       document.getElementById("archive-count").textContent = `存档 ${STATE.archive_count} 篇`;
       const funnelEl = document.getElementById("funnel-list");
@@ -480,11 +513,15 @@
         document.getElementById("shifts-list").innerHTML = STATE.brief.stance_shifts.map((s) =>
           `<div class="shift-item"><strong>${escapeHtml(s.shift_id)} · ${escapeHtml(s.actor)}</strong>：${escapeHtml(s.shift_summary)} <span style="color:var(--muted);">(${escapeHtml(s.early_claim_id)} → ${escapeHtml(s.later_claim_id)})</span></div>`
         ).join("");
+      } else {
+        document.getElementById("shifts-box").style.display = "none";
       }
 
       if (STATE.brief.evidence_gaps && STATE.brief.evidence_gaps.length > 0) {
         document.getElementById("gaps-box").style.display = "block";
         document.getElementById("gaps-list").innerHTML = STATE.brief.evidence_gaps.map((g) => `• ${escapeHtml(g)}`).join("<br/>");
+      } else {
+        document.getElementById("gaps-box").style.display = "none";
       }
 
       CLAIMS = STATE.brief.claims.map((c) => ({ ...c, kept: true }));
@@ -493,7 +530,7 @@
       renderRight(true);
     }
 
-    init();
+    loadBrief();
   </script>
 </body>
 </html>

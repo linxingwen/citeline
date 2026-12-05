@@ -8,6 +8,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from citeline.investigate.factgate import FactGate, score_source_authority
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
@@ -18,12 +19,30 @@ from citeline.storage.archive import ArchiveStore
 _STATIC_HTML_PATH = Path(__file__).with_name("index.html")
 
 
-def build_review_state(store: ArchiveStore, brief_path: Path) -> dict[str, Any]:
-    """Assemble funnel candidates, brief claims, and referenced source texts."""
+def discover_briefs(*, brief_path: Path | None = None, briefs_dir: Path | None = None) -> list[Path]:
+    """Discover reviewable brief JSON files (excluding *.approved.json)."""
+    found: list[Path] = []
+    if briefs_dir is not None and briefs_dir.is_dir():
+        for p in sorted(briefs_dir.glob("*.json")):
+            if p.name.endswith(".approved.json"):
+                continue
+            found.append(p)
+    if brief_path is not None and brief_path.is_file():
+        if brief_path not in found:
+            found.insert(0, brief_path)
+    return found
+
+
+def build_review_state(
+    store: ArchiveStore,
+    brief_path: Path,
+    *,
+    available_paths: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Assemble funnel candidates, brief claims, available briefs, and referenced source texts."""
     brief = InvestigationBrief.model_validate_json(brief_path.read_text(encoding="utf-8"))
     gate_result = FactGate(store).verify_brief(brief)
 
-    # Funnel candidates from current ArchiveStore
     filtered = prefilter_items(store.list_all())
     clusters = detect_resonance(filtered)
     scorer = RuleBasedTopicScorer()
@@ -38,7 +57,23 @@ def build_review_state(store: ArchiveStore, brief_path: Path) -> dict[str, Any]:
         for c in clusters
     ]
 
-    # Collect full texts for all items cited in the brief
+    available_briefs: list[dict[str, Any]] = []
+    for p in available_paths or [brief_path]:
+        try:
+            meta = InvestigationBrief.model_validate_json(p.read_text(encoding="utf-8"))
+            approved_file = p.with_name(f"{p.stem}.approved.json")
+            available_briefs.append(
+                {
+                    "filename": p.name,
+                    "topic_id": meta.topic_id,
+                    "title": meta.title,
+                    "claim_count": len(meta.claims),
+                    "approved": approved_file.is_file(),
+                }
+            )
+        except Exception:  # noqa: BLE001 - skip malformed non-brief JSON files in directory
+            continue
+
     sources: dict[str, dict[str, Any]] = {}
     for claim in brief.claims:
         for cit in claim.citations:
@@ -59,7 +94,9 @@ def build_review_state(store: ArchiveStore, brief_path: Path) -> dict[str, Any]:
                 }
 
     return {
+        "brief_filename": brief_path.name,
         "brief_path": str(brief_path),
+        "available_briefs": available_briefs,
         "brief": json.loads(brief.model_dump_json()),
         "gate": {
             "passed": gate_result.passed,
@@ -95,7 +132,6 @@ def save_approved_brief(
         edited_stmt = str(entry.get("statement") or "").strip()
         if not edited_stmt:
             raise ValueError(f"Claim {cid} statement cannot be blank")
-        # Preserve original verbatim citations & offsets; only allow statement text & ordering edits
         kept_claims.append(base_claim.model_copy(update={"statement": edited_stmt}))
 
     if not kept_claims:
@@ -120,7 +156,8 @@ def save_approved_brief(
         raise ValueError(f"FactGate rejected approved brief: {reasons}")
 
     approved_json_path = brief_path.with_name(f"{brief_path.stem}.approved.json")
-    approved_md_path = brief_path.with_name("review.approved.md")
+    md_name = "review.approved.md" if brief_path.name == "brief.json" else f"{brief_path.stem}.approved.md"
+    approved_md_path = brief_path.with_name(md_name)
     approved_json_path.write_text(approved_brief.model_dump_json(indent=2), encoding="utf-8")
     approved_md_path.write_text(
         render_brief_markdown(approved_brief, store, gate_result),
@@ -137,13 +174,32 @@ def save_approved_brief(
 
 
 class _ReviewHandler(BaseHTTPRequestHandler):
-    def __init__(self, *args: Any, store: ArchiveStore, brief_path: Path, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        store: ArchiveStore,
+        brief_path: Path | None,
+        briefs_dir: Path | None,
+        **kwargs: Any,
+    ) -> None:
         self.store = store
         self.brief_path = brief_path
+        self.briefs_dir = briefs_dir
         super().__init__(*args, **kwargs)
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 - suppress noisy stderr logs
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _resolve_target(self, requested_name: str | None = None) -> tuple[Path, list[Path]]:
+        paths = discover_briefs(brief_path=self.brief_path, briefs_dir=self.briefs_dir)
+        if not paths:
+            raise ValueError("No brief JSON files found to review")
+        if requested_name:
+            for p in paths:
+                if p.name == requested_name:
+                    return p, paths
+            raise ValueError(f"Brief not found: {requested_name!r}")
+        return paths[0], paths
 
     def _send_json(self, status: int, body: dict[str, Any]) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -154,7 +210,8 @@ class _ReviewHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self) -> None:
-        if self.path in ("/", "/index.html"):
+        parsed = urlparse(self.path)
+        if parsed.path in ("/", "/index.html"):
             html_bytes = _STATIC_HTML_PATH.read_bytes()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -163,10 +220,15 @@ class _ReviewHandler(BaseHTTPRequestHandler):
             self.wfile.write(html_bytes)
             return
 
-        if self.path == "/api/state":
+        if parsed.path == "/api/state":
             try:
-                state = build_review_state(self.store, self.brief_path)
+                qs = parse_qs(parsed.query)
+                req_brief = (qs.get("brief") or [None])[0]
+                target, all_paths = self._resolve_target(req_brief)
+                state = build_review_state(self.store, target, available_paths=all_paths)
                 self._send_json(HTTPStatus.OK, state)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
             return
@@ -180,9 +242,10 @@ class _ReviewHandler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or "0")
             body = json.loads(self.rfile.read(length).decode("utf-8"))
+            target, _ = self._resolve_target(body.get("brief_filename"))
             result = save_approved_brief(
                 store=self.store,
-                brief_path=self.brief_path,
+                brief_path=target,
                 payload=body,
             )
             self._send_json(HTTPStatus.OK, result)
@@ -195,10 +258,11 @@ class _ReviewHandler(BaseHTTPRequestHandler):
 def create_review_server(
     *,
     store: ArchiveStore,
-    brief_path: Path,
+    brief_path: Path | None = None,
+    briefs_dir: Path | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> ThreadingHTTPServer:
     """Create a local ThreadingHTTPServer for the review UI."""
-    handler = partial(_ReviewHandler, store=store, brief_path=brief_path)
+    handler = partial(_ReviewHandler, store=store, brief_path=brief_path, briefs_dir=briefs_dir)
     return ThreadingHTTPServer((host, port), handler)

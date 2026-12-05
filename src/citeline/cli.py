@@ -95,10 +95,20 @@ def main(argv: list[str] | None = None) -> int:
     p_doc.add_argument("--env-file", type=Path, default=Path(".env"), help="Path to .env file")
 
     p_rev = sub.add_parser("review", help="Launch lightweight human-review web UI")
-    p_rev.add_argument("--brief", type=Path, required=True, help="Path to InvestigationBrief JSON")
+    p_rev.add_argument("--brief", type=Path, default=None, help="Path to a single InvestigationBrief JSON")
+    p_rev.add_argument("--briefs-dir", type=Path, default=None, help="Directory of brief JSON files for multi-topic review")
     p_rev.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_rev.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
     p_rev.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
+
+    p_run = sub.add_parser("run", help="Run daily pipeline: optional collect -> funnel -> top-K investigate")
+    p_run.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to collect before funnel")
+    p_run.add_argument("--keywords", type=Path, default=None, help="Optional keywords YAML for funnel")
+    p_run.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_run.add_argument("--briefs-dir", type=Path, default=None, help="Output directory for generated briefs")
+    p_run.add_argument("--top-k", type=int, default=2, help="Number of top funnel clusters to investigate (default: 2)")
+    p_run.add_argument("--max-items", type=int, default=5, help="Maximum archived items per topic (default: 5)")
+    p_run.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
@@ -188,9 +198,20 @@ def main(argv: list[str] | None = None) -> int:
         import webbrowser
         from citeline.review.server import create_review_server
 
-        server = create_review_server(store=store, brief_path=args.brief, port=args.port)
+        briefs_dir = args.briefs_dir or (None if args.brief is not None else (data_dir / "briefs"))
+        server = create_review_server(
+            store=store,
+            brief_path=args.brief,
+            briefs_dir=briefs_dir,
+            port=args.port,
+        )
         url = f"http://127.0.0.1:{args.port}/"
-        print(json.dumps({"review_ui": url, "brief": str(args.brief)}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"review_ui": url, "brief": str(args.brief) if args.brief else None, "briefs_dir": str(briefs_dir) if briefs_dir else None},
+                ensure_ascii=False,
+            )
+        )
         if not args.no_open:
             webbrowser.open(url)
         try:
@@ -198,6 +219,39 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             server.shutdown()
         return 0
+
+    if args.command == "run":
+        if not (cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model):
+            print(
+                json.dumps(
+                    {"error": "Missing CITELINE_LLM_BASE_URL, CITELINE_LLM_API_KEY, or CITELINE_LLM_MODEL"},
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+        llm = OpenAICompatibleClient(
+            base_url=cfg.llm_base_url,
+            api_key=cfg.llm_api_key,
+            model=cfg.llm_model,
+        )
+        adapters = _build_adapters(args.sources, cfg) if args.sources is not None else []
+        briefs_dir = args.briefs_dir or (data_dir / "briefs")
+        kw_tuple: tuple[str, ...] | None = None
+        if args.keywords is not None:
+            pools = load_keyword_pools(args.keywords)
+            flat = [kw for words in pools.values() for kw in words]
+            if flat:
+                kw_tuple = tuple(dict.fromkeys(flat))
+        return run_pipeline_command(
+            store=store,
+            llm=llm,
+            adapters=adapters,
+            keywords=kw_tuple,
+            briefs_dir=briefs_dir,
+            top_k=args.top_k,
+            max_items=args.max_items,
+            web_supplement=args.web_supplement,
+        )
 
     return 1
 
@@ -287,6 +341,85 @@ def run_investigate_command(
     }
     print(json.dumps(payload, ensure_ascii=False))
     return 0 if outcome.passed else 2
+
+
+def run_pipeline_command(
+    *,
+    store: ArchiveStore,
+    llm: LLMClient,
+    adapters: list | None = None,
+    keywords: tuple[str, ...] | None = None,
+    briefs_dir: Path,
+    top_k: int = 2,
+    max_items: int = 5,
+    web_supplement: bool = False,
+) -> int:
+    """Orchestrate collect (optional) -> funnel -> top-K investigate -> briefs_dir."""
+    collect_summary = None
+    if adapters:
+        stats = CollectRunner(store).run(adapters)
+        collect_summary = {
+            "fetched": stats.fetched,
+            "saved": stats.saved,
+            "skipped": stats.skipped_duplicates,
+            "errors": stats.errors,
+        }
+
+    items = prefilter_items(store.list_all())
+    clusters = detect_resonance(items, keywords=keywords) if keywords else detect_resonance(items)
+    scorer = RuleBasedTopicScorer()
+    clusters.sort(key=lambda c: scorer.score(c), reverse=True)
+
+    briefs_dir.mkdir(parents=True, exist_ok=True)
+    retriever = (
+        CompositeRetriever([ArchiveRuleRetriever(store), GovWebRetriever()])
+        if web_supplement
+        else ArchiveRuleRetriever(store)
+    )
+    investigator = Investigator(store=store, llm=llm, max_retries=1)
+
+    generated: list[dict[str, Any]] = []
+    for idx, cluster in enumerate(clusters[: max(top_k, 0)], start=1):
+        topic_id = f"topic-{idx:02d}"
+        title = f"{cluster.keyword}专题核查"
+        outcome = investigator.investigate(
+            topic_id=topic_id,
+            title=title,
+            items=cluster.items,
+            max_items=max_items,
+            retriever=retriever,
+            detect_shifts=True,
+            supplemental_hints=[cluster.keyword],
+        )
+        brief_file = briefs_dir / f"{topic_id}.brief.json"
+        md_file = briefs_dir / f"{topic_id}.review.md"
+        if outcome.passed and outcome.brief is not None:
+            brief_file.write_text(outcome.brief.model_dump_json(indent=2), encoding="utf-8")
+            md_file.write_text(
+                render_brief_markdown(outcome.brief, store, outcome.gate_result),
+                encoding="utf-8",
+            )
+        generated.append(
+            {
+                "keyword": cluster.keyword,
+                "score": scorer.score(cluster),
+                "passed": outcome.passed,
+                "brief": str(brief_file) if outcome.passed else None,
+                "verified_claims": outcome.gate_result.verified_claims if outcome.gate_result else 0,
+            }
+        )
+
+    print(
+        json.dumps(
+            {
+                "collect": collect_summary,
+                "clusters_found": len(clusters),
+                "generated": generated,
+            },
+            ensure_ascii=False,
+        )
+    )
+    return 0
 
 
 if __name__ == "__main__":
