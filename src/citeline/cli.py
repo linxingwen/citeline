@@ -92,6 +92,12 @@ def main(argv: list[str] | None = None) -> int:
     p_doc = sub.add_parser("doctor", help="Check .env, LLM config, and local service connectivity")
     p_doc.add_argument("--env-file", type=Path, default=Path(".env"), help="Path to .env file")
 
+    p_rev = sub.add_parser("review", help="Launch lightweight human-review web UI")
+    p_rev.add_argument("--brief", type=Path, required=True, help="Path to InvestigationBrief JSON")
+    p_rev.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_rev.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
+    p_rev.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
+
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
     cfg = CitelineConfig.from_env(env_file=env_file)
@@ -174,6 +180,21 @@ def main(argv: list[str] | None = None) -> int:
             brief_out=args.brief_out,
             markdown_out=args.markdown_out,
         )
+
+    if args.command == "review":
+        import webbrowser
+        from citeline.review.server import create_review_server
+
+        server = create_review_server(store=store, brief_path=args.brief, port=args.port)
+        url = f"http://127.0.0.1:{args.port}/"
+        print(json.dumps({"review_ui": url, "brief": str(args.brief)}, ensure_ascii=False))
+        if not args.no_open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.shutdown()
+        return 0
 
     return 1
 
