@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--topic-id", required=True, help="Unique topic identifier")
     p_inv.add_argument("--title", required=True, help="Human-readable investigation title")
     p_inv.add_argument("--keyword", default=None, help="Optional keyword filter on archived raw_text")
+    p_inv.add_argument("--max-items", type=int, default=5, help="Maximum archived items passed to LLM (default: 5)")
     p_inv.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_inv.add_argument("--brief-out", type=Path, default=None, help="Optional output brief JSON path")
     p_inv.add_argument("--markdown-out", type=Path, default=None, help="Optional output Markdown path")
@@ -169,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             topic_id=args.topic_id,
             title=args.title,
             keyword=args.keyword,
+            max_items=args.max_items,
             brief_out=args.brief_out,
             markdown_out=args.markdown_out,
         )
@@ -218,6 +220,7 @@ def run_investigate_command(
     topic_id: str,
     title: str,
     keyword: str | None = None,
+    max_items: int = 5,
     brief_out: Path | None = None,
     markdown_out: Path | None = None,
 ) -> int:
@@ -229,6 +232,7 @@ def run_investigate_command(
         topic_id=topic_id,
         title=title,
         items=items,
+        max_items=max_items,
     )
     if outcome.passed and outcome.brief is not None:
         if brief_out is not None:

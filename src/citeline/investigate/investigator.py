@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass
+from typing import Any
 
 from citeline.investigate.factgate import FactGate, GateResult
 from citeline.investigate.llm import LLMClient
@@ -14,10 +16,60 @@ _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
 2. Cover L1 (chronological timeline & stance/reason shifts), L2 (explicit laws/regulations/official notices), and L3 (public structural data such as budgets or regulatory filings) when present in sources.
-3. Every claim MUST include at least one citation with exact item_id, char_start, char_end, and verbatim quote such that raw_text[char_start:char_end] == quote.
+3. Every claim MUST include at least one citation with exact item_id and verbatim quote copied character-for-character from raw_text (char_start and char_end are optional and will be resolved deterministically).
 4. Output valid JSON matching InvestigationBrief:
-   {"topic_id": str, "title": str, "claims": [{"claim_id": str, "statement": str, "depth_level": "L1_timeline"|"L2_rules"|"L3_public_data", "citations": [{"item_id": str, "char_start": int, "char_end": int, "quote": str}], "event_time": ISO8601|null, "actor": str|null}], "stop_reason": str}
+   {"topic_id": str, "title": str, "claims": [{"claim_id": str, "statement": str, "depth_level": "L1_timeline"|"L2_rules"|"L3_public_data", "citations": [{"item_id": str, "quote": str}], "event_time": ISO8601|null, "actor": str|null}], "stop_reason": str}
 """
+
+
+def resolve_citation_offsets(raw_json: dict[str, Any], store: ArchiveStore) -> dict[str, Any]:
+    """Deterministically resolve char_start/char_end from verbatim quote via raw_text.find().
+
+    Never fabricates or fuzzy-matches quotes: if quote is not an exact substring
+    of the archived raw_text, FactGate will still catch and block it.
+    """
+    resolved = copy.deepcopy(raw_json)
+    claims = resolved.get("claims")
+    if not isinstance(claims, list):
+        return resolved
+
+    for claim in claims:
+        if not isinstance(claim, dict):
+            continue
+        citations = claim.get("citations")
+        if not isinstance(citations, list):
+            continue
+        for cit in citations:
+            if not isinstance(cit, dict):
+                continue
+            item_id = cit.get("item_id")
+            quote = cit.get("quote")
+            if not isinstance(item_id, str) or not isinstance(quote, str) or not quote:
+                continue
+            item = store.get(item_id)
+            if item is None:
+                continue
+
+            cs = cit.get("char_start")
+            ce = cit.get("char_end")
+            if (
+                isinstance(cs, int)
+                and isinstance(ce, int)
+                and 0 <= cs < ce <= len(item.raw_text)
+                and item.raw_text[cs:ce] == quote
+            ):
+                continue
+
+            idx = item.raw_text.find(quote)
+            if idx >= 0:
+                cit["char_start"] = idx
+                cit["char_end"] = idx + len(quote)
+            elif "char_start" not in cit or "char_end" not in cit:
+                # Let CitationSpan validate and FactGate report exact quote mismatch
+                cit["char_start"] = 0
+                cit["char_end"] = len(quote)
+
+    return resolved
 
 
 @dataclass
@@ -63,7 +115,14 @@ class Investigator:
             ensure_ascii=False,
         )
 
-    def investigate(self, *, topic_id: str, title: str, items: list[UnifiedItem]) -> InvestigationOutcome:
+    def investigate(
+        self,
+        *,
+        topic_id: str,
+        title: str,
+        items: list[UnifiedItem],
+        max_items: int = 5,
+    ) -> InvestigationOutcome:
         if not items:
             return InvestigationOutcome(
                 passed=False,
@@ -73,15 +132,17 @@ class Investigator:
                 error="No archived items provided for investigation.",
             )
 
-        base_prompt = self._build_user_prompt(topic_id, title, items)
+        scoped_items = items[:max_items] if max_items > 0 else items
+        base_prompt = self._build_user_prompt(topic_id, title, scoped_items)
         current_prompt = base_prompt
         last_brief: InvestigationBrief | None = None
         last_gate: GateResult | None = None
 
         for attempt in range(1, self.max_retries + 2):
             raw_json = self.llm.complete_json(system_prompt=_SYSTEM_PROMPT, user_prompt=current_prompt)
+            aligned_json = resolve_citation_offsets(raw_json, self.store)
             try:
-                brief = InvestigationBrief.model_validate(raw_json)
+                brief = InvestigationBrief.model_validate(aligned_json)
             except Exception as exc:  # noqa: BLE001
                 last_brief = None
                 last_gate = None

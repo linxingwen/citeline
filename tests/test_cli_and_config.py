@@ -107,3 +107,81 @@ def test_run_investigate_command_outputs_brief_and_markdown(tmp_path: Path, caps
     assert out["passed"] is True
     assert brief_out.is_file()
     assert "公费师范生编制核查" in md_out.read_text(encoding="utf-8")
+
+
+def test_investigator_resolves_missing_offsets_and_blocks_fake_quote(tmp_path: Path) -> None:
+    from citeline.investigate.investigator import Investigator
+
+    store = ArchiveStore(tmp_path)
+    now = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    text = "某市市场监管局通报：批次抽检发现三项指标不合格，已责令下架召回。"
+    item = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.LOCAL_GOV,
+        source_name="某市市场监管局",
+        published_at=now,
+        collected_at=now,
+        url="https://www.example.gov.cn/samr/2",
+        raw_text=text,
+    )
+    store.save(item)
+
+    class _NoOffsetLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            return {
+                "topic_id": "samr-case",
+                "title": "抽检通报核查",
+                "claims": [
+                    {
+                        "claim_id": "C1",
+                        "statement": "通报指出批次抽检发现三项指标不合格。",
+                        "depth_level": "L1_timeline",
+                        "citations": [
+                            {
+                                "item_id": item.item_id,
+                                "quote": "批次抽检发现三项指标不合格",
+                            }
+                        ],
+                    }
+                ],
+            }
+
+    ok_outcome = Investigator(store=store, llm=_NoOffsetLLM(), max_retries=0).investigate(
+        topic_id="samr-case",
+        title="抽检通报核查",
+        items=[item],
+    )
+    assert ok_outcome.passed is True
+    assert ok_outcome.brief is not None
+    cit = ok_outcome.brief.claims[0].citations[0]
+    assert item.slice_quote(cit.char_start, cit.char_end) == "批次抽检发现三项指标不合格"
+
+    class _FakeQuoteNoOffsetLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            return {
+                "topic_id": "samr-case",
+                "title": "抽检通报核查",
+                "claims": [
+                    {
+                        "claim_id": "C1",
+                        "statement": "通报指出已吊销企业营业执照。",
+                        "depth_level": "L1_timeline",
+                        "citations": [
+                            {
+                                "item_id": item.item_id,
+                                "quote": "已吊销企业营业执照",
+                            }
+                        ],
+                    }
+                ],
+            }
+
+    blocked = Investigator(store=store, llm=_FakeQuoteNoOffsetLLM(), max_retries=0).investigate(
+        topic_id="samr-case",
+        title="抽检通报核查",
+        items=[item],
+    )
+    assert blocked.passed is False
+    assert blocked.gate_result is not None
+    assert "Quote mismatch" in blocked.gate_result.violations[0].reason
+
