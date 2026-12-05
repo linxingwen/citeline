@@ -250,11 +250,12 @@ def build_video_script(
     first_claim = selected_claims[0][1]
     first_cit = first_claim.citations[0]
     first_item = store.get(first_cit.item_id)
+    opening_core = brief.opening_hook or f"今天我们追踪的是一起引发广泛关注的基层引才争议：{brief.title}。"
     _add_narration(
         chapters[0].chapter_id,
         (
             "欢迎收看本期参考核验。"
-            f"今天我们追踪的是一起引发广泛关注的基层引才争议：{brief.title}。"
+            f"{opening_core}"
             "事情是怎么一步步走到今天的？我们按时间线，对照公开通报和法规底账逐一核对。"
         ),
         claim=first_claim,
@@ -302,7 +303,7 @@ def build_video_script(
     last_cid, last_claim = selected_claims[-1]
     last_cit = last_claim.citations[0]
     last_item = store.get(last_cit.item_id)
-    closing_text = (
+    closing_text = brief.closing_synthesis or (
         "一边是经济突破百亿、学位快速扩容带来的师资需求，"
         "一边却在入编关口用十万元补偿代替编制承诺。"
         "联合调查组最终如何界定这批公费师范生的编制归属，仍有待后续公开通报。"

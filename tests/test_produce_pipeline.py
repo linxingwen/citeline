@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from citeline.cli import main as cli_main
+from citeline.collect.video_adapter import canonicalize_video_url
+from citeline.investigate.investigator import normalize_claims_timeline
 from citeline.produce.evidence_shot import (
     EvidenceCardAsset,
     build_evidence_card_html,
@@ -228,3 +230,20 @@ def test_cli_produce_with_mocked_render(tmp_path: Path, capsys) -> None:
     assert payload["topic_id"] == "demo_slice"
     assert (out_dir / "demo_slice.mp4").exists()
     assert (out_dir / "manifest.json").exists()
+
+
+def test_upstream_timeline_normalization_and_video_url(tmp_path: Path) -> None:
+    assert (
+        canonicalize_video_url("https://www.bilibili.com/video/BV1UukkzsER8?spm_id_from=333.337")
+        == "https://www.bilibili.com/video/BV1UukkzsER8/"
+    )
+    brief, _ = _make_sample_brief_and_store(tmp_path)
+    # Reverse order + duplicate statement should be sorted chronologically and deduplicated
+    reversed_claims = list(reversed(brief.claims)) + [brief.claims[0].model_copy(update={"claim_id": "C_DUP"})]
+    norm = normalize_claims_timeline(reversed_claims)
+    assert [c.depth_level for c in norm] == [
+        InvestigationDepth.L1_TIMELINE,
+        InvestigationDepth.L2_RULES,
+        InvestigationDepth.L3_PUBLIC_DATA,
+    ]
+    assert [c.claim_id for c in norm] == ["C1", "C2", "C3"]

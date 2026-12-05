@@ -13,6 +13,16 @@ from citeline.collect.adapters import TranscriptResult, normalize_bilinote_paylo
 from citeline.schema.models import ActorLevel, UnifiedItem
 
 
+def canonicalize_video_url(media_url: str) -> str:
+    """Strip tracking query parameters from Bilibili/short-video URLs for clean archival."""
+    parsed = urlparse(media_url.strip())
+    host = (parsed.hostname or "").lower()
+    if "bilibili.com" in host and "/video/" in parsed.path:
+        path = parsed.path if parsed.path.endswith("/") else f"{parsed.path}/"
+        return f"https://www.bilibili.com{path}"
+    return media_url.strip()
+
+
 def _infer_platform(media_url: str) -> str:
     host = (urlparse(media_url).hostname or "").lower()
     if "douyin" in host:
@@ -141,13 +151,14 @@ class BiliNoteTranscriptAdapter:
         location_hint: str | None = None,
     ) -> UnifiedItem:
         now = datetime.now(timezone.utc)
-        payload = self.fetch_raw_payload(media_url)
+        clean_url = canonicalize_video_url(media_url)
+        payload = self.fetch_raw_payload(clean_url)
         return normalize_bilinote_payload(
             payload,
             source_name=source_name,
             published_at=published_at or now,
             collected_at=now,
-            url=media_url,
+            url=clean_url,
             actor_level=actor_level,
             location_hint=location_hint,
             segments_ref=payload.get("segments_path"),

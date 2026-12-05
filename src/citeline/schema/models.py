@@ -151,6 +151,14 @@ class InvestigationBrief(BaseModel):
     claims: list[FactClaim] = Field(..., min_length=1)
     stance_shifts: list[StanceShift] = Field(default_factory=list)
     evidence_gaps: list[str] = Field(default_factory=list)
+    opening_hook: Optional[str] = Field(
+        default=None,
+        description="Optional broadcast-style opening hook grounded in the verified case.",
+    )
+    closing_synthesis: Optional[str] = Field(
+        default=None,
+        description="Optional closing synthesis tying L3 background data back to the core dispute.",
+    )
     stop_reason: str = Field(
         default="L1-L3 fact loop closed with primary public rules/data",
         description="Why deeper investigation stopped (never enters L5 non-public probing).",

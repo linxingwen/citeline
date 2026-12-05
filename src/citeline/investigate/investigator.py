@@ -24,6 +24,49 @@ from citeline.schema.models import (
 from citeline.storage.archive import ArchiveStore
 
 
+def normalize_claims_timeline(
+    claims: list[FactClaim],
+    *,
+    dedup_threshold: float = 0.45,
+) -> list[FactClaim]:
+    """Deduplicate overlapping claims and sort chronologically (L1 -> L2 -> L3)."""
+    depth_rank = {
+        InvestigationDepth.L1_TIMELINE: 0,
+        InvestigationDepth.L2_RULES: 1,
+        InvestigationDepth.L3_PUBLIC_DATA: 2,
+    }
+
+    def _bigrams(text: str) -> set[str]:
+        return {text[i : i + 2] for i in range(max(0, len(text) - 1))}
+
+    deduped: list[FactClaim] = []
+    for cand in claims:
+        bg1 = _bigrams(cand.statement)
+        duplicate = False
+        for i, prev in enumerate(deduped):
+            if cand.depth_level != prev.depth_level or not bg1:
+                continue
+            bg2 = _bigrams(prev.statement)
+            if not bg2:
+                continue
+            if len(bg1 & bg2) / len(bg1 | bg2) >= dedup_threshold:
+                if len(cand.statement) > len(prev.statement):
+                    deduped[i] = cand
+                duplicate = True
+                break
+        if not duplicate:
+            deduped.append(cand)
+
+    deduped.sort(
+        key=lambda c: (
+            depth_rank.get(c.depth_level, 9),
+            c.event_time.strftime("%Y-%m-%dT%H:%M:%S") if c.event_time else "9999-12-31T23:59:59",
+            c.claim_id,
+        )
+    )
+    return [c.model_copy(update={"claim_id": f"C{idx}"}) for idx, c in enumerate(deduped, start=1)]
+
+
 class _LLMCitationDraft(BaseModel):
     item_id: str
     quote: str = Field(..., min_length=1)
@@ -513,10 +556,12 @@ class Investigator:
                 error="No verified claims could be extracted from chunked sources.",
             )
 
+        normalized_claims = normalize_claims_timeline(merged_claims)
         merged_brief = InvestigationBrief(
             topic_id=topic_id,
             title=title,
-            claims=merged_claims,
+            claims=normalized_claims,
+            opening_hook=f"今天我们追踪的是一起引发广泛关注的事件：{title}。",
             stop_reason="L1-L3分块提取与FactGate全量逐字核验闭环。",
         )
         final_gate = self.gate.verify_brief(merged_brief)
