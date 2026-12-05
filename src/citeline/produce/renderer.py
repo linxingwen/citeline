@@ -183,13 +183,14 @@ function drawTopHeader(active) {{
   ctx.font = 'bold 22px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
-  ctx.fillText("CITELINE · 事实核验读报", 56, 38);
+  const srcLabel = (active && active.source_name) ? ("  |  当前信源：" + active.source_name) : "";
+  ctx.fillText("CITELINE · 事实核验读报" + srcLabel, 56, 36);
 
   ctx.fillStyle = "#7a7064";
   ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = "right";
-  const titleText = (MANIFEST.title || "").slice(0, 36);
-  ctx.fillText(titleText, 1484, 38);
+  const titleText = (MANIFEST.title || "").slice(0, 32);
+  ctx.fillText(titleText, 1484, 36);
 }}
 
 function drawEvidenceCard(active, t) {{
@@ -222,20 +223,6 @@ function drawEvidenceCard(active, t) {{
   }} else {{
     ctx.fillStyle = "#faf8f4";
     ctx.fillRect(cardX, cardY, cardW, cardH);
-  }}
-
-  // Top-left source ribbon
-  if (active && active.source_name) {{
-    const badgeText = "信源：" + active.source_name;
-    ctx.font = 'bold 20px "Microsoft YaHei", "PingFang SC", sans-serif';
-    const tw = ctx.measureText(badgeText).width;
-    ctx.fillStyle = "rgba(20, 22, 26, 0.86)";
-    roundRectPath(cardX + 20, cardY + 18, tw + 28, 38, 8);
-    ctx.fill();
-    ctx.fillStyle = "#ffffff";
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(badgeText, cardX + 34, cardY + 37);
   }}
   ctx.restore();
 }}

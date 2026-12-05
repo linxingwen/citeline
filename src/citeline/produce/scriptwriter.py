@@ -160,19 +160,39 @@ def build_video_script(
         cid, _, _ = _classify_chapter(claim)
         grouped[cid].append(claim)
 
+    def _is_redundant(cand: FactClaim, existing: list[tuple[str, FactClaim]]) -> bool:
+        s1 = cand.statement
+        bg1 = {s1[i : i + 2] for i in range(max(0, len(s1) - 1))}
+        if not bg1:
+            return False
+        for _, prev in existing:
+            s2 = prev.statement
+            bg2 = {s2[i : i + 2] for i in range(max(0, len(s2) - 1))}
+            if not bg2:
+                continue
+            jaccard = len(bg1 & bg2) / len(bg1 | bg2)
+            if jaccard >= 0.45:
+                return True
+        return False
+
     selected_claims: list[tuple[str, FactClaim]] = []
     per_chapter_cap = {
         "ch_hire": 3,
         "ch_reject": 4,
-        "ch_resp": 4,
+        "ch_resp": 5,
         "ch_l2": 3,
         "ch_l3": 2,
     }
     for cid, _, _ in chapter_order:
         cap = per_chapter_cap.get(cid, 3)
-        for c in grouped[cid][:cap]:
-            if len(selected_claims) < max_claims:
-                selected_claims.append((cid, c))
+        added = 0
+        for c in grouped[cid]:
+            if added >= cap or len(selected_claims) >= max_claims:
+                break
+            if _is_redundant(c, selected_claims):
+                continue
+            selected_claims.append((cid, c))
+            added += 1
 
     # Fallback if a topic has different structure and selected_claims is empty
     if not selected_claims:
@@ -231,10 +251,10 @@ def build_video_script(
 
     chapter_bridges = {
         "ch_hire": "先把时间线拉回到招录和到岗之初。",
-        "ch_reject": "转折发生在入职大约三个月之后。",
-        "ch_resp": "舆论发酵之后，当地通报和补偿方案接连出现。",
-        "ch_l2": "回到制度本身，现行条例对聘用和解聘有明确规定。",
-        "ch_l3": "把视角放宽，再看紫云县公开的财政与教育投入底账。",
+        "ch_reject": "按理说三方协议签完就算尘埃落定，但转折发生在入职大约三个月之后。",
+        "ch_resp": "一边是错过秋招春招的应届生，另一边是事后才提出的口头拒聘。舆论发酵后，当地通报和补偿方案陆续跟进。",
+        "ch_l2": "把补偿提高到十万元，为什么仍有学生拒绝妥协？回到制度本身，现行条例对聘用和解聘有明确规定。",
+        "ch_l3": "既然条例对解聘有明确门槛，当地又为什么在编制上出现拉锯？把视角放宽，再看紫云县公开的财政与教育投入底账。",
     }
 
     seen_chapters: set[str] = set()
@@ -264,13 +284,20 @@ def build_video_script(
             source_name=src_name,
         )
 
-    # Closing wrap-up grounded in final claim
+    # Closing wrap-up tying L3 fiscal/education context back to the core dispute
     last_cid, last_claim = selected_claims[-1]
     last_cit = last_claim.citations[0]
     last_item = store.get(last_cit.item_id)
+    closing_text = (
+        "一边是经济突破百亿、学位快速扩容带来的师资需求，"
+        "一边却在入编关口用十万元补偿代替编制承诺。"
+        "联合调查组最终如何界定这批公费师范生的编制归属，仍有待后续公开通报。"
+        if any(cid == "ch_l3" for cid, _ in selected_claims)
+        else "联合调查组的最终结论，以及六名学生编制的去向，仍有待后续公开通报。"
+    )
     _add_narration(
         last_cid,
-        "联合调查组的最终结论，以及六名学生编制的去向，仍有待后续公开通报。",
+        closing_text,
         claim=last_claim,
         item_id=last_cit.item_id,
         quote=last_cit.quote,

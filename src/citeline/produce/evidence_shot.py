@@ -199,51 +199,66 @@ def build_evidence_card_html(
 
 
 def _is_article_screenshot_candidate(url: str) -> bool:
-    if not url or not url.startswith("http"):
-        return False
-    lower = url.lower()
-    if "bilibili.com/video/" in lower:
-        return False
-    return True
+    return bool(url and url.startswith("http"))
 
 
-def _highlight_live_page_script(anchor: str) -> str:
-    """JS snippet to hide common overlays, highlight anchor text, and scroll into view."""
-    safe_anchor = anchor.replace("\\", "\\\\").replace("'", "\\'")
+def _is_bilibili_video(url: str) -> bool:
+    return "bilibili.com/video/" in (url or "").lower()
+
+
+def _highlight_live_page_script(quote: str) -> str:
+    """JS snippet to hide common overlays, highlight the full quote, and scroll into view."""
+    safe_quote = quote.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ").strip()
     return f"""() => {{
-      const anchor = '{safe_anchor}';
-      // Hide common floating popups/headers that obstruct reading
+      const fullQuote = '{safe_quote}';
       const selectors = [
         '[class*="login"]', '[class*="modal"]', '[class*="popup"]',
-        '[class*="download"]', '[class*="banner"]', '[id*="login"]'
+        '[class*="download"]', '[class*="banner"]', '[id*="login"]',
+        '.bpx-player-toast-wrap', '.bili-mini-mask'
       ];
       for (const sel of selectors) {{
         document.querySelectorAll(sel).forEach(el => {{
           const st = window.getComputedStyle(el);
-          if (st.position === 'fixed' || st.position === 'sticky') {{
+          if (st.position === 'fixed' || st.position === 'sticky' || sel.startsWith('.bpx-') || sel.startsWith('.bili-')) {{
             el.style.display = 'none';
           }}
         }});
       }}
-      if (!anchor) return false;
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      let node;
-      while ((node = walker.nextNode())) {{
-        const val = node.nodeValue || '';
-        const idx = val.indexOf(anchor);
-        if (idx !== -1 && node.parentElement && node.parentElement.offsetParent !== null) {{
-          const range = document.createRange();
-          range.setStart(node, idx);
-          range.setEnd(node, Math.min(val.length, idx + anchor.length));
-          const mark = document.createElement('mark');
-          mark.style.background = '#ffe566';
-          mark.style.color = '#111';
-          mark.style.padding = '2px 4px';
-          mark.style.borderRadius = '3px';
-          mark.style.fontWeight = 'bold';
-          range.surroundContents(mark);
-          mark.scrollIntoView({{ block: 'center', behavior: 'instant' }});
-          return true;
+      document.querySelectorAll('video').forEach(v => {{ try {{ v.pause(); }} catch (e) {{}} }});
+      if (!fullQuote) return false;
+
+      // Try full quote first, then safe shorter anchors (never slicing inside ASCII/digits)
+      const anchors = [fullQuote];
+      for (const n of [36, 22, 12]) {{
+        if (fullQuote.length > n) {{
+          let end = n;
+          while (end < fullQuote.length && /[0-9a-zA-Z.%亿元万]/.test(fullQuote[end])) {{
+            end += 1;
+          }}
+          anchors.push(fullQuote.slice(0, end));
+        }}
+      }}
+
+      for (const anchor of anchors) {{
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {{
+          const val = node.nodeValue || '';
+          const idx = val.indexOf(anchor);
+          if (idx !== -1 && node.parentElement && node.parentElement.offsetParent !== null) {{
+            const range = document.createRange();
+            range.setStart(node, idx);
+            range.setEnd(node, Math.min(val.length, idx + anchor.length));
+            const mark = document.createElement('mark');
+            mark.style.background = '#ffe566';
+            mark.style.color = '#111';
+            mark.style.padding = '2px 4px';
+            mark.style.borderRadius = '3px';
+            mark.style.fontWeight = 'bold';
+            range.surroundContents(mark);
+            mark.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+            return true;
+          }}
         }}
       }}
       return false;
@@ -309,14 +324,9 @@ def capture_evidence_cards(
             if prefer_live_webpage and _is_article_screenshot_candidate(url):
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    page.wait_for_timeout(1200)
-                    anchor = re.sub(r"\s+", "", quote)[:14]
-                    if not anchor:
-                        anchor = quote[:14]
-                    found = page.evaluate(_highlight_live_page_script(quote[:14]))
-                    if not found and len(quote) >= 8:
-                        found = page.evaluate(_highlight_live_page_script(quote[:8]))
-                    if found:
+                    page.wait_for_timeout(2400 if _is_bilibili_video(url) else 1200)
+                    found = page.evaluate(_highlight_live_page_script(quote))
+                    if found or _is_bilibili_video(url):
                         page.wait_for_timeout(300)
                         page.screenshot(path=str(png_path))
                         mode = "live_webpage"
