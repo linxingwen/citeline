@@ -15,36 +15,61 @@ Citeline 致力于构建一套**“每句话有所依据”**的互联网记忆�
 [01_collect 收集存档] ──▶ [02_investigate 深度调查与硬校验] ──▶ (⏸️ 人工审阅) ──▶ [03_produce 视频生成] ──▶ [04_archive 地图档案]
 ```
 
-当前仓库优先落地 **`01_collect`** 与 **`02_investigate`**：
+当前仓库已贯通 **`01_collect` → `02_investigate` → `review` → `03_produce`** 全链路：
 
 1. **`01_collect`（信息获取层）**
    - 全局二维坐标系：
      - 横轴 `channel`：`gov` | `news_app` | `wechat` | `weibo` | `short_video`
      - 纵轴 `actor_level`：`central_gov` | `local_gov` | `central_media` | `local_media` | `commercial_media` | `individual`
    - 分层采集适配器接口：热榜基线（DailyHotApi）、微信公众号（wewe-rss）、公开政务与长尾（RSSHub）、私域定向巡检（Playwright）、短视频逐字稿转写（BiliNote / ASR Adapter）。
+   - 单源容错隔离：单个信源 502 或超时只记录告警，不阻塞其余渠道入库。
    - 统一落盘结构 `UnifiedItem`，采用只增不改（Append-Only）存储策略防删档。
 
 2. **`02_investigate`（深度调查与硬校验层）**
    - **选品漏斗**：零成本规则初筛 ──▶ 跨平台/跨层级共振检测 ──▶ 选题潜力评分接口。
-   - **L1–L3 深度标尺**：L1 事实时间轴（含立场/理由漂移） ──▶ L2 显性规则对照 ──▶ L3 公开结构数据关联（不猜主观动机，不碰非公开信息）。
+   - **L1–L3 深度标尺**：L1 事实时间轴（自动去重与升序整理） ──▶ L2 显性规则对照 ──▶ L3 公开结构数据关联（不猜主观动机，不碰非公开信息）。
    - **确定性硬校验门禁（FactGate）**：代码级校验每条输出陈述与本地存档原文的逐字匹配及信源域名权威度权重。
+
+3. **`03_produce`（参考信息风格视频合成层）**
+   - **口播稿与零幻觉润色**：按时间线生成双轨 `vo_lines.txt`（支持 `--polish-llm` 口语化润色 + 数字/日期/主观词事后零幻觉校验）。
+   - **真实网页与视频页实况截图**：Playwright（`msedge`）自动定位高亮完整 `quote`（含 B 站视频与 UP 主主页，自动清理登录/静音浮层）。
+   - **确定性 1080p30 合成**：暖米色网格底纹 + 静止证据卡 + 单行描边字幕 + 1:1 时间戳对齐章节进度条；支持传入多个 `--brief` 串联成一期完整节目。
 
 ---
 
 ## 快速开始（开发与测试）
 
 ```bash
-# 安装开发依赖（如尚未安装 pydantic / pytest）
+# 1. 安装开发依赖（含 Playwright 浏览器内核需系统已装 Edge 或执行 playwright install）
 pip install -e ".[dev]"
 
-# 运行全量单元测试（纯 Mock，无需网络与 LLM Key）
+# 2. 复制示例配置并按需填写本地 LLM / TTS 环境变量
+cp .env.example .env
+
+# 3. 运行全量单元测试（纯 Mock，无需网络与 LLM Key）
 pytest
 
-# 可选：一键启动本地采集服务（DailyHotApi / RSSHub / wewe-rss）
+# 4. 可选：一键启动本地采集服务（DailyHotApi / RSSHub / wewe-rss）
 docker compose -f docker-compose.example.yml up -d
 
-# 自检 .env、LLM 配置与本地服务连通性
+# 5. 自检 .env、LLM 配置与本地服务连通性
 citeline doctor
+```
+
+### 常用命令行工作流
+
+```bash
+# 采集与选题漏斗
+citeline collect --sources config/sources.example.yaml --data-dir data/my_topic
+citeline funnel --data-dir data/my_topic
+
+# 事实调查与人工审核台
+citeline investigate --topic-id demo-01 --title "示例选题" --data-dir data/my_topic --brief-out data/my_topic/brief.json
+citeline review --data-dir data/my_topic --brief data/my_topic/brief.json --port 8765
+
+# 单选题切片合成 / 多选题串联成完整一期节目
+citeline produce --brief data/my_topic/brief.json --data-dir data/my_topic --polish-llm
+citeline produce --brief data/topic_a/brief.json --brief-data-dir data/topic_a --brief data/topic_b/brief.json --brief-data-dir data/topic_b --out-dir data/episode_01
 ```
 
 详细日常操作与人工审核规范请参阅 [docs/USAGE.md](docs/USAGE.md)。

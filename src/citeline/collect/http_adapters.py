@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -46,6 +47,11 @@ def parse_timestamp(value: Any, fallback: datetime) -> datetime:
     return fallback
 
 
+def _is_loopback(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
 class _BaseHttpAdapter:
     """Shared HTTP client lifecycle helper for mockable HTTP adapters."""
 
@@ -76,10 +82,23 @@ class _BaseHttpAdapter:
             resp = self._external_client.get(url)
             resp.raise_for_status()
             return resp
-        with httpx.Client(timeout=self._timeout, follow_redirects=True) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            return resp
+        with httpx.Client(
+            timeout=self._timeout,
+            follow_redirects=True,
+            trust_env=not _is_loopback(self.base_url),
+        ) as client:
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    resp = client.get(url)
+                    if resp.status_code in (502, 503, 504) and attempt == 0:
+                        continue
+                    resp.raise_for_status()
+                    return resp
+                except httpx.TransportError as exc:
+                    last_exc = exc
+            assert last_exc is not None
+            raise last_exc
 
 
 class DailyHotApiAdapter(_BaseHttpAdapter):

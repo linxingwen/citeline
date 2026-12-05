@@ -16,7 +16,13 @@ from citeline.produce.evidence_shot import (
     capture_evidence_cards,
 )
 from citeline.produce.renderer import build_player_html, build_render_manifest
-from citeline.produce.scriptwriter import build_video_script, write_vo_lines
+from citeline.produce.scriptwriter import (
+    build_episode_script,
+    build_video_script,
+    polish_script_with_llm,
+    verify_no_hallucinated_facts,
+    write_vo_lines,
+)
 from citeline.schema.models import (
     ActorLevel,
     Channel,
@@ -247,3 +253,87 @@ def test_upstream_timeline_normalization_and_video_url(tmp_path: Path) -> None:
         InvestigationDepth.L3_PUBLIC_DATA,
     ]
     assert [c.claim_id for c in norm] == ["C1", "C2", "C3"]
+
+
+def test_llm_polish_zero_hallucination_guard(tmp_path: Path) -> None:
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    script = build_video_script(brief, store)
+    assert verify_no_hallucinated_facts(brief.claims, "12名师范生到岗三个月后被口头通知不能聘用。")
+    assert not verify_no_hallucinated_facts(brief.claims, "999名师范生到岗后被辞退。")
+    assert not verify_no_hallucinated_facts(brief.claims, "这一决定令人震惊。")
+
+    class _MockPolishLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict:
+            data = json.loads(user_prompt)
+            items = []
+            for it in data["items"]:
+                if it["idx"] == 1:
+                    # Ungrounded number 8888 -> must be rejected and fall back
+                    items.append({"idx": it["idx"], "text": "共有8888人受到影响。"})
+                else:
+                    items.append({"idx": it["idx"], "text": it["draft"]})
+            return {"items": items}
+
+    polished = polish_script_with_llm(script, brief.claims, _MockPolishLLM())
+    joined = "\n".join(ln.display_text for ln in polished.lines)
+    assert "8888" not in joined
+    assert len(polished.lines) >= 4
+
+
+def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
+    brief1, store1 = _make_sample_brief_and_store(tmp_path / "t1")
+    brief2 = brief1.model_copy(update={"topic_id": "demo_slice_2", "title": "第二条地方招录核查"})
+    ep_script = build_episode_script([(brief1, store1), (brief2, store1)], max_claims_per_topic=2)
+    assert len(ep_script.chapters) == 2
+    joined = "\n".join(ln.display_text for ln in ep_script.lines)
+    assert "欢迎收看本期参考核验" in joined
+    assert "第二条地方招录核查" in joined
+
+    b1_path = tmp_path / "b1.json"
+    b2_path = tmp_path / "b2.json"
+    b1_path.write_text(brief1.model_dump_json(indent=2), encoding="utf-8")
+    b2_path.write_text(brief2.model_dump_json(indent=2), encoding="utf-8")
+
+    out_dir = tmp_path / "ep_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "vo.wav").write_bytes(b"RIFFep")
+    (out_dir / "timeline.json").write_text(
+        json.dumps(
+            {
+                "voice": "male_young_low",
+                "sampling_rate": 24000,
+                "duration": len(ep_script.lines) * 1.0,
+                "sentences": [
+                    {"i": ln.line_id, "text": ln.display_text, "a": float(ln.line_id), "b": float(ln.line_id + 1)}
+                    for ln in ep_script.lines
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    with patch("citeline.produce.renderer.render_video", side_effect=lambda m, p, a, **kw: (p.write_bytes(b"mp4"), p)[1]), patch(
+        "citeline.produce.evidence_shot.capture_evidence_cards",
+        side_effect=lambda b, s, d, **kw: capture_evidence_cards(b, s, d, use_playwright=False),
+    ):
+        rc = cli_main(
+            [
+                "produce",
+                "--brief",
+                str(b1_path),
+                "--brief",
+                str(b2_path),
+                "--data-dir",
+                str(tmp_path / "t1" / "archive"),
+                "--out-dir",
+                str(out_dir),
+                "--skip-tts",
+                "--skip-live-shot",
+            ]
+        )
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["topic_id"].startswith("ep_")
+    assert Path(payload["mp4"]).exists()

@@ -122,3 +122,38 @@ def test_load_example_yaml_configs() -> None:
 
     pools = load_keyword_pools(root / "config" / "keywords.example.yaml")
     assert "引才" in pools["livelihood_and_governance"]
+
+
+def test_collect_runner_isolates_502_failure(tmp_path: Path) -> None:
+    from citeline.collect.http_adapters import DailyHotApiAdapter, WeweRssAdapter
+    from citeline.collect.runner import CollectRunner
+    from citeline.storage.archive import ArchiveStore
+
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, json={"error": "bad gateway"})
+
+    def _ok_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"code": 200, "data": [{"title": "正常热榜条目", "url": "https://example.com/1"}]},
+        )
+
+    bad_adapter = WeweRssAdapter(
+        name="broken_wewe",
+        base_url="http://mock-wewe",
+        endpoint="/feeds/all.json",
+        client=httpx.Client(transport=httpx.MockTransport(_fail_handler)),
+    )
+    ok_adapter = DailyHotApiAdapter(
+        name="ok_dailyhot",
+        base_url="http://mock-hot",
+        endpoint="/baidu",
+        client=httpx.Client(transport=httpx.MockTransport(_ok_handler)),
+    )
+
+    store = ArchiveStore(tmp_path / "archive")
+    stats = CollectRunner(store).run([bad_adapter, ok_adapter])
+    assert stats.fetched == 1
+    assert stats.saved == 1
+    assert len(stats.errors) == 1
+    assert "broken_wewe" in stats.errors[0]

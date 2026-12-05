@@ -139,6 +139,7 @@ def build_video_script(
     store: ArchiveStore,
     *,
     max_claims: int = 16,
+    include_intro_outro: bool = True,
 ) -> VideoScript:
     """Build a deterministic, FactGate-grounded Reference-Info style script.
 
@@ -246,30 +247,39 @@ def build_video_script(
             )
             line_id += 1
 
-    # Reference-Info style opening greeting & case framing
-    first_claim = selected_claims[0][1]
-    first_cit = first_claim.citations[0]
-    first_item = store.get(first_cit.item_id)
-    opening_core = brief.opening_hook or f"今天我们追踪的是一起引发广泛关注的基层引才争议：{brief.title}。"
-    _add_narration(
-        chapters[0].chapter_id,
-        (
-            "欢迎收看本期参考核验。"
-            f"{opening_core}"
-            "事情是怎么一步步走到今天的？我们按时间线，对照公开通报和法规底账逐一核对。"
-        ),
-        claim=first_claim,
-        item_id=first_cit.item_id,
-        quote=first_cit.quote,
-        source_name=first_item.source_name if first_item else None,
-    )
+    if include_intro_outro:
+        # Reference-Info style opening greeting & case framing
+        first_claim = selected_claims[0][1]
+        first_cit = first_claim.citations[0]
+        first_item = store.get(first_cit.item_id)
+        opening_core = brief.opening_hook or f"今天我们追踪的是一起引发广泛关注的公共事件：{brief.title}。"
+        _add_narration(
+            chapters[0].chapter_id,
+            (
+                "欢迎收看本期参考核验。"
+                f"{opening_core}"
+                "事情是怎么一步步走到今天的？我们按时间线，对照公开通报和法规底账逐一核对。"
+            ),
+            claim=first_claim,
+            item_id=first_cit.item_id,
+            quote=first_cit.quote,
+            source_name=first_item.source_name if first_item else None,
+        )
+
+    corpus_text = "\n".join(c.statement for _, c in selected_claims)
+    has_compensation = "补偿" in corpus_text or "赔偿" in corpus_text
+    has_joint_probe = "联合调查组" in corpus_text or "编制" in corpus_text
 
     chapter_bridges = {
-        "ch_hire": "先把时间线拉回到招录和到岗之初。",
+        "ch_hire": "先把时间线拉回到事件之初。",
         "ch_reject": "按理说三方协议签完就算尘埃落定，但转折发生在入职大约三个月之后。",
         "ch_resp": "一边是错过秋招春招的应届生，另一边是事后才提出的口头拒聘。舆论发酵后，当地通报和补偿方案陆续跟进。",
-        "ch_l2": "把补偿提高到十万元，为什么仍有学生拒绝妥协？回到制度本身，现行条例对聘用和解聘有明确规定。",
-        "ch_l3": "既然条例对解聘有明确门槛，当地又为什么在编制上出现拉锯？把视角放宽，再看紫云县公开的财政与教育投入底账。",
+        "ch_l2": (
+            "把补偿提高到十万元，为什么仍有学生拒绝妥协？回到制度本身，现行条例对聘用和解聘有明确规定。"
+            if has_compensation
+            else "回到制度本身，现行条例与公开文件对此有明确规定。"
+        ),
+        "ch_l3": "把视角放宽，再看相关的公开统计与财政底账。",
     }
 
     seen_chapters: set[str] = set()
@@ -299,27 +309,283 @@ def build_video_script(
             source_name=src_name,
         )
 
-    # Closing wrap-up tying L3 fiscal/education context back to the core dispute
-    last_cid, last_claim = selected_claims[-1]
-    last_cit = last_claim.citations[0]
-    last_item = store.get(last_cit.item_id)
-    closing_text = brief.closing_synthesis or (
-        "一边是经济突破百亿、学位快速扩容带来的师资需求，"
-        "一边却在入编关口用十万元补偿代替编制承诺。"
-        "联合调查组最终如何界定这批公费师范生的编制归属，仍有待后续公开通报。"
-        if any(cid == "ch_l3" for cid, _ in selected_claims)
-        else "联合调查组的最终结论，以及六名学生编制的去向，仍有待后续公开通报。"
-    )
-    _add_narration(
-        last_cid,
-        closing_text,
-        claim=last_claim,
-        item_id=last_cit.item_id,
-        quote=last_cit.quote,
-        source_name=last_item.source_name if last_item else None,
-    )
+    if include_intro_outro:
+        # Closing wrap-up tying L3 fiscal/education context back to the core dispute
+        last_cid, last_claim = selected_claims[-1]
+        last_cit = last_claim.citations[0]
+        last_item = store.get(last_cit.item_id)
+        if brief.closing_synthesis:
+            closing_text = brief.closing_synthesis
+        elif any(cid == "ch_l3" for cid, _ in selected_claims) and has_joint_probe:
+            closing_text = (
+                "一边是经济突破百亿、学位快速扩容带来的师资需求，"
+                "一边却在入编关口用十万元补偿代替编制承诺。"
+                "联合调查组最终如何界定这批公费师范生的编制归属，仍有待后续公开通报。"
+            )
+        elif has_joint_probe:
+            closing_text = "联合调查组的最终结论，以及六名学生编制的去向，仍有待后续公开通报。"
+        else:
+            closing_text = "以上为该事件目前已公开的核验事实与制度依据。"
+        _add_narration(
+            last_cid,
+            closing_text,
+            claim=last_claim,
+            item_id=last_cit.item_id,
+            quote=last_cit.quote,
+            source_name=last_item.source_name if last_item else None,
+        )
 
     return VideoScript(topic_id=brief.topic_id, title=brief.title, chapters=chapters, lines=lines)
+
+
+_SUBJECTIVE_BLOCKLIST = (
+    "令人震惊",
+    "太离谱",
+    "必须严惩",
+    "惊天黑幕",
+    "毫无疑问",
+    "简直不可思议",
+    "彻底实锤",
+    "良心何在",
+)
+
+_NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?%?")
+
+
+def verify_no_hallucinated_facts(
+    source_claims: list[FactClaim],
+    candidate_text: str,
+    *,
+    extra_allowed_text: str = "",
+) -> bool:
+    """Reject LLM-polished lines that introduce ungrounded numbers or subjective hype."""
+    if not candidate_text or not candidate_text.strip():
+        return False
+    for bad in _SUBJECTIVE_BLOCKLIST:
+        if bad in candidate_text:
+            return False
+
+    source_corpus_parts = [extra_allowed_text]
+    for c in source_claims:
+        source_corpus_parts.append(c.statement)
+        if c.actor:
+            source_corpus_parts.append(c.actor)
+        if c.event_time:
+            source_corpus_parts.append(c.event_time.strftime("%Y-%m-%d"))
+            source_corpus_parts.append(f"{c.event_time.year}年{c.event_time.month}月{c.event_time.day}日")
+        for cit in c.citations:
+            source_corpus_parts.append(cit.quote)
+    source_corpus = "\n".join(source_corpus_parts)
+
+    allowed_nums = set(_NUMBER_TOKEN_RE.findall(source_corpus))
+    # Also allow base numeric values without % when % is written as 百分之X
+    allowed_plain = {tok.rstrip("%") for tok in allowed_nums}
+    for tok in _NUMBER_TOKEN_RE.findall(candidate_text):
+        plain = tok.rstrip("%")
+        if tok not in allowed_nums and plain not in allowed_plain:
+            return False
+    return True
+
+
+def polish_script_with_llm(
+    script: VideoScript,
+    claims: list[FactClaim],
+    llm: Any,
+    *,
+    extra_allowed_text: str = "",
+) -> VideoScript:
+    """Optionally polish deterministic narration with an LLM while enforcing zero hallucination."""
+    claims_by_id = {c.claim_id: c for c in claims}
+    # Group lines by (chapter_id, claim_id) so each claim keeps its evidence binding
+    groups: list[tuple[str, Optional[str], list[ScriptLine]]] = []
+    for ln in script.lines:
+        if groups and groups[-1][0] == ln.chapter_id and groups[-1][1] == ln.claim_id:
+            groups[-1][2].append(ln)
+        else:
+            groups.append((ln.chapter_id, ln.claim_id, [ln]))
+
+    payload_items = [
+        {
+            "idx": idx,
+            "claim_id": cid or "",
+            "source_statement": claims_by_id[cid].statement if (cid and cid in claims_by_id) else "",
+            "draft": "，".join(x.display_text for x in grp_lines),
+        }
+        for idx, (_, cid, grp_lines) in enumerate(groups)
+    ]
+
+    sys_prompt = (
+        "你是《参考信息》风格新闻核查节目的口播编辑。"
+        "请把每条 draft 润色成更自然、平实、有连线感的中文口播短句。"
+        "硬性要求：1) 严禁新增任何原文没有的数字、日期、金额、人名或结论；"
+        "2) 严禁加入情绪化或主观评价词；"
+        "3) 输出 JSON: {\"items\": [{\"idx\": 0, \"text\": \"...\"}]}。"
+    )
+    user_prompt = json.dumps({"items": payload_items}, ensure_ascii=False)
+    try:
+        res = llm.complete_json(system_prompt=sys_prompt, user_prompt=user_prompt)
+    except Exception:
+        return script
+
+    rewritten_map: dict[int, str] = {}
+    for entry in res.get("items") or []:
+        if isinstance(entry, dict) and "idx" in entry and isinstance(entry.get("text"), str):
+            rewritten_map[int(entry["idx"])] = entry["text"].strip()
+
+    new_lines: list[ScriptLine] = []
+    next_id = 0
+    for idx, (ch_id, cid, grp_lines) in enumerate(groups):
+        template = grp_lines[0]
+        cand_text = rewritten_map.get(idx, "")
+        scoped_claims = [claims_by_id[cid]] if (cid and cid in claims_by_id) else claims
+        if cand_text and verify_no_hallucinated_facts(
+            scoped_claims,
+            cand_text,
+            extra_allowed_text=extra_allowed_text + "\n" + "，".join(x.display_text for x in grp_lines),
+        ):
+            clauses = _split_subtitle_clauses(cand_text)
+        else:
+            clauses = [x.display_text for x in grp_lines]
+
+        for clause in clauses:
+            new_lines.append(
+                ScriptLine(
+                    line_id=next_id,
+                    chapter_id=ch_id,
+                    claim_id=cid,
+                    display_text=clause,
+                    spoken_text=_normalize_spoken_text(clause),
+                    evidence_item_id=template.evidence_item_id,
+                    highlight_quote=template.highlight_quote,
+                    depth_level=template.depth_level,
+                    actor=template.actor,
+                    event_time=template.event_time,
+                    source_name=template.source_name,
+                )
+            )
+            next_id += 1
+
+    return VideoScript(
+        topic_id=script.topic_id,
+        title=script.title,
+        chapters=script.chapters,
+        lines=new_lines,
+    )
+
+
+def build_episode_script(
+    briefs_and_stores: list[tuple[InvestigationBrief, ArchiveStore]],
+    *,
+    episode_id: Optional[str] = None,
+    episode_title: Optional[str] = None,
+    max_claims_per_topic: int = 8,
+) -> VideoScript:
+    """Compose 2-3 verified InvestigationBriefs into one cohesive Reference-Info episode."""
+    if not briefs_and_stores:
+        raise ValueError("At least one (brief, store) pair is required.")
+    if len(briefs_and_stores) == 1:
+        brief, store = briefs_and_stores[0]
+        return build_video_script(brief, store, max_claims=max_claims_per_topic)
+
+    cn_ordinals = ["一", "二", "三", "四", "五"]
+    titles = [b.title for b, _ in briefs_and_stores]
+    ep_id = episode_id or ("ep_" + "_".join(b.topic_id[:10] for b, _ in briefs_and_stores[:3]))
+    ep_title = episode_title or "；".join(t[:18] for t in titles)
+
+    chapters: list[ChapterSpec] = []
+    lines: list[ScriptLine] = []
+    line_id = 0
+
+    def _emit(
+        chapter_id: str,
+        sentence: str,
+        *,
+        claim: Optional[FactClaim] = None,
+        item_id: Optional[str] = None,
+        quote: Optional[str] = None,
+        source_name: Optional[str] = None,
+    ) -> None:
+        nonlocal line_id
+        for clause in _split_subtitle_clauses(sentence):
+            lines.append(
+                ScriptLine(
+                    line_id=line_id,
+                    chapter_id=chapter_id,
+                    claim_id=claim.claim_id if claim else None,
+                    display_text=clause,
+                    spoken_text=_normalize_spoken_text(clause),
+                    evidence_item_id=item_id,
+                    highlight_quote=quote,
+                    depth_level=claim.depth_level.value if claim else None,
+                    actor=claim.actor if claim else None,
+                    event_time=claim.event_time.strftime("%Y-%m-%d") if (claim and claim.event_time) else None,
+                    source_name=source_name,
+                )
+            )
+            line_id += 1
+
+    for t_idx, (brief, store) in enumerate(briefs_and_stores):
+        sub_script = build_video_script(
+            brief,
+            store,
+            max_claims=max_claims_per_topic,
+            include_intro_outro=False,
+        )
+        ch_id = f"ep_t{t_idx + 1}"
+        ord_label = cn_ordinals[t_idx] if t_idx < len(cn_ordinals) else str(t_idx + 1)
+        clean_title = re.sub(r"^(真实信源|事实核查|关于)", "", brief.title)
+        clean_title = re.sub(r"[《》]", "", clean_title)
+        clean_title = re.sub(r"(事实核查|争议报道|核查|争议)$", "", clean_title).strip()
+        short_name = (clean_title or brief.title)[:7]
+        chapters.append(
+            ChapterSpec(
+                chapter_id=ch_id,
+                label=f"{ord_label}·{short_name}",
+                title=brief.title,
+            )
+        )
+
+        first_ln = sub_script.lines[0]
+        if t_idx == 0:
+            topic_list_str = "，".join(
+                f"第{cn_ordinals[i] if i < len(cn_ordinals) else i + 1}条是{b.title}"
+                for i, (b, _) in enumerate(briefs_and_stores)
+            )
+            _emit(
+                ch_id,
+                f"欢迎收看本期参考核验。今天我们串联核对{len(briefs_and_stores)}条公共事件，{topic_list_str}。我们先看第一条。",
+                item_id=first_ln.evidence_item_id,
+                quote=first_ln.highlight_quote,
+                source_name=first_ln.source_name,
+            )
+        else:
+            _emit(
+                ch_id,
+                f"接下来看今天的第{ord_label}条核验：{brief.title}。",
+                item_id=first_ln.evidence_item_id,
+                quote=first_ln.highlight_quote,
+                source_name=first_ln.source_name,
+            )
+
+        for ln in sub_script.lines:
+            lines.append(ln.model_copy(update={"line_id": line_id, "chapter_id": ch_id}))
+            line_id += 1
+
+    last_ln = lines[-1]
+    _emit(
+        chapters[-1].chapter_id,
+        "以上就是本期参考核验的全部公开信源梳理，感谢收看。",
+        item_id=last_ln.evidence_item_id,
+        quote=last_ln.highlight_quote,
+        source_name=last_ln.source_name,
+    )
+
+    return VideoScript(
+        topic_id=ep_id,
+        title=ep_title,
+        chapters=chapters,
+        lines=lines,
+    )
 
 
 def write_vo_lines(script: VideoScript, out_path: Path) -> Path:

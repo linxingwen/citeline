@@ -357,3 +357,26 @@ def capture_evidence_cards(
         browser.close()
 
     return assets
+
+
+def capture_episode_evidence_cards(
+    briefs_and_stores: list[tuple[InvestigationBrief, ArchiveStore]],
+    out_dir: Path,
+    *,
+    timeout_ms: int = 12000,
+    use_playwright: bool = True,
+    prefer_live_webpage: bool = True,
+) -> dict[str, EvidenceCardAsset]:
+    """Capture/render PNG evidence cards across multiple (brief, store) pairs."""
+    merged: dict[str, EvidenceCardAsset] = {}
+    for brief, store in briefs_and_stores:
+        part = capture_evidence_cards(
+            brief,
+            store,
+            out_dir,
+            timeout_ms=timeout_ms,
+            use_playwright=use_playwright,
+            prefer_live_webpage=prefer_live_webpage,
+        )
+        merged.update(part)
+    return merged

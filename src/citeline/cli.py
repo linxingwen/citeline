@@ -71,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
     p_collect = sub.add_parser("collect", help="Run enabled 01_collect adapters")
     p_collect.add_argument("--sources", type=Path, required=True, help="Path to sources YAML")
     p_collect.add_argument("--data-dir", type=Path, default=None, help="Override data directory")
+    p_collect.add_argument("--strict", action="store_true", help="Exit non-zero if any source adapter fails")
 
     p_funnel = sub.add_parser("funnel", help="Run 02_investigate topic selection funnel")
     p_funnel.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
@@ -112,15 +113,18 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval")
 
     p_prod = sub.add_parser("produce", help="Run 03_produce: script -> TTS -> evidence cards -> MP4")
-    p_prod.add_argument("--brief", type=Path, required=True, help="Path to verified InvestigationBrief JSON")
-    p_prod.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_prod.add_argument("--brief", type=Path, action="append", required=True, help="Verified InvestigationBrief JSON (repeatable for multi-topic episodes)")
+    p_prod.add_argument("--data-dir", type=Path, default=None, help="Default archive data directory")
+    p_prod.add_argument("--brief-data-dir", type=Path, action="append", default=None, help="Optional per-brief archive data directory (matching --brief order)")
     p_prod.add_argument("--out-dir", type=Path, default=None, help="Output directory for video artifacts")
     p_prod.add_argument("--out-mp4", type=Path, default=None, help="Optional final MP4 output path")
+    p_prod.add_argument("--episode-title", default=None, help="Optional title override for multi-topic episodes")
     p_prod.add_argument("--tts-python", default=None, help="Override TTS python executable")
     p_prod.add_argument("--tts-script", default=None, help="Override TTS script path")
     p_prod.add_argument("--voice", default=None, help="TTS voice name (default: male_young_low)")
     p_prod.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
-    p_prod.add_argument("--max-claims", type=int, default=16, help="Maximum claims included in slice (default: 16)")
+    p_prod.add_argument("--max-claims", type=int, default=16, help="Maximum claims included per topic (default: 16)")
+    p_prod.add_argument("--polish-llm", action="store_true", help="Polish spoken narration with configured LLM (zero-hallucination guarded)")
     p_prod.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav and timeline.json in out-dir")
     p_prod.add_argument("--skip-live-shot", action="store_true", help="Render evidence cards without fetching live URLs")
 
@@ -140,7 +144,11 @@ def main(argv: list[str] | None = None) -> int:
         adapters = _build_adapters(args.sources, cfg)
         stats = CollectRunner(store).run(adapters)
         print(json.dumps({"fetched": stats.fetched, "saved": stats.saved, "skipped": stats.skipped_duplicates, "errors": stats.errors}, ensure_ascii=False))
-        return 0 if not stats.errors else 1
+        if args.strict and stats.errors:
+            return 1
+        if stats.errors and stats.fetched == 0:
+            return 1
+        return 0
 
     if args.command == "funnel":
         items = prefilter_items(store.list_all())
@@ -270,16 +278,46 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "produce":
-        from citeline.produce.evidence_shot import capture_evidence_cards
+        from citeline.produce.evidence_shot import capture_episode_evidence_cards
         from citeline.produce.renderer import build_render_manifest, render_video
-        from citeline.produce.scriptwriter import build_video_script, synthesize_voiceover, write_vo_lines
+        from citeline.produce.scriptwriter import (
+            build_episode_script,
+            build_video_script,
+            polish_script_with_llm,
+            synthesize_voiceover,
+            write_vo_lines,
+        )
 
-        brief = InvestigationBrief.model_validate_json(args.brief.read_text(encoding="utf-8"))
+        brief_paths: list[Path] = args.brief
+        extra_dirs: list[Path] = args.brief_data_dir or []
+        briefs_and_stores: list[tuple[InvestigationBrief, ArchiveStore]] = []
+        for idx, bp in enumerate(brief_paths):
+            b_obj = InvestigationBrief.model_validate_json(bp.read_text(encoding="utf-8"))
+            b_store = ArchiveStore(extra_dirs[idx]) if idx < len(extra_dirs) else store
+            briefs_and_stores.append((b_obj, b_store))
+
         out_dir = args.out_dir or (data_dir / "video")
         out_dir.mkdir(parents=True, exist_ok=True)
-        out_mp4 = args.out_mp4 or (out_dir / f"{brief.topic_id}.mp4")
+        if len(briefs_and_stores) == 1:
+            primary_brief, primary_store = briefs_and_stores[0]
+            script = build_video_script(primary_brief, primary_store, max_claims=args.max_claims)
+        else:
+            script = build_episode_script(
+                briefs_and_stores,
+                episode_title=args.episode_title,
+                max_claims_per_topic=min(args.max_claims, 8),
+            )
 
-        script = build_video_script(brief, store, max_claims=args.max_claims)
+        if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
+            llm = OpenAICompatibleClient(
+                base_url=cfg.llm_base_url,
+                api_key=cfg.llm_api_key,
+                model=cfg.llm_model,
+            )
+            all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
+            script = polish_script_with_llm(script, all_claims, llm)
+
+        out_mp4 = args.out_mp4 or (out_dir / f"{script.topic_id}.mp4")
         (out_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
         vo_lines_path = write_vo_lines(script, out_dir / "vo_lines.txt")
 
@@ -296,9 +334,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
 
-        assets = capture_evidence_cards(
-            brief,
-            store,
+        assets = capture_episode_evidence_cards(
+            briefs_and_stores,
             out_dir / "evidence_cards",
             prefer_live_webpage=not args.skip_live_shot,
         )
@@ -316,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             json.dumps(
                 {
-                    "topic_id": brief.topic_id,
+                    "topic_id": script.topic_id,
                     "mp4": str(out_mp4),
                     "duration": manifest["duration"],
                     "sentences": len(manifest["sentences"]),
@@ -344,18 +381,20 @@ def run_doctor(
         "bilinote": cfg.bilinote_url,
     }
     service_status: dict[str, dict[str, Any]] = {}
-    owns_client = client is None
-    http = client or httpx.Client(timeout=2.0)
-    try:
-        for name, url in services.items():
-            try:
-                resp = http.get(url.rstrip("/") + "/")
-                service_status[name] = {"url": url, "reachable": True, "status_code": resp.status_code}
-            except Exception as exc:  # noqa: BLE001
-                service_status[name] = {"url": url, "reachable": False, "error": str(exc)}
-    finally:
-        if owns_client:
-            http.close()
+    from urllib.parse import urlparse
+
+    for name, url in services.items():
+        try:
+            if client is not None:
+                resp = client.get(url.rstrip("/") + "/")
+            else:
+                host = (urlparse(url).hostname or "").lower()
+                is_local = host in ("localhost", "127.0.0.1", "::1")
+                with httpx.Client(timeout=2.0, trust_env=not is_local) as local_http:
+                    resp = local_http.get(url.rstrip("/") + "/")
+            service_status[name] = {"url": url, "reachable": True, "status_code": resp.status_code}
+        except Exception as exc:  # noqa: BLE001
+            service_status[name] = {"url": url, "reachable": False, "error": str(exc)}
 
     return {
         "env_file_exists": env_file.is_file(),
