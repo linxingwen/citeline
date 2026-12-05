@@ -45,7 +45,7 @@ def extract_event_tokens(item: UnifiedItem) -> set[str]:
             if len(p) >= 2:
                 tokens.add(p)
 
-    text = item.raw_text[:1500]
+    text = item.raw_text[:600]
     for title in _BOOK_TITLE_RE.findall(text):
         tokens.add(f"《{title}》")
 
@@ -110,30 +110,33 @@ def detect_silence_gaps(items: list[UnifiedItem]) -> list[str]:
 
 
 def _pick_cluster_title(tokens: set[str], items: list[UnifiedItem]) -> str:
-    # Count token frequency across items so shared locations/subjects rank first
-    freq: dict[str, int] = {}
-    loc_tokens: set[str] = set()
+    """Pick a clean human-readable title from the highest-authority item's lead line."""
+    # Prefer central_gov / local_gov / central_media / local_media over individual blogs
+    priority = {
+        ActorLevel.CENTRAL_GOV: 5,
+        ActorLevel.LOCAL_GOV: 4,
+        ActorLevel.CENTRAL_MEDIA: 3,
+        ActorLevel.LOCAL_MEDIA: 2,
+        ActorLevel.COMMERCIAL_MEDIA: 1,
+        ActorLevel.INDIVIDUAL: 0,
+    }
+    best_item = max(items, key=lambda it: (priority.get(it.actor_level, 0), -it.published_at.timestamp()))
+    first_line = best_item.raw_text.splitlines()[0].strip()
+    # Trim at first sentence punctuation if the lead line is a full paragraph
+    for sep in ("。", "；", "！", "？"):
+        if sep in first_line and first_line.index(sep) <= 32:
+            first_line = first_line[: first_line.index(sep)]
+            break
+    headline = first_line[:28] + ("..." if len(first_line) > 28 else "")
+
+    loc_prefix = ""
     for it in items:
         if it.location_hint:
-            for part in it.location_hint.split("/"):
-                if len(part.strip()) >= 2:
-                    loc_tokens.add(part.strip())
-        for t in extract_event_tokens(it):
-            freq[t] = freq.get(t, 0) + 1
-
-    ranked = sorted(
-        tokens,
-        key=lambda t: (
-            1 if t in loc_tokens else 0,
-            1 if t not in GOVERNANCE_SIGNALS else 0,
-            freq.get(t, 0),
-        ),
-        reverse=True,
-    )
-    if ranked:
-        return " · ".join(ranked[:3])
-    first_line = items[0].raw_text.splitlines()[0].strip()
-    return first_line[:36] + ("..." if len(first_line) > 36 else "")
+            leaf = it.location_hint.split("/")[-1].strip()
+            if leaf and leaf not in headline:
+                loc_prefix = f"{leaf} · "
+            break
+    return f"{loc_prefix}{headline}" if headline else "未命名事件"
 
 
 def cluster_events(
