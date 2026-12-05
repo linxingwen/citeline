@@ -11,6 +11,7 @@ secrets/
 weread_credentials*
 *.session
 config/*.local.yaml
+1/
 
 # === 本地运行时与缓存 ===
 __pycache__/
