@@ -31,21 +31,51 @@ class OpenAICompatibleClient:
         self.model = model
         self.temperature = temperature
 
-    def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         from openai import OpenAI  # pragma: no cover - requires live SDK call
 
         http_client = httpx.Client(trust_env=False, timeout=120.0) if _is_loopback(self.base_url) else None
         try:
             client = OpenAI(base_url=self.base_url, api_key=self.api_key, http_client=http_client)
-            response = client.chat.completions.create(
-                model=self.model,
-                temperature=self.temperature,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+            fmt: dict[str, Any] = (
+                {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "citeline_brief",
+                        "schema": json_schema,
+                    },
+                }
+                if json_schema is not None
+                else {"type": "json_object"}
             )
+            try:
+                response = client.chat.completions.create(
+                    model=self.model,
+                    temperature=self.temperature,
+                    response_format=fmt,  # type: ignore[arg-type]
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                )
+            except Exception:
+                if json_schema is None:
+                    raise
+                response = client.chat.completions.create(
+                    model=self.model,
+                    temperature=self.temperature,
+                    response_format={"type": "json_object"},
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                )
             content = response.choices[0].message.content or "{}"
             return dict(json.loads(content))
         finally:

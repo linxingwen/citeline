@@ -3,30 +3,83 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 from dataclasses import dataclass
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from citeline.investigate.factgate import FactGate, GateResult
 from citeline.investigate.llm import LLMClient
-from citeline.schema.models import InvestigationBrief, UnifiedItem
+from citeline.schema.models import InvestigationBrief, InvestigationDepth, UnifiedItem
 from citeline.storage.archive import ArchiveStore
+
+
+class _LLMCitationDraft(BaseModel):
+    item_id: str
+    quote: str = Field(..., min_length=1)
+
+
+class _LLMClaimDraft(BaseModel):
+    claim_id: str
+    statement: str
+    depth_level: InvestigationDepth
+    citations: list[_LLMCitationDraft] = Field(..., min_length=1)
+    event_time: str | None = None
+    actor: str | None = None
+
+
+class _LLMBriefDraft(BaseModel):
+    topic_id: str
+    title: str
+    claims: list[_LLMClaimDraft] = Field(..., min_length=1)
+    stop_reason: str
+
+
+_DRAFT_JSON_SCHEMA = _LLMBriefDraft.model_json_schema()
 
 _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
-2. Cover L1 (chronological timeline & stance/reason shifts), L2 (explicit laws/regulations/official notices), and L3 (public structural data such as budgets or regulatory filings) when present in sources.
-3. Every claim MUST include at least one citation with exact item_id and verbatim quote copied character-for-character from raw_text (char_start and char_end are optional and will be resolved deterministically).
-4. Output valid JSON matching InvestigationBrief:
-   {"topic_id": str, "title": str, "claims": [{"claim_id": str, "statement": str, "depth_level": "L1_timeline"|"L2_rules"|"L3_public_data", "citations": [{"item_id": str, "quote": str}], "event_time": ISO8601|null, "actor": str|null}], "stop_reason": str}
+2. Cover L1_timeline, L2_rules, and L3_public_data when present in sources.
+3. Every item in "claims" MUST use these exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
+4. Every object in "citations" MUST use exact keys: "item_id" and "quote" (copied verbatim from raw_text).
+5. Return ONLY a JSON object strictly matching this exact example structure:
+{
+  "topic_id": "example-topic",
+  "title": "Example Title",
+  "claims": [
+    {
+      "claim_id": "C1",
+      "statement": "Objective factual sentence supported by the source.",
+      "depth_level": "L1_timeline",
+      "citations": [
+        {
+          "item_id": "<exact item_id from archived_items>",
+          "quote": "<exact verbatim substring from raw_text>"
+        }
+      ],
+      "event_time": null,
+      "actor": "Source Actor"
+    }
+  ],
+  "stop_reason": "L1-L3 fact loop closed with archived sources."
+}
 """
 
 
-def resolve_citation_offsets(raw_json: dict[str, Any], store: ArchiveStore) -> dict[str, Any]:
-    """Deterministically resolve char_start/char_end from verbatim quote via raw_text.find().
+def resolve_citation_offsets(
+    raw_json: dict[str, Any],
+    store: ArchiveStore,
+    ref_map: dict[str, str] | None = None,
+    scoped_items: list[UnifiedItem] | None = None,
+) -> dict[str, Any]:
+    """Deterministically resolve ref aliases (S1 -> sha256) and char_start/char_end via raw_text.find().
 
-    Never fabricates or fuzzy-matches quotes: if quote is not an exact substring
-    of the archived raw_text, FactGate will still catch and block it.
+    If the model misattributed an exact verbatim quote to the wrong ref_id among
+    scoped_items, deterministically re-anchor it to the matching archived item.
+    Never fabricates or fuzzy-matches quotes: non-verbatim quotes remain blocked by FactGate.
     """
     resolved = copy.deepcopy(raw_json)
     claims = resolved.get("claims")
@@ -43,6 +96,9 @@ def resolve_citation_offsets(raw_json: dict[str, Any], store: ArchiveStore) -> d
             if not isinstance(cit, dict):
                 continue
             item_id = cit.get("item_id")
+            if isinstance(item_id, str) and ref_map and item_id in ref_map:
+                item_id = ref_map[item_id]
+                cit["item_id"] = item_id
             quote = cit.get("quote")
             if not isinstance(item_id, str) or not isinstance(quote, str) or not quote:
                 continue
@@ -64,7 +120,21 @@ def resolve_citation_offsets(raw_json: dict[str, Any], store: ArchiveStore) -> d
             if idx >= 0:
                 cit["char_start"] = idx
                 cit["char_end"] = idx + len(quote)
-            elif "char_start" not in cit or "char_end" not in cit:
+                continue
+
+            # Exact verbatim quote exists in another scoped item -> re-anchor deterministically
+            reanchored = False
+            if scoped_items:
+                for candidate in scoped_items:
+                    c_idx = candidate.raw_text.find(quote)
+                    if c_idx >= 0:
+                        cit["item_id"] = candidate.item_id
+                        cit["char_start"] = c_idx
+                        cit["char_end"] = c_idx + len(quote)
+                        reanchored = True
+                        break
+
+            if not reanchored and ("char_start" not in cit or "char_end" not in cit):
                 # Let CitationSpan validate and FactGate report exact quote mismatch
                 cit["char_start"] = 0
                 cit["char_end"] = len(quote)
@@ -93,20 +163,24 @@ class Investigator:
         self.max_retries = max_retries
 
     @staticmethod
-    def _build_user_prompt(topic_id: str, title: str, items: list[UnifiedItem]) -> str:
-        serialized_items = [
-            {
-                "item_id": item.item_id,
-                "channel": item.channel.value,
-                "actor_level": item.actor_level.value,
-                "source_name": item.source_name,
-                "published_at": item.published_at.isoformat(),
-                "url": item.url,
-                "raw_text": item.raw_text,
-            }
-            for item in items
-        ]
-        return json.dumps(
+    def _build_user_prompt(topic_id: str, title: str, items: list[UnifiedItem]) -> tuple[str, dict[str, str]]:
+        ref_map: dict[str, str] = {}
+        serialized_items = []
+        for idx, item in enumerate(items, start=1):
+            ref_id = f"S{idx}"
+            ref_map[ref_id] = item.item_id
+            serialized_items.append(
+                {
+                    "item_id": ref_id,
+                    "channel": item.channel.value,
+                    "actor_level": item.actor_level.value,
+                    "source_name": item.source_name,
+                    "published_at": item.published_at.isoformat(),
+                    "url": item.url,
+                    "raw_text": item.raw_text,
+                }
+            )
+        prompt = json.dumps(
             {
                 "topic_id": topic_id,
                 "title": title,
@@ -114,6 +188,7 @@ class Investigator:
             },
             ensure_ascii=False,
         )
+        return prompt, ref_map
 
     def investigate(
         self,
@@ -133,14 +208,28 @@ class Investigator:
             )
 
         scoped_items = items[:max_items] if max_items > 0 else items
-        base_prompt = self._build_user_prompt(topic_id, title, scoped_items)
+        base_prompt, ref_map = self._build_user_prompt(topic_id, title, scoped_items)
         current_prompt = base_prompt
         last_brief: InvestigationBrief | None = None
         last_gate: GateResult | None = None
 
+        supports_schema = "json_schema" in inspect.signature(self.llm.complete_json).parameters
+
         for attempt in range(1, self.max_retries + 2):
-            raw_json = self.llm.complete_json(system_prompt=_SYSTEM_PROMPT, user_prompt=current_prompt)
-            aligned_json = resolve_citation_offsets(raw_json, self.store)
+            if supports_schema:
+                raw_json = self.llm.complete_json(  # type: ignore[call-arg]
+                    system_prompt=_SYSTEM_PROMPT,
+                    user_prompt=current_prompt,
+                    json_schema=_DRAFT_JSON_SCHEMA,
+                )
+            else:
+                raw_json = self.llm.complete_json(system_prompt=_SYSTEM_PROMPT, user_prompt=current_prompt)
+            aligned_json = resolve_citation_offsets(
+                raw_json,
+                self.store,
+                ref_map=ref_map,
+                scoped_items=scoped_items,
+            )
             try:
                 brief = InvestigationBrief.model_validate(aligned_json)
             except Exception as exc:  # noqa: BLE001
