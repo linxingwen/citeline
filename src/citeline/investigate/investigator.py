@@ -309,7 +309,20 @@ class Investigator:
                 error="No archived items provided for investigation.",
             )
 
-        scoped_items = sorted(items, key=lambda x: x.published_at)[:max_items] if max_items > 0 else sorted(items, key=lambda x: x.published_at)
+        if max_items > 0 and len(items) > max_items:
+            # Prioritize diverse authoritative sources before slicing so high-volume blogs don't crowd out gov/central_media
+            auth_rank = {
+                ActorLevel.CENTRAL_GOV: 5,
+                ActorLevel.LOCAL_GOV: 4,
+                ActorLevel.CENTRAL_MEDIA: 3,
+                ActorLevel.LOCAL_MEDIA: 2,
+                ActorLevel.COMMERCIAL_MEDIA: 1,
+                ActorLevel.INDIVIDUAL: 0,
+            }
+            ranked = sorted(items, key=lambda x: (auth_rank.get(x.actor_level, 0), x.published_at), reverse=True)
+            scoped_items = sorted(ranked[:max_items], key=lambda x: x.published_at)
+        else:
+            scoped_items = sorted(items, key=lambda x: x.published_at)
         total_chars = sum(len(it.raw_text) for it in scoped_items)
         if total_chars > 2500:
             outcome = self._investigate_chunked(topic_id=topic_id, title=title, items=scoped_items)
