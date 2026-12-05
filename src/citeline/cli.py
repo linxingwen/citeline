@@ -111,6 +111,19 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--max-items", type=int, default=5, help="Maximum archived items per topic (default: 5)")
     p_run.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval")
 
+    p_prod = sub.add_parser("produce", help="Run 03_produce: script -> TTS -> evidence cards -> MP4")
+    p_prod.add_argument("--brief", type=Path, required=True, help="Path to verified InvestigationBrief JSON")
+    p_prod.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_prod.add_argument("--out-dir", type=Path, default=None, help="Output directory for video artifacts")
+    p_prod.add_argument("--out-mp4", type=Path, default=None, help="Optional final MP4 output path")
+    p_prod.add_argument("--tts-python", default=None, help="Override TTS python executable")
+    p_prod.add_argument("--tts-script", default=None, help="Override TTS script path")
+    p_prod.add_argument("--voice", default=None, help="TTS voice name (default: male_young_low)")
+    p_prod.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
+    p_prod.add_argument("--max-claims", type=int, default=16, help="Maximum claims included in slice (default: 16)")
+    p_prod.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav and timeline.json in out-dir")
+    p_prod.add_argument("--skip-live-shot", action="store_true", help="Render evidence cards without fetching live URLs")
+
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
     cfg = CitelineConfig.from_env(env_file=env_file)
@@ -255,6 +268,64 @@ def main(argv: list[str] | None = None) -> int:
             max_items=args.max_items,
             web_supplement=args.web_supplement,
         )
+
+    if args.command == "produce":
+        from citeline.produce.evidence_shot import capture_evidence_cards
+        from citeline.produce.renderer import build_render_manifest, render_video
+        from citeline.produce.scriptwriter import build_video_script, synthesize_voiceover, write_vo_lines
+
+        brief = InvestigationBrief.model_validate_json(args.brief.read_text(encoding="utf-8"))
+        out_dir = args.out_dir or (data_dir / "video")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = args.out_mp4 or (out_dir / f"{brief.topic_id}.mp4")
+
+        script = build_video_script(brief, store, max_claims=args.max_claims)
+        (out_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
+        vo_lines_path = write_vo_lines(script, out_dir / "vo_lines.txt")
+
+        vo_wav = out_dir / "vo.wav"
+        timeline_path = out_dir / "timeline.json"
+        if not args.skip_tts:
+            synthesize_voiceover(
+                vo_lines_path,
+                vo_wav,
+                timeline_path,
+                tts_python=args.tts_python,
+                tts_script=args.tts_script,
+                voice=args.voice,
+            )
+        timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
+
+        assets = capture_evidence_cards(
+            brief,
+            store,
+            out_dir / "evidence_cards",
+            prefer_live_webpage=not args.skip_live_shot,
+        )
+        manifest = build_render_manifest(script, timeline, assets)
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        render_video(
+            manifest,
+            out_mp4,
+            vo_wav,
+            fps=args.fps,
+            preview_dir=out_dir / "previews",
+            player_html_path=out_dir / "player.html",
+        )
+        print(
+            json.dumps(
+                {
+                    "topic_id": brief.topic_id,
+                    "mp4": str(out_mp4),
+                    "duration": manifest["duration"],
+                    "sentences": len(manifest["sentences"]),
+                    "evidence_cards": len(assets),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
 
     return 1
 

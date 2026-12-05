@@ -1,0 +1,230 @@
+"""Unit tests for 03_produce scriptwriter, evidence_shot, renderer, and CLI."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from citeline.cli import main as cli_main
+from citeline.produce.evidence_shot import (
+    EvidenceCardAsset,
+    build_evidence_card_html,
+    capture_evidence_cards,
+)
+from citeline.produce.renderer import build_player_html, build_render_manifest
+from citeline.produce.scriptwriter import build_video_script, write_vo_lines
+from citeline.schema.models import (
+    ActorLevel,
+    Channel,
+    CitationSpan,
+    FactClaim,
+    InvestigationBrief,
+    InvestigationDepth,
+    UnifiedItem,
+)
+from citeline.storage.archive import ArchiveStore
+
+
+def _make_sample_brief_and_store(tmp_path: Path) -> tuple[InvestigationBrief, ArchiveStore]:
+    store = ArchiveStore(tmp_path / "archive")
+    raw1 = "2026年8月底，21名师范生完成招聘流程后到岗，但三个月后，12人被口头通知不能聘用。"
+    raw2 = "事业单位与工作人员订立的聘用合同，期限一般不低于3年。"
+    raw3 = "地区生产总值从2020年的79.59亿元跃升至2024年的103.5亿元，教育新增学位1.2万余个。"
+    ts_col = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    item1 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.COMMERCIAL_MEDIA,
+        source_name="澎湃新闻",
+        published_at=datetime(2026, 11, 30, tzinfo=timezone.utc),
+        collected_at=ts_col,
+        url="https://example.com/news/1",
+        raw_text=raw1,
+    )
+    item2 = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="人民网",
+        published_at=datetime(2014, 6, 30, tzinfo=timezone.utc),
+        collected_at=ts_col,
+        url="https://example.com/rules/2",
+        raw_text=raw2,
+    )
+    item3 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="新华网",
+        published_at=datetime(2025, 11, 13, tzinfo=timezone.utc),
+        collected_at=ts_col,
+        url="https://example.com/data/3",
+        raw_text=raw3,
+    )
+    for it in (item1, item2, item3):
+        store.save(it)
+
+    q1 = "21名师范生完成招聘流程后到岗，但三个月后，12人被口头通知不能聘用"
+    q2 = "事业单位与工作人员订立的聘用合同，期限一般不低于3年"
+    q3 = "79.59亿元跃升至2024年的103.5亿元"
+    brief = InvestigationBrief(
+        topic_id="demo_slice",
+        title="某县公费师范生招录争议",
+        claims=[
+            FactClaim(
+                claim_id="C1",
+                statement="2026年8月底，21名师范生完成招聘流程后到岗，但三个月后，12人被口头通知不能聘用。",
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[
+                    CitationSpan(
+                        item_id=item1.item_id,
+                        quote=q1,
+                        char_start=raw1.index(q1),
+                        char_end=raw1.index(q1) + len(q1),
+                    )
+                ],
+                event_time=datetime(2026, 11, 1, tzinfo=timezone.utc),
+                actor="县教育局",
+            ),
+            FactClaim(
+                claim_id="C2",
+                statement="事业单位与工作人员的聘用合同期限一般不低于三年。",
+                depth_level=InvestigationDepth.L2_RULES,
+                citations=[
+                    CitationSpan(
+                        item_id=item2.item_id,
+                        quote=q2,
+                        char_start=raw2.index(q2),
+                        char_end=raw2.index(q2) + len(q2),
+                    )
+                ],
+                actor="条例",
+            ),
+            FactClaim(
+                claim_id="C3",
+                statement="地区生产总值从2020年的79.59亿元跃升至2024年的103.5亿元。",
+                depth_level=InvestigationDepth.L3_PUBLIC_DATA,
+                citations=[
+                    CitationSpan(
+                        item_id=item3.item_id,
+                        quote=q3,
+                        char_start=raw3.index(q3),
+                        char_end=raw3.index(q3) + len(q3),
+                    )
+                ],
+                actor="统计公报",
+            ),
+        ],
+        stop_reason="done",
+    )
+    return brief, store
+
+
+def test_scriptwriter_dual_track_vo_lines(tmp_path: Path) -> None:
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    script = build_video_script(brief, store)
+    assert len(script.chapters) >= 3
+    assert len(script.lines) >= 4
+    assert all(len(ln.display_text) <= 18 for ln in script.lines)
+
+    vo_path = write_vo_lines(script, tmp_path / "vo_lines.txt")
+    content = vo_path.read_text(encoding="utf-8")
+    assert "# chapter:" in content
+    assert " || " in content
+
+
+def test_evidence_card_html_and_fallback_capture(tmp_path: Path) -> None:
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    first_id = brief.claims[0].citations[0].item_id
+    item = store.get(first_id)
+    html_doc = build_evidence_card_html(
+        item,
+        "12人被口头通知不能聘用",
+        "L1_timeline",
+    )
+    assert '<mark class="hl">12人被口头通知不能聘用</mark>' in html_doc
+    assert "澎湃新闻" in html_doc
+
+    assets = capture_evidence_cards(brief, store, tmp_path / "cards", use_playwright=False)
+    assert len(assets) == 3
+    for asset in assets.values():
+        assert Path(asset.image_path).exists()
+        assert asset.capture_mode == "rendered_card"
+
+
+def test_render_manifest_and_player_html(tmp_path: Path) -> None:
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    script = build_video_script(brief, store)
+    assets = capture_evidence_cards(brief, store, tmp_path / "cards", use_playwright=False)
+
+    timeline = {
+        "voice": "male_young_low",
+        "sampling_rate": 24000,
+        "duration": round(len(script.lines) * 1.5, 3),
+        "sentences": [
+            {"i": ln.line_id, "text": ln.display_text, "a": round(ln.line_id * 1.5, 3), "b": round((ln.line_id + 1) * 1.5, 3)}
+            for ln in script.lines
+        ],
+    }
+    manifest = build_render_manifest(script, timeline, assets)
+    assert manifest["duration"] > 0
+    assert len(manifest["sentences"]) == len(script.lines)
+    assert all(val.startswith("data:image/png;base64,") for val in manifest["images"].values())
+
+    html_player = build_player_html(manifest)
+    assert "window.renderAt" in html_player
+    assert "FACTGATE" in html_player
+
+
+def test_cli_produce_with_mocked_render(tmp_path: Path, capsys) -> None:
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+
+    out_dir = tmp_path / "out_video"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = build_video_script(brief, store)
+    (out_dir / "vo.wav").write_bytes(b"RIFFdemo")
+    (out_dir / "timeline.json").write_text(
+        json.dumps(
+            {
+                "voice": "male_young_low",
+                "sampling_rate": 24000,
+                "duration": len(script.lines) * 1.2,
+                "sentences": [
+                    {"i": ln.line_id, "text": ln.display_text, "a": ln.line_id * 1.2, "b": (ln.line_id + 1) * 1.2}
+                    for ln in script.lines
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_render(manifest, out_mp4: Path, audio_path: Path, **kwargs):
+        out_mp4.write_bytes(b"mp4-stub")
+        return out_mp4
+
+    with patch("citeline.produce.renderer.render_video", side_effect=_fake_render), patch(
+        "citeline.produce.evidence_shot.capture_evidence_cards",
+        side_effect=lambda b, s, d, **kw: capture_evidence_cards(b, s, d, use_playwright=False),
+    ):
+        rc = cli_main(
+            [
+                "produce",
+                "--brief",
+                str(brief_path),
+                "--data-dir",
+                str(tmp_path / "archive"),
+                "--out-dir",
+                str(out_dir),
+                "--skip-tts",
+                "--skip-live-shot",
+            ]
+        )
+
+    assert rc == 0
+    captured = capsys.readouterr().out
+    payload = json.loads(captured.strip().splitlines()[-1])
+    assert payload["topic_id"] == "demo_slice"
+    assert (out_dir / "demo_slice.mp4").exists()
+    assert (out_dir / "manifest.json").exists()
