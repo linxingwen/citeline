@@ -1,0 +1,10 @@
+# 示例关键词池（用于定向低频巡检，严格控制频率）
+keyword_pools:
+  livelihood_and_governance:
+    description: "社会民生、契约公平与公共治理类关键词示例"
+    keywords:
+      - "引才"
+      - "违约"
+      - "抽检不合格"
+      - "行政复议"
+      - "预决算公开"

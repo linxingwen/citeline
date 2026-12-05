@@ -1,0 +1,72 @@
+"""Environment and YAML configuration loaders for Citeline."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from citeline.schema.models import ActorLevel, Channel
+
+
+@dataclass(frozen=True)
+class CitelineConfig:
+    """Runtime service endpoints and directories loaded from environment variables."""
+
+    data_dir: Path = Path("./data")
+    profiles_dir: Path = Path("./profiles")
+    dailyhot_url: str = "http://localhost:6688"
+    wewerss_url: str = "http://localhost:4000"
+    rsshub_url: str = "http://localhost:1200"
+    bilinote_url: str = "http://localhost:8000"
+    llm_base_url: str = ""
+    llm_api_key: str = ""
+    llm_model: str = ""
+
+    @classmethod
+    def from_env(cls) -> "CitelineConfig":
+        return cls(
+            data_dir=Path(os.getenv("CITELINE_DATA_DIR", "./data")),
+            profiles_dir=Path(os.getenv("CITELINE_PROFILES_DIR", "./profiles")),
+            dailyhot_url=os.getenv("CITELINE_DAILYHOT_URL", "http://localhost:6688"),
+            wewerss_url=os.getenv("CITELINE_WEWERSS_URL", "http://localhost:4000"),
+            rsshub_url=os.getenv("CITELINE_RSSHUB_URL", "http://localhost:1200"),
+            bilinote_url=os.getenv("CITELINE_BILINOTE_URL", "http://localhost:8000"),
+            llm_base_url=os.getenv("CITELINE_LLM_BASE_URL", ""),
+            llm_api_key=os.getenv("CITELINE_LLM_API_KEY", ""),
+            llm_model=os.getenv("CITELINE_LLM_MODEL", ""),
+        )
+
+
+class SourceConfig(BaseModel):
+    """Single source subscription entry from YAML config."""
+
+    name: str = Field(..., min_length=1)
+    channel: Channel
+    actor_level: ActorLevel
+    adapter: str = Field(..., min_length=1)
+    endpoint: str = Field(..., min_length=1)
+    enabled: bool = True
+    location_hint: str | None = None
+
+
+def load_sources_config(path: Path | str) -> list[SourceConfig]:
+    """Load source definitions from a YAML file."""
+    raw: dict[str, Any] = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    entries = raw.get("sources") or []
+    return [SourceConfig.model_validate(entry) for entry in entries]
+
+
+def load_keyword_pools(path: Path | str) -> dict[str, list[str]]:
+    """Load named keyword pools from a YAML file."""
+    raw: dict[str, Any] = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    pools = raw.get("keyword_pools") or {}
+    result: dict[str, list[str]] = {}
+    for pool_name, body in pools.items():
+        keywords = (body or {}).get("keywords") or []
+        result[str(pool_name)] = [str(kw) for kw in keywords if str(kw).strip()]
+    return result

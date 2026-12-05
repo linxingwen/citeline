@@ -1,0 +1,129 @@
+"""Deterministic citation verification gate (FactGate) and source authority weighting."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from urllib.parse import urlparse
+
+from citeline.schema.models import (
+    ActorLevel,
+    CitationSpan,
+    FactClaim,
+    InvestigationBrief,
+    InvestigationDepth,
+    UnifiedItem,
+)
+from citeline.storage.archive import ArchiveStore
+
+
+def score_source_authority(url: str, actor_level: ActorLevel) -> float:
+    """Assign deterministic authority weight [0.0, 1.0] favoring .gov.cn and official tiers."""
+    host = (urlparse(url).hostname or "").lower()
+    if host.endswith(".gov.cn") or host == "gov.cn":
+        return 1.0
+    if actor_level == ActorLevel.CENTRAL_GOV:
+        return 0.95
+    if actor_level == ActorLevel.LOCAL_GOV:
+        return 0.90
+    if actor_level == ActorLevel.CENTRAL_MEDIA:
+        return 0.80
+    if actor_level == ActorLevel.LOCAL_MEDIA:
+        return 0.70
+    if actor_level == ActorLevel.COMMERCIAL_MEDIA:
+        return 0.55
+    return 0.30
+
+
+@dataclass(frozen=True)
+class GateViolation:
+    """Single deterministic verification failure blocking brief promotion."""
+
+    claim_id: str
+    reason: str
+    item_id: str | None = None
+
+
+@dataclass
+class GateResult:
+    """Result of running FactGate over an InvestigationBrief."""
+
+    passed: bool
+    violations: list[GateViolation] = field(default_factory=list)
+    verified_claims: int = 0
+    average_authority: float = 0.0
+
+
+class FactGate:
+    """Deterministic verifier ensuring every claim is verbatim-grounded in ArchiveStore."""
+
+    def __init__(self, store: ArchiveStore) -> None:
+        self.store = store
+
+    def verify_citation(self, citation: CitationSpan) -> tuple[bool, UnifiedItem | None, str | None]:
+        """Verify a single CitationSpan against archived raw_text."""
+        item = self.store.get(citation.item_id)
+        if item is None:
+            return False, None, f"Archived item not found: {citation.item_id}"
+        try:
+            actual_quote = item.slice_quote(citation.char_start, citation.char_end)
+        except ValueError as exc:
+            return False, item, str(exc)
+        if actual_quote != citation.quote:
+            return (
+                False,
+                item,
+                f"Quote mismatch at [{citation.char_start}:{citation.char_end}]: "
+                f"expected {citation.quote!r}, got {actual_quote!r}",
+            )
+        return True, item, None
+
+    def verify_brief(self, brief: InvestigationBrief) -> GateResult:
+        """Verify all claims in a brief. Fails immediately if any citation fails verbatim check."""
+        violations: list[GateViolation] = []
+        authority_scores: list[float] = []
+        verified_claims = 0
+
+        for claim in brief.claims:
+            claim_ok = True
+            claim_authorities: list[float] = []
+
+            for citation in claim.citations:
+                ok, item, err = self.verify_citation(citation)
+                if not ok or item is None:
+                    claim_ok = False
+                    violations.append(
+                        GateViolation(
+                            claim_id=claim.claim_id,
+                            item_id=citation.item_id,
+                            reason=err or "Unknown citation error",
+                        )
+                    )
+                    continue
+                claim_authorities.append(score_source_authority(item.url, item.actor_level))
+
+            if claim_ok and claim_authorities:
+                # L2 (official rules) and L3 (public structural data) cannot rely solely on individual accounts
+                if claim.depth_level in (InvestigationDepth.L2_RULES, InvestigationDepth.L3_PUBLIC_DATA):
+                    if max(claim_authorities) < 0.50:
+                        claim_ok = False
+                        violations.append(
+                            GateViolation(
+                                claim_id=claim.claim_id,
+                                reason=(
+                                    f"{claim.depth_level.value} claim requires authoritative public/media "
+                                    f"source (max authority={max(claim_authorities):.2f} < 0.50)"
+                                ),
+                            )
+                        )
+
+            if claim_ok:
+                verified_claims += 1
+                authority_scores.append(max(claim_authorities))
+
+        avg_auth = sum(authority_scores) / len(authority_scores) if authority_scores else 0.0
+        return GateResult(
+            passed=(len(violations) == 0 and verified_claims == len(brief.claims)),
+            violations=violations,
+            verified_claims=verified_claims,
+            average_authority=round(avg_auth, 4),
+        )

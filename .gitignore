@@ -1,0 +1,33 @@
+# === Citeline 敏感数据与个人隐私严格隔离（禁止提交） ===
+profiles/
+data/
+.env
+.env.*
+!.env.example
+*.cookie
+*.cookies
+cookies/
+secrets/
+weread_credentials*
+*.session
+
+# === 本地运行时与缓存 ===
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# === IDE 与系统文件 ===
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

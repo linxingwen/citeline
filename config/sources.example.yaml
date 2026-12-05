@@ -1,0 +1,22 @@
+# 示例信源配置（只放公开示例，个人订阅请放到本地 config/sources.yaml 并按需隔离）
+sources:
+  - name: "国家市场监督管理总局公告"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/samr/xgxx"
+    enabled: false
+
+  - name: "地方政府政务公开示例"
+    channel: "gov"
+    actor_level: "local_gov"
+    adapter: "rsshub"
+    endpoint: "/example/local-gov-bulletin"
+    enabled: false
+
+  - name: "微信公众号示例（wewe-rss）"
+    channel: "wechat"
+    actor_level: "commercial_media"
+    adapter: "wewe_rss"
+    endpoint: "/feeds/example.json"
+    enabled: false
