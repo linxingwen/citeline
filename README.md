@@ -39,6 +39,12 @@ pip install -e ".[dev]"
 
 # 运行全量单元测试（纯 Mock，无需网络与 LLM Key）
 pytest
+
+# 可选：一键启动本地采集服务（DailyHotApi / RSSHub / wewe-rss）
+docker compose -f docker-compose.example.yml up -d
+
+# 自检 .env、LLM 配置与本地服务连通性
+citeline doctor
 ```
 
 ---

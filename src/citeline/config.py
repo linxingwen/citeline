@@ -13,6 +13,27 @@ from pydantic import BaseModel, Field
 from citeline.schema.models import ActorLevel, Channel
 
 
+def load_dotenv(path: Path | str = ".env") -> dict[str, str]:
+    """Load KEY=VALUE pairs from a .env file without overriding existing os.environ."""
+    env_path = Path(path)
+    loaded: dict[str, str] = {}
+    if not env_path.is_file():
+        return loaded
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+            loaded[key] = value
+    return loaded
+
+
 @dataclass(frozen=True)
 class CitelineConfig:
     """Runtime service endpoints and directories loaded from environment variables."""
@@ -28,7 +49,8 @@ class CitelineConfig:
     llm_model: str = ""
 
     @classmethod
-    def from_env(cls) -> "CitelineConfig":
+    def from_env(cls, env_file: Path | str = ".env") -> "CitelineConfig":
+        load_dotenv(env_file)
         return cls(
             data_dir=Path(os.getenv("CITELINE_DATA_DIR", "./data")),
             profiles_dir=Path(os.getenv("CITELINE_PROFILES_DIR", "./profiles")),

@@ -6,12 +6,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
+
+import httpx
 
 from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter, WeweRssAdapter
 from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
+from citeline.investigate.investigator import Investigator
+from citeline.investigate.llm import LLMClient, OpenAICompatibleClient
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.schema.models import InvestigationBrief
 from citeline.storage.archive import ArchiveStore
@@ -75,8 +80,26 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_verify.add_argument("--markdown-out", type=Path, default=None, help="Optional output Markdown path")
 
+    p_inv = sub.add_parser("investigate", help="Synthesize L1-L3 brief from archive and enforce FactGate")
+    p_inv.add_argument("--topic-id", required=True, help="Unique topic identifier")
+    p_inv.add_argument("--title", required=True, help="Human-readable investigation title")
+    p_inv.add_argument("--keyword", default=None, help="Optional keyword filter on archived raw_text")
+    p_inv.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_inv.add_argument("--brief-out", type=Path, default=None, help="Optional output brief JSON path")
+    p_inv.add_argument("--markdown-out", type=Path, default=None, help="Optional output Markdown path")
+
+    p_doc = sub.add_parser("doctor", help="Check .env, LLM config, and local service connectivity")
+    p_doc.add_argument("--env-file", type=Path, default=Path(".env"), help="Path to .env file")
+
     args = parser.parse_args(argv)
-    cfg = CitelineConfig.from_env()
+    env_file = getattr(args, "env_file", Path(".env"))
+    cfg = CitelineConfig.from_env(env_file=env_file)
+
+    if args.command == "doctor":
+        report = run_doctor(cfg, env_file=env_file)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
     data_dir = args.data_dir or cfg.data_dir
     store = ArchiveStore(data_dir)
 
@@ -126,7 +149,107 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if gate_result.passed else 2
 
+    if args.command == "investigate":
+        if not (cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model):
+            print(
+                json.dumps(
+                    {"error": "Missing CITELINE_LLM_BASE_URL, CITELINE_LLM_API_KEY, or CITELINE_LLM_MODEL"},
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+        llm = OpenAICompatibleClient(
+            base_url=cfg.llm_base_url,
+            api_key=cfg.llm_api_key,
+            model=cfg.llm_model,
+        )
+        return run_investigate_command(
+            store=store,
+            llm=llm,
+            topic_id=args.topic_id,
+            title=args.title,
+            keyword=args.keyword,
+            brief_out=args.brief_out,
+            markdown_out=args.markdown_out,
+        )
+
     return 1
+
+
+def run_doctor(
+    cfg: CitelineConfig,
+    *,
+    env_file: Path = Path(".env"),
+    client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Probe local service endpoints and report readiness without touching archive data."""
+    services = {
+        "dailyhot": cfg.dailyhot_url,
+        "wewe_rss": cfg.wewerss_url,
+        "rsshub": cfg.rsshub_url,
+        "bilinote": cfg.bilinote_url,
+    }
+    service_status: dict[str, dict[str, Any]] = {}
+    owns_client = client is None
+    http = client or httpx.Client(timeout=2.0)
+    try:
+        for name, url in services.items():
+            try:
+                resp = http.get(url.rstrip("/") + "/")
+                service_status[name] = {"url": url, "reachable": True, "status_code": resp.status_code}
+            except Exception as exc:  # noqa: BLE001
+                service_status[name] = {"url": url, "reachable": False, "error": str(exc)}
+    finally:
+        if owns_client:
+            http.close()
+
+    return {
+        "env_file_exists": env_file.is_file(),
+        "llm_configured": bool(cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model),
+        "llm_model": cfg.llm_model or None,
+        "services": service_status,
+    }
+
+
+def run_investigate_command(
+    *,
+    store: ArchiveStore,
+    llm: LLMClient,
+    topic_id: str,
+    title: str,
+    keyword: str | None = None,
+    brief_out: Path | None = None,
+    markdown_out: Path | None = None,
+) -> int:
+    """Execute 02_investigate pipeline and print structured JSON outcome."""
+    items = prefilter_items(store.list_all())
+    if keyword:
+        items = [it for it in items if keyword in it.raw_text]
+    outcome = Investigator(store=store, llm=llm, max_retries=1).investigate(
+        topic_id=topic_id,
+        title=title,
+        items=items,
+    )
+    if outcome.passed and outcome.brief is not None:
+        if brief_out is not None:
+            brief_out.write_text(outcome.brief.model_dump_json(indent=2), encoding="utf-8")
+        if markdown_out is not None:
+            markdown_out.write_text(
+                render_brief_markdown(outcome.brief, store, outcome.gate_result),
+                encoding="utf-8",
+            )
+    payload = {
+        "passed": outcome.passed,
+        "attempts": outcome.attempts,
+        "error": outcome.error,
+        "verified_claims": outcome.gate_result.verified_claims if outcome.gate_result else 0,
+        "violations": [
+            {"claim_id": v.claim_id, "reason": v.reason}
+            for v in (outcome.gate_result.violations if outcome.gate_result else [])
+        ],
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if outcome.passed else 2
 
 
 if __name__ == "__main__":

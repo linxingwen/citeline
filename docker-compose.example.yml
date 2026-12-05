@@ -1,0 +1,34 @@
+# Citeline 01_collect 本地采集服务编排示例
+# 使用前请复制或直接运行：
+#   docker compose -f docker-compose.example.yml up -d
+# 所有持久化数据均挂载到已被 .gitignore 屏蔽的 ./data/services/ 下。
+
+services:
+  dailyhot-api:
+    image: imsyy/dailyhot-api:latest
+    container_name: citeline-dailyhot
+    restart: unless-stopped
+    ports:
+      - "6688:6688"
+
+  rsshub:
+    image: diygod/rsshub:latest
+    container_name: citeline-rsshub
+    restart: unless-stopped
+    ports:
+      - "1200:1200"
+    environment:
+      NODE_ENV: production
+      CACHE_TYPE: memory
+
+  wewe-rss:
+    image: cooderl/wewe-rss-sqlite:latest
+    container_name: citeline-wewe-rss
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    environment:
+      DATABASE_TYPE: sqlite
+      AUTH_CODE: ${WEWERSS_AUTH_CODE:-citeline_local_demo}
+    volumes:
+      - ./data/services/wewe-rss:/app/data
