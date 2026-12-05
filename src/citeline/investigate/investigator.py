@@ -110,15 +110,16 @@ def detect_evidence_gaps(claims: list[FactClaim]) -> list[str]:
 _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
-2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact or copy news datelines like "新华社北京X日电" into "statement").
-3. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change.
-4. Classify each claim accurately:
-   - "L1_timeline": key dates, official actions, policy or stance shifts over time.
-   - "L2_rules": concrete legal/regulatory clauses, deadlines (e.g. working days), prohibitions, or responsibilities.
-   - "L3_public_data": public quantitative data (budgets, inspection counts, ratios) when present in sources.
-5. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
-6. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
-7. Return ONLY a JSON object matching this structure:
+2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact or copy news datelines into "statement").
+3. Whenever a source mentions an official announcement, bureau response, or joint investigation team ("联合调查组" / "情况通报"), you MUST extract it as an explicit "L1_timeline" claim.
+4. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change. Set "event_time" to the actual date/time the event happened in the text (not the article publish date if different), or null if unspecified.
+5. Classify each claim STRICTLY:
+   - "L1_timeline": event milestones, promises, reversals, compensation changes, party responses, and official investigation notices.
+   - "L2_rules": ONLY explicit legal articles, national regulations, or binding procedural rules (e.g.《条例》条文、招录程序规定). Do NOT put case-specific compensation amounts or individual disputes into "L2_rules".
+   - "L3_public_data": public quantitative data (budgets, fiscal self-sufficiency ratios, inspection counts) when present in sources.
+6. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
+7. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
+8. Return ONLY a JSON object matching this structure:
 {
   "topic_id": "example-topic",
   "title": "Concise Investigation Title",
