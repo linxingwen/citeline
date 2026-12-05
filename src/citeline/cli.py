@@ -125,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
     p_prod.add_argument("--max-claims", type=int, default=16, help="Maximum claims included per topic (default: 16)")
     p_prod.add_argument("--polish-llm", action="store_true", help="Polish spoken narration with configured LLM (zero-hallucination guarded)")
+    p_prod.add_argument("--max-news-age-days", type=int, default=90, help="Reject stale non-news briefs older than N days (default: 90)")
+    p_prod.add_argument("--allow-archive-topic", action="store_true", help="Bypass recency/news-worthiness gate for historical retrospectives")
     p_prod.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav and timeline.json in out-dir")
     p_prod.add_argument("--skip-live-shot", action="store_true", help="Render evidence cards without fetching live URLs")
 
@@ -278,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "produce":
+        from citeline.investigate.factgate import validate_news_worthiness
         from citeline.produce.evidence_shot import capture_episode_evidence_cards
         from citeline.produce.renderer import build_render_manifest, render_video
         from citeline.produce.scriptwriter import (
@@ -294,6 +297,20 @@ def main(argv: list[str] | None = None) -> int:
         for idx, bp in enumerate(brief_paths):
             b_obj = InvestigationBrief.model_validate_json(bp.read_text(encoding="utf-8"))
             b_store = ArchiveStore(extra_dirs[idx]) if idx < len(extra_dirs) else store
+            if not args.allow_archive_topic:
+                ok_news, news_reasons = validate_news_worthiness(
+                    b_obj,
+                    b_store,
+                    max_age_days=args.max_news_age_days,
+                )
+                if not ok_news:
+                    print(
+                        json.dumps(
+                            {"error": "Non-news or stale brief rejected by structural gate", "reasons": news_reasons},
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 2
             briefs_and_stores.append((b_obj, b_store))
 
         out_dir = args.out_dir or (data_dir / "video")

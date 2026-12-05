@@ -248,18 +248,16 @@ def build_video_script(
             line_id += 1
 
     if include_intro_outro:
-        # Reference-Info style opening greeting & case framing
+        # Authentic Reference-Info opening: 1 crisp greeting directly into the news hook
         first_claim = selected_claims[0][1]
         first_cit = first_claim.citations[0]
         first_item = store.get(first_cit.item_id)
-        opening_core = brief.opening_hook or f"今天我们追踪的是一起引发广泛关注的公共事件：{brief.title}。"
+        opening_line = brief.opening_hook or f"欢迎收看本期参考信息。先来看{brief.title}。"
+        if not opening_line.startswith(("大家好", "欢迎")):
+            opening_line = f"欢迎收看本期参考信息。{opening_line}"
         _add_narration(
             chapters[0].chapter_id,
-            (
-                "欢迎收看本期参考核验。"
-                f"{opening_core}"
-                "事情是怎么一步步走到今天的？我们按时间线，对照公开通报和法规底账逐一核对。"
-            ),
+            opening_line,
             claim=first_claim,
             item_id=first_cit.item_id,
             quote=first_cit.quote,
@@ -271,15 +269,19 @@ def build_video_script(
     has_joint_probe = "联合调查组" in corpus_text or "编制" in corpus_text
 
     chapter_bridges = {
-        "ch_hire": "先把时间线拉回到事件之初。",
-        "ch_reject": "按理说三方协议签完就算尘埃落定，但转折发生在入职大约三个月之后。",
-        "ch_resp": "一边是错过秋招春招的应届生，另一边是事后才提出的口头拒聘。舆论发酵后，当地通报和补偿方案陆续跟进。",
-        "ch_l2": (
-            "把补偿提高到十万元，为什么仍有学生拒绝妥协？回到制度本身，现行条例对聘用和解聘有明确规定。"
-            if has_compensation
-            else "回到制度本身，现行条例与公开文件对此有明确规定。"
+        "ch_hire": None,
+        "ch_reject": "按理说三方协议签完就算尘埃落定，但三个月后情况变了。",
+        "ch_resp": (
+            "一边是错过秋招春招的应届生，另一边是事后才提出的口头拒聘。舆论发酵后，当地通报和补偿方案陆续跟进。"
+            if ("师范" in corpus_text or has_compensation)
+            else None
         ),
-        "ch_l3": "把视角放宽，再看相关的公开统计与财政底账。",
+        "ch_l2": (
+            "把补偿提高到十万元，为什么仍有学生拒绝妥协？"
+            if has_compensation
+            else None
+        ),
+        "ch_l3": "再看当地公开的经济社会与教育投入数据。",
     }
 
     seen_chapters: set[str] = set()
@@ -547,13 +549,9 @@ def build_episode_script(
 
         first_ln = sub_script.lines[0]
         if t_idx == 0:
-            topic_list_str = "，".join(
-                f"第{cn_ordinals[i] if i < len(cn_ordinals) else i + 1}条是{b.title}"
-                for i, (b, _) in enumerate(briefs_and_stores)
-            )
             _emit(
                 ch_id,
-                f"欢迎收看本期参考核验。今天我们串联核对{len(briefs_and_stores)}条公共事件，{topic_list_str}。我们先看第一条。",
+                f"欢迎收看本期参考信息，先来看第一条。{brief.title}。",
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
@@ -561,7 +559,7 @@ def build_episode_script(
         else:
             _emit(
                 ch_id,
-                f"接下来看今天的第{ord_label}条核验：{brief.title}。",
+                f"再来看下一条消息，{brief.title}。",
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
@@ -574,7 +572,7 @@ def build_episode_script(
     last_ln = lines[-1]
     _emit(
         chapters[-1].chapter_id,
-        "以上就是本期参考核验的全部公开信源梳理，感谢收看。",
+        "本期参考信息就到这里，感谢收看。",
         item_id=last_ln.evidence_item_id,
         quote=last_ln.highlight_quote,
         source_name=last_ln.source_name,

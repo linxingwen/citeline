@@ -286,7 +286,7 @@ def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
     ep_script = build_episode_script([(brief1, store1), (brief2, store1)], max_claims_per_topic=2)
     assert len(ep_script.chapters) == 2
     joined = "\n".join(ln.display_text for ln in ep_script.lines)
-    assert "欢迎收看本期参考核验" in joined
+    assert "欢迎收看本期参考信息" in joined
     assert "第二条地方招录核查" in joined
 
     b1_path = tmp_path / "b1.json"
@@ -337,3 +337,38 @@ def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload["topic_id"].startswith("ep_")
     assert Path(payload["mp4"]).exists()
+
+
+def test_structural_news_worthiness_gate_blocks_stale_and_rule_only(tmp_path: Path) -> None:
+    from citeline.investigate.factgate import validate_news_worthiness
+
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    # Valid recent L1 brief passes when reference_time is near 2026-11-01
+    ok, reasons = validate_news_worthiness(
+        brief,
+        store,
+        max_age_days=90,
+        reference_time=datetime(2026, 12, 5, tzinfo=timezone.utc),
+    )
+    assert ok and not reasons
+
+    # Pure L2_rules brief (like an old regulation test file) is structurally blocked
+    rule_only = brief.model_copy(update={"claims": [c for c in brief.claims if c.depth_level == InvestigationDepth.L2_RULES]})
+    ok_rule, reasons_rule = validate_news_worthiness(
+        rule_only,
+        store,
+        max_age_days=90,
+        reference_time=datetime(2026, 12, 5, tzinfo=timezone.utc),
+    )
+    assert not ok_rule
+    assert any("L1_timeline" in r for r in reasons_rule)
+
+    # Stale >90 day old L1 brief is structurally blocked
+    ok_stale, reasons_stale = validate_news_worthiness(
+        brief,
+        store,
+        max_age_days=90,
+        reference_time=datetime(2027, 6, 1, tzinfo=timezone.utc),
+    )
+    assert not ok_stale
+    assert any("时效阈值" in r for r in reasons_stale)

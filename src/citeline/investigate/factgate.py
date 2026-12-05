@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
+from datetime import datetime, timedelta, timezone
+from typing import Optional
 from urllib.parse import urlparse
 
 from citeline.schema.models import (
@@ -173,3 +175,50 @@ class FactGate:
             verified_claims=verified_claims,
             average_authority=round(avg_auth, 4),
         )
+
+
+def validate_news_worthiness(
+    brief: InvestigationBrief,
+    store: ArchiveStore,
+    *,
+    max_age_days: int = 90,
+    reference_time: Optional[datetime] = None,
+) -> tuple[bool, list[str]]:
+    """Structural gate ensuring a brief represents a recent news event, not a stale rule/test doc."""
+    reasons: list[str] = []
+    l1_claims = [c for c in brief.claims if c.depth_level == InvestigationDepth.L1_TIMELINE]
+    if not l1_claims:
+        reasons.append(
+            f"选题 {brief.topic_id!r} 缺少 L1_timeline 新闻事件事实（纯法规或统计数据不能单独作为新闻条目）。"
+        )
+        return (False, reasons)
+
+    now = reference_time or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    candidate_times: list[datetime] = []
+    for c in l1_claims:
+        if c.event_time is not None:
+            dt = c.event_time if c.event_time.tzinfo else c.event_time.replace(tzinfo=timezone.utc)
+            candidate_times.append(dt)
+        else:
+            for cit in c.citations:
+                item = store.get(cit.item_id)
+                if item is not None:
+                    dt = item.published_at if item.published_at.tzinfo else item.published_at.replace(tzinfo=timezone.utc)
+                    candidate_times.append(dt)
+
+    if not candidate_times:
+        reasons.append(f"选题 {brief.topic_id!r} 的 L1 新闻事件缺少可核验的时间戳。")
+        return (False, reasons)
+
+    latest_dt = max(candidate_times)
+    if now - latest_dt > timedelta(days=max_age_days):
+        reasons.append(
+            f"选题 {brief.topic_id!r} 最新事件时间（{latest_dt.strftime('%Y-%m-%d')}）"
+            f"已超过 {max_age_days} 天时效阈值，禁止将陈旧归档或历史条例充当当期新闻。"
+        )
+        return (False, reasons)
+
+    return (True, [])

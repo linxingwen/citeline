@@ -183,8 +183,8 @@ function drawTopHeader(active) {{
   ctx.font = 'bold 22px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
-  const srcLabel = (active && active.source_name) ? ("  |  当前信源：" + active.source_name) : "";
-  ctx.fillText("CITELINE · 事实核验读报" + srcLabel, 56, 36);
+  const srcLabel = (active && active.source_name) ? ("  |  信源：" + active.source_name) : "";
+  ctx.fillText("参考信息 · 公开信源读报" + srcLabel, 56, 36);
 
   ctx.fillStyle = "#7a7064";
   ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
@@ -256,7 +256,7 @@ function drawRightPanel(active) {{
   ctx.font = 'bold 32px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("参考核验", cx, cy - 10);
+  ctx.fillText("参考信息", cx, cy - 10);
   ctx.fillStyle = "#b45309";
   ctx.font = 'bold 18px Consolas, monospace';
   ctx.fillText("CITELINE", cx, cy + 24);

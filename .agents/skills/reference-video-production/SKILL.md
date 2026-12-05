@@ -9,6 +9,12 @@ description: >-
 
 # 参考信息风格视频制作 SOP
 
+## 0. 文风与结构参考基准（避免单一模板过拟合）
+- 核心文稿存档仓库：`bedtimenews/bedtimenews-archive-contents`（《睡前消息》《参考信息》《每日新闻》Markdown 文稿归档）
+- 在线阅读站：`https://archive.bedtime.news/`
+- 播客站点仓库：`bedtimenews/podcasts`
+- 第三方镜像/抓取仓库：`mdark-org/btnews`、`AlkeySheng/Beforegoingtobednews`
+
 ## 1. 前置检查
 1. 确认目标 `brief.json` 已通过 `FactGate` 且 `evidence_gaps` 为空（或已明确补充说明）。
 2. 确认本地 OmniVoice 引擎可用（通过 `CITELINE_TTS_PYTHON` / `CITELINE_TTS_SCRIPT` 或 `--tts-python` / `--tts-script` 指定，默认音色 `male_young_low`）。
