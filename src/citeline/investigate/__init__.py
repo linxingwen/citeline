@@ -1,5 +1,12 @@
 """Investigation layer exports."""
 
+from citeline.investigate.events import (
+    EventCluster,
+    build_propagation_matrix,
+    cluster_events,
+    detect_silence_gaps,
+    extract_event_tokens,
+)
 from citeline.investigate.factgate import FactGate, GateResult, GateViolation, score_source_authority
 from citeline.investigate.funnel import (
     ResonanceCluster,
@@ -23,7 +30,12 @@ __all__ = [
     "ArchiveRuleRetriever",
     "BingHtmlSearchProvider",
     "CompositeRetriever",
+    "EventCluster",
     "EvidenceRetriever",
+    "build_propagation_matrix",
+    "cluster_events",
+    "detect_silence_gaps",
+    "extract_event_tokens",
     "FactGate",
     "GateResult",
     "GateViolation",

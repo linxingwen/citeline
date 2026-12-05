@@ -114,6 +114,64 @@
     .funnel-chip { cursor: default; }
     .funnel-chip.clickable { cursor: pointer; }
     .funnel-chip.clickable:hover { border-color: var(--primary); }
+    table.matrix-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+      margin-top: 8px;
+      table-layout: fixed;
+    }
+    table.matrix-table th, table.matrix-table td {
+      border: 1px solid var(--border);
+      padding: 4px 3px;
+      text-align: center;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    table.matrix-table th {
+      background: var(--bg);
+      color: var(--muted);
+      font-weight: 600;
+    }
+    table.matrix-table td.row-head {
+      text-align: left;
+      padding-left: 6px;
+      font-weight: 600;
+      background: var(--bg);
+      color: var(--text);
+    }
+    table.matrix-table td.cell-hit {
+      background: #dbeafe;
+      color: #1e40af;
+      font-weight: 700;
+    }
+    table.matrix-table td.cell-empty {
+      color: #cbd5e1;
+    }
+    .gap-pill {
+      display: inline-block;
+      margin-top: 6px;
+      margin-right: 4px;
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+    .raw-item-link {
+      display: block;
+      font-size: 11px;
+      padding: 4px 6px;
+      margin-top: 4px;
+      border-radius: 5px;
+      background: var(--bg);
+      color: var(--text);
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .raw-item-link:hover { border-color: var(--primary); background: var(--primary-soft); }
       font-size: 12px;
       padding: 4px 9px;
       border-radius: 6px;
@@ -270,9 +328,15 @@
 
       <div class="section-box">
         <div class="section-title">
-          <span>Funnel 候选共振主题</span>
+          <span>知微事见 · 事件大盘与传播矩阵</span>
           <span id="archive-count"></span>
         </div>
+        <div class="funnel-list" id="events-list"></div>
+        <div id="matrix-container"></div>
+      </div>
+
+      <div class="section-box" id="funnel-box" style="display:none;">
+        <div class="section-title"><span>关键词共振雷达</span></div>
         <div class="funnel-list" id="funnel-list"></div>
       </div>
 
@@ -303,6 +367,23 @@
     let STATE = null;
     let CLAIMS = [];
     let ACTIVE_CLAIM_ID = null;
+    let ACTIVE_EVENT_ID = null;
+
+    const CHANNEL_LABELS = {
+      gov: "政务官网",
+      news_app: "网媒",
+      wechat: "公众号",
+      weibo: "微博",
+      short_video: "短视频"
+    };
+    const LEVEL_LABELS = [
+      ["central_gov", "央政"],
+      ["local_gov", "地政"],
+      ["central_media", "央媒"],
+      ["local_media", "地媒"],
+      ["commercial_media", "商媒"],
+      ["individual", "个人"]
+    ];
 
     function escapeHtml(s) {
       return String(s)
@@ -503,6 +584,12 @@
       }
 
       document.getElementById("archive-count").textContent = `存档 ${STATE.archive_count} 篇`;
+      const events = STATE.event_clusters || [];
+      if (!ACTIVE_EVENT_ID && events.length > 0) {
+        ACTIVE_EVENT_ID = events[0].event_id;
+      }
+      renderEventsPanel();
+
       const funnelEl = document.getElementById("funnel-list");
       funnelEl.innerHTML = STATE.funnel_candidates.map((f) =>
         `<div class="funnel-chip">${escapeHtml(f.keyword)} <span>(${f.score} · ${f.item_count}篇 · ${f.channels.join("/")})</span></div>`
@@ -528,6 +615,69 @@
       ACTIVE_CLAIM_ID = CLAIMS[0] ? CLAIMS[0].claim_id : null;
       renderLeft();
       renderRight(true);
+    }
+
+    function previewRawItem(itemId) {
+      const src = STATE.sources[itemId];
+      if (!src) return;
+      document.getElementById("source-header").innerHTML = `
+        <div class="source-title">${escapeHtml(src.source_name)}</div>
+        <div class="source-meta">
+          <span>渠道: <code>${escapeHtml(src.channel)}</code></span>
+          <span>层级: <code>${escapeHtml(src.actor_level)}</code></span>
+          <span>权重: <strong>${src.authority}</strong></span>
+          <a href="${escapeHtml(src.url)}" target="_blank" rel="noreferrer">${escapeHtml(src.url)}</a>
+        </div>
+      `;
+      document.getElementById("source-body").textContent = src.raw_text;
+    }
+
+    function renderEventsPanel() {
+      const events = STATE.event_clusters || [];
+      const listEl = document.getElementById("events-list");
+      const matEl = document.getElementById("matrix-container");
+      listEl.innerHTML = "";
+
+      if (events.length === 0) {
+        matEl.innerHTML = '<div style="font-size:12px;color:var(--muted);margin-top:6px;">暂无聚类事件</div>';
+        return;
+      }
+
+      events.forEach((ev) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "funnel-chip clickable" + (ev.event_id === ACTIVE_EVENT_ID ? " active" : "");
+        btn.onclick = () => { ACTIVE_EVENT_ID = ev.event_id; renderEventsPanel(); };
+        btn.innerHTML = `${escapeHtml(ev.title)} <span>(${ev.total_score}分 · ${ev.item_count}篇)</span>`;
+        listEl.appendChild(btn);
+      });
+
+      const currentEv = events.find((e) => e.event_id === ACTIVE_EVENT_ID) || events[0];
+      const headers = LEVEL_LABELS.map(([, label]) => `<th>${label}</th>`).join("");
+      const rows = Object.keys(CHANNEL_LABELS).map((ch) => {
+        const rowData = (currentEv.matrix && currentEv.matrix[ch]) || {};
+        const cells = LEVEL_LABELS.map(([lvl]) => {
+          const cnt = rowData[lvl] || 0;
+          return cnt > 0
+            ? `<td class="cell-hit">${cnt}</td>`
+            : `<td class="cell-empty">·</td>`;
+        }).join("");
+        return `<tr><td class="row-head">${CHANNEL_LABELS[ch]}</td>${cells}</tr>`;
+      }).join("");
+
+      const gapsHtml = (currentEv.silence_gaps || []).map((g) => `<span class="gap-pill">⚠ ${escapeHtml(g)}</span>`).join("");
+      const itemsHtml = (currentEv.items || []).map((it) =>
+        `<div class="raw-item-link" onclick="previewRawItem('${escapeHtml(it.item_id)}')">[${escapeHtml(it.published_at.slice(0, 10))}] ${escapeHtml(it.source_name)} · <code>${escapeHtml(it.channel)}/${escapeHtml(it.actor_level)}</code></div>`
+      ).join("");
+
+      matEl.innerHTML = `
+        <table class="matrix-table">
+          <thead><tr><th style="width:62px;">渠道\\层级</th>${headers}</tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <div>${gapsHtml}</div>
+        <div style="margin-top:6px;">${itemsHtml}</div>
+      `;
     }
 
     loadBrief();

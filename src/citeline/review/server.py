@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from citeline.investigate.events import cluster_events
 from citeline.investigate.factgate import FactGate, score_source_authority
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.renderer import render_brief_markdown
@@ -57,6 +58,35 @@ def build_review_state(
         for c in clusters
     ]
 
+    events = cluster_events(filtered)
+    event_clusters = [
+        {
+            "event_id": ev.event_id,
+            "title": ev.title,
+            "anchor_tokens": ev.anchor_tokens,
+            "item_count": len(ev.items),
+            "earliest_at": ev.earliest_at.isoformat(),
+            "latest_at": ev.latest_at.isoformat(),
+            "conflict_score": ev.conflict_score,
+            "governance_score": ev.governance_score,
+            "total_score": ev.total_score,
+            "silence_gaps": ev.silence_gaps,
+            "matrix": ev.matrix,
+            "items": [
+                {
+                    "item_id": it.item_id,
+                    "source_name": it.source_name,
+                    "channel": it.channel.value,
+                    "actor_level": it.actor_level.value,
+                    "published_at": it.published_at.isoformat(),
+                    "url": it.url,
+                }
+                for it in ev.items
+            ],
+        }
+        for ev in events[:10]
+    ]
+
     available_briefs: list[dict[str, Any]] = []
     for p in available_paths or [brief_path]:
         try:
@@ -93,6 +123,21 @@ def build_review_state(
                     "raw_text": item.raw_text,
                 }
 
+    for item in filtered:
+        if item.item_id in sources:
+            continue
+        sources[item.item_id] = {
+            "item_id": item.item_id,
+            "source_name": item.source_name,
+            "channel": item.channel.value,
+            "actor_level": item.actor_level.value,
+            "authority": score_source_authority(item.url, item.actor_level),
+            "published_at": item.published_at.isoformat(),
+            "url": item.url,
+            "location_hint": item.location_hint,
+            "raw_text": item.raw_text,
+        }
+
     return {
         "brief_filename": brief_path.name,
         "brief_path": str(brief_path),
@@ -105,6 +150,7 @@ def build_review_state(
             "violations": [{"claim_id": v.claim_id, "reason": v.reason} for v in gate_result.violations],
         },
         "funnel_candidates": funnel_candidates,
+        "event_clusters": event_clusters,
         "archive_count": len(store.list_all()),
         "sources": sources,
     }
