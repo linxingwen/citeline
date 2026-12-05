@@ -86,3 +86,21 @@ def test_detect_silence_gaps_flags_official_only() -> None:
     ]
     gaps = detect_silence_gaps(official_only)
     assert any("缺少一线现场" in g for g in gaps)
+
+
+def test_extract_event_tokens_ignores_false_department_suffixes() -> None:
+    from citeline.investigate.events import extract_event_tokens
+
+    item = _item(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        url="https://news.cn/1",
+        location_hint="贵州省/安顺市/紫云县",
+        raw_text="一直有相关部门推动东西部协作，紫云县教育局发布引才公告。",
+    )
+    tokens = extract_event_tokens(item)
+    assert "一直有相关部" not in tokens
+    assert "东西部" not in tokens
+    assert "紫云县" in tokens
+    assert "紫云县教育局" in tokens
+

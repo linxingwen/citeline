@@ -27,8 +27,13 @@ GOVERNANCE_SIGNALS = (
 )
 
 _BOOK_TITLE_RE = re.compile(r"《([^》]{2,24})》")
-_GOV_ORG_RE = re.compile(r"([\u4e00-\u9fa5]{2,8}(?:县|市|区|省|教育局|财政局|市场监管局|国务院|部))")
-_STOP_ENTITIES = frozenset({"人民政府", "主管部门", "有关部门", "相关部门", "工作人员", "教育部"})
+_GOV_ORG_RE = re.compile(
+    r"([\u4e00-\u9fa5]{2,6}(?:自治县|县|市|区|省|教育局|财政局|人社局|市场监管局|公安局|国务院|教育部|司法部|人社部|财政部|应急管理部))"
+)
+_NOISE_TOKENS = frozenset(
+    {"人民政府", "主管部门", "有关部门", "相关部门", "工作人员", "教育部", "自治区", "省市区"}
+)
+_BAD_PREFIX_RE = re.compile(r"^(?:一直|有关|相关|东西|南北|部分|其他|该|本|各)")
 
 
 def extract_event_tokens(item: UnifiedItem) -> set[str]:
@@ -45,8 +50,9 @@ def extract_event_tokens(item: UnifiedItem) -> set[str]:
         tokens.add(f"《{title}》")
 
     for org in _GOV_ORG_RE.findall(text):
-        if org not in _STOP_ENTITIES:
-            tokens.add(org)
+        if org in _NOISE_TOKENS or _BAD_PREFIX_RE.match(org):
+            continue
+        tokens.add(org)
 
     for kw in GOVERNANCE_SIGNALS:
         if kw in text:
@@ -104,11 +110,28 @@ def detect_silence_gaps(items: list[UnifiedItem]) -> list[str]:
 
 
 def _pick_cluster_title(tokens: set[str], items: list[UnifiedItem]) -> str:
-    # Prefer specific book titles or local orgs/locations over generic keywords
-    specific = [t for t in sorted(tokens) if t not in GOVERNANCE_SIGNALS]
-    if specific:
-        head = " · ".join(specific[:3])
-        return head
+    # Count token frequency across items so shared locations/subjects rank first
+    freq: dict[str, int] = {}
+    loc_tokens: set[str] = set()
+    for it in items:
+        if it.location_hint:
+            for part in it.location_hint.split("/"):
+                if len(part.strip()) >= 2:
+                    loc_tokens.add(part.strip())
+        for t in extract_event_tokens(it):
+            freq[t] = freq.get(t, 0) + 1
+
+    ranked = sorted(
+        tokens,
+        key=lambda t: (
+            1 if t in loc_tokens else 0,
+            1 if t not in GOVERNANCE_SIGNALS else 0,
+            freq.get(t, 0),
+        ),
+        reverse=True,
+    )
+    if ranked:
+        return " · ".join(ranked[:3])
     first_line = items[0].raw_text.splitlines()[0].strip()
     return first_line[:36] + ("..." if len(first_line) > 36 else "")
 
