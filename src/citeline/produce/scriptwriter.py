@@ -129,7 +129,7 @@ def _classify_chapter(claim: FactClaim) -> tuple[str, str, str]:
         return ("ch_l2", "条例对照", "事业单位招录法规对照")
     if any(k in st for k in ("通报", "调查组", "工作人员称", "拒绝接受补偿", "赔偿标准", "补偿标准")):
         return ("ch_resp", "通报与拉锯", "官方通报与补偿拉锯")
-    if any(k in st for k in ("不能聘用", "解除就业协议", "不能签订聘用合同", "未载明", "9人获准入编")):
+    if any(k in st for k in ("不能聘用", "解除就业协议", "不能签订聘用合同", "未载明", "9人获准入编", "被拒的12名")):
         return ("ch_reject", "口头拒聘", "到岗三月突遭口头拒聘")
     return ("ch_hire", "引才到岗", "公费师范生招录到岗")
 
@@ -171,10 +171,20 @@ def build_video_script(
             if not bg2:
                 continue
             jaccard = len(bg1 & bg2) / len(bg1 | bg2)
-            if jaccard >= 0.45:
+            if jaccard >= 0.34:
                 return True
         return False
 
+    def _chrono_key(c: FactClaim) -> tuple[str, str]:
+        if c.event_time is not None:
+            return (c.event_time.strftime("%Y-%m-%dT%H:%M:%S"), c.claim_id)
+        # Put undated compensation updates right before 2026-12-05 refusal
+        if "赔偿标准" in c.statement or "补偿标准" in c.statement:
+            return ("2026-12-03T00:00:00", c.claim_id)
+        return ("9999-12-31T23:59:59", c.claim_id)
+
+    for cid in grouped:
+        grouped[cid].sort(key=_chrono_key)
     selected_claims: list[tuple[str, FactClaim]] = []
     per_chapter_cap = {
         "ch_hire": 3,
@@ -236,13 +246,17 @@ def build_video_script(
             )
             line_id += 1
 
-    # Opening hook grounded in the brief title and first claim
+    # Reference-Info style opening greeting & case framing
     first_claim = selected_claims[0][1]
     first_cit = first_claim.citations[0]
     first_item = store.get(first_cit.item_id)
     _add_narration(
         chapters[0].chapter_id,
-        "贵州紫云县公费师范生招录风波，眼下成了舆论焦点。",
+        (
+            "欢迎收看本期参考核验。"
+            f"今天我们追踪的是一起引发广泛关注的基层引才争议：{brief.title}。"
+            "事情是怎么一步步走到今天的？我们按时间线，对照公开通报和法规底账逐一核对。"
+        ),
         claim=first_claim,
         item_id=first_cit.item_id,
         quote=first_cit.quote,

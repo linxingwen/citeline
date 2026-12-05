@@ -277,44 +277,81 @@ function drawSubtitle(text) {{
   ctx.restore();
 }}
 
+function getChapterSpans() {{
+  const chapters = MANIFEST.chapters || [];
+  const sentences = MANIFEST.sentences || [];
+  const total = Math.max(1, MANIFEST.duration || 1);
+  if (!chapters.length) return [];
+
+  const bounds = {{}};
+  for (const s of sentences) {{
+    const cid = s.chapter_id;
+    if (!bounds[cid]) {{
+      bounds[cid] = {{ start: s.a, end: s.b }};
+    }} else {{
+      bounds[cid].start = Math.min(bounds[cid].start, s.a);
+      bounds[cid].end = Math.max(bounds[cid].end, s.b);
+    }}
+  }}
+
+  const spans = [];
+  let cursor = 0;
+  for (let i = 0; i < chapters.length; i++) {{
+    const ch = chapters[i];
+    const b = bounds[ch.chapter_id];
+    const start = i === 0 ? 0 : cursor;
+    let end = i === chapters.length - 1 ? total : (b ? b.end : start + total / chapters.length);
+    if (i < chapters.length - 1 && sentences.length) {{
+      // Extend right up to the next chapter's first sentence start for seamless alignment
+      const nextCh = chapters[i + 1];
+      const nextB = bounds[nextCh.chapter_id];
+      if (nextB) end = Math.max(end, nextB.start);
+    }}
+    end = Math.min(total, Math.max(start + 0.5, end));
+    spans.push({{ ...ch, start, end }});
+    cursor = end;
+  }}
+  return spans;
+}}
+
 function drawChapterBar(active, t) {{
   const barY = 1012;
   const barH = 68;
   ctx.fillStyle = "#121418";
   ctx.fillRect(0, barY, W, barH);
 
-  // Overall progress thin accent line
   const total = Math.max(1, MANIFEST.duration || 1);
   const ratio = Math.min(1, Math.max(0, t / total));
-  ctx.fillStyle = "#2b303a";
-  ctx.fillRect(0, barY, W, 4);
-  ctx.fillStyle = "#e68a3e";
-  ctx.fillRect(0, barY, W * ratio, 4);
+  const spans = getChapterSpans();
+  if (!spans.length) return;
+  const activeCh = active ? active.chapter_id : spans[0].chapter_id;
 
-  const chapters = MANIFEST.chapters || [];
-  if (!chapters.length) return;
-  const segW = W / chapters.length;
-  const activeCh = active ? active.chapter_id : chapters[0].chapter_id;
-
-  ctx.font = 'bold 24px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.font = 'bold 23px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
-  for (let i = 0; i < chapters.length; i++) {{
-    const ch = chapters[i];
-    const sx = i * segW;
+  for (let i = 0; i < spans.length; i++) {{
+    const ch = spans[i];
+    const sx = (ch.start / total) * W;
+    const segW = ((ch.end - ch.start) / total) * W;
     const isAct = ch.chapter_id === activeCh;
     if (isAct) {{
-      ctx.fillStyle = "rgba(230, 138, 62, 0.18)";
+      ctx.fillStyle = "rgba(230, 138, 62, 0.20)";
       ctx.fillRect(sx, barY + 4, segW, barH - 4);
     }}
     if (i > 0) {{
       ctx.fillStyle = "#2b303a";
-      ctx.fillRect(sx, barY + 14, 2, barH - 28);
+      ctx.fillRect(Math.round(sx) - 1, barY + 12, 2, barH - 24);
     }}
     ctx.fillStyle = isAct ? "#f59e0b" : "#9ca3af";
     ctx.fillText(ch.label, sx + segW / 2, barY + barH / 2 + 2);
   }}
+
+  // Top progress line drawn after segments so it aligns 1:1 with chapter dividers
+  ctx.fillStyle = "#2b303a";
+  ctx.fillRect(0, barY, W, 4);
+  ctx.fillStyle = "#e68a3e";
+  ctx.fillRect(0, barY, W * ratio, 4);
 }}
 
 window.renderAt = function(t) {{
