@@ -189,11 +189,11 @@ function drawTopHeader(active) {{
   ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = "right";
   const titleText = (MANIFEST.title || "").slice(0, 36);
-  ctx.fillText(titleText, 1392, 38);
+  ctx.fillText(titleText, 1484, 38);
 }}
 
 function drawEvidenceCard(active, t) {{
-  const cardX = 54, cardY = 68, cardW = 1340, cardH = 812;
+  const cardX = 54, cardY = 64, cardW = 1430, cardH = 820;
   ctx.save();
   ctx.shadowColor = "rgba(35, 28, 20, 0.16)";
   ctx.shadowBlur = 28;
@@ -213,10 +213,7 @@ function drawEvidenceCard(active, t) {{
     const pad = 14;
     const innerW = cardW - pad * 2;
     const innerH = cardH - pad * 2;
-    const dur = Math.max(0.8, (active.b - active.a) || 2.0);
-    const localP = Math.min(1, Math.max(0, (t - active.a) / dur));
-    const zoom = 1.0 + 0.025 * localP;
-    const scale = Math.min(innerW / im.naturalWidth, innerH / im.naturalHeight) * zoom;
+    const scale = Math.min(innerW / im.naturalWidth, innerH / im.naturalHeight);
     const dw = im.naturalWidth * scale;
     const dh = im.naturalHeight * scale;
     const dx = cardX + (cardW - dw) / 2;
@@ -244,16 +241,16 @@ function drawEvidenceCard(active, t) {{
 }}
 
 function drawRightPanel(active) {{
-  const px = 1428, py = 68, pw = 438, ph = 812;
-  // Warm amber glow behind emblem
+  const px = 1516, py = 64, pw = 350, ph = 820;
+  // Warm amber glow behind emblem (minimalist Reference-Info style)
   const cx = px + pw / 2;
-  const cy = py + 230;
+  const cy = py + ph / 2 - 20;
   const grad = ctx.createRadialGradient(cx, cy, 24, cx, cy, 210);
   grad.addColorStop(0, "rgba(235, 140, 58, 0.34)");
   grad.addColorStop(0.6, "rgba(235, 140, 58, 0.12)");
   grad.addColorStop(1, "rgba(235, 140, 58, 0.0)");
   ctx.fillStyle = grad;
-  ctx.fillRect(px, py, pw, 460);
+  ctx.fillRect(px, py, pw, ph);
 
   // Circular emblem
   ctx.save();
@@ -261,7 +258,7 @@ function drawRightPanel(active) {{
   ctx.shadowBlur = 20;
   ctx.fillStyle = "#fffaf3";
   ctx.beginPath();
-  ctx.arc(cx, cy, 92, 0, Math.PI * 2);
+  ctx.arc(cx, cy, 96, 0, Math.PI * 2);
   ctx.fill();
   ctx.lineWidth = 4;
   ctx.strokeStyle = "#e68a3e";
@@ -269,76 +266,27 @@ function drawRightPanel(active) {{
   ctx.restore();
 
   ctx.fillStyle = "#181a1f";
-  ctx.font = 'bold 30px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.font = 'bold 32px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText("参考核验", cx, cy - 12);
+  ctx.fillText("参考核验", cx, cy - 10);
   ctx.fillStyle = "#b45309";
-  ctx.font = 'bold 17px Consolas, monospace';
-  ctx.fillText("FACTGATE · VERIFIED", cx, cy + 22);
-
-  // Fact-Tier & Claim Meta Card
-  const metaY = py + 410;
-  const metaH = 370;
-  ctx.save();
-  ctx.shadowColor = "rgba(35, 28, 20, 0.10)";
-  ctx.shadowBlur = 18;
-  ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
-  roundRectPath(px + 18, metaY, pw - 36, metaH, 14);
-  ctx.fill();
-  ctx.restore();
-
-  const depth = (active && active.depth_level) || "L1_timeline";
-  const tierMap = {{
-    "L1_timeline": ["L1 · 一手事实链", "#1d4ed8", "#dbeafe"],
-    "L2_rules": ["L2 · 法规与条文", "#b45309", "#fef3c7"],
-    "L3_public_data": ["L3 · 公开统计底账", "#047857", "#d1fae5"],
-  }};
-  const [tierText, tierFg, tierBg] = tierMap[depth] || tierMap["L1_timeline"];
-
-  ctx.fillStyle = tierBg;
-  roundRectPath(px + 40, metaY + 28, pw - 80, 48, 10);
-  ctx.fill();
-  ctx.fillStyle = tierFg;
-  ctx.font = 'bold 24px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.textAlign = "center";
-  ctx.fillText(tierText, px + pw / 2, metaY + 52);
-
-  ctx.textAlign = "left";
-  ctx.fillStyle = "#6b7280";
-  ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.fillText("核验编号", px + 44, metaY + 114);
-  ctx.fillStyle = "#111827";
-  ctx.font = 'bold 24px Consolas, monospace';
-  ctx.fillText((active && active.claim_id) || "-", px + 44, metaY + 148);
-
-  ctx.fillStyle = "#6b7280";
-  ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.fillText("关键时间", px + 44, metaY + 202);
-  ctx.fillStyle = "#111827";
-  ctx.font = 'bold 23px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.fillText((active && active.event_time) || "公开归档", px + 44, metaY + 236);
-
-  ctx.fillStyle = "#6b7280";
-  ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.fillText("关联主体", px + 44, metaY + 290);
-  ctx.fillStyle = "#111827";
-  ctx.font = 'bold 22px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.fillText(((active && active.actor) || "公开信源").slice(0, 14), px + 44, metaY + 324);
+  ctx.font = 'bold 18px Consolas, monospace';
+  ctx.fillText("CITELINE", cx, cy + 24);
 }}
 
 function drawSubtitle(text) {{
   if (!text) return;
   ctx.save();
-  ctx.font = 'bold 44px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+  ctx.font = 'bold 40px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
   ctx.lineWidth = 8;
   ctx.strokeStyle = "#141414";
-  ctx.strokeText(text, W / 2, 944);
+  ctx.strokeText(text, W / 2, 946);
   ctx.fillStyle = "#ffffff";
-  ctx.fillText(text, W / 2, 944);
+  ctx.fillText(text, W / 2, 946);
   ctx.restore();
 }}
 

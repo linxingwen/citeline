@@ -59,30 +59,63 @@ def _normalize_spoken_text(text: str) -> str:
     return s
 
 
-def _split_subtitle_clauses(text: str, *, max_chars: int = 16) -> list[str]:
-    """Split a sentence into short, single-line subtitle clauses (8-16 chars)."""
+def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
+    """Split a sentence into natural spoken Chinese breath units (never mid-word)."""
     raw_parts = [p.strip() for p in re.split(r"[，。；！？、：]+", text) if p.strip()]
     clauses: list[str] = []
-    for part in raw_parts:
+
+    # Natural syntactic break tokens in Chinese (never pause right after "的")
+    break_after = ("了", "后", "中", "时", "称", "表示", "认为", "要求", "规定", "实施")
+    break_before = ("但", "而", "并", "与", "对", "在", "从", "被", "以及", "或者", "如果")
+
+    def _split_long_clause(part: str) -> list[str]:
         if len(part) <= max_chars:
-            if clauses and len(clauses[-1]) + len(part) <= 13:
-                clauses[-1] = f"{clauses[-1]}，{part}"
-            else:
-                clauses.append(part)
+            return [part]
+        candidates: list[int] = []
+        for i in range(6, len(part) - 5):
+            if part[i - 1].isascii() and part[i].isascii():
+                continue
+            if any(part[i:].startswith(tok) for tok in break_before):
+                candidates.append(i)
+            elif any(part[:i].endswith(tok) for tok in break_after):
+                candidates.append(i)
+        if candidates:
+            mid = len(part) / 2
+            best = min(candidates, key=lambda idx: abs(idx - mid))
+            return _split_long_clause(part[:best].strip()) + _split_long_clause(part[best:].strip())
+        return [part]
+
+    pieces: list[str] = []
+    for part in raw_parts:
+        pieces.extend(p for p in _split_long_clause(part) if p)
+
+    forward_prefixes = ("但", "而", "并", "或者", "以及", "其中", "对于", "此外")
+    i = 0
+    while i < len(pieces):
+        cur = pieces[i]
+        is_short_date = len(cur) <= 12 and cur.endswith(("年", "月", "日", "底", "起", "初"))
+        is_transition = len(cur) <= 8 and cur.startswith(forward_prefixes)
+        if (is_short_date or is_transition) and i + 1 < len(pieces) and len(cur) + len(pieces[i + 1]) + 1 <= 26:
+            pieces[i + 1] = f"{cur}，{pieces[i + 1]}"
+            i += 1
+            continue
+        if len(cur) < 6 and clauses and len(clauses[-1]) + len(cur) + 1 <= max_chars and not cur.startswith(forward_prefixes):
+            clauses[-1] = f"{clauses[-1]}，{cur}"
         else:
-            # Break long clauses cleanly near midpoint without splitting digits/English words
-            idx = 0
-            while idx < len(part):
-                end = min(idx + max_chars, len(part))
-                if end < len(part):
-                    # Avoid splitting inside an ASCII/number token
-                    while end > idx + 6 and part[end - 1].isascii() and part[end].isascii():
-                        end -= 1
-                chunk = part[idx:end].strip()
-                if chunk:
-                    clauses.append(chunk)
-                idx = end
-    return clauses or [text[:max_chars]]
+            clauses.append(cur)
+        i += 1
+    return clauses or [text]
+
+
+def _polish_for_spoken_narration(statement: str) -> str:
+    """Tighten bureaucratic phrasing into natural spoken Chinese without altering facts."""
+    s = statement.strip()
+    s = s.replace("紫云苗族布依族自治县", "紫云县")
+    s = s.replace("紫云自治县教育局", "紫云县教育局")
+    s = s.replace("紫云自治县第一中学", "紫云一中")
+    s = s.replace("紫云自治县", "紫云县")
+    s = s.replace("工作人员称此事还在调查处理当中", "工作人员回应称此事还在调查处理")
+    return s
 
 
 def _classify_chapter(claim: FactClaim) -> tuple[str, str, str]:
@@ -224,7 +257,7 @@ def build_video_script(
 
         _add_narration(
             cid,
-            claim.statement,
+            _polish_for_spoken_narration(claim.statement),
             claim=claim,
             item_id=cit.item_id,
             quote=cit.quote,

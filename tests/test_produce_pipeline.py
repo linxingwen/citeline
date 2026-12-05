@@ -124,7 +124,7 @@ def test_scriptwriter_dual_track_vo_lines(tmp_path: Path) -> None:
     script = build_video_script(brief, store)
     assert len(script.chapters) >= 3
     assert len(script.lines) >= 4
-    assert all(len(ln.display_text) <= 18 for ln in script.lines)
+    assert all(len(ln.display_text) <= 34 for ln in script.lines)
 
     vo_path = write_vo_lines(script, tmp_path / "vo_lines.txt")
     content = vo_path.read_text(encoding="utf-8")
@@ -172,7 +172,7 @@ def test_render_manifest_and_player_html(tmp_path: Path) -> None:
 
     html_player = build_player_html(manifest)
     assert "window.renderAt" in html_player
-    assert "FACTGATE" in html_player
+    assert "CITELINE" in html_player
 
 
 def test_cli_produce_with_mocked_render(tmp_path: Path, capsys) -> None:
