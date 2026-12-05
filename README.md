@@ -47,6 +47,8 @@ docker compose -f docker-compose.example.yml up -d
 citeline doctor
 ```
 
+详细日常操作与人工审核规范请参阅 [docs/USAGE.md](docs/USAGE.md)。
+
 ---
 
 ## 合规与免责声明
