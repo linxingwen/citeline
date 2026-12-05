@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import inspect
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -95,6 +96,41 @@ class ArchiveRuleRetriever:
                 candidates.append((hits, item))
         candidates.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in candidates[: self.max_results]]
+
+
+_L3_DATA_RE = re.compile(r"(?:一般公共预算|财政自给率|生产总值|GDP|亿元|占比|决算|预算支出).*?(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?亿元)")
+_L3_EXCLUDE_RE = re.compile(r"(?:补偿|赔偿)")
+_L2_RULE_RE = re.compile(r"(?:《[^》]*(?:条例|规定|办法|法)》|聘用合同|公开招聘|解除聘用合同)")
+
+
+def normalize_claim_depths(claims: list[FactClaim], store: ArchiveStore) -> list[FactClaim]:
+    """Deterministically correct obvious 7B depth_level misclassifications (e.g. L3 fiscal stats tagged as L2)."""
+    normalized: list[FactClaim] = []
+    for claim in claims:
+        cit = claim.citations[0]
+        src = store.get(cit.item_id)
+        combined = f"{claim.statement} {cit.quote}"
+        new_depth = claim.depth_level
+
+        if (
+            src is not None
+            and src.actor_level in (ActorLevel.CENTRAL_GOV, ActorLevel.LOCAL_GOV, ActorLevel.CENTRAL_MEDIA)
+            and _L3_DATA_RE.search(combined)
+            and not _L3_EXCLUDE_RE.search(combined)
+        ):
+            new_depth = InvestigationDepth.L3_PUBLIC_DATA
+        elif (
+            src is not None
+            and src.actor_level in (ActorLevel.CENTRAL_GOV, ActorLevel.LOCAL_GOV)
+            and claim.depth_level == InvestigationDepth.L1_TIMELINE
+            and _L2_RULE_RE.search(combined)
+        ):
+            new_depth = InvestigationDepth.L2_RULES
+
+        normalized.append(
+            claim.model_copy(update={"depth_level": new_depth}) if new_depth != claim.depth_level else claim
+        )
+    return normalized
 
 
 def detect_evidence_gaps(claims: list[FactClaim]) -> list[str]:
@@ -342,7 +378,7 @@ class Investigator:
         if not outcome.passed or outcome.brief is None:
             return outcome
 
-        claims = list(outcome.brief.claims)
+        claims = normalize_claim_depths(list(outcome.brief.claims), self.store)
         attempts = outcome.attempts
         gaps = detect_evidence_gaps(claims)
 
@@ -367,6 +403,7 @@ class Investigator:
                         if c.citations[0].quote not in seen_quotes:
                             seen_quotes.add(c.citations[0].quote)
                             claims.append(c.model_copy(update={"claim_id": f"C{len(claims) + 1}"}))
+            claims = normalize_claim_depths(claims, self.store)
             gaps = detect_evidence_gaps(claims)
 
         shifts: list[StanceShift] = list(outcome.brief.stance_shifts)

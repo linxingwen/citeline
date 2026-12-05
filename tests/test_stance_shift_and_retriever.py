@@ -159,3 +159,30 @@ def test_proactive_archive_rule_retriever_and_shift_synthesis(tmp_path: Path) ->
     assert outcome.brief.claims[1].depth_level == InvestigationDepth.L2_RULES
     assert len(outcome.brief.stance_shifts) == 1
     assert any("L3" in g for g in outcome.brief.evidence_gaps)
+
+
+def test_normalize_claim_depths_reclassifies_l3_fiscal_data(tmp_path: Path) -> None:
+    from citeline.investigate.investigator import detect_evidence_gaps, normalize_claim_depths
+
+    store = ArchiveStore(tmp_path)
+    now = datetime(2026, 12, 5, 9, 0, tzinfo=timezone.utc)
+    raw = "民生支出占一般公共预算支出稳定在80.5%以上。"
+    item = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="新华网",
+        published_at=now,
+        collected_at=now,
+        url="http://gz.news.cn/1",
+        raw_text=raw,
+    )
+    store.save(item)
+    wrong = FactClaim(
+        claim_id="C1",
+        statement=raw,
+        depth_level=InvestigationDepth.L2_RULES,
+        citations=[CitationSpan(item_id=item.item_id, char_start=0, char_end=len(raw), quote=raw)],
+    )
+    fixed = normalize_claim_depths([wrong], store)
+    assert fixed[0].depth_level == InvestigationDepth.L3_PUBLIC_DATA
+    assert "缺少 L3" not in " ".join(detect_evidence_gaps(fixed))
