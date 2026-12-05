@@ -42,26 +42,31 @@ _DRAFT_JSON_SCHEMA = _LLMBriefDraft.model_json_schema()
 _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
-2. Cover L1_timeline, L2_rules, and L3_public_data when present in sources.
-3. Every item in "claims" MUST use these exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
-4. Every object in "citations" MUST use exact keys: "item_id" and "quote" (copied verbatim from raw_text).
-5. Return ONLY a JSON object strictly matching this exact example structure:
+2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact or copy news datelines like "新华社北京X日电" into "statement").
+3. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change.
+4. Classify each claim accurately:
+   - "L1_timeline": key dates, official actions, policy or stance shifts over time.
+   - "L2_rules": concrete legal/regulatory clauses, deadlines (e.g. working days), prohibitions, or responsibilities.
+   - "L3_public_data": public quantitative data (budgets, inspection counts, ratios) when present in sources.
+5. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
+6. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
+7. Return ONLY a JSON object matching this structure:
 {
   "topic_id": "example-topic",
-  "title": "Example Title",
+  "title": "Concise Investigation Title",
   "claims": [
     {
       "claim_id": "C1",
-      "statement": "Objective factual sentence supported by the source.",
+      "statement": "2025年5月28日国务院签署第809号令公布《政务数据共享条例》，自2025年8月1日起施行。",
       "depth_level": "L1_timeline",
       "citations": [
         {
-          "item_id": "<exact item_id from archived_items>",
-          "quote": "<exact verbatim substring from raw_text>"
+          "item_id": "S3",
+          "quote": "《政务数据共享条例》已经2025年5月9日国务院第59次常务会议通过，现予公布，自2025年8月1日起施行。"
         }
       ],
-      "event_time": null,
-      "actor": "Source Actor"
+      "event_time": "2025-05-28T00:00:00",
+      "actor": "国务院"
     }
   ],
   "stop_reason": "L1-L3 fact loop closed with archived sources."
@@ -163,12 +168,36 @@ class Investigator:
         self.max_retries = max_retries
 
     @staticmethod
-    def _build_user_prompt(topic_id: str, title: str, items: list[UnifiedItem]) -> tuple[str, dict[str, str]]:
+    def _split_item_chunks(item: UnifiedItem, max_chars: int = 1800) -> list[str]:
+        """Split a long raw_text into sentence-aligned chunks for focused 7B extraction."""
+        text = item.raw_text
+        if len(text) <= max_chars:
+            return [text]
+        chunks: list[str] = []
+        start = 0
+        while start < len(text):
+            end = min(start + max_chars, len(text))
+            if end < len(text):
+                cut = max(text.rfind("。", start, end), text.rfind("\n", start, end))
+                if cut > start + max_chars // 3:
+                    end = cut + 1
+            chunks.append(text[start:end])
+            start = end
+        return chunks
+
+    @staticmethod
+    def _build_user_prompt(
+        topic_id: str,
+        title: str,
+        items: list[UnifiedItem],
+        text_overrides: list[str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
         ref_map: dict[str, str] = {}
         serialized_items = []
         for idx, item in enumerate(items, start=1):
             ref_id = f"S{idx}"
             ref_map[ref_id] = item.item_id
+            body = text_overrides[idx - 1] if text_overrides is not None else item.raw_text
             serialized_items.append(
                 {
                     "item_id": ref_id,
@@ -177,7 +206,7 @@ class Investigator:
                     "source_name": item.source_name,
                     "published_at": item.published_at.isoformat(),
                     "url": item.url,
-                    "raw_text": item.raw_text,
+                    "raw_text": body,
                 }
             )
         prompt = json.dumps(
@@ -208,7 +237,74 @@ class Investigator:
             )
 
         scoped_items = items[:max_items] if max_items > 0 else items
-        base_prompt, ref_map = self._build_user_prompt(topic_id, title, scoped_items)
+        total_chars = sum(len(it.raw_text) for it in scoped_items)
+        if total_chars > 2500:
+            return self._investigate_chunked(topic_id=topic_id, title=title, items=scoped_items)
+        return self._investigate_batch(topic_id=topic_id, title=title, items=scoped_items)
+
+    def _investigate_chunked(
+        self,
+        *,
+        topic_id: str,
+        title: str,
+        items: list[UnifiedItem],
+    ) -> InvestigationOutcome:
+        merged_claims = []
+        seen_quotes: set[str] = set()
+        total_attempts = 0
+
+        for item in items:
+            for chunk in self._split_item_chunks(item, max_chars=1800):
+                outcome = self._investigate_batch(
+                    topic_id=topic_id,
+                    title=title,
+                    items=[item],
+                    text_overrides=[chunk],
+                )
+                total_attempts += outcome.attempts
+                if outcome.passed and outcome.brief is not None:
+                    for claim in outcome.brief.claims:
+                        primary_quote = claim.citations[0].quote
+                        if primary_quote in seen_quotes:
+                            continue
+                        seen_quotes.add(primary_quote)
+                        merged_claims.append(
+                            claim.model_copy(update={"claim_id": f"C{len(merged_claims) + 1}"})
+                        )
+
+        if not merged_claims:
+            return InvestigationOutcome(
+                passed=False,
+                brief=None,
+                gate_result=None,
+                attempts=total_attempts,
+                error="No verified claims could be extracted from chunked sources.",
+            )
+
+        merged_brief = InvestigationBrief(
+            topic_id=topic_id,
+            title=title,
+            claims=merged_claims,
+            stop_reason="L1-L3分块提取与FactGate全量逐字核验闭环。",
+        )
+        final_gate = self.gate.verify_brief(merged_brief)
+        return InvestigationOutcome(
+            passed=final_gate.passed,
+            brief=merged_brief,
+            gate_result=final_gate,
+            attempts=total_attempts,
+            error=None if final_gate.passed else "Blocked by FactGate after chunk merge.",
+        )
+
+    def _investigate_batch(
+        self,
+        *,
+        topic_id: str,
+        title: str,
+        items: list[UnifiedItem],
+        text_overrides: list[str] | None = None,
+    ) -> InvestigationOutcome:
+        base_prompt, ref_map = self._build_user_prompt(topic_id, title, items, text_overrides=text_overrides)
         current_prompt = base_prompt
         last_brief: InvestigationBrief | None = None
         last_gate: GateResult | None = None
@@ -228,7 +324,7 @@ class Investigator:
                 raw_json,
                 self.store,
                 ref_map=ref_map,
-                scoped_items=scoped_items,
+                scoped_items=items,
             )
             try:
                 brief = InvestigationBrief.model_validate(aligned_json)

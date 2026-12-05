@@ -41,6 +41,9 @@ class OpenAICompatibleClient:
         from openai import OpenAI  # pragma: no cover - requires live SDK call
 
         http_client = httpx.Client(trust_env=False, timeout=120.0) if _is_loopback(self.base_url) else None
+        extra_kwargs: dict[str, Any] = {}
+        if _is_loopback(self.base_url):
+            extra_kwargs["extra_body"] = {"options": {"num_ctx": 12288}}
         try:
             client = OpenAI(base_url=self.base_url, api_key=self.api_key, http_client=http_client)
             fmt: dict[str, Any] = (
@@ -63,6 +66,7 @@ class OpenAICompatibleClient:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
+                    **extra_kwargs,
                 )
             except Exception:
                 if json_schema is None:
@@ -75,6 +79,7 @@ class OpenAICompatibleClient:
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},
                     ],
+                    **extra_kwargs,
                 )
             content = response.choices[0].message.content or "{}"
             return dict(json.loads(content))
