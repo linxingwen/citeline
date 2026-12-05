@@ -32,7 +32,7 @@ def _build_adapters(config_path: Path, cfg: CitelineConfig) -> list:
             adapters.append(
                 DailyHotApiAdapter(
                     name=src.name,
-                    base_url=cfg.dailyhot_url,
+                    base_url=src.base_url or cfg.dailyhot_url,
                     endpoint=src.endpoint,
                     channel=src.channel,
                     actor_level=src.actor_level,
@@ -43,17 +43,17 @@ def _build_adapters(config_path: Path, cfg: CitelineConfig) -> list:
             adapters.append(
                 WeweRssAdapter(
                     name=src.name,
-                    base_url=cfg.wewerss_url,
+                    base_url=src.base_url or cfg.wewerss_url,
                     endpoint=src.endpoint,
                     actor_level=src.actor_level,
                     location_hint=src.location_hint,
                 )
             )
-        elif src.adapter == "rsshub":
+        elif src.adapter in ("rsshub", "rss"):
             adapters.append(
                 RssHubAdapter(
                     name=src.name,
-                    base_url=cfg.rsshub_url,
+                    base_url=src.base_url or cfg.rsshub_url,
                     endpoint=src.endpoint,
                     channel=src.channel,
                     actor_level=src.actor_level,

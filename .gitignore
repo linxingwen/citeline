@@ -10,6 +10,7 @@ cookies/
 secrets/
 weread_credentials*
 *.session
+config/*.local.yaml
 
 # === 本地运行时与缓存 ===
 __pycache__/

@@ -72,6 +72,7 @@ class SourceConfig(BaseModel):
     actor_level: ActorLevel
     adapter: str = Field(..., min_length=1)
     endpoint: str = Field(..., min_length=1)
+    base_url: str | None = None
     enabled: bool = True
     location_hint: str | None = None
 

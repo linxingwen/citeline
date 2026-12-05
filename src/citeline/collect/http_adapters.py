@@ -73,7 +73,7 @@ class _BaseHttpAdapter:
             resp = self._external_client.get(url)
             resp.raise_for_status()
             return resp
-        with httpx.Client(timeout=self._timeout) as client:
+        with httpx.Client(timeout=self._timeout, follow_redirects=True) as client:
             resp = client.get(url)
             resp.raise_for_status()
             return resp
