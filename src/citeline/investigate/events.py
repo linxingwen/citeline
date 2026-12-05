@@ -89,6 +89,9 @@ def build_propagation_matrix(items: list[UnifiedItem]) -> dict[str, dict[str, in
     return matrix
 
 
+_OFFICIAL_MENTION_RE = re.compile(r"(?:情况通报|联合调查组|官方回应|发布通报|政务公开)")
+
+
 def detect_silence_gaps(items: list[UnifiedItem]) -> list[str]:
     """Identify cross-level voice asymmetries (e.g. grass-roots/media buzz vs official silence)."""
     levels = {it.actor_level for it in items}
@@ -99,9 +102,13 @@ def detect_silence_gaps(items: list[UnifiedItem]) -> list[str]:
         levels & {ActorLevel.INDIVIDUAL, ActorLevel.COMMERCIAL_MEDIA, ActorLevel.LOCAL_MEDIA}
     )
     has_official = bool(levels & {ActorLevel.LOCAL_GOV, ActorLevel.CENTRAL_GOV})
+    mentions_official_notice = any(_OFFICIAL_MENTION_RE.search(it.raw_text[:2000]) for it in items)
 
     if has_public_buzz and not has_official:
-        gaps.append("民间/媒体发声但官方尚未公开回应（跨层级错位）")
+        if mentions_official_notice:
+            gaps.append("已有媒体转述官方通报，但尚未归档 .gov.cn 一手原文")
+        else:
+            gaps.append("民间/媒体发声但官方尚未公开回应（跨层级错位）")
     if has_official and not has_public_buzz:
         gaps.append("仅有官方/央媒通稿，缺少一线现场或当事方视角")
     if len(channels) == 1:

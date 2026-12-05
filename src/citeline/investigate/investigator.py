@@ -112,7 +112,8 @@ Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
 2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact or copy news datelines into "statement").
 3. Whenever a source mentions an official announcement, bureau response, or joint investigation team ("联合调查组" / "情况通报"), you MUST extract it as an explicit "L1_timeline" claim.
-4. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change. Set "event_time" to the actual date/time the event happened in the text (not the article publish date if different), or null if unspecified.
+4. Whenever a source contains first-hand interviewee accounts, affected-party stories, or concrete impact details (e.g. named/aliased interviewees like "梅子", signed agreements, lost opportunities, wage/class suspension), you MUST extract them as dedicated "L1_timeline" claims rather than omitting personal testimony.
+5. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change. Set "event_time" to the actual date/time the event happened in the text (not the article publish date if different), or null if unspecified.
 5. Classify each claim STRICTLY:
    - "L1_timeline": event milestones, promises, reversals, compensation changes, party responses, and official investigation notices.
    - "L2_rules": ONLY explicit legal articles, national regulations, or binding procedural rules (e.g.《条例》条文、招录程序规定). Do NOT put case-specific compensation amounts or individual disputes into "L2_rules".
