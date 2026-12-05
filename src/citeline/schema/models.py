@@ -133,12 +133,24 @@ class FactClaim(BaseModel):
         return value
 
 
+class StanceShift(BaseModel):
+    """Explicit comparison between an earlier stance/promise and a later response/shift."""
+
+    shift_id: str = Field(..., min_length=1)
+    actor: str = Field(..., min_length=1)
+    early_claim_id: str = Field(..., min_length=1)
+    later_claim_id: str = Field(..., min_length=1)
+    shift_summary: str = Field(..., min_length=1)
+
+
 class InvestigationBrief(BaseModel):
     """Structured investigation output before human review (02_investigate -> human gate)."""
 
     topic_id: str = Field(..., min_length=1)
     title: str = Field(..., min_length=1)
     claims: list[FactClaim] = Field(..., min_length=1)
+    stance_shifts: list[StanceShift] = Field(default_factory=list)
+    evidence_gaps: list[str] = Field(default_factory=list)
     stop_reason: str = Field(
         default="L1-L3 fact loop closed with primary public rules/data",
         description="Why deeper investigation stopped (never enters L5 non-public probing).",

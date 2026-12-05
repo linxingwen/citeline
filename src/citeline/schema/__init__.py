@@ -7,6 +7,7 @@ from citeline.schema.models import (
     FactClaim,
     InvestigationBrief,
     InvestigationDepth,
+    StanceShift,
     UnifiedItem,
     compute_item_id,
 )
@@ -18,6 +19,7 @@ __all__ = [
     "FactClaim",
     "InvestigationBrief",
     "InvestigationDepth",
+    "StanceShift",
     "UnifiedItem",
     "compute_item_id",
 ]

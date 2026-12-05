@@ -56,4 +56,25 @@ def render_brief_markdown(
                 )
         lines.append("")
 
+    if brief.stance_shifts:
+        claim_map = {c.claim_id: c for c in brief.claims}
+        lines.append("## L1 口径演变对比（前后对照）")
+        lines.append("")
+        for shift in brief.stance_shifts:
+            early = claim_map.get(shift.early_claim_id)
+            later = claim_map.get(shift.later_claim_id)
+            lines.append(f"- **{shift.shift_id}**（{shift.actor}）：{shift.shift_summary}")
+            if early:
+                lines.append(f"  - 早期说法 `{early.claim_id}`：{early.statement}")
+            if later:
+                lines.append(f"  - 后续回应 `{later.claim_id}`：{later.statement}")
+        lines.append("")
+
+    if brief.evidence_gaps:
+        lines.append("## 待补充核查缺口")
+        lines.append("")
+        for gap in brief.evidence_gaps:
+            lines.append(f"- {gap}")
+        lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"

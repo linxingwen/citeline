@@ -15,7 +15,7 @@ from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
-from citeline.investigate.investigator import Investigator
+from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
 from citeline.investigate.llm import LLMClient, OpenAICompatibleClient
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.schema.models import InvestigationBrief
@@ -233,6 +233,9 @@ def run_investigate_command(
         title=title,
         items=items,
         max_items=max_items,
+        retriever=ArchiveRuleRetriever(store),
+        detect_shifts=True,
+        supplemental_hints=[keyword] if keyword else None,
     )
     if outcome.passed and outcome.brief is not None:
         if brief_out is not None:

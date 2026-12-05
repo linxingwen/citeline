@@ -6,13 +6,20 @@ import copy
 import inspect
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
 
 from citeline.investigate.factgate import FactGate, GateResult
 from citeline.investigate.llm import LLMClient
-from citeline.schema.models import InvestigationBrief, InvestigationDepth, UnifiedItem
+from citeline.schema.models import (
+    ActorLevel,
+    FactClaim,
+    InvestigationBrief,
+    InvestigationDepth,
+    StanceShift,
+    UnifiedItem,
+)
 from citeline.storage.archive import ArchiveStore
 
 
@@ -38,6 +45,67 @@ class _LLMBriefDraft(BaseModel):
 
 
 _DRAFT_JSON_SCHEMA = _LLMBriefDraft.model_json_schema()
+
+
+class _ShiftItemDraft(BaseModel):
+    shift_id: str
+    actor: str
+    early_claim_id: str
+    later_claim_id: str
+    shift_summary: str
+
+
+class _ShiftSynthesisDraft(BaseModel):
+    stance_shifts: list[_ShiftItemDraft] = Field(default_factory=list)
+
+
+_SHIFT_JSON_SCHEMA = _ShiftSynthesisDraft.model_json_schema()
+
+_SHIFT_PROMPT = """You are comparing verified factual claims in chronological order to identify explicit stance/policy/narrative shifts (e.g. an earlier promise or rumor vs a later official response or reversal).
+Rules:
+1. Only output a shift when two distinct claim_ids clearly show an earlier statement/promise/rumor and a later response/reversal/clarification.
+2. Never invent claim_ids; use ONLY the exact claim_ids provided.
+3. Keep shift_summary strictly objective (no speculation on motives).
+4. Output JSON matching {"stance_shifts": [{"shift_id": "S1", "actor": str, "early_claim_id": str, "later_claim_id": str, "shift_summary": str}]}.
+"""
+
+
+class EvidenceRetriever(Protocol):
+    """Proactive retriever for missing L2 rules or L3 public structural data."""
+
+    def retrieve(self, *, query_hints: list[str], exclude_ids: set[str]) -> list[UnifiedItem]: ...
+
+
+class ArchiveRuleRetriever:
+    """Retrieves matching L2/L3 authoritative items (central_gov/local_gov) from ArchiveStore."""
+
+    def __init__(self, store: ArchiveStore, *, max_results: int = 3) -> None:
+        self.store = store
+        self.max_results = max_results
+
+    def retrieve(self, *, query_hints: list[str], exclude_ids: set[str]) -> list[UnifiedItem]:
+        candidates: list[tuple[int, UnifiedItem]] = []
+        for item in self.store.list_all():
+            if item.item_id in exclude_ids:
+                continue
+            if item.actor_level not in (ActorLevel.CENTRAL_GOV, ActorLevel.LOCAL_GOV, ActorLevel.CENTRAL_MEDIA):
+                continue
+            hits = sum(1 for hint in query_hints if hint and hint in item.raw_text)
+            if hits > 0:
+                candidates.append((hits, item))
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in candidates[: self.max_results]]
+
+
+def detect_evidence_gaps(claims: list[FactClaim]) -> list[str]:
+    """Identify missing L2 (explicit rules) or L3 (public structural data) dimensions."""
+    depths = {c.depth_level for c in claims}
+    gaps: list[str] = []
+    if InvestigationDepth.L2_RULES not in depths:
+        gaps.append("缺少 L2 显性规则对照（官方原始公告/国家法律法规/国标原文）")
+    if InvestigationDepth.L3_PUBLIC_DATA not in depths:
+        gaps.append("缺少 L3 公开结构数据支撑（预决算公开/监管通报/工商或财报数据）")
+    return gaps
 
 _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
@@ -226,6 +294,9 @@ class Investigator:
         title: str,
         items: list[UnifiedItem],
         max_items: int = 5,
+        retriever: EvidenceRetriever | None = None,
+        detect_shifts: bool = False,
+        supplemental_hints: list[str] | None = None,
     ) -> InvestigationOutcome:
         if not items:
             return InvestigationOutcome(
@@ -236,11 +307,110 @@ class Investigator:
                 error="No archived items provided for investigation.",
             )
 
-        scoped_items = items[:max_items] if max_items > 0 else items
+        scoped_items = sorted(items, key=lambda x: x.published_at)[:max_items] if max_items > 0 else sorted(items, key=lambda x: x.published_at)
         total_chars = sum(len(it.raw_text) for it in scoped_items)
         if total_chars > 2500:
-            return self._investigate_chunked(topic_id=topic_id, title=title, items=scoped_items)
-        return self._investigate_batch(topic_id=topic_id, title=title, items=scoped_items)
+            outcome = self._investigate_chunked(topic_id=topic_id, title=title, items=scoped_items)
+        else:
+            outcome = self._investigate_batch(topic_id=topic_id, title=title, items=scoped_items)
+
+        if not outcome.passed or outcome.brief is None:
+            return outcome
+
+        claims = list(outcome.brief.claims)
+        attempts = outcome.attempts
+        gaps = detect_evidence_gaps(claims)
+
+        # Proactive L2/L3 evidence retrieval when gaps exist and a retriever is provided
+        if gaps and retriever is not None:
+            hints = list(supplemental_hints or []) + ["条例", "规定", "预算", "决算", "通报", "公告"]
+            extra_items = retriever.retrieve(
+                query_hints=hints,
+                exclude_ids={it.item_id for it in scoped_items},
+            )
+            for extra in extra_items:
+                self.store.save(extra)
+                extra_out = self._investigate_chunked(
+                    topic_id=topic_id,
+                    title=title,
+                    items=[extra],
+                )
+                attempts += extra_out.attempts
+                if extra_out.passed and extra_out.brief is not None:
+                    seen_quotes = {c.citations[0].quote for c in claims}
+                    for c in extra_out.brief.claims:
+                        if c.citations[0].quote not in seen_quotes:
+                            seen_quotes.add(c.citations[0].quote)
+                            claims.append(c.model_copy(update={"claim_id": f"C{len(claims) + 1}"}))
+            gaps = detect_evidence_gaps(claims)
+
+        shifts: list[StanceShift] = list(outcome.brief.stance_shifts)
+        if detect_shifts and len(claims) >= 2 and not shifts:
+            shifts = self._synthesize_stance_shifts(claims)
+
+        final_brief = outcome.brief.model_copy(
+            update={
+                "claims": claims,
+                "stance_shifts": shifts,
+                "evidence_gaps": gaps,
+            }
+        )
+        final_gate = self.gate.verify_brief(final_brief)
+        if not final_gate.passed and shifts:
+            # Drop invalid shift references rather than failing already verified claims
+            valid_ids = {c.claim_id for c in claims}
+            clean_shifts = [
+                s for s in shifts
+                if s.early_claim_id in valid_ids and s.later_claim_id in valid_ids and s.early_claim_id != s.later_claim_id
+            ]
+            final_brief = final_brief.model_copy(update={"stance_shifts": clean_shifts})
+            final_gate = self.gate.verify_brief(final_brief)
+
+        return InvestigationOutcome(
+            passed=final_gate.passed,
+            brief=final_brief,
+            gate_result=final_gate,
+            attempts=attempts,
+            error=None if final_gate.passed else "Blocked by FactGate after synthesis.",
+        )
+
+    def _synthesize_stance_shifts(self, claims: list[FactClaim]) -> list[StanceShift]:
+        payload = json.dumps(
+            [
+                {
+                    "claim_id": c.claim_id,
+                    "depth_level": c.depth_level.value,
+                    "event_time": c.event_time.isoformat() if c.event_time else None,
+                    "actor": c.actor,
+                    "statement": c.statement,
+                }
+                for c in claims
+            ],
+            ensure_ascii=False,
+        )
+        supports_schema = "json_schema" in inspect.signature(self.llm.complete_json).parameters
+        try:
+            if supports_schema:
+                raw = self.llm.complete_json(  # type: ignore[call-arg]
+                    system_prompt=_SHIFT_PROMPT,
+                    user_prompt=payload,
+                    json_schema=_SHIFT_JSON_SCHEMA,
+                )
+            else:
+                raw = self.llm.complete_json(system_prompt=_SHIFT_PROMPT, user_prompt=payload)
+            draft = _ShiftSynthesisDraft.model_validate(raw)
+            return [
+                StanceShift(
+                    shift_id=s.shift_id,
+                    actor=s.actor,
+                    early_claim_id=s.early_claim_id,
+                    later_claim_id=s.later_claim_id,
+                    shift_summary=s.shift_summary,
+                )
+                for s in draft.stance_shifts
+            ]
+        except Exception:  # noqa: BLE001 - non-fatal enhancement over verified claims
+            return []
 
     def _investigate_chunked(
         self,

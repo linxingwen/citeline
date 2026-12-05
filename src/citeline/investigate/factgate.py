@@ -120,6 +120,26 @@ class FactGate:
                 verified_claims += 1
                 authority_scores.append(max(claim_authorities))
 
+        claim_ids = {c.claim_id for c in brief.claims}
+        for shift in brief.stance_shifts:
+            if shift.early_claim_id not in claim_ids or shift.later_claim_id not in claim_ids:
+                violations.append(
+                    GateViolation(
+                        claim_id=shift.shift_id,
+                        reason=(
+                            f"StanceShift references unknown claim_id(s): "
+                            f"{shift.early_claim_id!r} -> {shift.later_claim_id!r}"
+                        ),
+                    )
+                )
+            elif shift.early_claim_id == shift.later_claim_id:
+                violations.append(
+                    GateViolation(
+                        claim_id=shift.shift_id,
+                        reason="StanceShift must compare two distinct claims",
+                    )
+                )
+
         avg_auth = sum(authority_scores) / len(authority_scores) if authority_scores else 0.0
         return GateResult(
             passed=(len(violations) == 0 and verified_claims == len(brief.claims)),
