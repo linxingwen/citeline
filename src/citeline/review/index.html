@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Citeline · 15分钟人工审核台</title>
+  <title>Citeline · 选题雷达与审核台</title>
   <style>
     :root {
       --bg: #f6f7f9;
@@ -49,9 +49,20 @@
       border-radius: 6px;
       background: #111827;
       color: #fff;
-      letter-spacing: 0.3px;
     }
-    .title { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tabs { display: flex; gap: 6px; background: var(--bg); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      padding: 5px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      border-radius: 6px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .tab-btn.active { background: var(--panel); color: var(--primary); box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+    .title { font-size: 14px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .badge {
       font-size: 12px;
@@ -73,19 +84,15 @@
       font-weight: 600;
       cursor: pointer;
     }
-    button.approve-btn:hover { opacity: 0.92; }
     button.approve-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-    main {
+    .view-grid {
       flex: 1;
       display: grid;
       grid-template-columns: 45% 55%;
       min-height: 0;
     }
-    .pane {
-      overflow-y: auto;
-      padding: 14px 16px;
-      min-height: 0;
-    }
+    .view-grid.hidden { display: none; }
+    .pane { overflow-y: auto; padding: 14px 16px; min-height: 0; }
     .left-pane { border-right: 1px solid var(--border); }
     .right-pane { background: var(--panel); display: flex; flex-direction: column; padding: 0; }
     .section-box {
@@ -99,79 +106,13 @@
       font-size: 12px;
       font-weight: 700;
       color: var(--muted);
-      text-transform: uppercase;
       margin-bottom: 8px;
       display: flex;
       justify-content: space-between;
       align-items: center;
     }
     .funnel-list { display: flex; flex-wrap: wrap; gap: 6px; }
-    .funnel-chip.active {
-      border-color: var(--primary);
-      background: var(--primary-soft);
-      font-weight: 600;
-    }
-    .funnel-chip { cursor: default; }
-    .funnel-chip.clickable { cursor: pointer; }
-    .funnel-chip.clickable:hover { border-color: var(--primary); }
-    table.matrix-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 11px;
-      margin-top: 8px;
-      table-layout: fixed;
-    }
-    table.matrix-table th, table.matrix-table td {
-      border: 1px solid var(--border);
-      padding: 4px 3px;
-      text-align: center;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    table.matrix-table th {
-      background: var(--bg);
-      color: var(--muted);
-      font-weight: 600;
-    }
-    table.matrix-table td.row-head {
-      text-align: left;
-      padding-left: 6px;
-      font-weight: 600;
-      background: var(--bg);
-      color: var(--text);
-    }
-    table.matrix-table td.cell-hit {
-      background: #dbeafe;
-      color: #1e40af;
-      font-weight: 700;
-    }
-    table.matrix-table td.cell-empty {
-      color: #cbd5e1;
-    }
-    .gap-pill {
-      display: inline-block;
-      margin-top: 6px;
-      margin-right: 4px;
-      font-size: 11px;
-      padding: 2px 7px;
-      border-radius: 5px;
-      background: var(--warn-soft);
-      color: var(--warn);
-    }
-    .raw-item-link {
-      display: block;
-      font-size: 11px;
-      padding: 4px 6px;
-      margin-top: 4px;
-      border-radius: 5px;
-      background: var(--bg);
-      color: var(--text);
-      text-decoration: none;
-      cursor: pointer;
-      border: 1px solid transparent;
-    }
-    .raw-item-link:hover { border-color: var(--primary); background: var(--primary-soft); }
+    .funnel-chip {
       font-size: 12px;
       padding: 4px 9px;
       border-radius: 6px;
@@ -179,7 +120,20 @@
       border: 1px solid var(--border);
       color: var(--text);
     }
+    .funnel-chip.clickable { cursor: pointer; }
+    .funnel-chip.clickable:hover, .funnel-chip.active { border-color: var(--primary); background: var(--primary-soft); font-weight: 600; }
     .funnel-chip span { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11px; }
+    .event-row {
+      background: var(--panel);
+      border: 1.5px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .event-row.active { border-color: var(--primary); background: var(--primary-soft); }
+    .event-row-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+    .event-row-meta { margin-top: 4px; font-size: 11px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; }
     .shift-item {
       font-size: 12px;
       line-height: 1.55;
@@ -196,46 +150,15 @@
       padding: 10px 12px;
       margin-bottom: 10px;
       cursor: pointer;
-      transition: border-color 0.15s, background 0.15s;
     }
-    .claim-card.active {
-      border-color: var(--primary);
-      background: var(--primary-soft);
-    }
-    .claim-card.dropped {
-      opacity: 0.52;
-      background: #f1f3f5;
-    }
-    .claim-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 7px;
-      font-size: 12px;
-    }
+    .claim-card.active { border-color: var(--primary); background: var(--primary-soft); }
+    .claim-card.dropped { opacity: 0.52; background: #f1f3f5; }
+    .claim-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 12px; }
     .claim-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .depth-tag {
-      font-size: 11px;
-      font-weight: 600;
-      padding: 2px 6px;
-      border-radius: 4px;
-      background: #e0e7ff;
-      color: #1e40af;
-    }
+    .depth-tag { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; background: #e0e7ff; color: #1e40af; }
     .depth-tag.l2 { background: #fef3c7; color: #92400e; }
     .depth-tag.l3 { background: #dcfce7; color: #166534; }
-    .claim-controls { display: flex; align-items: center; gap: 4px; }
-    .icon-btn {
-      border: 1px solid var(--border);
-      background: #fff;
-      border-radius: 5px;
-      padding: 2px 7px;
-      font-size: 12px;
-      cursor: pointer;
-      color: var(--text);
-    }
-    .icon-btn:hover { background: var(--bg); }
+    .icon-btn { border: 1px solid var(--border); background: #fff; border-radius: 5px; padding: 2px 7px; font-size: 12px; cursor: pointer; }
     textarea.stmt-edit {
       width: 100%;
       border: 1px solid var(--border);
@@ -249,95 +172,47 @@
       background: #fff;
       color: var(--text);
     }
-    .claim-foot {
-      margin-top: 6px;
-      font-size: 11px;
-      color: var(--muted);
-      display: flex;
-      justify-content: space-between;
-      font-family: ui-monospace, monospace;
-    }
-    .source-header {
-      padding: 12px 18px;
-      border-bottom: 1px solid var(--border);
-      background: #fafbfc;
-      flex-shrink: 0;
-    }
+    .claim-foot { margin-top: 6px; font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; font-family: ui-monospace, monospace; }
+    .source-header { padding: 12px 18px; border-bottom: 1px solid var(--border); background: #fafbfc; flex-shrink: 0; }
     .source-title { font-size: 14px; font-weight: 700; margin-bottom: 4px; }
-    .source-meta {
-      font-size: 12px;
-      color: var(--muted);
-      display: flex;
-      flex-wrap: wrap;
-      gap: 12px;
-      align-items: center;
-    }
+    .source-meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
     .source-meta a { color: var(--primary); text-decoration: none; word-break: break-all; }
-    .source-meta a:hover { text-decoration: underline; }
-    .source-body {
-      flex: 1;
-      overflow-y: auto;
-      padding: 18px 22px;
-      font-size: 14px;
-      line-height: 1.85;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-    mark#active-quote {
-      background: var(--quote-bg);
-      color: var(--quote-text);
-      padding: 2px 4px;
-      border-radius: 4px;
-      font-weight: 600;
-      box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.35);
-    }
-    .toast {
-      position: fixed;
-      bottom: 18px;
-      right: 18px;
-      background: #111827;
-      color: #fff;
-      padding: 10px 14px;
-      border-radius: 8px;
-      font-size: 13px;
-      display: none;
-      max-width: 440px;
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-    }
+    .source-body { flex: 1; overflow-y: auto; padding: 18px 22px; font-size: 14px; line-height: 1.85; white-space: pre-wrap; word-break: break-word; }
+    mark#active-quote { background: var(--quote-bg); color: var(--quote-text); padding: 2px 4px; border-radius: 4px; font-weight: 600; }
+    table.matrix-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; table-layout: fixed; }
+    table.matrix-table th, table.matrix-table td { border: 1px solid var(--border); padding: 6px 4px; text-align: center; }
+    table.matrix-table th { background: var(--bg); color: var(--muted); font-weight: 600; }
+    table.matrix-table td.row-head { text-align: left; padding-left: 8px; font-weight: 600; background: var(--bg); }
+    table.matrix-table td.cell-hit { background: #dbeafe; color: #1e40af; font-weight: 700; }
+    table.matrix-table td.cell-empty { color: #cbd5e1; }
+    .gap-pill { display: inline-block; margin-top: 8px; margin-right: 6px; font-size: 12px; padding: 3px 8px; border-radius: 5px; background: var(--warn-soft); color: var(--warn); }
+    .radar-item-card { border: 1px solid var(--border); border-radius: 7px; padding: 9px 11px; margin-top: 8px; background: #fafbfc; }
+    .toast { position: fixed; bottom: 18px; right: 18px; background: #111827; color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 13px; display: none; max-width: 440px; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
-      <span class="brand-tag">CITELINE 审核台</span>
+      <span class="brand-tag">CITELINE</span>
+      <div class="tabs">
+        <button class="tab-btn active" id="tab-review" onclick="switchTab('review')">15 分钟审核台</button>
+        <button class="tab-btn" id="tab-radar" onclick="switchTab('radar')">今日选题雷达（知微事见）</button>
+      </div>
       <span class="title" id="brief-title">加载中...</span>
     </div>
-    <div class="actions">
+    <div class="actions" id="review-actions">
       <span class="badge" id="gate-badge">FactGate</span>
       <span class="count-pill" id="kept-count">0 / 0</span>
       <button class="approve-btn" id="approve-btn" onclick="submitApproval()">保存为 Approved</button>
     </div>
   </header>
 
-  <main>
-    <section class="pane left-pane" id="left-pane">
+  <!-- Tab 1: 15分钟人工审核台 -->
+  <main class="view-grid" id="view-review">
+    <section class="pane left-pane">
       <div class="section-box" id="briefs-box" style="display:none;">
         <div class="section-title"><span>待审简报切换</span></div>
         <div class="funnel-list" id="briefs-list"></div>
-      </div>
-
-      <div class="section-box">
-        <div class="section-title">
-          <span>知微事见 · 事件大盘与传播矩阵</span>
-          <span id="archive-count"></span>
-        </div>
-        <div class="funnel-list" id="events-list"></div>
-        <div id="matrix-container"></div>
-      </div>
-
-      <div class="section-box" id="funnel-box" style="display:none;">
-        <div class="section-title"><span>关键词共振雷达</span></div>
-        <div class="funnel-list" id="funnel-list"></div>
       </div>
 
       <div class="section-box" id="shifts-box" style="display:none;">
@@ -361,6 +236,27 @@
     </section>
   </main>
 
+  <!-- Tab 2: 今日选题雷达（知微事见大盘） -->
+  <main class="view-grid hidden" id="view-radar">
+    <section class="pane left-pane">
+      <div class="section-box">
+        <div class="section-title">
+          <span>高频共振关键词（辅助选题）</span>
+          <span id="radar-count"></span>
+        </div>
+        <div class="funnel-list" id="funnel-list"></div>
+      </div>
+      <div id="radar-events-list"></div>
+    </section>
+
+    <section class="pane right-pane">
+      <div class="source-header" id="radar-detail-head">
+        <div class="source-title">点击左侧任意热点事件，查看 5×6 传播矩阵与原始线索</div>
+      </div>
+      <div class="source-body" id="radar-detail-body"></div>
+    </section>
+  </main>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -369,13 +265,7 @@
     let ACTIVE_CLAIM_ID = null;
     let ACTIVE_EVENT_ID = null;
 
-    const CHANNEL_LABELS = {
-      gov: "政务官网",
-      news_app: "网媒",
-      wechat: "公众号",
-      weibo: "微博",
-      short_video: "短视频"
-    };
+    const CHANNEL_LABELS = { gov: "政务官网", news_app: "网媒", wechat: "公众号", weibo: "微博", short_video: "短视频" };
     const LEVEL_LABELS = [
       ["central_gov", "央政"],
       ["local_gov", "地政"],
@@ -386,10 +276,7 @@
     ];
 
     function escapeHtml(s) {
-      return String(s)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     }
 
     function showToast(msg, isError = false) {
@@ -398,6 +285,14 @@
       el.style.background = isError ? "#991b1b" : "#111827";
       el.style.display = "block";
       setTimeout(() => { el.style.display = "none"; }, 4500);
+    }
+
+    function switchTab(tab) {
+      document.getElementById("tab-review").classList.toggle("active", tab === "review");
+      document.getElementById("tab-radar").classList.toggle("active", tab === "radar");
+      document.getElementById("view-review").classList.toggle("hidden", tab !== "review");
+      document.getElementById("view-radar").classList.toggle("hidden", tab !== "radar");
+      document.getElementById("review-actions").style.display = tab === "review" ? "flex" : "none";
     }
 
     function depthBadge(depth) {
@@ -410,22 +305,14 @@
       ev.stopPropagation();
       const target = idx + delta;
       if (target < 0 || target >= CLAIMS.length) return;
-      const tmp = CLAIMS[idx];
-      CLAIMS[idx] = CLAIMS[target];
-      CLAIMS[target] = tmp;
+      [CLAIMS[idx], CLAIMS[target]] = [CLAIMS[target], CLAIMS[idx]];
       renderLeft();
     }
 
     function toggleKeep(idx, checked, ev) {
       ev.stopPropagation();
       CLAIMS[idx].kept = checked;
-      updateKeptCount();
       renderLeft();
-    }
-
-    function updateKeptCount() {
-      const kept = CLAIMS.filter((c) => c.kept).length;
-      document.getElementById("kept-count").textContent = `保留 ${kept} / ${CLAIMS.length} 条`;
     }
 
     function selectClaim(claimId) {
@@ -435,7 +322,8 @@
     }
 
     function renderLeft() {
-      updateKeptCount();
+      const kept = CLAIMS.filter((c) => c.kept).length;
+      document.getElementById("kept-count").textContent = `保留 ${kept} / ${CLAIMS.length} 条`;
       const listEl = document.getElementById("claims-list");
       listEl.innerHTML = "";
 
@@ -443,7 +331,6 @@
         const card = document.createElement("div");
         card.className = "claim-card" + (c.claim_id === ACTIVE_CLAIM_ID ? " active" : "") + (!c.kept ? " dropped" : "");
         card.onclick = () => selectClaim(c.claim_id);
-
         const cit = c.citations[0];
         const dateStr = c.event_time ? c.event_time.slice(0, 10) : "未标注日期";
         card.innerHTML = `
@@ -455,9 +342,9 @@
               <span style="color:var(--muted);">${escapeHtml(dateStr)}</span>
               ${c.actor ? `<span style="color:var(--muted);">· ${escapeHtml(c.actor)}</span>` : ""}
             </div>
-            <div class="claim-controls">
-              <button class="icon-btn" title="上移" onclick="moveClaim(${idx}, -1, event)">↑</button>
-              <button class="icon-btn" title="下移" onclick="moveClaim(${idx}, 1, event)">↓</button>
+            <div>
+              <button class="icon-btn" onclick="moveClaim(${idx}, -1, event)">↑</button>
+              <button class="icon-btn" onclick="moveClaim(${idx}, 1, event)">↓</button>
             </div>
           </div>
           <textarea class="stmt-edit" rows="2">${escapeHtml(c.statement)}</textarea>
@@ -466,21 +353,15 @@
             <span>点击定位原文 →</span>
           </div>
         `;
-
         const checkbox = card.querySelector('input[type="checkbox"]');
         checkbox.onclick = (ev) => ev.stopPropagation();
         checkbox.onchange = (ev) => toggleKeep(idx, ev.target.checked, ev);
-
         const textarea = card.querySelector("textarea");
         textarea.onclick = (ev) => {
           ev.stopPropagation();
-          if (ACTIVE_CLAIM_ID !== c.claim_id) {
-            ACTIVE_CLAIM_ID = c.claim_id;
-            renderRight(true);
-          }
+          if (ACTIVE_CLAIM_ID !== c.claim_id) { ACTIVE_CLAIM_ID = c.claim_id; renderRight(true); }
         };
         textarea.oninput = (ev) => { CLAIMS[idx].statement = ev.target.value; };
-
         listEl.appendChild(card);
       });
     }
@@ -492,12 +373,7 @@
       const src = STATE.sources[cit.item_id];
       const headEl = document.getElementById("source-header");
       const bodyEl = document.getElementById("source-body");
-
-      if (!src) {
-        headEl.innerHTML = `<div class="source-title">未找到档案 ${escapeHtml(cit.item_id)}</div>`;
-        bodyEl.textContent = "";
-        return;
-      }
+      if (!src) { headEl.innerHTML = `<div class="source-title">未找到档案</div>`; bodyEl.textContent = ""; return; }
 
       headEl.innerHTML = `
         <div class="source-title">${escapeHtml(src.source_name)}</div>
@@ -509,19 +385,79 @@
           <a href="${escapeHtml(src.url)}" target="_blank" rel="noreferrer">${escapeHtml(src.url)}</a>
         </div>
       `;
-
       const raw = src.raw_text;
-      const before = escapeHtml(raw.slice(0, cit.char_start));
-      const match = escapeHtml(raw.slice(cit.char_start, cit.char_end));
-      const after = escapeHtml(raw.slice(cit.char_end));
-      bodyEl.innerHTML = `${before}<mark id="active-quote">${match}</mark>${after}`;
-
+      bodyEl.innerHTML = `${escapeHtml(raw.slice(0, cit.char_start))}<mark id="active-quote">${escapeHtml(raw.slice(cit.char_start, cit.char_end))}</mark>${escapeHtml(raw.slice(cit.char_end))}`;
       if (scrollToQuote) {
         const mark = document.getElementById("active-quote");
-        if (mark) {
-          mark.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
+        if (mark) mark.scrollIntoView({ behavior: "smooth", block: "center" });
       }
+    }
+
+    function renderRadar() {
+      const events = STATE.event_clusters || [];
+      document.getElementById("radar-count").textContent = `全网雷达池 ${STATE.archive_count} 篇`;
+      document.getElementById("funnel-list").innerHTML = STATE.funnel_candidates.map((f) =>
+        `<div class="funnel-chip">${escapeHtml(f.keyword)} <span>(${f.score}分 · ${f.item_count}篇 · ${f.channels.join("/")})</span></div>`
+      ).join("") || '<span style="font-size:12px;color:var(--muted);">暂无关键词共振</span>';
+
+      const listEl = document.getElementById("radar-events-list");
+      listEl.innerHTML = "";
+      if (events.length === 0) return;
+      if (!ACTIVE_EVENT_ID) ACTIVE_EVENT_ID = events[0].event_id;
+
+      events.forEach((ev, idx) => {
+        const row = document.createElement("div");
+        row.className = "event-row" + (ev.event_id === ACTIVE_EVENT_ID ? " active" : "");
+        row.onclick = () => { ACTIVE_EVENT_ID = ev.event_id; renderRadar(); };
+        row.innerHTML = `
+          <div class="event-row-top">
+            <span>#${idx + 1} ${escapeHtml(ev.title)}</span>
+            <span class="badge">${ev.total_score} 分</span>
+          </div>
+          <div class="event-row-meta">
+            <span>${ev.item_count} 篇线索</span>
+            <span>${escapeHtml(ev.earliest_at.slice(0, 10))} ~ ${escapeHtml(ev.latest_at.slice(0, 10))}</span>
+            ${(ev.silence_gaps && ev.silence_gaps[0]) ? `<span style="color:var(--warn);">· ${escapeHtml(ev.silence_gaps[0])}</span>` : ""}
+          </div>
+        `;
+        listEl.appendChild(row);
+      });
+
+      const currentEv = events.find((e) => e.event_id === ACTIVE_EVENT_ID) || events[0];
+      document.getElementById("radar-detail-head").innerHTML = `
+        <div class="source-title">${escapeHtml(currentEv.title)}</div>
+        <div class="source-meta">
+          <span>综合分: <strong>${currentEv.total_score}</strong> (冲突 ${currentEv.conflict_score} + 治理 ${currentEv.governance_score})</span>
+          <span>词根: ${escapeHtml((currentEv.anchor_tokens || []).join(" / "))}</span>
+        </div>
+      `;
+
+      const headers = LEVEL_LABELS.map(([, label]) => `<th>${label}</th>`).join("");
+      const rows = Object.keys(CHANNEL_LABELS).map((ch) => {
+        const rowData = (currentEv.matrix && currentEv.matrix[ch]) || {};
+        const cells = LEVEL_LABELS.map(([lvl]) => {
+          const cnt = rowData[lvl] || 0;
+          return cnt > 0 ? `<td class="cell-hit">${cnt}</td>` : `<td class="cell-empty">·</td>`;
+        }).join("");
+        return `<tr><td class="row-head">${CHANNEL_LABELS[ch]}</td>${cells}</tr>`;
+      }).join("");
+      const gapsHtml = (currentEv.silence_gaps || []).map((g) => `<span class="gap-pill">⚠ ${escapeHtml(g)}</span>`).join("");
+      const itemsHtml = (currentEv.items || []).map((it) => `
+        <div class="radar-item-card">
+          <div style="font-size:12px;font-weight:600;">[${escapeHtml(it.published_at.slice(0, 10))}] ${escapeHtml(it.source_name)} · <code>${escapeHtml(it.channel)}/${escapeHtml(it.actor_level)}</code></div>
+          <div style="font-size:13px;margin-top:4px;">${escapeHtml((it.raw_text || "").slice(0, 220))}${(it.raw_text || "").length > 220 ? "..." : ""}</div>
+          <div style="font-size:11px;margin-top:4px;"><a href="${escapeHtml(it.url)}" target="_blank" rel="noreferrer">${escapeHtml(it.url)}</a></div>
+        </div>
+      `).join("");
+
+      document.getElementById("radar-detail-body").innerHTML = `
+        <table class="matrix-table">
+          <thead><tr><th style="width:74px;">渠道\\层级</th>${headers}</tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <div>${gapsHtml}</div>
+        <div style="margin-top:12px;">${itemsHtml}</div>
+      `;
     }
 
     async function submitApproval() {
@@ -533,18 +469,11 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             brief_filename: STATE.brief_filename,
-            claims: CLAIMS.map((c) => ({
-              claim_id: c.claim_id,
-              statement: c.statement,
-              kept: c.kept,
-            })),
+            claims: CLAIMS.map((c) => ({ claim_id: c.claim_id, statement: c.statement, kept: c.kept })),
           }),
         });
         const data = await resp.json();
-        if (!resp.ok) {
-          showToast("保存失败: " + (data.error || resp.statusText), true);
-          return;
-        }
+        if (!resp.ok) { showToast("保存失败: " + (data.error || resp.statusText), true); return; }
         showToast(`已保存 Approved（保留 ${data.kept_claims} 条陈述）: ${data.approved_json}`);
         await loadBrief(STATE.brief_filename);
       } catch (err) {
@@ -561,9 +490,7 @@
       document.getElementById("brief-title").textContent = STATE.brief.title;
       const badge = document.getElementById("gate-badge");
       badge.className = "badge" + (STATE.gate.passed ? "" : " warn");
-      badge.textContent = STATE.gate.passed
-        ? `FactGate PASSED (${STATE.gate.verified_claims}/${STATE.brief.claims.length})`
-        : "FactGate BLOCKED";
+      badge.textContent = STATE.gate.passed ? `FactGate PASSED (${STATE.gate.verified_claims}/${STATE.brief.claims.length})` : "FactGate BLOCKED";
 
       const briefsBox = document.getElementById("briefs-box");
       const briefsList = document.getElementById("briefs-list");
@@ -575,25 +502,12 @@
           btn.type = "button";
           btn.className = "funnel-chip clickable" + (b.filename === STATE.brief_filename ? " active" : "");
           btn.onclick = () => loadBrief(b.filename);
-          const approvedTag = b.approved ? " ✓" : "";
-          btn.innerHTML = `${escapeHtml(b.title)}${approvedTag} <span>(${b.claim_count}条)</span>`;
+          btn.innerHTML = `${escapeHtml(b.title)}${b.approved ? " ✓" : ""} <span>(${b.claim_count}条)</span>`;
           briefsList.appendChild(btn);
         });
       } else {
         briefsBox.style.display = "none";
       }
-
-      document.getElementById("archive-count").textContent = `存档 ${STATE.archive_count} 篇`;
-      const events = STATE.event_clusters || [];
-      if (!ACTIVE_EVENT_ID && events.length > 0) {
-        ACTIVE_EVENT_ID = events[0].event_id;
-      }
-      renderEventsPanel();
-
-      const funnelEl = document.getElementById("funnel-list");
-      funnelEl.innerHTML = STATE.funnel_candidates.map((f) =>
-        `<div class="funnel-chip">${escapeHtml(f.keyword)} <span>(${f.score} · ${f.item_count}篇 · ${f.channels.join("/")})</span></div>`
-      ).join("") || '<span style="font-size:12px;color:var(--muted);">暂无共振候选</span>';
 
       if (STATE.brief.stance_shifts && STATE.brief.stance_shifts.length > 0) {
         document.getElementById("shifts-box").style.display = "block";
@@ -615,69 +529,7 @@
       ACTIVE_CLAIM_ID = CLAIMS[0] ? CLAIMS[0].claim_id : null;
       renderLeft();
       renderRight(true);
-    }
-
-    function previewRawItem(itemId) {
-      const src = STATE.sources[itemId];
-      if (!src) return;
-      document.getElementById("source-header").innerHTML = `
-        <div class="source-title">${escapeHtml(src.source_name)}</div>
-        <div class="source-meta">
-          <span>渠道: <code>${escapeHtml(src.channel)}</code></span>
-          <span>层级: <code>${escapeHtml(src.actor_level)}</code></span>
-          <span>权重: <strong>${src.authority}</strong></span>
-          <a href="${escapeHtml(src.url)}" target="_blank" rel="noreferrer">${escapeHtml(src.url)}</a>
-        </div>
-      `;
-      document.getElementById("source-body").textContent = src.raw_text;
-    }
-
-    function renderEventsPanel() {
-      const events = STATE.event_clusters || [];
-      const listEl = document.getElementById("events-list");
-      const matEl = document.getElementById("matrix-container");
-      listEl.innerHTML = "";
-
-      if (events.length === 0) {
-        matEl.innerHTML = '<div style="font-size:12px;color:var(--muted);margin-top:6px;">暂无聚类事件</div>';
-        return;
-      }
-
-      events.forEach((ev) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "funnel-chip clickable" + (ev.event_id === ACTIVE_EVENT_ID ? " active" : "");
-        btn.onclick = () => { ACTIVE_EVENT_ID = ev.event_id; renderEventsPanel(); };
-        btn.innerHTML = `${escapeHtml(ev.title)} <span>(${ev.total_score}分 · ${ev.item_count}篇)</span>`;
-        listEl.appendChild(btn);
-      });
-
-      const currentEv = events.find((e) => e.event_id === ACTIVE_EVENT_ID) || events[0];
-      const headers = LEVEL_LABELS.map(([, label]) => `<th>${label}</th>`).join("");
-      const rows = Object.keys(CHANNEL_LABELS).map((ch) => {
-        const rowData = (currentEv.matrix && currentEv.matrix[ch]) || {};
-        const cells = LEVEL_LABELS.map(([lvl]) => {
-          const cnt = rowData[lvl] || 0;
-          return cnt > 0
-            ? `<td class="cell-hit">${cnt}</td>`
-            : `<td class="cell-empty">·</td>`;
-        }).join("");
-        return `<tr><td class="row-head">${CHANNEL_LABELS[ch]}</td>${cells}</tr>`;
-      }).join("");
-
-      const gapsHtml = (currentEv.silence_gaps || []).map((g) => `<span class="gap-pill">⚠ ${escapeHtml(g)}</span>`).join("");
-      const itemsHtml = (currentEv.items || []).map((it) =>
-        `<div class="raw-item-link" onclick="previewRawItem('${escapeHtml(it.item_id)}')">[${escapeHtml(it.published_at.slice(0, 10))}] ${escapeHtml(it.source_name)} · <code>${escapeHtml(it.channel)}/${escapeHtml(it.actor_level)}</code></div>`
-      ).join("");
-
-      matEl.innerHTML = `
-        <table class="matrix-table">
-          <thead><tr><th style="width:62px;">渠道\\层级</th>${headers}</tr></thead>
-          <tbody>${rows}</tbody>
-        </table>
-        <div>${gapsHtml}</div>
-        <div style="margin-top:6px;">${itemsHtml}</div>
-      `;
+      renderRadar();
     }
 
     loadBrief();

@@ -39,12 +39,15 @@ def build_review_state(
     brief_path: Path,
     *,
     available_paths: list[Path] | None = None,
+    radar_store: ArchiveStore | None = None,
 ) -> dict[str, Any]:
-    """Assemble funnel candidates, brief claims, available briefs, and referenced source texts."""
+    """Assemble brief review state and separate Zhiwei-style multi-channel radar clusters."""
     brief = InvestigationBrief.model_validate_json(brief_path.read_text(encoding="utf-8"))
     gate_result = FactGate(store).verify_brief(brief)
 
-    filtered = prefilter_items(store.list_all())
+    radar = radar_store or store
+    radar_all = radar.list_all()
+    filtered = prefilter_items(radar_all, min_length=8)
     clusters = detect_resonance(filtered)
     scorer = RuleBasedTopicScorer()
     funnel_candidates = [
@@ -80,11 +83,12 @@ def build_review_state(
                     "actor_level": it.actor_level.value,
                     "published_at": it.published_at.isoformat(),
                     "url": it.url,
+                    "raw_text": it.raw_text,
                 }
                 for it in ev.items
             ],
         }
-        for ev in events[:10]
+        for ev in events[:25]
     ]
 
     available_briefs: list[dict[str, Any]] = []
@@ -151,7 +155,7 @@ def build_review_state(
         },
         "funnel_candidates": funnel_candidates,
         "event_clusters": event_clusters,
-        "archive_count": len(store.list_all()),
+        "archive_count": len(radar_all),
         "sources": sources,
     }
 
@@ -226,11 +230,13 @@ class _ReviewHandler(BaseHTTPRequestHandler):
         store: ArchiveStore,
         brief_path: Path | None,
         briefs_dir: Path | None,
+        radar_store: ArchiveStore | None = None,
         **kwargs: Any,
     ) -> None:
         self.store = store
         self.brief_path = brief_path
         self.briefs_dir = briefs_dir
+        self.radar_store = radar_store
         super().__init__(*args, **kwargs)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -271,7 +277,12 @@ class _ReviewHandler(BaseHTTPRequestHandler):
                 qs = parse_qs(parsed.query)
                 req_brief = (qs.get("brief") or [None])[0]
                 target, all_paths = self._resolve_target(req_brief)
-                state = build_review_state(self.store, target, available_paths=all_paths)
+                state = build_review_state(
+                    self.store,
+                    target,
+                    available_paths=all_paths,
+                    radar_store=self.radar_store,
+                )
                 self._send_json(HTTPStatus.OK, state)
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -306,9 +317,16 @@ def create_review_server(
     store: ArchiveStore,
     brief_path: Path | None = None,
     briefs_dir: Path | None = None,
+    radar_store: ArchiveStore | None = None,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> ThreadingHTTPServer:
     """Create a local ThreadingHTTPServer for the review UI."""
-    handler = partial(_ReviewHandler, store=store, brief_path=brief_path, briefs_dir=briefs_dir)
+    handler = partial(
+        _ReviewHandler,
+        store=store,
+        brief_path=brief_path,
+        briefs_dir=briefs_dir,
+        radar_store=radar_store,
+    )
     return ThreadingHTTPServer((host, port), handler)

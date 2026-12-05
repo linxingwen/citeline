@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--brief", type=Path, default=None, help="Path to a single InvestigationBrief JSON")
     p_rev.add_argument("--briefs-dir", type=Path, default=None, help="Directory of brief JSON files for multi-topic review")
     p_rev.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_rev.add_argument("--radar-dir", type=Path, default=None, help="Optional multi-channel archive directory for the Zhiwei radar tab")
     p_rev.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
     p_rev.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
 
@@ -199,10 +200,12 @@ def main(argv: list[str] | None = None) -> int:
         from citeline.review.server import create_review_server
 
         briefs_dir = args.briefs_dir or (None if args.brief is not None else (data_dir / "briefs"))
+        radar_store = ArchiveStore(args.radar_dir) if args.radar_dir is not None else None
         server = create_review_server(
             store=store,
             brief_path=args.brief,
             briefs_dir=briefs_dir,
+            radar_store=radar_store,
             port=args.port,
         )
         url = f"http://127.0.0.1:{args.port}/"

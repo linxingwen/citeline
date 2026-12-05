@@ -70,7 +70,8 @@ def test_review_server_state_and_approve_flow(tmp_path: Path) -> None:
         with httpx.Client(trust_env=False, timeout=5.0) as client:
             html_resp = client.get(f"http://127.0.0.1:{port}/")
             assert html_resp.status_code == 200
-            assert "CITELINE 审核台" in html_resp.text
+            assert "15 分钟审核台" in html_resp.text
+            assert "今日选题雷达" in html_resp.text
 
             state_resp = client.get(f"http://127.0.0.1:{port}/api/state")
             assert state_resp.status_code == 200
