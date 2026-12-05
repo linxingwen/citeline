@@ -197,6 +197,16 @@ def resolve_citation_offsets(
                 cit["char_end"] = idx + len(quote)
                 continue
 
+            # If model swapped trailing punctuation (e.g. '，' -> '。'), trim only trailing punctuation and verify exact substring
+            trimmed = quote.rstrip("。，；.,;")
+            if len(trimmed) >= 12:
+                t_idx = item.raw_text.find(trimmed)
+                if t_idx >= 0:
+                    cit["quote"] = trimmed
+                    cit["char_start"] = t_idx
+                    cit["char_end"] = t_idx + len(trimmed)
+                    continue
+
             # Exact verbatim quote exists in another scoped item -> re-anchor deterministically
             reanchored = False
             if scoped_items:
