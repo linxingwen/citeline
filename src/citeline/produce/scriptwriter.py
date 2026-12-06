@@ -48,9 +48,13 @@ class VideoScript(BaseModel):
     lines: list[ScriptLine]
 
 
+_DIGIT_CH = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"}
+
+
 def _normalize_spoken_text(text: str) -> str:
-    """Convert symbols/punctuation into natural spoken Chinese for TTS."""
+    """Convert symbols/punctuation/years into natural spoken Chinese for TTS."""
     s = text.strip()
+    s = re.sub(r"(\d{4})年", lambda m: "".join(_DIGIT_CH[ch] for ch in m.group(1)) + "年", s)
     s = re.sub(r"(\d+(?:\.\d+)?)%", r"百分之\1", s)
     s = s.replace("《", "").replace("》", "")
     s = s.replace("“", "").replace("”", "")
@@ -608,8 +612,8 @@ def synthesize_voiceover(
     tts_python: Optional[str] = None,
     tts_script: Optional[str] = None,
     voice: Optional[str] = None,
-    speed: float = 1.06,
-    pause_ms: int = 180,
+    speed: float = 1.12,
+    pause_ms: int = 110,
 ) -> tuple[Path, Path]:
     """Run local OmniVoice TTS CLI to generate `vo.wav` and `timeline.json`."""
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON")
