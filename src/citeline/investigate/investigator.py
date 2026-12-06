@@ -207,9 +207,10 @@ Rules (strictly enforced by deterministic FactGate):
    - "L2_rules": ONLY explicit legal articles, national regulations, or binding procedural rules (e.g.《条例》条文、招录程序规定). Do NOT put case-specific compensation amounts or individual disputes into "L2_rules".
    - "L3_public_data": public quantitative data (budgets, fiscal self-sufficiency ratios, inspection counts) when present in sources.
 6. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
-7. Journalistic objectivity: attribute claims to their speaker/source (e.g. "官方通报称", "受访者表示"). Before an official accident or legal conclusion is issued, NEVER use verbs implying intentional human agency (e.g. "引燃", "蓄意", "故意"); describe observable physical facts neutrally (e.g. "车上燃烧的编织袋").
-7. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
-8. Return ONLY a JSON object matching this structure:
+7. Journalistic objectivity: attribute claims to their speaker/source (e.g. "官方通报称", "受访者表示"). Before an official accident or legal conclusion is issued, NEVER use verbs implying intentional human agency (e.g. "引燃", "蓄意", "故意"); describe observable physical facts neutrally (e.g. "燃烧的物体").
+8. Source credibility ladder & 1-claim-1-fact atomicity: NEVER rely on unverified personal UGC/repost accounts when official notices or licensed media reports exist for the same fact; NEVER merge two unrelated facts or two different responses into a single claim (each claim's statement must be directly proved by its primary citation quote).
+9. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
+10. Return ONLY a JSON object matching this structure:
 {
   "topic_id": "example-topic",
   "title": "Concise Investigation Title",

@@ -206,11 +206,34 @@ def _is_bilibili_video(url: str) -> bool:
     return "bilibili.com/video/" in (url or "").lower()
 
 
-def _highlight_live_page_script(quote: str) -> str:
-    """JS snippet to hide common overlays, highlight the full quote, and scroll into view."""
+def _highlight_live_page_script(quote: str, *, is_bilibili: bool = False) -> str:
+    """JS snippet to hide overlays, expand truncated video titles, highlight quote, and verify visibility."""
     safe_quote = quote.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ").strip()
+    bili_css_block = (
+        """
+      const styleEl = document.createElement('style');
+      styleEl.textContent = `
+        h1.video-title, .video-title, .video-info-title, .video-info-title-inner {
+          white-space: normal !important;
+          overflow: visible !important;
+          text-overflow: clip !important;
+          height: auto !important;
+          max-height: none !important;
+          line-height: 1.35 !important;
+        }
+        .recommend-list-v1, .rec-list, .next-play, .pop-live-small-mode,
+        .ad-report, .video-card-ad-small, .bpx-player-dm-wrap {
+          display: none !important;
+        }
+      `;
+      document.head.appendChild(styleEl);
+        """
+        if is_bilibili
+        else ""
+    )
     return f"""() => {{
       const fullQuote = '{safe_quote}';
+      {bili_css_block}
       const selectors = [
         '[class*="login"]', '[class*="modal"]', '[class*="popup"]',
         '[class*="download"]', '[class*="banner"]', '[id*="login"]',
@@ -257,6 +280,22 @@ def _highlight_live_page_script(quote: str) -> str:
             mark.style.fontWeight = 'bold';
             range.surroundContents(mark);
             mark.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+            const rect = mark.getBoundingClientRect();
+            const visible = (
+              rect.width >= 8 &&
+              rect.height >= 8 &&
+              rect.left >= -4 &&
+              rect.right <= (window.innerWidth + 8)
+            );
+            if (!visible) {{
+              // Clipped or off-screen highlight: unwrap and reject live capture
+              const parent = mark.parentNode;
+              if (parent) {{
+                while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+                parent.removeChild(mark);
+              }}
+              return false;
+            }}
             return true;
           }}
         }}
@@ -273,17 +312,16 @@ def capture_evidence_cards(
     timeout_ms: int = 12000,
     use_playwright: bool = True,
     prefer_live_webpage: bool = True,
+    force_recapture: bool = False,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture or render PNG evidence cards for every unique (item_id, quote) in brief."""
     out_dir.mkdir(parents=True, exist_ok=True)
     targets: dict[str, tuple[str, str, str, str]] = {}
     for claim in brief.claims:
-        if not claim.citations:
-            continue
-        cit = claim.citations[0]
-        key = make_asset_key(cit.item_id, cit.quote)
-        if key not in targets:
-            targets[key] = (cit.item_id, cit.quote, claim.depth_level.value, claim.statement)
+        for cit in claim.citations:
+            key = make_asset_key(cit.item_id, cit.quote)
+            if key not in targets:
+                targets[key] = (cit.item_id, cit.quote, claim.depth_level.value, claim.statement)
 
     assets: dict[str, EvidenceCardAsset] = {}
     if not targets:
@@ -321,12 +359,26 @@ def capture_evidence_cards(
             png_path = out_dir / f"{key}.png"
             mode: Literal["live_webpage", "rendered_card"] = "rendered_card"
 
+            if not force_recapture and png_path.is_file() and png_path.stat().st_size > 1024:
+                assets[key] = EvidenceCardAsset(
+                    asset_key=key,
+                    item_id=item_id,
+                    source_name=source_name,
+                    source_url=url,
+                    depth_level=depth_level,
+                    quote=quote,
+                    image_path=str(png_path),
+                    capture_mode="live_webpage" if prefer_live_webpage and _is_article_screenshot_candidate(url) else "rendered_card",
+                )
+                continue
+
             if prefer_live_webpage and _is_article_screenshot_candidate(url):
                 try:
+                    is_bili = _is_bilibili_video(url)
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    page.wait_for_timeout(2400 if _is_bilibili_video(url) else 1200)
-                    found = page.evaluate(_highlight_live_page_script(quote))
-                    if found or _is_bilibili_video(url):
+                    page.wait_for_timeout(2400 if is_bili else 1200)
+                    found = page.evaluate(_highlight_live_page_script(quote, is_bilibili=is_bili))
+                    if found:
                         page.wait_for_timeout(300)
                         page.screenshot(path=str(png_path))
                         mode = "live_webpage"
@@ -366,6 +418,7 @@ def capture_episode_evidence_cards(
     timeout_ms: int = 12000,
     use_playwright: bool = True,
     prefer_live_webpage: bool = True,
+    force_recapture: bool = False,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture/render PNG evidence cards across multiple (brief, store) pairs."""
     merged: dict[str, EvidenceCardAsset] = {}
@@ -377,6 +430,7 @@ def capture_episode_evidence_cards(
             timeout_ms=timeout_ms,
             use_playwright=use_playwright,
             prefer_live_webpage=prefer_live_webpage,
+            force_recapture=force_recapture,
         )
         merged.update(part)
     return merged

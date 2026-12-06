@@ -2,18 +2,118 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
+import tempfile
+import wave
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
-from citeline.schema.models import FactClaim, InvestigationBrief, InvestigationDepth
+from citeline.schema.models import ActorLevel, CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth, UnifiedItem
 from citeline.storage.archive import ArchiveStore
+
+_MEDIA_INSTITUTION_MARKERS = (
+    "新闻",
+    "日报",
+    "晚报",
+    "晨报",
+    "时报",
+    "广播",
+    "电视",
+    "卫视",
+    "融媒",
+    "发布",
+    "政务",
+    "观察",
+    "澎湃",
+    "财新",
+    "新华",
+    "央视",
+    "央广",
+    "人民",
+    "中新",
+    "早报",
+    "官微",
+    "官方",
+    "公安",
+    "教育",
+    "应急",
+    "财政",
+    "司法",
+    "法院",
+    "检察",
+    "卫健",
+    "政府",
+    "安委会",
+)
+_UGC_PLATFORM_HOSTS = ("bilibili.com", "douyin.com", "xiaohongshu.com", "weibo.com", "zhihu.com")
+_UGC_SOURCE_PREFIXES = ("B站-", "抖音-", "小红书-", "微博-", "知乎-")
+
+
+def is_low_credibility_ugc_source(
+    source_name: str,
+    url: str = "",
+    *,
+    item: Optional[UnifiedItem] = None,
+) -> bool:
+    """Generically identify unverified personal UGC/repost accounts without hardcoding names."""
+    if item is not None and item.actor_level in (
+        ActorLevel.CENTRAL_GOV,
+        ActorLevel.LOCAL_GOV,
+        ActorLevel.CENTRAL_MEDIA,
+        ActorLevel.LOCAL_MEDIA,
+    ):
+        return False
+    src = (source_name or "").strip()
+    low_url = (url or "").lower()
+    is_ugc_platform = any(src.startswith(p) for p in _UGC_SOURCE_PREFIXES) or any(
+        h in low_url for h in _UGC_PLATFORM_HOSTS
+    )
+    if not is_ugc_platform:
+        return False
+    if any(marker in src for marker in _MEDIA_INSTITUTION_MARKERS):
+        return False
+    return True
+
+
+def clause_quote_overlap(clause: str, quote: str) -> float:
+    """Return bigram overlap ratio [0, 1] between a narration clause and a citation quote."""
+    c_clean = re.sub(r"[，。；！？、：“”‘’《》\s]", "", clause or "")
+    q_clean = re.sub(r"[，。；！？、：“”‘’《》\s]", "", quote or "")
+    if len(c_clean) < 2 or len(q_clean) < 2:
+        return 0.0
+    bg_c = {c_clean[i : i + 2] for i in range(len(c_clean) - 1)}
+    bg_q = {q_clean[i : i + 2] for i in range(len(q_clean) - 1)}
+    return len(bg_c & bg_q) / max(1, len(bg_c))
+
+
+def _pick_best_citation_for_clause(
+    clause: str,
+    citations: list[CitationSpan],
+    store: ArchiveStore,
+    *,
+    allow_ugc_sources: bool = False,
+) -> CitationSpan:
+    """Bind each spoken clause to its best-matching citation (1-clause-1-evidence alignment)."""
+    if len(citations) == 1:
+        return citations[0]
+    eligible = [
+        cit
+        for cit in citations
+        if allow_ugc_sources
+        or not is_low_credibility_ugc_source(
+            (store.get(cit.item_id).source_name if store.get(cit.item_id) else ""),
+            (store.get(cit.item_id).url if store.get(cit.item_id) else ""),
+            item=store.get(cit.item_id),
+        )
+    ] or citations
+    return max(eligible, key=lambda cit: clause_quote_overlap(clause, cit.quote))
 
 
 def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> str:
@@ -123,13 +223,14 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     for part in raw_parts:
         pieces.extend(p for p in _split_long_clause(part) if p)
 
-    forward_prefixes = ("但", "而", "并", "或者", "以及", "其中", "对于", "此外")
+    forward_prefixes = ("但", "而", "并", "或者", "以及", "其中", "对于", "此外", "随后", "同时", "不过", "总之")
     i = 0
     while i < len(pieces):
         cur = pieces[i]
         is_short_date = len(cur) <= 12 and cur.endswith(("年", "月", "日", "底", "起", "初"))
         is_transition = len(cur) <= 8 and cur.startswith(forward_prefixes)
-        if (is_short_date or is_transition) and i + 1 < len(pieces) and len(cur) + len(pieces[i + 1]) + 1 <= 26:
+        is_short_opener = len(cur) <= 5 and not clauses
+        if (is_short_date or is_transition or is_short_opener) and i + 1 < len(pieces) and len(cur) + len(pieces[i + 1]) + 1 <= 26:
             pieces[i + 1] = f"{cur}，{pieces[i + 1]}"
             i += 1
             continue
@@ -141,14 +242,20 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     return clauses or [text]
 
 
+_AUTONOMOUS_ETHNIC_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,3})(?:苗族|布依族|土家族|壮族|回族|维吾尔族|藏族|蒙古族|朝鲜族|哈萨克族|彝族|白族|傣族|侗族|瑶族|黎族|哈尼族|佤族|畲族|水族|东乡族|纳西族|景颇族|土族|羌族|布朗族|撒拉族|毛南族|仡佬族|锡伯族){1,3}自治县"
+)
+
+
 def _polish_for_spoken_narration(statement: str) -> str:
-    """Tighten bureaucratic phrasing into natural spoken Chinese without altering facts."""
+    """Generically tighten bureaucratic phrasing into natural spoken Chinese without altering facts."""
     s = statement.strip()
-    s = s.replace("紫云苗族布依族自治县", "紫云县")
-    s = s.replace("紫云自治县教育局", "紫云县教育局")
-    s = s.replace("紫云自治县第一中学", "紫云一中")
-    s = s.replace("紫云自治县", "紫云县")
+    s = _AUTONOMOUS_ETHNIC_RE.sub(r"\1县", s)
+    s = re.sub(r"([\u4e00-\u9fff]{2,3})自治县", r"\1县", s)
+    s = re.sub(r"([\u4e00-\u9fff]{2,3})第一中学", r"\1一中", s)
     s = s.replace("工作人员称此事还在调查处理当中", "工作人员回应称此事还在调查处理")
+    # Smooth awkward subject-shift compound clauses ("将X滞留...，Y产生...")
+    s = re.sub(r"，将([^，。]{2,10})滞留([^，。]{2,8})，", r"，\1滞留在\2。随后，", s)
     return s
 
 
@@ -175,6 +282,7 @@ def build_video_script(
     max_claims: Optional[int] = None,
     include_intro_outro: bool = True,
     profile: Optional[ShowProfile] = None,
+    allow_ugc_sources: bool = False,
 ) -> VideoScript:
     """Build a deterministic, FactGate-grounded script driven by ShowProfile."""
     prof = profile or REFERENCE_PROFILE
@@ -187,9 +295,24 @@ def build_video_script(
         ("ch_l3", "公开数据", "公开统计与财政底账"),
     ]
 
+    def _claim_is_only_ugc(c: FactClaim) -> bool:
+        if allow_ugc_sources or not c.citations:
+            return False
+        for cit in c.citations:
+            it = store.get(cit.item_id)
+            if not is_low_credibility_ugc_source(
+                it.source_name if it else "",
+                it.url if it else "",
+                item=it,
+            ):
+                return False
+        return True
+
     # Select balanced claims across chapters so the video stays 2-3.5 minutes
     grouped: dict[str, list[FactClaim]] = {cid: [] for cid, _, _ in chapter_order}
     for claim in brief.claims:
+        if _claim_is_only_ugc(claim):
+            continue
         cid, _, _ = _classify_chapter(claim)
         grouped[cid].append(claim)
 
@@ -345,6 +468,21 @@ def build_video_script(
             quote=cit.quote,
             source_name=src_name,
         )
+        # Re-bind each emitted clause to its highest-overlap citation when claim has multiple citations
+        if len(claim.citations) > 1:
+            for ln in reversed(lines):
+                if ln.claim_id != claim.claim_id:
+                    break
+                best_cit = _pick_best_citation_for_clause(
+                    ln.display_text,
+                    claim.citations,
+                    store,
+                    allow_ugc_sources=allow_ugc_sources,
+                )
+                best_item = store.get(best_cit.item_id)
+                ln.evidence_item_id = best_cit.item_id
+                ln.highlight_quote = best_cit.quote
+                ln.source_name = best_item.source_name if best_item else src_name
 
     if prof.include_stance_shifts and brief.stance_shifts:
         last_cid, last_claim = selected_claims[-1]
@@ -531,6 +669,7 @@ def build_episode_script(
     episode_title: Optional[str] = None,
     max_claims_per_topic: Optional[int] = None,
     profile: Optional[ShowProfile] = None,
+    allow_ugc_sources: bool = False,
 ) -> VideoScript:
     """Compose 1-N verified InvestigationBriefs into one cohesive episode driven by ShowProfile."""
     prof = profile or REFERENCE_PROFILE
@@ -543,6 +682,7 @@ def build_episode_script(
             store,
             max_claims=max_claims_per_topic or prof.feature_max_claims,
             profile=prof,
+            allow_ugc_sources=allow_ugc_sources,
         )
 
     cn_ordinals = ["一", "二", "三", "四", "五"]
@@ -596,6 +736,7 @@ def build_episode_script(
             max_claims=topic_cap,
             include_intro_outro=False,
             profile=prof,
+            allow_ugc_sources=allow_ugc_sources,
         )
         ch_id = f"ep_t{t_idx + 1}"
         ord_label = cn_ordinals[t_idx] if t_idx < len(cn_ordinals) else str(t_idx + 1)
@@ -718,6 +859,44 @@ def write_vo_lines(
     return out_path
 
 
+def _parse_vo_lines(vo_lines_path: Path) -> list[tuple[str, str]]:
+    """Return [(display_text, spoken_text), ...] from a vo_lines.txt file."""
+    entries: list[tuple[str, str]] = []
+    for raw in vo_lines_path.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "||" in s:
+            disp, spk = s.split("||", 1)
+            entries.append((disp.strip(), spk.strip()))
+        else:
+            entries.append((s, s))
+    return entries
+
+
+def _tts_utterance_key(voice_name: str, speed: float, spoken_text: str) -> str:
+    payload = f"{voice_name}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
+    return hashlib.sha1(payload).hexdigest()[:16]
+
+
+def _read_pcm_wav(path: Path) -> Optional[tuple[int, int, int, bytes]]:
+    """Read a PCM WAV file -> (nchannels, sampwidth, framerate, raw_frames) or None if invalid."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return (wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.readframes(wf.getnframes()))
+    except Exception:
+        return None
+
+
+def _write_pcm_wav(path: Path, nchannels: int, sampwidth: int, framerate: int, frames: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(nchannels)
+        wf.setsampwidth(sampwidth)
+        wf.setframerate(framerate)
+        wf.writeframes(frames)
+
+
 def synthesize_voiceover(
     vo_lines_path: Path,
     out_audio_path: Path,
@@ -728,8 +907,9 @@ def synthesize_voiceover(
     voice: Optional[str] = None,
     speed: float = 0.84,
     pause_ms: int = 260,
+    cache_dir: Optional[Path] = None,
 ) -> tuple[Path, Path]:
-    """Run local OmniVoice TTS CLI to generate `vo.wav` and `timeline.json`."""
+    """Run local OmniVoice TTS CLI with per-utterance incremental WAV caching."""
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON")
     script_file = tts_script or os.getenv("CITELINE_TTS_SCRIPT")
     voice_name = voice or os.getenv("CITELINE_TTS_VOICE", "male_young_low")
@@ -747,27 +927,117 @@ def synthesize_voiceover(
     out_audio_path.parent.mkdir(parents=True, exist_ok=True)
     timeline_path.parent.mkdir(parents=True, exist_ok=True)
 
-    cmd = [
-        py_exe,
-        script_file,
-        "--text-file",
-        str(vo_lines_path),
-        "--voice",
-        voice_name,
-        "--speed",
-        str(speed),
-        "--pause-ms",
-        str(pause_ms),
-        "--out",
-        str(out_audio_path),
-        "--timeline",
-        str(timeline_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if res.returncode != 0:
-        raise RuntimeError(f"OmniVoice TTS failed (code={res.returncode}): {res.stderr or res.stdout}")
-    if not out_audio_path.exists() or not timeline_path.exists():
-        raise RuntimeError("TTS exited 0 but output audio or timeline.json was not created.")
+    entries = _parse_vo_lines(vo_lines_path)
+    effective_cache = cache_dir if cache_dir is not None else (out_audio_path.parent / "tts_cache")
+    effective_cache.mkdir(parents=True, exist_ok=True)
+
+    # Identify only uncached utterances so editing 1 line re-synthesizes only 1 line
+    keys = [_tts_utterance_key(voice_name, speed, spk) for _, spk in entries]
+    missing_unique: list[tuple[str, str, str]] = []
+    seen_missing: set[str] = set()
+    for key, (disp, spk) in zip(keys, entries):
+        wav_file = effective_cache / f"{key}.wav"
+        if not wav_file.is_file() or _read_pcm_wav(wav_file) is None:
+            if key not in seen_missing:
+                seen_missing.add(key)
+                missing_unique.append((key, disp, spk))
+
+    def _run_tts_cli(text_file: Path, out_wav: Path, out_tl: Path, pause: int) -> None:
+        cmd = [
+            py_exe,
+            script_file,
+            "--text-file",
+            str(text_file),
+            "--voice",
+            voice_name,
+            "--speed",
+            str(speed),
+            "--pause-ms",
+            str(pause),
+            "--out",
+            str(out_wav),
+            "--timeline",
+            str(out_tl),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res.returncode != 0:
+            raise RuntimeError(f"OmniVoice TTS failed (code={res.returncode}): {res.stderr or res.stdout}")
+        if not out_wav.exists() or not out_tl.exists():
+            raise RuntimeError("TTS exited 0 but output audio or timeline.json was not created.")
+
+    if missing_unique and entries:
+        with tempfile.TemporaryDirectory(prefix="citeline_tts_delta_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            delta_txt = tmp_root / "delta_vo.txt"
+            delta_wav = tmp_root / "delta.wav"
+            delta_tl = tmp_root / "delta_timeline.json"
+            delta_txt.write_text(
+                "\n".join(f"{disp} || {spk}" for _, disp, spk in missing_unique) + "\n",
+                encoding="utf-8",
+            )
+            _run_tts_cli(delta_txt, delta_wav, delta_tl, pause=120)
+
+            pcm = _read_pcm_wav(delta_wav)
+            if pcm is None:
+                # Graceful fallback for non-WAV mock TTS scripts in tests
+                _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
+                return out_audio_path, timeline_path
+
+            nch, sw, sr, raw_bytes = pcm
+            frame_bytes = nch * sw
+            total_samples = len(raw_bytes) // frame_bytes
+            tl_data = json.loads(delta_tl.read_text(encoding="utf-8"))
+            sents = tl_data.get("sentences") or []
+            if len(sents) != len(missing_unique):
+                _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
+                return out_audio_path, timeline_path
+
+            for (key, _, _), sent in zip(missing_unique, sents):
+                a_idx = max(0, int(round(float(sent["a"]) * sr)))
+                b_idx = min(total_samples, int(round(float(sent["b"]) * sr)))
+                if b_idx <= a_idx:
+                    b_idx = min(total_samples, a_idx + max(1, int(0.05 * sr)))
+                slice_bytes = raw_bytes[a_idx * frame_bytes : b_idx * frame_bytes]
+                _write_pcm_wav(effective_cache / f"{key}.wav", nch, sw, sr, slice_bytes)
+
+    # Stitch all cached utterances in exact order with pause_ms silence
+    if entries:
+        stitched_chunks: list[bytes] = []
+        timeline_sents: list[dict[str, Any]] = []
+        ref_fmt: Optional[tuple[int, int, int]] = None
+        cursor_samples = 0
+
+        for idx, (key, (disp, _)) in enumerate(zip(keys, entries)):
+            pcm = _read_pcm_wav(effective_cache / f"{key}.wav")
+            if pcm is None:
+                _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
+                return out_audio_path, timeline_path
+            nch, sw, sr, raw_bytes = pcm
+            if ref_fmt is None:
+                ref_fmt = (nch, sw, sr)
+            frame_bytes = nch * sw
+            n_samples = len(raw_bytes) // frame_bytes
+            a_sec = cursor_samples / sr
+            b_sec = (cursor_samples + n_samples) / sr
+            timeline_sents.append({"i": idx, "a": round(a_sec, 4), "b": round(b_sec, 4), "text": disp})
+            stitched_chunks.append(raw_bytes)
+            cursor_samples += n_samples
+            if idx < len(entries) - 1 and pause_ms > 0:
+                pause_samples = int(round(sr * pause_ms / 1000.0))
+                stitched_chunks.append(b"\x00" * (pause_samples * frame_bytes))
+                cursor_samples += pause_samples
+
+        assert ref_fmt is not None
+        nch, sw, sr = ref_fmt
+        _write_pcm_wav(out_audio_path, nch, sw, sr, b"".join(stitched_chunks))
+        total_dur = round(cursor_samples / sr, 4)
+        timeline_path.write_text(
+            json.dumps({"duration": total_dur, "sentences": timeline_sents}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return out_audio_path, timeline_path
+
+    _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
     return out_audio_path, timeline_path
 
 

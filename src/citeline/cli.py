@@ -132,6 +132,14 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--allow-archive-topic", action="store_true", help="Bypass recency/news-worthiness gate for historical retrospectives")
     p_prod.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav and timeline.json in out-dir")
     p_prod.add_argument("--skip-live-shot", action="store_true", help="Render evidence cards without fetching live URLs")
+    p_prod.add_argument(
+        "--stage",
+        choices=("script", "review", "all"),
+        default="all",
+        help="Execution gate: 'script' (text only), 'review' (script + shots + review_board.html), or 'all' (full render)",
+    )
+    p_prod.add_argument("--allow-ugc-sources", action="store_true", help="Allow unverified personal UGC/repost sources")
+    p_prod.add_argument("--force-recapture", action="store_true", help="Ignore cached evidence card PNGs and recapture live pages")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
@@ -288,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         from citeline.produce.evidence_shot import capture_episode_evidence_cards
         from citeline.produce.profiles import load_show_profile
         from citeline.produce.renderer import build_render_manifest, render_video
+        from citeline.produce.review_board import generate_review_board_html
         from citeline.produce.scriptwriter import (
             audit_audio_wpm,
             build_episode_script,
@@ -330,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
                 primary_store,
                 max_claims=args.max_claims,
                 profile=profile,
+                allow_ugc_sources=args.allow_ugc_sources,
             )
         else:
             script = build_episode_script(
@@ -337,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
                 episode_title=args.episode_title,
                 max_claims_per_topic=args.max_claims,
                 profile=profile,
+                allow_ugc_sources=args.allow_ugc_sources,
             )
 
         if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
@@ -351,6 +362,48 @@ def main(argv: list[str] | None = None) -> int:
         out_mp4 = args.out_mp4 or (out_dir / f"{script.topic_id}.mp4")
         vo_lines_path = write_vo_lines(script, out_dir / "vo_lines.txt")
         (out_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
+
+        if args.stage == "script":
+            print(
+                json.dumps(
+                    {
+                        "stage": "script",
+                        "topic_id": script.topic_id,
+                        "profile": profile.profile_id,
+                        "script": str(out_dir / "script.json"),
+                        "vo_lines": str(vo_lines_path),
+                        "lines": len(script.lines),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        assets = capture_episode_evidence_cards(
+            briefs_and_stores,
+            out_dir / "evidence_cards",
+            prefer_live_webpage=not args.skip_live_shot,
+            force_recapture=args.force_recapture,
+        )
+        review_board_path, review_summary = generate_review_board_html(
+            script,
+            assets,
+            out_dir / "review_board.html",
+        )
+        if args.stage == "review":
+            print(
+                json.dumps(
+                    {
+                        "stage": "review",
+                        "topic_id": script.topic_id,
+                        "profile": profile.profile_id,
+                        "evidence_cards": len(assets),
+                        **review_summary,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
 
         vo_wav = out_dir / "vo.wav"
         timeline_path = out_dir / "timeline.json"
@@ -368,11 +421,6 @@ def main(argv: list[str] | None = None) -> int:
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
         wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
 
-        assets = capture_episode_evidence_cards(
-            briefs_and_stores,
-            out_dir / "evidence_cards",
-            prefer_live_webpage=not args.skip_live_shot,
-        )
         manifest = build_render_manifest(
             script,
             timeline,
@@ -411,6 +459,8 @@ def main(argv: list[str] | None = None) -> int:
                     "profile": profile.profile_id,
                     "mp4": str(out_mp4),
                     "cover": str(cover_path) if cover_path else None,
+                    "review_board": str(review_board_path),
+                    "flagged_lines": review_summary["flagged_lines"],
                     "duration": manifest["duration"],
                     "sentences": len(manifest["sentences"]),
                     "evidence_cards": len(assets),

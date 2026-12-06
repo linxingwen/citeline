@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -61,11 +62,19 @@ def build_render_manifest(
         b_ts = float(s["b"])
         grp = grouped_lines.get(idx) if has_tts_groups else None
         if grp:
-            total_chars = sum(max(1, len(x.display_text)) for x in grp)
+            def _acoustic_weight(ln_obj: Any, is_last: bool) -> float:
+                spk = (ln_obj.spoken_text or ln_obj.display_text or "").strip()
+                commas = sum(spk.count(p) for p in ("，", "、", "；", "：", "。"))
+                core_chars = max(1, len(spk) - commas)
+                # Account for natural Chinese comma breath pauses (~1.8 chars) and clause boundaries
+                return float(core_chars) + 1.8 * commas + (0.0 if is_last else 1.8)
+
+            weights = [_acoustic_weight(x, j == len(grp) - 1) for j, x in enumerate(grp)]
+            total_weight = sum(weights) or 1.0
             cursor = a_ts
             span = max(0.2, b_ts - a_ts)
             for j, ln in enumerate(grp):
-                w = max(1, len(ln.display_text)) / total_chars
+                w = weights[j] / total_weight
                 seg_end = b_ts if j == len(grp) - 1 else round(cursor + span * w, 3)
                 asset_key = _resolve_asset_key(ln)
                 synced_sentences.append(
@@ -425,8 +434,10 @@ function drawChapterBar(active, t) {{
   // Top progress line drawn after segments so it aligns 1:1 with chapter dividers
   ctx.fillStyle = "#2b303a";
   ctx.fillRect(0, barY, W, 4);
-  ctx.fillStyle = "#e68a3e";
-  ctx.fillRect(0, barY, W * ratio, 4);
+  if (t >= 0) {{
+    ctx.fillStyle = "#e68a3e";
+    ctx.fillRect(0, barY, W * ratio, 4);
+  }}
 }}
 
 window.renderAt = function(t) {{
@@ -439,10 +450,91 @@ window.renderAt = function(t) {{
   drawChapterBar(active, t);
 }};
 
+window.renderBase = function(activeIdx, showSubtitle) {{
+  const arr = MANIFEST.sentences || [];
+  const active = (activeIdx >= 0 && activeIdx < arr.length) ? arr[activeIdx] : (arr[0] || null);
+  drawPaperBackground();
+  drawTopHeader(active);
+  drawEvidenceCard(active, 0);
+  drawRightPanel(active);
+  drawSubtitle(showSubtitle && active ? active.text : "");
+  drawChapterBar(active, -1);
+}};
+
 window.renderAt(0);
 </script>
 </body>
 </html>"""
+
+
+def compute_frame_states(
+    manifest: dict[str, Any],
+    *,
+    fps: int = 30,
+) -> tuple[list[tuple[int, bool]], list[tuple[int, bool]]]:
+    """Map every frame to its unique static visual state (active_sentence_idx, show_subtitle)."""
+    duration = float(manifest.get("duration") or 0.0)
+    if duration <= 0.0:
+        raise ValueError("Manifest duration must be > 0")
+    total_frames = max(1, int(round(duration * fps)))
+    sentences = manifest.get("sentences") or []
+
+    frame_keys: list[tuple[int, bool]] = []
+    unique_keys: list[tuple[int, bool]] = []
+    seen: set[tuple[int, bool]] = set()
+
+    for frame_idx in range(total_frames):
+        t = frame_idx / fps
+        if not sentences:
+            key = (-1, False)
+        else:
+            active_idx = 0
+            for i, s in enumerate(sentences):
+                if t >= float(s["a"]):
+                    active_idx = i
+                else:
+                    break
+            show_sub = False
+            for s in sentences:
+                if float(s["a"]) <= t <= float(s["b"]) + 0.14:
+                    show_sub = True
+                    break
+            key = (active_idx, show_sub)
+        frame_keys.append(key)
+        if key not in seen:
+            seen.add(key)
+            unique_keys.append(key)
+
+    return frame_keys, unique_keys
+
+
+def _detect_video_encoder() -> list[str]:
+    """Auto-detect NVIDIA NVENC hardware encoder; fall back cleanly to libx264."""
+    try:
+        probe = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            timeout=5,
+        )
+        if probe.returncode == 0:
+            return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
+    except Exception:
+        pass
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", "19"]
 
 
 def render_video(
@@ -456,7 +548,9 @@ def render_video(
     preview_dir: Optional[Path] = None,
     player_html_path: Optional[Path] = None,
 ) -> Path:
-    """Render deterministic Canvas frames via Playwright msedge piped to FFmpeg."""
+    """Render deterministic Canvas base states via Playwright, stamp progress bar in NumPy, pipe to FFmpeg."""
+    import numpy as np
+    from PIL import Image
     from playwright.sync_api import sync_playwright
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -466,38 +560,8 @@ def render_video(
         player_html_path.write_text(html_text, encoding="utf-8")
 
     duration = float(manifest.get("duration") or 0.0)
-    if duration <= 0.0:
-        raise ValueError("Manifest duration must be > 0")
-    total_frames = max(1, int(round(duration * fps)))
-
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "mjpeg",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-        "-i",
-        str(audio_path),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "19",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-shortest",
-        str(out_mp4),
-    ]
+    frame_keys, unique_keys = compute_frame_states(manifest, fps=fps)
+    total_frames = len(frame_keys)
 
     preview_targets: dict[int, str] = {}
     if preview_dir is not None:
@@ -508,37 +572,81 @@ def render_video(
             max(0, int(total_frames * 0.85)): "preview_03_end.png",
         }
 
+    # Phase 1: Render ONLY the ~60-110 unique static base frames in Playwright (~3s total)
+    base_cache: dict[tuple[int, bool], np.ndarray] = {}
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True)
         page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
         page.set_content(html_text, wait_until="load")
         page.wait_for_function("() => window.__IMAGES_READY__ === true", timeout=15000)
 
-        ffmpeg_log_path = out_mp4.with_suffix(".ffmpeg.log")
-        with ffmpeg_log_path.open("wb") as log_fh:
-            proc = subprocess.Popen(
-                ffmpeg_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=log_fh,
-            )
-            assert proc.stdin is not None
-            try:
-                for frame_idx in range(total_frames):
-                    t = frame_idx / fps
-                    page.evaluate("t => window.renderAt(t)", t)
-                    if frame_idx in preview_targets:
-                        page.screenshot(path=str(preview_dir / preview_targets[frame_idx]))
-                    jpg_bytes = page.screenshot(type="jpeg", quality=92)
-                    proc.stdin.write(jpg_bytes)
-                proc.stdin.close()
-                ret = proc.wait()
-                if ret != 0:
-                    err_tail = ffmpeg_log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                    raise RuntimeError(f"FFmpeg encode failed (code={ret}): {err_tail}")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                browser.close()
+        for active_idx, show_sub in unique_keys:
+            page.evaluate("([idx, sub]) => window.renderBase(idx, sub)", [active_idx, show_sub])
+            png_bytes = page.screenshot(type="png")
+            arr = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"), dtype=np.uint8).copy()
+            base_cache[(active_idx, show_sub)] = arr
+        browser.close()
+
+    # Phase 2: Stamp the 4px orange progress bar in NumPy and pipe raw RGB24 directly to FFmpeg
+    encoder_args = _detect_video_encoder()
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-i",
+        str(audio_path),
+        *encoder_args,
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-shortest",
+        str(out_mp4),
+    ]
+
+    bar_y = height - 64
+    orange_rgb = np.array([230, 138, 62], dtype=np.uint8)
+    track_rgb = np.array([43, 48, 58], dtype=np.uint8)
+
+    ffmpeg_log_path = out_mp4.with_suffix(".ffmpeg.log")
+    with ffmpeg_log_path.open("wb") as log_fh:
+        proc = subprocess.Popen(
+            ffmpeg_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=log_fh,
+        )
+        assert proc.stdin is not None
+        try:
+            for frame_idx, state_key in enumerate(frame_keys):
+                arr = base_cache[state_key]
+                ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
+                prog_px = int(round(width * ratio))
+                if prog_px > 0:
+                    arr[bar_y : bar_y + 4, :prog_px] = orange_rgb
+                if frame_idx in preview_targets:
+                    Image.fromarray(arr).save(preview_dir / preview_targets[frame_idx])
+                proc.stdin.write(arr.tobytes())
+                if prog_px > 0:
+                    arr[bar_y : bar_y + 4, :prog_px] = track_rgb
+            proc.stdin.close()
+            ret = proc.wait()
+            if ret != 0:
+                err_tail = ffmpeg_log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                raise RuntimeError(f"FFmpeg encode failed (code={ret}): {err_tail}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
     return out_mp4

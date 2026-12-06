@@ -484,3 +484,114 @@ def test_v2_show_profiles_cover_and_wpm_audit(tmp_path: Path) -> None:
     assert "主标题测试" in html_cov and "副标题测试" in html_cov
     out_cov = generate_episode_cover(tmp_path / "cover.png", "主标题测试", "副标题测试", use_playwright=False)
     assert out_cov.exists()
+
+
+def test_v21_ugc_source_filter_and_bilibili_clean_script() -> None:
+    from citeline.produce.evidence_shot import _highlight_live_page_script
+    from citeline.produce.scriptwriter import is_low_credibility_ugc_source
+
+    # Personal unverified Bilibili uploader -> blocked generically
+    assert is_low_credibility_ugc_source("B站-随便聊聊", "https://www.bilibili.com/video/BV1xx") is True
+    # Licensed media account on Bilibili -> allowed generically
+    assert is_low_credibility_ugc_source("B站-闪电新闻", "https://www.bilibili.com/video/BV2xx") is False
+    assert is_low_credibility_ugc_source("B站-央视新闻", "https://www.bilibili.com/video/BV3xx") is False
+    # Regular news site -> allowed
+    assert is_low_credibility_ugc_source("澎湃新闻", "https://www.thepaper.cn/newsDetail_forward_1") is False
+
+    js = _highlight_live_page_script("测试高亮句子", is_bilibili=True)
+    assert "white-space: normal !important" in js
+    assert ".recommend-list-v1" in js
+    assert "getBoundingClientRect" in js
+
+
+def test_v21_tts_incremental_cache_delta_only(tmp_path: Path) -> None:
+    import sys
+    from citeline.produce.scriptwriter import synthesize_voiceover
+
+    call_log = tmp_path / "tts_calls.jsonl"
+    fake_tts = tmp_path / "fake_tts.py"
+    fake_tts.write_text(
+        """import argparse, json, wave
+from pathlib import Path
+
+p = argparse.ArgumentParser()
+p.add_argument("--text-file", required=True)
+p.add_argument("--voice")
+p.add_argument("--speed")
+p.add_argument("--pause-ms", type=int, default=120)
+p.add_argument("--out", required=True)
+p.add_argument("--timeline", required=True)
+a = p.parse_args()
+
+lines = [ln.strip() for ln in Path(a.text_file).read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+Path(r"__LOG__").open("a", encoding="utf-8").write(json.dumps({"count": len(lines), "lines": lines}, ensure_ascii=False) + "\\n")
+
+sr = 16000
+dur_per = 0.5
+sents = []
+chunks = []
+cur = 0.0
+for idx, ln in enumerate(lines):
+    n = int(sr * dur_per)
+    chunks.append(b"\\x01\\x00" * n)
+    sents.append({"a": cur, "b": cur + dur_per, "text": ln.split("||")[0].strip()})
+    cur += dur_per
+    if idx < len(lines) - 1:
+        p_n = int(sr * a.pause_ms / 1000)
+        chunks.append(b"\\x00\\x00" * p_n)
+        cur += a.pause_ms / 1000
+
+with wave.open(a.out, "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(sr)
+    wf.writeframes(b"".join(chunks))
+Path(a.timeline).write_text(json.dumps({"duration": cur, "sentences": sents}, ensure_ascii=False), encoding="utf-8")
+""".replace("__LOG__", str(call_log)),
+        encoding="utf-8",
+    )
+
+    vo_file = tmp_path / "vo_lines.txt"
+    vo_file.write_text("第一句新闻。 || 第一句新闻。\n第二句新闻。 || 第二句新闻。\n", encoding="utf-8")
+    out_wav = tmp_path / "vo.wav"
+    out_tl = tmp_path / "timeline.json"
+    cache_dir = tmp_path / "tts_cache"
+
+    # Run 1: synthesizes both lines
+    synthesize_voiceover(vo_file, out_wav, out_tl, tts_python=sys.executable, tts_script=str(fake_tts), voice="v1", cache_dir=cache_dir)
+    # Run 2: edit only line 2 -> must synthesize ONLY 1 line!
+    vo_file.write_text("第一句新闻。 || 第一句新闻。\n第二句已修改。 || 第二句已修改。\n", encoding="utf-8")
+    synthesize_voiceover(vo_file, out_wav, out_tl, tts_python=sys.executable, tts_script=str(fake_tts), voice="v1", cache_dir=cache_dir)
+    # Run 3: no changes -> 0 TTS CLI calls!
+    synthesize_voiceover(vo_file, out_wav, out_tl, tts_python=sys.executable, tts_script=str(fake_tts), voice="v1", cache_dir=cache_dir)
+
+    calls = [json.loads(x) for x in call_log.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert [c["count"] for c in calls] == [2, 1]
+    tl = json.loads(out_tl.read_text(encoding="utf-8"))
+    assert len(tl["sentences"]) == 2
+    assert tl["sentences"][1]["text"] == "第二句已修改。"
+
+
+def test_v21_review_board_and_fast_renderer_state_dedup(tmp_path: Path) -> None:
+    from citeline.produce.renderer import compute_frame_states
+    from citeline.produce.review_board import generate_review_board_html
+
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    script = build_video_script(brief, store)
+    assets = capture_evidence_cards(brief, store, tmp_path / "cards", use_playwright=False)
+
+    board_path, summary = generate_review_board_html(script, assets, tmp_path / "review_board.html")
+    assert board_path.exists()
+    assert summary["total_lines"] == len(script.lines)
+    assert "Citeline 静态图文审片板" in board_path.read_text(encoding="utf-8")
+
+    fake_manifest = {
+        "duration": 10.0,
+        "sentences": [
+            {"a": 0.0, "b": 4.0, "text": "第一句"},
+            {"a": 4.5, "b": 9.5, "text": "第二句"},
+        ],
+    }
+    frame_keys, unique_keys = compute_frame_states(fake_manifest, fps=30)
+    assert len(frame_keys) == 300
+    assert len(unique_keys) <= 4
