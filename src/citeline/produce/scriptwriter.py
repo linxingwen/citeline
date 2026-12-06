@@ -62,6 +62,7 @@ def _normalize_spoken_text(text: str) -> str:
     s = re.sub(r"(\d+(?:\.\d+)?)%", r"百分之\1", s)
     s = s.replace("《", "").replace("》", "")
     s = s.replace("“", "").replace("”", "")
+    s = s.replace("‘", "").replace("’", "")
     s = s.replace('"', "").replace("—", "，").replace("–", "至")
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -260,7 +261,8 @@ def build_video_script(
         first_claim = selected_claims[0][1]
         first_cit = first_claim.citations[0]
         first_item = store.get(first_cit.item_id)
-        opening_line = brief.opening_hook or f"欢迎收看本期参考信息。先来看{brief.title}。"
+        clean_ep_title = re.sub(r"(事实核查|核查)$", "", brief.title).strip() or brief.title
+        opening_line = brief.opening_hook or f"欢迎收看本期参考信息。先来看{clean_ep_title}。"
         if not opening_line.startswith(("大家好", "欢迎")):
             opening_line = f"欢迎收看本期参考信息。{opening_line}"
         _add_narration(
@@ -556,10 +558,11 @@ def build_episode_script(
         )
 
         first_ln = sub_script.lines[0]
+        spoken_title = re.sub(r"(事实核查|核查)$", "", brief.title).strip() or brief.title
         if t_idx == 0:
             _emit(
                 ch_id,
-                f"欢迎收看本期参考信息，先来看第一条。{brief.title}。",
+                f"欢迎收看本期参考信息，先来看第一条。{spoken_title}。",
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
@@ -567,7 +570,7 @@ def build_episode_script(
         else:
             _emit(
                 ch_id,
-                f"再来看下一条消息，{brief.title}。",
+                f"再来看下一条消息，{spoken_title}。",
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,

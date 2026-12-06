@@ -287,7 +287,7 @@ def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
     assert len(ep_script.chapters) == 2
     joined = "\n".join(ln.display_text for ln in ep_script.lines)
     assert "欢迎收看本期参考信息" in joined
-    assert "第二条地方招录核查" in joined
+    assert "第二条地方招录" in joined
 
     b1_path = tmp_path / "b1.json"
     b2_path = tmp_path / "b2.json"
