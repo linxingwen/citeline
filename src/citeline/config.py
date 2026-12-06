@@ -47,6 +47,9 @@ class CitelineConfig:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: str = ""
+    llm_fallback_model: str = ""
 
     @classmethod
     def from_env(cls, env_file: Path | str = ".env") -> "CitelineConfig":
@@ -61,6 +64,9 @@ class CitelineConfig:
             llm_base_url=os.getenv("CITELINE_LLM_BASE_URL", ""),
             llm_api_key=os.getenv("CITELINE_LLM_API_KEY", ""),
             llm_model=os.getenv("CITELINE_LLM_MODEL", ""),
+            llm_fallback_base_url=os.getenv("CITELINE_LLM_FALLBACK_BASE_URL", ""),
+            llm_fallback_api_key=os.getenv("CITELINE_LLM_FALLBACK_API_KEY", ""),
+            llm_fallback_model=os.getenv("CITELINE_LLM_FALLBACK_MODEL", ""),
         )
 
 

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 from urllib.parse import urlparse
 
 import httpx
@@ -86,3 +87,56 @@ class OpenAICompatibleClient:
         finally:
             if http_client is not None:
                 http_client.close()
+
+
+class FallbackLLMClient:
+    """Try each LLM client in order and return the first successful JSON completion.
+
+    Lets a local model (e.g. Ollama) fail over to a cloud OpenAI-compatible endpoint
+    without changing any caller. Exposes `json_schema` so schema-aware callers keep working.
+    """
+
+    def __init__(self, clients: list[Any]) -> None:
+        if not clients:
+            raise ValueError("FallbackLLMClient requires at least one client")
+        self.clients = list(clients)
+        self.last_used_index: Optional[int] = None
+        self.last_errors: list[str] = []
+
+    def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        json_schema: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        self.last_errors = []
+        for idx, client in enumerate(self.clients):
+            kwargs: dict[str, Any] = {"system_prompt": system_prompt, "user_prompt": user_prompt}
+            if json_schema is not None and "json_schema" in inspect.signature(client.complete_json).parameters:
+                kwargs["json_schema"] = json_schema
+            try:
+                result = client.complete_json(**kwargs)
+            except Exception as exc:  # noqa: BLE001 - fail over to the next endpoint
+                self.last_errors.append(f"#{idx}: {type(exc).__name__}: {exc}")
+                continue
+            self.last_used_index = idx
+            return result
+        raise RuntimeError("All LLM endpoints failed: " + " | ".join(self.last_errors))
+
+
+def build_llm_client(cfg: Any) -> Optional[Any]:
+    """Build primary (+ optional fallback) LLM client from CitelineConfig; None when unconfigured."""
+    clients: list[Any] = []
+    if cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
+        clients.append(
+            OpenAICompatibleClient(base_url=cfg.llm_base_url, api_key=cfg.llm_api_key, model=cfg.llm_model)
+        )
+    fb_url = getattr(cfg, "llm_fallback_base_url", "")
+    fb_key = getattr(cfg, "llm_fallback_api_key", "")
+    fb_model = getattr(cfg, "llm_fallback_model", "")
+    if fb_url and fb_key and fb_model:
+        clients.append(OpenAICompatibleClient(base_url=fb_url, api_key=fb_key, model=fb_model))
+    if not clients:
+        return None
+    return clients[0] if len(clients) == 1 else FallbackLLMClient(clients)

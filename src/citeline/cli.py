@@ -16,7 +16,7 @@ from citeline.config import CitelineConfig, load_keyword_pools, load_sources_con
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
-from citeline.investigate.llm import LLMClient, OpenAICompatibleClient
+from citeline.investigate.llm import LLMClient, OpenAICompatibleClient, build_llm_client
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -100,8 +100,14 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--brief-out", type=Path, default=None, help="Optional output brief JSON path")
     p_inv.add_argument("--markdown-out", type=Path, default=None, help="Optional output Markdown path")
 
-    p_doc = sub.add_parser("doctor", help="Check .env, LLM config, and local service connectivity")
+    p_doc = sub.add_parser("doctor", help="Check .env, LLM config, local services, and production toolchain")
     p_doc.add_argument("--env-file", type=Path, default=Path(".env"), help="Path to .env file")
+    p_doc.add_argument("--deep", action="store_true", help="Also launch Edge via Playwright and probe LLM endpoints with a tiny JSON call")
+
+    p_ep = sub.add_parser("episode", help="One-command episode: snapshot -> produce -> publish pack from an episode YAML")
+    p_ep.add_argument("--spec", type=Path, required=True, help="Episode YAML (profile, briefs, out_dir, options)")
+    p_ep.add_argument("--stage", choices=("script", "review", "all"), default="all", help="Execution gate passed to produce")
+    p_ep.add_argument("--no-snapshots", action="store_true", help="Skip the pre-produce webpage snapshot step")
 
     p_rev = sub.add_parser("review", help="Launch lightweight human-review web UI")
     p_rev.add_argument("--brief", type=Path, default=None, help="Path to a single InvestigationBrief JSON")
@@ -166,9 +172,12 @@ def main(argv: list[str] | None = None) -> int:
     cfg = CitelineConfig.from_env(env_file=env_file)
 
     if args.command == "doctor":
-        report = run_doctor(cfg, env_file=env_file)
+        report = run_doctor(cfg, env_file=env_file, deep=args.deep)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "episode":
+        return run_episode_command(cfg, args.spec, stage=args.stage, snapshots=not args.no_snapshots)
 
     data_dir = getattr(args, "data_dir", None) or cfg.data_dir
     store = ArchiveStore(data_dir)
@@ -339,11 +348,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 1
-        llm = OpenAICompatibleClient(
-            base_url=cfg.llm_base_url,
-            api_key=cfg.llm_api_key,
-            model=cfg.llm_model,
-        )
+        llm = build_llm_client(cfg)
         return run_investigate_command(
             store=store,
             llm=llm,
@@ -393,11 +398,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 1
-        llm = OpenAICompatibleClient(
-            base_url=cfg.llm_base_url,
-            api_key=cfg.llm_api_key,
-            model=cfg.llm_model,
-        )
+        llm = build_llm_client(cfg)
         adapters = _build_adapters(args.sources, cfg) if args.sources is not None else []
         briefs_dir = args.briefs_dir or (data_dir / "briefs")
         kw_tuple: tuple[str, ...] | None = None
@@ -478,11 +479,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
-            llm = OpenAICompatibleClient(
-                base_url=cfg.llm_base_url,
-                api_key=cfg.llm_api_key,
-                model=cfg.llm_model,
-            )
+            llm = build_llm_client(cfg)
             all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
             script = polish_script_with_llm(script, all_claims, llm)
 
@@ -625,11 +622,90 @@ def main(argv: list[str] | None = None) -> int:
     return 1
 
 
+def _probe_toolchain(*, deep: bool = False) -> dict[str, Any]:
+    """Probe ffmpeg/NVENC, TTS env vars, and (optionally) Edge via Playwright for production readiness."""
+    import os
+    import shutil
+    import subprocess
+
+    tools: dict[str, Any] = {}
+    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg_info: dict[str, Any] = {"found": bool(ffmpeg), "path": ffmpeg, "h264_nvenc": False, "libx264": False}
+    if ffmpeg:
+        try:
+            out = subprocess.run(
+                [ffmpeg, "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            ).stdout
+            ffmpeg_info["h264_nvenc"] = "h264_nvenc" in out
+            ffmpeg_info["libx264"] = "libx264" in out
+        except Exception as exc:  # noqa: BLE001
+            ffmpeg_info["error"] = str(exc)
+    tools["ffmpeg"] = ffmpeg_info
+
+    tts_py = os.getenv("CITELINE_TTS_PYTHON", "")
+    tts_script = os.getenv("CITELINE_TTS_SCRIPT", "")
+    tools["tts"] = {
+        "python_configured": bool(tts_py),
+        "python_exists": bool(tts_py) and Path(tts_py).is_file(),
+        "script_configured": bool(tts_script),
+        "script_exists": bool(tts_script) and Path(tts_script).is_file(),
+    }
+
+    try:
+        import playwright  # noqa: F401
+
+        pw_info: dict[str, Any] = {"installed": True}
+    except ImportError:
+        pw_info = {"installed": False}
+    if deep and pw_info.get("installed"):
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(channel="msedge", headless=True)
+                pw_info["msedge_launch"] = True
+                browser.close()
+        except Exception as exc:  # noqa: BLE001
+            pw_info["msedge_launch"] = False
+            pw_info["error"] = str(exc)[:200]
+    tools["playwright"] = pw_info
+    return tools
+
+
+def _probe_llm_endpoints(cfg: CitelineConfig, *, deep: bool = False) -> dict[str, Any]:
+    endpoints: list[tuple[str, str, str, str]] = []
+    if cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
+        endpoints.append(("primary", cfg.llm_base_url, cfg.llm_api_key, cfg.llm_model))
+    if cfg.llm_fallback_base_url and cfg.llm_fallback_api_key and cfg.llm_fallback_model:
+        endpoints.append(("fallback", cfg.llm_fallback_base_url, cfg.llm_fallback_api_key, cfg.llm_fallback_model))
+    report: dict[str, Any] = {}
+    for label, base_url, api_key, model in endpoints:
+        entry: dict[str, Any] = {"base_url": base_url, "model": model}
+        if deep:
+            try:
+                OpenAICompatibleClient(base_url=base_url, api_key=api_key, model=model).complete_json(
+                    system_prompt='Reply with JSON {"ok": true}.',
+                    user_prompt="ping",
+                )
+                entry["reachable"] = True
+            except Exception as exc:  # noqa: BLE001
+                entry["reachable"] = False
+                entry["error"] = str(exc)[:200]
+        report[label] = entry
+    return report
+
+
 def run_doctor(
     cfg: CitelineConfig,
     *,
     env_file: Path = Path(".env"),
     client: httpx.Client | None = None,
+    deep: bool = False,
 ) -> dict[str, Any]:
     """Probe local service endpoints and report readiness without touching archive data."""
     services = {
@@ -658,8 +734,92 @@ def run_doctor(
         "env_file_exists": env_file.is_file(),
         "llm_configured": bool(cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model),
         "llm_model": cfg.llm_model or None,
+        "llm_fallback_configured": bool(
+            cfg.llm_fallback_base_url and cfg.llm_fallback_api_key and cfg.llm_fallback_model
+        ),
+        "llm_endpoints": _probe_llm_endpoints(cfg, deep=deep),
         "services": service_status,
+        "toolchain": _probe_toolchain(deep=deep),
     }
+
+
+def run_episode_command(
+    cfg: CitelineConfig,
+    spec_path: Path,
+    *,
+    stage: str = "all",
+    snapshots: bool = True,
+) -> int:
+    """Orchestrate snapshot -> produce (incl. publish pack) for one episode described by a YAML spec."""
+    import yaml
+
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+    brief_entries = spec.get("briefs") or []
+    if not brief_entries:
+        print(json.dumps({"error": "episode spec requires a non-empty 'briefs' list"}, ensure_ascii=False))
+        return 1
+    base = spec_path.parent
+
+    def _p(value: Any) -> Path:
+        pth = Path(str(value))
+        return pth if pth.is_absolute() else (Path.cwd() / pth)
+
+    briefs: list[tuple[Path, Path]] = []
+    for entry in brief_entries:
+        if isinstance(entry, str):
+            entry = {"brief": entry}
+        bpath = _p(entry["brief"])
+        ddir = _p(entry.get("data_dir") or spec.get("data_dir") or cfg.data_dir)
+        briefs.append((bpath, ddir))
+
+    out_dir = _p(spec.get("out_dir") or (base / "video"))
+
+    if snapshots and spec.get("snapshots", True):
+        from citeline.storage.snapshots import SnapshotStore
+
+        snap_total = {"saved": 0, "skipped": 0, "failed": 0, "paywalled": 0}
+        for bpath, ddir in briefs:
+            brief = InvestigationBrief.model_validate_json(bpath.read_text(encoding="utf-8"))
+            st = ArchiveStore(ddir)
+            cited: list[str] = []
+            for c in brief.claims:
+                for cit in c.citations:
+                    if cit.item_id not in cited:
+                        cited.append(cit.item_id)
+            items = [it for iid in cited if (it := st.get(iid)) is not None]
+            res = SnapshotStore(st.root_dir).capture_batch(items)
+            for k in snap_total:
+                snap_total[k] += int(res.get(k, 0))
+        print(json.dumps({"stage": "snapshot", **snap_total}, ensure_ascii=False))
+
+    argv: list[str] = ["produce", "--stage", stage, "--out-dir", str(out_dir)]
+    for bpath, ddir in briefs:
+        argv += ["--brief", str(bpath), "--brief-data-dir", str(ddir)]
+    argv += ["--profile", str(spec.get("profile", "reference"))]
+    for key, flag in (
+        ("episode_title", "--episode-title"),
+        ("host_avatar", "--host-avatar"),
+        ("tts_python", "--tts-python"),
+        ("tts_script", "--tts-script"),
+        ("voice", "--voice"),
+        ("fps", "--fps"),
+        ("max_claims", "--max-claims"),
+        ("out_mp4", "--out-mp4"),
+    ):
+        if spec.get(key) not in (None, ""):
+            argv += [flag, str(spec[key])]
+    for key, flag in (
+        ("cover", "--cover"),
+        ("polish_llm", "--polish-llm"),
+        ("prefer_snapshot", "--prefer-snapshot"),
+        ("force_recapture", "--force-recapture"),
+        ("skip_tts", "--skip-tts"),
+        ("allow_archive_topic", "--allow-archive-topic"),
+        ("allow_ugc_sources", "--allow-ugc-sources"),
+    ):
+        if spec.get(key):
+            argv.append(flag)
+    return main(argv)
 
 
 def run_investigate_command(
