@@ -30,10 +30,11 @@ Citeline 致力于构建一套**“每句话有所依据”**的互联网记忆�
    - **L1–L3 深度标尺**：L1 事实时间轴（自动去重与升序整理） ──▶ L2 显性规则对照 ──▶ L3 公开结构数据关联（不猜主观动机，不碰非公开信息）。
    - **确定性硬校验门禁（FactGate）**：代码级校验每条输出陈述与本地存档原文的逐字匹配及信源域名权威度权重。
 
-3. **`03_produce`（参考信息风格视频合成层）**
-   - **口播稿与零幻觉润色**：按时间线生成双轨 `vo_lines.txt`（支持 `--polish-llm` 口语化润色 + 数字/日期/主观词事后零幻觉校验）。
+3. **`03_produce`（多栏目可扩展视频合成层）**
+   - **可扩展 `ShowProfile` 体裁模板**：内置 `reference`（类《参考信息》多条轻重串联，260–290 字/分）与 `deep_dive`（类《睡前消息》单题深度拆解，含 `core_question` 设问与 `stance_shifts` 立场漂移，220–260 字/分），并支持自定义 YAML 扩展新栏目。
+   - **口播稿、零幻觉润色与语速质检**：按时间线生成双轨合并长句 `vo_lines.txt`（支持 `--polish-llm` 口语化润色 + 零幻觉校验 + 自动 WPM 语速审计）。
    - **真实网页与视频页实况截图**：Playwright（`msedge`）自动定位高亮完整 `quote`（含 B 站视频与 UP 主主页，自动清理登录/静音浮层）。
-   - **确定性 1080p30 合成**：暖米色网格底纹 + 静止证据卡 + 单行描边字幕 + 1:1 时间戳对齐章节进度条；支持传入多个 `--brief` 串联成一期完整节目。
+   - **确定性 1080p30 合成与自动封面**：暖米色网格底纹 + 静止证据卡 + 1:1 对齐章节进度条 + 可选 `--host-avatar` 徽章与 `--cover` 自动生成 16:9 封面。
 
 ---
 
@@ -67,9 +68,9 @@ citeline funnel --data-dir data/my_topic
 citeline investigate --topic-id demo-01 --title "示例选题" --data-dir data/my_topic --brief-out data/my_topic/brief.json
 citeline review --data-dir data/my_topic --brief data/my_topic/brief.json --port 8765
 
-# 单选题切片合成 / 多选题串联成完整一期节目
-citeline produce --brief data/my_topic/brief.json --data-dir data/my_topic --polish-llm
-citeline produce --brief data/topic_a/brief.json --brief-data-dir data/topic_a --brief data/topic_b/brief.json --brief-data-dir data/topic_b --out-dir data/episode_01
+# 单题深度拆解（类《睡前消息》） / 多选题轻重串联 + 自动封面（类《参考信息》）
+citeline produce --profile deep_dive --brief data/my_topic/brief.json --data-dir data/my_topic --cover
+citeline produce --profile reference --brief data/topic_a/brief.json --brief-data-dir data/topic_a --brief data/topic_b/brief.json --brief-data-dir data/topic_b --out-dir data/episode_01 --cover --host-avatar path/to/avatar.png
 ```
 
 详细日常操作与人工审核规范请参阅 [docs/USAGE.md](docs/USAGE.md)。

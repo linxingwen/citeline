@@ -1,0 +1,108 @@
+"""Extensible ShowProfile templates decoupling 01/02 facts from 03_produce show formats."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class ShowProfile(BaseModel):
+    """Configurable broadcast format profile (e.g. reference, deep_dive, or custom YAML)."""
+
+    profile_id: str = Field(default="reference")
+    show_name: str = Field(default="参考信息")
+    header_subtitle: str = Field(default="公开信源读报")
+    badge_title: str = Field(default="参考信息")
+    badge_subtitle: str = Field(default="CITELINE")
+
+    single_opening_template: str = Field(
+        default="欢迎收看本期{show_name}。先来看{spoken_title}。",
+    )
+    episode_opening_template: str = Field(
+        default="欢迎收看本期{show_name}，先来看第一条。{spoken_title}。",
+    )
+    topic_transition_template: str = Field(
+        default="再来看下一条消息，{spoken_title}。",
+    )
+    closing_template: str = Field(
+        default="好的，本期{show_name}就是这些，我们下期再见。",
+    )
+
+    feature_max_claims: int = Field(default=12, ge=1)
+    brief_max_claims: int = Field(default=6, ge=1)
+    include_stance_shifts: bool = Field(default=False)
+    include_core_question: bool = Field(default=False)
+
+    tts_speed: float = Field(default=0.84, gt=0.4, lt=1.8)
+    tts_pause_ms: int = Field(default=260, ge=0)
+    target_wpm_min: int = Field(default=240, ge=120)
+    target_wpm_max: int = Field(default=300, ge=180)
+
+
+REFERENCE_PROFILE = ShowProfile(
+    profile_id="reference",
+    show_name="参考信息",
+    header_subtitle="公开信源读报",
+    badge_title="参考信息",
+    badge_subtitle="CITELINE",
+    single_opening_template="欢迎收看本期{show_name}。先来看{spoken_title}。",
+    episode_opening_template="欢迎收看本期{show_name}，先来看第一条。{spoken_title}。",
+    topic_transition_template="再来看下一条消息，{spoken_title}。",
+    closing_template="好的，本期{show_name}就是这些，我们下期再见。",
+    feature_max_claims=12,
+    brief_max_claims=6,
+    include_stance_shifts=False,
+    include_core_question=False,
+    tts_speed=0.84,
+    tts_pause_ms=260,
+    target_wpm_min=240,
+    target_wpm_max=300,
+)
+
+
+DEEP_DIVE_PROFILE = ShowProfile(
+    profile_id="deep_dive",
+    show_name="深度读报",
+    header_subtitle="长线议题拆解",
+    badge_title="深度读报",
+    badge_subtitle="CITELINE",
+    single_opening_template="大家好，欢迎收看本期{show_name}。今天我们重点拆解{spoken_title}。",
+    episode_opening_template="大家好，欢迎收看本期{show_name}。我们先从{spoken_title}谈起。",
+    topic_transition_template="接下来把视线转向另一个值得深挖的议题，{spoken_title}。",
+    closing_template="感谢大家收看，本期{show_name}到此结束，我们下期再见。",
+    feature_max_claims=20,
+    brief_max_claims=8,
+    include_stance_shifts=True,
+    include_core_question=True,
+    tts_speed=0.78,
+    tts_pause_ms=320,
+    target_wpm_min=205,
+    target_wpm_max=270,
+)
+
+
+BUILTIN_PROFILES: dict[str, ShowProfile] = {
+    "reference": REFERENCE_PROFILE,
+    "deep_dive": DEEP_DIVE_PROFILE,
+}
+
+
+def load_show_profile(spec: Optional[str | Path] = None) -> ShowProfile:
+    """Resolve a built-in profile name ('reference' / 'deep_dive') or load from YAML/JSON."""
+    if spec is None:
+        return REFERENCE_PROFILE.model_copy()
+    spec_str = str(spec).strip()
+    if spec_str in BUILTIN_PROFILES:
+        return BUILTIN_PROFILES[spec_str].model_copy()
+    path = Path(spec_str)
+    if path.is_file():
+        raw = path.read_text(encoding="utf-8")
+        data = json.loads(raw) if path.suffix.lower() == ".json" else yaml.safe_load(raw)
+        return ShowProfile.model_validate(data or {})
+    raise ValueError(
+        f"Unknown show profile {spec!r}. Expected one of {sorted(BUILTIN_PROFILES)} or an existing YAML/JSON file."
+    )

@@ -119,11 +119,14 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--out-dir", type=Path, default=None, help="Output directory for video artifacts")
     p_prod.add_argument("--out-mp4", type=Path, default=None, help="Optional final MP4 output path")
     p_prod.add_argument("--episode-title", default=None, help="Optional title override for multi-topic episodes")
+    p_prod.add_argument("--profile", default="reference", help="Show profile name ('reference', 'deep_dive') or custom YAML/JSON path")
+    p_prod.add_argument("--cover", action="store_true", help="Also generate a 1920x1080 broadcast cover PNG")
+    p_prod.add_argument("--host-avatar", type=Path, default=None, help="Optional host avatar/sticker PNG for badge and cover")
     p_prod.add_argument("--tts-python", default=None, help="Override TTS python executable")
     p_prod.add_argument("--tts-script", default=None, help="Override TTS script path")
-    p_prod.add_argument("--voice", default=None, help="TTS voice name (default: male_young_low)")
+    p_prod.add_argument("--voice", default=None, help="TTS voice name (default: female_news_low / male_young_low)")
     p_prod.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
-    p_prod.add_argument("--max-claims", type=int, default=16, help="Maximum claims included per topic (default: 16)")
+    p_prod.add_argument("--max-claims", type=int, default=None, help="Override max claims per topic (default: from ShowProfile feature/brief caps)")
     p_prod.add_argument("--polish-llm", action="store_true", help="Polish spoken narration with configured LLM (zero-hallucination guarded)")
     p_prod.add_argument("--max-news-age-days", type=int, default=90, help="Reject stale non-news briefs older than N days (default: 90)")
     p_prod.add_argument("--allow-archive-topic", action="store_true", help="Bypass recency/news-worthiness gate for historical retrospectives")
@@ -281,16 +284,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "produce":
         from citeline.investigate.factgate import validate_news_worthiness
+        from citeline.produce.cover import generate_episode_cover
         from citeline.produce.evidence_shot import capture_episode_evidence_cards
+        from citeline.produce.profiles import load_show_profile
         from citeline.produce.renderer import build_render_manifest, render_video
         from citeline.produce.scriptwriter import (
+            audit_audio_wpm,
             build_episode_script,
             build_video_script,
+            make_clean_short_label,
             polish_script_with_llm,
             synthesize_voiceover,
             write_vo_lines,
         )
 
+        profile = load_show_profile(args.profile)
         brief_paths: list[Path] = args.brief
         extra_dirs: list[Path] = args.brief_data_dir or []
         briefs_and_stores: list[tuple[InvestigationBrief, ArchiveStore]] = []
@@ -317,12 +325,18 @@ def main(argv: list[str] | None = None) -> int:
         out_dir.mkdir(parents=True, exist_ok=True)
         if len(briefs_and_stores) == 1:
             primary_brief, primary_store = briefs_and_stores[0]
-            script = build_video_script(primary_brief, primary_store, max_claims=args.max_claims)
+            script = build_video_script(
+                primary_brief,
+                primary_store,
+                max_claims=args.max_claims,
+                profile=profile,
+            )
         else:
             script = build_episode_script(
                 briefs_and_stores,
                 episode_title=args.episode_title,
-                max_claims_per_topic=min(args.max_claims, 8),
+                max_claims_per_topic=args.max_claims,
+                profile=profile,
             )
 
         if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
@@ -348,15 +362,24 @@ def main(argv: list[str] | None = None) -> int:
                 tts_python=args.tts_python,
                 tts_script=args.tts_script,
                 voice=args.voice,
+                speed=profile.tts_speed,
+                pause_ms=profile.tts_pause_ms,
             )
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
+        wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
 
         assets = capture_episode_evidence_cards(
             briefs_and_stores,
             out_dir / "evidence_cards",
             prefer_live_webpage=not args.skip_live_shot,
         )
-        manifest = build_render_manifest(script, timeline, assets)
+        manifest = build_render_manifest(
+            script,
+            timeline,
+            assets,
+            profile=profile,
+            host_avatar_path=args.host_avatar,
+        )
         (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         render_video(
@@ -367,14 +390,31 @@ def main(argv: list[str] | None = None) -> int:
             preview_dir=out_dir / "previews",
             player_html_path=out_dir / "player.html",
         )
+
+        cover_path = None
+        if args.cover:
+            first_bg = Path(next(iter(assets.values())).image_path) if assets else None
+            hl1 = make_clean_short_label(briefs_and_stores[0][0], max_len=12)
+            hl2 = make_clean_short_label(briefs_and_stores[1][0], max_len=12) if len(briefs_and_stores) > 1 else ""
+            cover_path = generate_episode_cover(
+                out_dir / f"cover_{out_mp4.stem}.png",
+                hl1,
+                hl2,
+                bg_image_path=first_bg,
+                host_sticker_path=args.host_avatar,
+            )
+
         print(
             json.dumps(
                 {
                     "topic_id": script.topic_id,
+                    "profile": profile.profile_id,
                     "mp4": str(out_mp4),
+                    "cover": str(cover_path) if cover_path else None,
                     "duration": manifest["duration"],
                     "sentences": len(manifest["sentences"]),
                     "evidence_cards": len(assets),
+                    "wpm_audit": wpm_audit,
                 },
                 ensure_ascii=False,
             )

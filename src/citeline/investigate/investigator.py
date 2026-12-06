@@ -120,23 +120,32 @@ class EvidenceRetriever(Protocol):
     def retrieve(self, *, query_hints: list[str], exclude_ids: set[str]) -> list[UnifiedItem]: ...
 
 
+_GENERIC_RULE_HINTS = frozenset({"规定", "办法", "公告", "通报", "国务院", "政府", "部门", "调查"})
+
+
 class ArchiveRuleRetriever:
-    """Retrieves matching L2/L3 authoritative items (central_gov/local_gov) from ArchiveStore."""
+    """Retrieves topic-relevant L2/L3 authoritative items from ArchiveStore."""
 
     def __init__(self, store: ArchiveStore, *, max_results: int = 3) -> None:
         self.store = store
         self.max_results = max_results
 
     def retrieve(self, *, query_hints: list[str], exclude_ids: set[str]) -> list[UnifiedItem]:
+        clean_hints = [h.strip() for h in query_hints if h and h.strip()]
+        specific_hints = [h for h in clean_hints if h not in _GENERIC_RULE_HINTS]
         candidates: list[tuple[int, UnifiedItem]] = []
         for item in self.store.list_all():
             if item.item_id in exclude_ids:
                 continue
             if item.actor_level not in (ActorLevel.CENTRAL_GOV, ActorLevel.LOCAL_GOV, ActorLevel.CENTRAL_MEDIA):
                 continue
-            hits = sum(1 for hint in query_hints if hint and hint in item.raw_text)
-            if hits > 0:
-                candidates.append((hits, item))
+            specific_hits = sum(1 for hint in specific_hints if hint in item.raw_text)
+            all_hits = sum(1 for hint in clean_hints if hint in item.raw_text)
+            # Require at least one topic-specific match when specific hints exist (prevents unrelated rules leaking)
+            if specific_hints and specific_hits == 0:
+                continue
+            if all_hits > 0:
+                candidates.append((specific_hits * 3 + all_hits, item))
         candidates.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in candidates[: self.max_results]]
 
@@ -198,6 +207,7 @@ Rules (strictly enforced by deterministic FactGate):
    - "L2_rules": ONLY explicit legal articles, national regulations, or binding procedural rules (e.g.《条例》条文、招录程序规定). Do NOT put case-specific compensation amounts or individual disputes into "L2_rules".
    - "L3_public_data": public quantitative data (budgets, fiscal self-sufficiency ratios, inspection counts) when present in sources.
 6. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
+7. Journalistic objectivity: attribute claims to their speaker/source (e.g. "官方通报称", "受访者表示"). Before an official accident or legal conclusion is issued, NEVER use verbs implying intentional human agency (e.g. "引燃", "蓄意", "故意"); describe observable physical facts neutrally (e.g. "车上燃烧的编织袋").
 7. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
 8. Return ONLY a JSON object matching this structure:
 {

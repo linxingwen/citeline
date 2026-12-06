@@ -11,8 +11,33 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
+from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
 from citeline.schema.models import FactClaim, InvestigationBrief, InvestigationDepth
 from citeline.storage.archive import ArchiveStore
+
+
+def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> str:
+    """Derive a complete, human-readable 4-7 char chapter label without mid-word truncation."""
+    if brief.short_label and brief.short_label.strip():
+        return brief.short_label.strip()
+    s = re.sub(r"^(真实信源|事实核查|关于|贵州|中国)", "", brief.title)
+    s = re.sub(r"[《》]", "", s)
+    s = re.sub(r"(事实核查|争议报道|引才争议|核查|致\d+人遇难|致\d+死|事故)$", "", s).strip()
+    if len(s) <= max_len:
+        return s or brief.title[:max_len]
+    # Remove intermediate highway/admin modifiers before snapping to semantic suffixes
+    compact = re.sub(r"[\u4e00-\u9fff]{1,2}高速(?:公路)?", "", s)
+    if 3 <= len(compact) <= max_len:
+        return compact
+    # Prefer snapping to natural 2-4 char semantic suffixes rather than slicing a word in half
+    for suffix in ("师范生", "隧道火灾", "火灾", "条例", "通报", "争议", "事件", "风波"):
+        pos = s.find(suffix)
+        if pos != -1:
+            if pos + len(suffix) <= max_len + 1:
+                return s[: pos + len(suffix)]
+            if len(s[:2] + suffix) <= max_len + 1:
+                return s[:2] + suffix
+    return s[:max_len]
 
 
 class ChapterSpec(BaseModel):
@@ -147,21 +172,19 @@ def build_video_script(
     brief: InvestigationBrief,
     store: ArchiveStore,
     *,
-    max_claims: int = 16,
+    max_claims: Optional[int] = None,
     include_intro_outro: bool = True,
+    profile: Optional[ShowProfile] = None,
 ) -> VideoScript:
-    """Build a deterministic, FactGate-grounded Reference-Info style script.
-
-    Audio-visual separation: voiceover explains the causal story in plain spoken
-    Chinese without robotic numbering, while exact quotes and figures live on
-    the visual evidence cards.
-    """
+    """Build a deterministic, FactGate-grounded script driven by ShowProfile."""
+    prof = profile or REFERENCE_PROFILE
+    effective_max = max_claims if max_claims is not None else prof.feature_max_claims
     chapter_order = [
-        ("ch_hire", "引才到岗", "公费师范生招录到岗"),
-        ("ch_reject", "口头拒聘", "到岗三月突遭口头拒聘"),
-        ("ch_resp", "通报与拉锯", "官方通报与补偿拉锯"),
-        ("ch_l2", "条例对照", "事业单位招录法规对照"),
-        ("ch_l3", "财政底账", "地方财政与公共投入"),
+        ("ch_hire", "事件起因", "事件起因与背景"),
+        ("ch_reject", "争议焦点", "核心冲突与转折"),
+        ("ch_resp", "各方回应", "官方通报与后续进展"),
+        ("ch_l2", "规则对照", "现行法规与专业对照"),
+        ("ch_l3", "公开数据", "公开统计与财政底账"),
     ]
 
     # Select balanced claims across chapters so the video stays 2-3.5 minutes
@@ -207,7 +230,7 @@ def build_video_script(
         cap = per_chapter_cap.get(cid, 3)
         added = 0
         for c in grouped[cid]:
-            if added >= cap or len(selected_claims) >= max_claims:
+            if added >= cap or len(selected_claims) >= effective_max:
                 break
             if _is_redundant(c, selected_claims):
                 continue
@@ -216,7 +239,7 @@ def build_video_script(
 
     # Fallback if a topic has different structure and selected_claims is empty
     if not selected_claims:
-        selected_claims = [("ch_hire", c) for c in brief.claims[:max_claims]]
+        selected_claims = [("ch_hire", c) for c in brief.claims[:effective_max]]
 
     active_chapter_ids = {cid for cid, _ in selected_claims}
     chapters = [
@@ -257,14 +280,19 @@ def build_video_script(
             line_id += 1
 
     if include_intro_outro:
-        # Authentic Reference-Info opening: 1 crisp greeting directly into the news hook
         first_claim = selected_claims[0][1]
         first_cit = first_claim.citations[0]
         first_item = store.get(first_cit.item_id)
-        clean_ep_title = re.sub(r"(事实核查|核查)$", "", brief.title).strip() or brief.title
-        opening_line = brief.opening_hook or f"欢迎收看本期参考信息。先来看{clean_ep_title}。"
-        if not opening_line.startswith(("大家好", "欢迎")):
-            opening_line = f"欢迎收看本期参考信息。{opening_line}"
+        spoken_title = re.sub(r"(事实核查|核查)$", "", brief.title).strip() or brief.title
+        if brief.opening_hook:
+            opening_line = brief.opening_hook
+            if not opening_line.startswith(("大家好", "欢迎")):
+                opening_line = f"欢迎收看本期{prof.show_name}。{opening_line}"
+        else:
+            opening_line = prof.single_opening_template.format(
+                show_name=prof.show_name,
+                spoken_title=spoken_title,
+            )
         _add_narration(
             chapters[0].chapter_id,
             opening_line,
@@ -273,25 +301,22 @@ def build_video_script(
             quote=first_cit.quote,
             source_name=first_item.source_name if first_item else None,
         )
+        if prof.include_core_question and brief.core_question:
+            _add_narration(
+                chapters[0].chapter_id,
+                brief.core_question,
+                claim=first_claim,
+                item_id=first_cit.item_id,
+                quote=first_cit.quote,
+                source_name=first_item.source_name if first_item else None,
+            )
 
-    corpus_text = "\n".join(c.statement for _, c in selected_claims)
-    has_compensation = "补偿" in corpus_text or "赔偿" in corpus_text
-    has_joint_probe = "联合调查组" in corpus_text or "编制" in corpus_text
-
-    chapter_bridges = {
+    chapter_bridges: dict[str, Optional[str]] = {
         "ch_hire": None,
-        "ch_reject": "按理说三方协议签完就算尘埃落定，但三个月后情况变了。",
-        "ch_resp": (
-            "一边是错过秋招春招的应届生，另一边是事后才提出的口头拒聘。舆论发酵后，当地通报和补偿方案陆续跟进。"
-            if ("师范" in corpus_text or has_compensation)
-            else None
-        ),
-        "ch_l2": (
-            "把补偿提高到十万元，为什么仍有学生拒绝妥协？"
-            if has_compensation
-            else None
-        ),
-        "ch_l3": "再看当地公开的经济社会与教育投入数据。",
+        "ch_reject": None,
+        "ch_resp": None,
+        "ch_l2": "对照现行规定与公开资料来看，",
+        "ch_l3": "再看公开的经济社会与统计数据。",
     }
 
     seen_chapters: set[str] = set()
@@ -321,26 +346,40 @@ def build_video_script(
             source_name=src_name,
         )
 
-    if include_intro_outro:
-        # Closing wrap-up tying L3 fiscal/education context back to the core dispute
+    if prof.include_stance_shifts and brief.stance_shifts:
         last_cid, last_claim = selected_claims[-1]
         last_cit = last_claim.citations[0]
         last_item = store.get(last_cit.item_id)
-        if brief.closing_synthesis:
-            closing_text = brief.closing_synthesis
-        elif any(cid == "ch_l3" for cid, _ in selected_claims) and has_joint_probe:
-            closing_text = (
-                "一边是经济突破百亿、学位快速扩容带来的师资需求，"
-                "一边却在入编关口用十万元补偿代替编制承诺。"
-                "联合调查组最终如何界定这批公费师范生的编制归属，仍有待后续公开通报。"
+        for shift in brief.stance_shifts[:2]:
+            _add_narration(
+                last_cid,
+                f"前后对照来看，{shift.actor}的表态出现变化：{shift.shift_summary}",
+                claim=last_claim,
+                item_id=last_cit.item_id,
+                quote=last_cit.quote,
+                source_name=last_item.source_name if last_item else None,
             )
-        elif has_joint_probe:
-            closing_text = "联合调查组的最终结论，以及六名学生编制的去向，仍有待后续公开通报。"
-        else:
-            closing_text = "以上为该事件目前已公开的核验事实与制度依据。"
+
+    if brief.closing_synthesis:
+        last_cid, last_claim = selected_claims[-1]
+        last_cit = last_claim.citations[0]
+        last_item = store.get(last_cit.item_id)
         _add_narration(
             last_cid,
-            closing_text,
+            brief.closing_synthesis,
+            claim=last_claim,
+            item_id=last_cit.item_id,
+            quote=last_cit.quote,
+            source_name=last_item.source_name if last_item else None,
+        )
+
+    if include_intro_outro:
+        last_cid, last_claim = selected_claims[-1]
+        last_cit = last_claim.citations[0]
+        last_item = store.get(last_cit.item_id)
+        _add_narration(
+            last_cid,
+            prof.closing_template.format(show_name=prof.show_name),
             claim=last_claim,
             item_id=last_cit.item_id,
             quote=last_cit.quote,
@@ -490,14 +529,21 @@ def build_episode_script(
     *,
     episode_id: Optional[str] = None,
     episode_title: Optional[str] = None,
-    max_claims_per_topic: int = 8,
+    max_claims_per_topic: Optional[int] = None,
+    profile: Optional[ShowProfile] = None,
 ) -> VideoScript:
-    """Compose 2-3 verified InvestigationBriefs into one cohesive Reference-Info episode."""
+    """Compose 1-N verified InvestigationBriefs into one cohesive episode driven by ShowProfile."""
+    prof = profile or REFERENCE_PROFILE
     if not briefs_and_stores:
         raise ValueError("At least one (brief, store) pair is required.")
     if len(briefs_and_stores) == 1:
         brief, store = briefs_and_stores[0]
-        return build_video_script(brief, store, max_claims=max_claims_per_topic)
+        return build_video_script(
+            brief,
+            store,
+            max_claims=max_claims_per_topic or prof.feature_max_claims,
+            profile=prof,
+        )
 
     cn_ordinals = ["一", "二", "三", "四", "五"]
     titles = [b.title for b, _ in briefs_and_stores]
@@ -537,18 +583,23 @@ def build_episode_script(
             line_id += 1
 
     for t_idx, (brief, store) in enumerate(briefs_and_stores):
+        if max_claims_per_topic is not None:
+            topic_cap = max_claims_per_topic
+        elif t_idx == 0 or brief.editorial_role == "feature":
+            topic_cap = prof.feature_max_claims
+        else:
+            topic_cap = prof.brief_max_claims
+
         sub_script = build_video_script(
             brief,
             store,
-            max_claims=max_claims_per_topic,
+            max_claims=topic_cap,
             include_intro_outro=False,
+            profile=prof,
         )
         ch_id = f"ep_t{t_idx + 1}"
         ord_label = cn_ordinals[t_idx] if t_idx < len(cn_ordinals) else str(t_idx + 1)
-        clean_title = re.sub(r"^(真实信源|事实核查|关于)", "", brief.title)
-        clean_title = re.sub(r"[《》]", "", clean_title)
-        clean_title = re.sub(r"(事实核查|争议报道|核查|争议)$", "", clean_title).strip()
-        short_name = (clean_title or brief.title)[:7]
+        short_name = make_clean_short_label(brief)
         chapters.append(
             ChapterSpec(
                 chapter_id=ch_id,
@@ -562,7 +613,10 @@ def build_episode_script(
         if t_idx == 0:
             _emit(
                 ch_id,
-                f"欢迎收看本期参考信息，先来看第一条。{spoken_title}。",
+                prof.episode_opening_template.format(
+                    show_name=prof.show_name,
+                    spoken_title=spoken_title,
+                ),
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
@@ -570,7 +624,19 @@ def build_episode_script(
         else:
             _emit(
                 ch_id,
-                f"再来看下一条消息，{spoken_title}。",
+                prof.topic_transition_template.format(
+                    show_name=prof.show_name,
+                    spoken_title=spoken_title,
+                ),
+                item_id=first_ln.evidence_item_id,
+                quote=first_ln.highlight_quote,
+                source_name=first_ln.source_name,
+            )
+
+        if prof.include_core_question and brief.core_question:
+            _emit(
+                ch_id,
+                brief.core_question,
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
@@ -583,7 +649,7 @@ def build_episode_script(
     last_ln = lines[-1]
     _emit(
         chapters[-1].chapter_id,
-        "本期参考信息就到这里，感谢收看。",
+        prof.closing_template.format(show_name=prof.show_name),
         item_id=last_ln.evidence_item_id,
         quote=last_ln.highlight_quote,
         source_name=last_ln.source_name,
@@ -703,3 +769,37 @@ def synthesize_voiceover(
     if not out_audio_path.exists() or not timeline_path.exists():
         raise RuntimeError("TTS exited 0 but output audio or timeline.json was not created.")
     return out_audio_path, timeline_path
+
+
+def audit_audio_wpm(
+    vo_lines_path: Path,
+    timeline_path: Path,
+    *,
+    profile: Optional[ShowProfile] = None,
+) -> dict[str, Any]:
+    """Audit synthesized voiceover speaking rate (WPM) against ShowProfile targets."""
+    prof = profile or REFERENCE_PROFILE
+    lines = [
+        ln.split("||", 1)[0].strip()
+        for ln in vo_lines_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    chars = sum(len(re.sub(r"[，。；！？、：“”‘’《》\s]", "", x)) for x in lines)
+    tl = json.loads(timeline_path.read_text(encoding="utf-8"))
+    dur = float(tl.get("duration") or 0.0)
+    wpm = round((chars / dur) * 60.0, 1) if dur > 0 else 0.0
+    within = prof.target_wpm_min <= wpm <= prof.target_wpm_max
+    warning = None
+    if dur > 0 and not within:
+        warning = (
+            f"实际语速 {wpm} 字/分钟超出 {prof.profile_id} 目标区间 "
+            f"[{prof.target_wpm_min}, {prof.target_wpm_max}]，建议微调 tts_speed 或 tts_pause_ms。"
+        )
+    return {
+        "chars": chars,
+        "duration_sec": round(dur, 2),
+        "wpm": wpm,
+        "target_range": [prof.target_wpm_min, prof.target_wpm_max],
+        "within_target": within,
+        "warning": warning,
+    }

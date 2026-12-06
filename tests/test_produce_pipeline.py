@@ -397,3 +397,90 @@ def test_merged_tts_lines_split_subtitles_proportionally(tmp_path: Path) -> None
     assert len(manifest["sentences"]) == len(script.lines)
     assert manifest["sentences"][0]["a"] == 0.0
     assert manifest["sentences"][-1]["b"] == len(vo_lines) * 3.0
+
+
+def test_v2_funnel_latest_window_and_retriever_relevance(tmp_path: Path) -> None:
+    from citeline.investigate.funnel import detect_resonance
+    from citeline.investigate.investigator import ArchiveRuleRetriever
+
+    store = ArchiveStore(tmp_path / "rel_archive")
+    old_rule = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="人民网",
+        published_at=datetime(2024, 5, 1, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 5, tzinfo=timezone.utc),
+        url="https://politics.people.com.cn/old.html",
+        raw_text="国务院公布《政务数据共享条例》，要求各级政府加强数据治理与通报。",
+    )
+    new_news = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="新华社",
+        published_at=datetime(2026, 12, 5, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 5, tzinfo=timezone.utc),
+        url="https://www.news.cn/tunnel.html",
+        raw_text="国务院安委会通报福建沈海高速吉坑隧道火灾事故，决定对查处挂牌督办。",
+    )
+    store.save(old_rule)
+    store.save(new_news)
+
+    clusters = detect_resonance([old_rule, new_news], keywords=("通报",), window_hours=72)
+    assert len(clusters) == 1
+    assert len(clusters[0].items) == 1
+    assert clusters[0].items[0].item_id == new_news.item_id
+
+    retriever = ArchiveRuleRetriever(store)
+    hits = retriever.retrieve(query_hints=["国务院", "隧道火灾", "吉坑隧道"], exclude_ids={new_news.item_id})
+    assert hits == []
+
+
+def test_v2_show_profiles_cover_and_wpm_audit(tmp_path: Path) -> None:
+    from citeline.produce.cover import build_cover_html, generate_episode_cover
+    from citeline.produce.profiles import load_show_profile
+    from citeline.produce.scriptwriter import audit_audio_wpm, make_clean_short_label
+    from citeline.schema.models import StanceShift
+
+    ref_prof = load_show_profile("reference")
+    deep_prof = load_show_profile("deep_dive")
+    assert ref_prof.feature_max_claims == 12
+    assert deep_prof.include_core_question and deep_prof.include_stance_shifts
+
+    custom_yaml = tmp_path / "custom.yaml"
+    custom_yaml.write_text("profile_id: tech_brief\nshow_name: 科技观察\ntts_speed: 0.86\n", encoding="utf-8")
+    custom_prof = load_show_profile(custom_yaml)
+    assert custom_prof.show_name == "科技观察"
+
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    brief = brief.model_copy(
+        update={
+            "short_label": "紫云师范生",
+            "core_question": "为什么到岗三个月才被口头拒聘？",
+            "stance_shifts": [
+                StanceShift(
+                    shift_id="S1",
+                    actor="县教育局",
+                    early_claim_id="C1",
+                    later_claim_id="C2",
+                    shift_summary="从录用到岗变为口头拒聘",
+                )
+            ],
+        }
+    )
+    assert make_clean_short_label(brief) == "紫云师范生"
+
+    deep_script = build_video_script(brief, store, profile=deep_prof)
+    joined = "\n".join(ln.display_text for ln in deep_script.lines)
+    assert "为什么到岗三个月才被口头拒聘" in joined
+    assert "前后对照来看" in joined
+
+    vo_path = write_vo_lines(deep_script, tmp_path / "vo.txt")
+    tl_path = tmp_path / "tl.json"
+    tl_path.write_text(json.dumps({"duration": 35.0, "sentences": []}), encoding="utf-8")
+    audit = audit_audio_wpm(vo_path, tl_path, profile=deep_prof)
+    assert audit["wpm"] > 0 and "target_range" in audit
+
+    html_cov = build_cover_html("主标题测试", "副标题测试")
+    assert "主标题测试" in html_cov and "副标题测试" in html_cov
+    out_cov = generate_episode_cover(tmp_path / "cover.png", "主标题测试", "副标题测试", use_playwright=False)
+    assert out_cov.exists()

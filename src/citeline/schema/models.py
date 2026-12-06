@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -151,6 +151,18 @@ class InvestigationBrief(BaseModel):
     claims: list[FactClaim] = Field(..., min_length=1)
     stance_shifts: list[StanceShift] = Field(default_factory=list)
     evidence_gaps: list[str] = Field(default_factory=list)
+    short_label: Optional[str] = Field(
+        default=None,
+        description="Complete 4-7 char editorial label for progress bar (no mid-word truncation).",
+    )
+    core_question: Optional[str] = Field(
+        default=None,
+        description="Core journalistic question driving deep_dive/feature narration.",
+    )
+    editorial_role: Literal["feature", "brief"] = Field(
+        default="feature",
+        description="Topic weight in multi-topic episodes: 'feature' (deep L1-L3) or 'brief' (compact news).",
+    )
     opening_hook: Optional[str] = Field(
         default=None,
         description="Optional broadcast-style opening hook grounded in the verified case.",

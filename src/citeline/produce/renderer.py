@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from citeline.produce.evidence_shot import EvidenceCardAsset, make_asset_key
+from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
 from citeline.produce.scriptwriter import VideoScript
 
 
@@ -18,6 +19,8 @@ def build_render_manifest(
     assets: dict[str, EvidenceCardAsset],
     *,
     embed_base64: bool = True,
+    profile: Optional[ShowProfile] = None,
+    host_avatar_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Combine VideoScript, TTS timeline.json, and PNG assets into one render manifest."""
     raw_sentences = timeline.get("sentences", [])
@@ -105,9 +108,22 @@ def build_render_manifest(
         )
         sub_idx += 1
 
+    prof = profile or REFERENCE_PROFILE
+    if host_avatar_path is not None and host_avatar_path.is_file():
+        if embed_base64:
+            mime = "image/jpeg" if host_avatar_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+            b64 = base64.b64encode(host_avatar_path.read_bytes()).decode("ascii")
+            image_map["__host_avatar__"] = f"data:{mime};base64,{b64}"
+        else:
+            image_map["__host_avatar__"] = host_avatar_path.as_uri()
+
     return {
         "topic_id": script.topic_id,
         "title": script.title,
+        "show_name": prof.show_name,
+        "header_subtitle": prof.header_subtitle,
+        "badge_title": prof.badge_title,
+        "badge_subtitle": prof.badge_subtitle,
         "duration": round(duration, 3),
         "chapters": [ch.model_dump() for ch in script.chapters],
         "sentences": synced_sentences,
@@ -222,8 +238,10 @@ function drawTopHeader(active) {{
   ctx.font = 'bold 22px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
+  const showName = MANIFEST.show_name || "参考信息";
+  const headerSub = MANIFEST.header_subtitle || "公开信源读报";
   const srcLabel = (active && active.source_name) ? ("  |  信源：" + active.source_name) : "";
-  ctx.fillText("参考信息 · 公开信源读报" + srcLabel, 56, 36);
+  ctx.fillText(showName + " · " + headerSub + srcLabel, 56, 36);
 
   ctx.fillStyle = "#7a7064";
   ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
@@ -278,7 +296,8 @@ function drawRightPanel(active) {{
   ctx.fillStyle = grad;
   ctx.fillRect(px, py, pw, ph);
 
-  // Circular emblem
+  // Circular emblem (optional host avatar or minimalist text emblem)
+  const avatarIm = imgCache["__host_avatar__"];
   ctx.save();
   ctx.shadowColor = "rgba(180, 95, 20, 0.22)";
   ctx.shadowBlur = 20;
@@ -286,19 +305,36 @@ function drawRightPanel(active) {{
   ctx.beginPath();
   ctx.arc(cx, cy, 96, 0, Math.PI * 2);
   ctx.fill();
+  ctx.restore();
+
+  if (avatarIm && avatarIm.complete && avatarIm.naturalWidth > 0) {{
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 94, 0, Math.PI * 2);
+    ctx.clip();
+    const s = Math.max(188 / avatarIm.naturalWidth, 188 / avatarIm.naturalHeight);
+    const aw = avatarIm.naturalWidth * s;
+    const ah = avatarIm.naturalHeight * s;
+    ctx.drawImage(avatarIm, cx - aw / 2, cy - ah / 2, aw, ah);
+    ctx.restore();
+  }} else {{
+    ctx.fillStyle = "#181a1f";
+    ctx.font = 'bold 32px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(MANIFEST.badge_title || "参考信息", cx, cy - 10);
+    ctx.fillStyle = "#b45309";
+    ctx.font = 'bold 18px Consolas, monospace';
+    ctx.fillText(MANIFEST.badge_subtitle || "CITELINE", cx, cy + 24);
+  }}
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, 96, 0, Math.PI * 2);
   ctx.lineWidth = 4;
   ctx.strokeStyle = "#e68a3e";
   ctx.stroke();
   ctx.restore();
-
-  ctx.fillStyle = "#181a1f";
-  ctx.font = 'bold 32px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText("参考信息", cx, cy - 10);
-  ctx.fillStyle = "#b45309";
-  ctx.font = 'bold 18px Consolas, monospace';
-  ctx.fillText("CITELINE", cx, cy + 24);
 }}
 
 function drawSubtitle(text) {{

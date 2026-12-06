@@ -21,7 +21,10 @@ _AUTHORITATIVE_HOST_SUFFIXES = (
     "news.cn",
     ".people.com.cn",
     ".xinhuanet.com",
+    ".cctv.com",
+    ".chinanews.com.cn",
     ".thepaper.cn",
+    ".caixin.com",
 )
 
 
@@ -47,9 +50,9 @@ def infer_actor_level(url: str) -> tuple[Channel, ActorLevel]:
         if host.startswith("www.gov.cn") or host.count(".") <= 2:
             return Channel.GOV, ActorLevel.CENTRAL_GOV
         return Channel.GOV, ActorLevel.LOCAL_GOV
-    if host.endswith(("news.cn", "people.com.cn", "xinhuanet.com")):
+    if host.endswith(("news.cn", "people.com.cn", "xinhuanet.com", "cctv.com", "chinanews.com.cn")):
         return Channel.NEWS_APP, ActorLevel.CENTRAL_MEDIA
-    if host.endswith("thepaper.cn"):
+    if host.endswith(("thepaper.cn", "caixin.com")):
         return Channel.NEWS_APP, ActorLevel.LOCAL_MEDIA
     return Channel.NEWS_APP, ActorLevel.COMMERCIAL_MEDIA
 

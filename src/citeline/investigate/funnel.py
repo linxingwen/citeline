@@ -63,9 +63,9 @@ def detect_resonance(
         if not matched:
             continue
         matched.sort(key=lambda x: x.published_at)
-        # Anchor window on the earliest matched item for deterministic grouping
-        anchor_time = matched[0].published_at
-        in_window = [item for item in matched if (item.published_at - anchor_time) <= window]
+        # Anchor window on the latest matched item so stale archives do not displace breaking news
+        latest_time = matched[-1].published_at
+        in_window = [item for item in matched if (latest_time - item.published_at) <= window]
         channels = {item.channel for item in in_window}
         levels = {item.actor_level for item in in_window}
         # Reward cross-channel + cross-level convergence even when off hot-search lists
@@ -84,8 +84,20 @@ def detect_resonance(
     return clusters
 
 
+_DOMESTIC_PRIMARY_DOMAINS = (
+    "gov.cn",
+    "news.cn",
+    "xinhuanet.com",
+    "people.com.cn",
+    "cctv.com",
+    "thepaper.cn",
+    "caixin.com",
+    "chinanews.com.cn",
+)
+
+
 class RuleBasedTopicScorer:
-    """Deterministic fallback scorer prioritizing livelihood, governance, and official-data signals."""
+    """Deterministic fallback scorer prioritizing livelihood, governance, and domestic primary sources."""
 
     def score(self, cluster: ResonanceCluster) -> float:
         bonus = 0.0
@@ -93,4 +105,6 @@ class RuleBasedTopicScorer:
             bonus += 2.0
         if ActorLevel.CENTRAL_GOV in cluster.distinct_actor_levels or ActorLevel.LOCAL_GOV in cluster.distinct_actor_levels:
             bonus += 1.5
+        if any(any(dom in (it.url or "").lower() for dom in _DOMESTIC_PRIMARY_DOMAINS) for it in cluster.items):
+            bonus += 1.0
         return round(cluster.resonance_score + bonus, 2)
