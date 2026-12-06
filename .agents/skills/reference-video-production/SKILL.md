@@ -17,7 +17,7 @@ description: >-
 
 ## 1. 前置检查
 1. 确认目标 `brief.json` 已通过 `FactGate` 且 `evidence_gaps` 为空（或已明确补充说明）。
-2. 确认本地 OmniVoice 引擎可用（通过 `CITELINE_TTS_PYTHON` / `CITELINE_TTS_SCRIPT` 或 `--tts-python` / `--tts-script` 指定，默认音色 `male_young_low`）。
+2. 确认本地 OmniVoice 引擎可用（通过 `CITELINE_TTS_PYTHON` / `CITELINE_TTS_SCRIPT` 或 `--tts-python` / `--tts-script` 指定，默认使用已锁定的 `.pt` 声纹如 `female_news_low`，禁止整期直接用 `--instruct` 逐句抽卡，默认 `speed=1.12`、`pause_ms=110`）。
 3. 确认本机 Microsoft Edge 可由 Playwright `channel="msedge"` 正常启动。
 
 ## 2. 口播稿（`vo_lines.txt`）自检清单
@@ -25,7 +25,7 @@ description: >-
 - [ ] 开篇有《参考信息》式导语（`欢迎收看本期参考核验...`）与时间线核对预告。
 - [ ] 全文严格按 `event_time` 升序推进，无同一事实重复播报。
 - [ ] 无词中/数字中截断（如“调/查”“7/9.59”），无“的”字后单独停顿。
-- [ ] 短日期（如 `2026年12月1日`）与“但/并/其中”等过渡词已并入完整意群，无孤立 1–3 字碎片行。
+- [ ] 配音合并、字幕拆分：`vo_lines.txt` 已按完整自然句合并（`merge_sentences=True`），四位年份已转为汉字读法（`2025年` → `二零二五年`）。
 - [ ] 若包含 `L3` 财政/公共投入章节，结尾已收束回核心争议矛盾，无悬空结束。
 
 ## 3. 执行合成命令
