@@ -162,6 +162,10 @@ class ScriptLine(BaseModel):
     actor: Optional[str] = None
     event_time: Optional[str] = None
     source_name: Optional[str] = None
+    shot_type: Literal["host_center", "news_photo", "editorial_clipping"] = Field(
+        default="editorial_clipping",
+        description="Broadcast visual shot grammar: host_center (intro/outro), news_photo (lead photo), or editorial_clipping.",
+    )
     tts_group: Optional[int] = Field(
         default=None,
         description="Index into merged TTS timeline.json sentences when multiple subtitle clauses share one TTS utterance.",
@@ -263,7 +267,7 @@ def _classify_chapter(claim: FactClaim) -> tuple[str, str, str]:
     """Map a claim to (chapter_id, short_label, full_title)."""
     st = claim.statement
     if claim.depth_level == InvestigationDepth.L3_PUBLIC_DATA or any(
-        k in st for k in ("生产总值", "财政", "亿元", "医共体", "学位", "示范县")
+        k in st for k in ("生产总值", "财政", "一般公共预算", "医共体", "示范县")
     ):
         return ("ch_l3", "财政底账", "地方财政与公共投入")
     if claim.depth_level == InvestigationDepth.L2_RULES or "条例" in st:
@@ -382,9 +386,12 @@ def build_video_script(
         item_id: Optional[str] = None,
         quote: Optional[str] = None,
         source_name: Optional[str] = None,
+        shot_type: Literal["host_center", "news_photo", "editorial_clipping"] = "editorial_clipping",
+        rest_shot_type: Optional[Literal["host_center", "news_photo", "editorial_clipping"]] = None,
     ) -> None:
         nonlocal line_id
-        for clause in _split_subtitle_clauses(sentence):
+        for c_idx, clause in enumerate(_split_subtitle_clauses(sentence)):
+            eff_shot = shot_type if (c_idx == 0 or rest_shot_type is None) else rest_shot_type
             lines.append(
                 ScriptLine(
                     line_id=line_id,
@@ -398,6 +405,7 @@ def build_video_script(
                     actor=claim.actor if claim else None,
                     event_time=claim.event_time.strftime("%Y-%m-%d") if (claim and claim.event_time) else None,
                     source_name=source_name,
+                    shot_type=eff_shot,
                 )
             )
             line_id += 1
@@ -423,6 +431,8 @@ def build_video_script(
             item_id=first_cit.item_id,
             quote=first_cit.quote,
             source_name=first_item.source_name if first_item else None,
+            shot_type="host_center",
+            rest_shot_type="news_photo",
         )
         if prof.include_core_question and brief.core_question:
             _add_narration(
@@ -522,6 +532,7 @@ def build_video_script(
             item_id=last_cit.item_id,
             quote=last_cit.quote,
             source_name=last_item.source_name if last_item else None,
+            shot_type="host_center",
         )
 
     return VideoScript(topic_id=brief.topic_id, title=brief.title, chapters=chapters, lines=lines)
@@ -702,9 +713,12 @@ def build_episode_script(
         item_id: Optional[str] = None,
         quote: Optional[str] = None,
         source_name: Optional[str] = None,
+        shot_type: Literal["host_center", "news_photo", "editorial_clipping"] = "editorial_clipping",
+        rest_shot_type: Optional[Literal["host_center", "news_photo", "editorial_clipping"]] = None,
     ) -> None:
         nonlocal line_id
-        for clause in _split_subtitle_clauses(sentence):
+        for c_idx, clause in enumerate(_split_subtitle_clauses(sentence)):
+            eff_shot = shot_type if (c_idx == 0 or rest_shot_type is None) else rest_shot_type
             lines.append(
                 ScriptLine(
                     line_id=line_id,
@@ -718,6 +732,7 @@ def build_episode_script(
                     actor=claim.actor if claim else None,
                     event_time=claim.event_time.strftime("%Y-%m-%d") if (claim and claim.event_time) else None,
                     source_name=source_name,
+                    shot_type=eff_shot,
                 )
             )
             line_id += 1
@@ -761,6 +776,8 @@ def build_episode_script(
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
+                shot_type="host_center",
+                rest_shot_type="news_photo",
             )
         else:
             _emit(
@@ -772,6 +789,7 @@ def build_episode_script(
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
+                shot_type="news_photo",
             )
 
         if prof.include_core_question and brief.core_question:
@@ -781,9 +799,12 @@ def build_episode_script(
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
+                shot_type="news_photo",
             )
 
         for ln in sub_script.lines:
+            # Keep news_photo strictly on the 3-5s topic headline establisher; cut immediately to
+            # authoritative editorial_clipping / official release cards as soon as Claim 1 begins.
             lines.append(ln.model_copy(update={"line_id": line_id, "chapter_id": ch_id}))
             line_id += 1
 
@@ -794,6 +815,7 @@ def build_episode_script(
         item_id=last_ln.evidence_item_id,
         quote=last_ln.highlight_quote,
         source_name=last_ln.source_name,
+        shot_type="host_center",
     )
 
     return VideoScript(

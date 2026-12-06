@@ -29,12 +29,13 @@ def build_cover_html(
     sticker_uri = _encode_image_data_uri(host_sticker_path)
     bg_css = f"background-image: url('{bg_uri}');" if bg_uri else "background: linear-gradient(135deg, #1e293b, #0f172a);"
     sticker_tag = f'<img class="host-sticker" src="{sticker_uri}" />' if sticker_uri else ""
-    right_pad = "430px" if sticker_uri else "120px"
+    # Keep all critical elements inside Bilibili's 4:3 center safe zone (x=240..1680 on 1920px canvas)
+    right_pad = "560px" if sticker_uri else "230px"
     sub_tag = f'<div class="hl-white">{html.escape(secondary_headline)}</div>' if secondary_headline.strip() else ""
     n1 = len(primary_headline.strip())
-    hl1_size = 108 if n1 <= 10 else (96 if n1 == 11 else (88 if n1 == 12 else 78))
+    hl1_size = 90 if n1 <= 9 else (82 if n1 == 10 else (75 if n1 == 11 else (70 if n1 == 12 else 62)))
     n2 = len(secondary_headline.strip())
-    hl2_size = 86 if n2 <= 12 else (76 if n2 <= 15 else 68)
+    hl2_size = 76 if n2 <= 10 else (68 if n2 <= 12 else (60 if n2 <= 15 else 54))
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -77,28 +78,28 @@ def build_cover_html(
   }}
   .top-badge {{
     position: absolute;
-    top: 34px;
-    left: 40px;
+    top: 38px;
+    left: 215px;
     z-index: 10;
   }}
   .headlines {{
     position: absolute;
-    left: 110px;
+    left: 220px;
     right: {right_pad};
-    top: 50%;
+    top: 54%;
     transform: translateY(-48%);
     z-index: 8;
     display: flex;
     flex-direction: column;
-    gap: 28px;
+    gap: 24px;
   }}
   .hl-yellow {{
     font-size: {hl1_size}px;
     font-weight: 900;
     line-height: 1.15;
     color: #ffd426;
-    letter-spacing: 2px;
-    -webkit-text-stroke: 14px #0b0d17;
+    letter-spacing: 1px;
+    -webkit-text-stroke: 12px #0b0d17;
     paint-order: stroke fill;
     filter: drop-shadow(0 10px 18px rgba(0,0,0,0.85));
   }}
@@ -107,16 +108,16 @@ def build_cover_html(
     font-weight: 900;
     line-height: 1.18;
     color: #ffffff;
-    letter-spacing: 2px;
-    -webkit-text-stroke: 12px #0b0d17;
+    letter-spacing: 1px;
+    -webkit-text-stroke: 10px #0b0d17;
     paint-order: stroke fill;
     filter: drop-shadow(0 10px 18px rgba(0,0,0,0.85));
   }}
   .host-sticker {{
     position: absolute;
-    right: 26px;
-    bottom: -10px;
-    height: 760px;
+    right: 215px;
+    bottom: 24px;
+    height: 600px;
     z-index: 12;
     filter: drop-shadow(0 12px 24px rgba(0,0,0,0.6));
   }}

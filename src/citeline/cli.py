@@ -430,10 +430,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
+        from citeline.produce.audio_sfx import mix_broadcast_sfx
+
+        final_audio = mix_broadcast_sfx(
+            vo_wav,
+            out_dir / "vo_mixed.wav",
+            manifest,
+            enable_intro_chime=profile.enable_intro_chime,
+            enable_page_turn=profile.enable_page_turn_sfx,
+        )
+
         render_video(
             manifest,
             out_mp4,
-            vo_wav,
+            final_audio,
             fps=args.fps,
             preview_dir=out_dir / "previews",
             player_html_path=out_dir / "player.html",

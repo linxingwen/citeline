@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
-from citeline.produce.evidence_shot import EvidenceCardAsset, make_asset_key
+from citeline.produce.evidence_shot import EvidenceCardAsset, make_asset_key, make_photo_asset_key
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
 from citeline.produce.scriptwriter import VideoScript
 
@@ -48,6 +48,10 @@ def build_render_manifest(
                 grouped_lines.setdefault(ln.tts_group, []).append(ln)
 
     def _resolve_asset_key(ln: Any) -> str:
+        if ln and getattr(ln, "shot_type", None) == "news_photo" and ln.evidence_item_id:
+            photo_cand = make_photo_asset_key(ln.evidence_item_id)
+            if photo_cand in assets:
+                return photo_cand
         if ln and ln.evidence_item_id and ln.highlight_quote:
             cand = make_asset_key(ln.evidence_item_id, ln.highlight_quote)
             if cand in assets:
@@ -86,6 +90,7 @@ def build_render_manifest(
                         "chapter_id": ln.chapter_id,
                         "claim_id": ln.claim_id or "",
                         "asset_key": asset_key,
+                        "shot_type": getattr(ln, "shot_type", "editorial_clipping"),
                         "depth_level": ln.depth_level or "L1_timeline",
                         "actor": ln.actor or "",
                         "event_time": ln.event_time or "",
@@ -107,6 +112,7 @@ def build_render_manifest(
                 "chapter_id": ln.chapter_id if ln else script.chapters[0].chapter_id,
                 "claim_id": ln.claim_id if ln else "",
                 "asset_key": asset_key,
+                "shot_type": getattr(ln, "shot_type", "editorial_clipping") if ln else "editorial_clipping",
                 "depth_level": (ln.depth_level or "L1_timeline") if ln else "L1_timeline",
                 "actor": (ln.actor or "") if ln else "",
                 "event_time": (ln.event_time or "") if ln else "",
@@ -133,6 +139,9 @@ def build_render_manifest(
         "header_subtitle": prof.header_subtitle,
         "badge_title": prof.badge_title,
         "badge_subtitle": prof.badge_subtitle,
+        "visual_theme": prof.visual_theme,
+        "palette": prof.palette.model_dump(),
+        "show_chapter_bar": prof.show_chapter_bar,
         "duration": round(duration, 3),
         "chapters": [ch.model_dump() for ch in script.chapters],
         "sentences": synced_sentences,
@@ -224,10 +233,65 @@ function getDisplaySubtitle(t) {{
   return "";
 }}
 
+function isNightTheme() {{
+  return MANIFEST.visual_theme === "deep_dive_night";
+}}
+
+function getPalette() {{
+  const p = MANIFEST.palette || {{}};
+  return {{
+    paperBg: p.paper_bg || "#e8dfd3",
+    paperGrid: p.paper_grid || "#dcd1c1",
+    accentColor: p.accent_color || "#e68a3e",
+    accentGlowRgb: p.accent_glow_rgb || "235, 140, 58",
+    titleStrokeRgba: p.title_stroke_rgba || "rgba(180, 105, 40, 0.58)",
+    chapterActiveBg: p.chapter_active_bg || "#7c1d24",
+  }};
+}}
+
 function drawPaperBackground() {{
-  ctx.fillStyle = "#e8dfd3";
+  if (isNightTheme()) {{
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#081326");
+    bg.addColorStop(0.55, "#0d1d3a");
+    bg.addColorStop(1, "#0a1730");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    // Subtle deterministic starfield + midnight grid
+    ctx.strokeStyle = "rgba(120, 165, 225, 0.06)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = 0; x <= W; x += 64) {{
+      ctx.moveTo(x + 0.5, 0);
+      ctx.lineTo(x + 0.5, H);
+    }}
+    for (let y = 0; y <= H; y += 64) {{
+      ctx.moveTo(0, y + 0.5);
+      ctx.lineTo(W, y + 0.5);
+    }}
+    ctx.stroke();
+
+    let seed = 1337;
+    for (let i = 0; i < 95; i++) {{
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const sx = (seed % W);
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const sy = (seed % H);
+      const sr = (i % 5 === 0) ? 1.8 : 1.1;
+      const alpha = 0.16 + ((i % 7) * 0.05);
+      ctx.fillStyle = `rgba(219, 234, 254, ${{alpha.toFixed(2)}})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }}
+    return;
+  }}
+
+  const pal = getPalette();
+  ctx.fillStyle = pal.paperBg;
   ctx.fillRect(0, 0, W, H);
-  ctx.strokeStyle = "#dcd1c1";
+  ctx.strokeStyle = pal.paperGrid;
   ctx.lineWidth = 1;
   const step = 48;
   ctx.beginPath();
@@ -243,41 +307,32 @@ function drawPaperBackground() {{
 }}
 
 function drawTopHeader(active) {{
-  ctx.fillStyle = "#4b453d";
-  ctx.font = 'bold 22px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.textBaseline = "middle";
-  ctx.textAlign = "left";
-  const showName = MANIFEST.show_name || "参考信息";
-  const headerSub = MANIFEST.header_subtitle || "公开信源读报";
-  const srcLabel = (active && active.source_name) ? ("  |  信源：" + active.source_name) : "";
-  ctx.fillText(showName + " · " + headerSub + srcLabel, 56, 36);
-
-  ctx.fillStyle = "#7a7064";
-  ctx.font = '20px "Microsoft YaHei", "PingFang SC", sans-serif';
-  ctx.textAlign = "right";
-  const titleText = (MANIFEST.title || "").slice(0, 32);
-  ctx.fillText(titleText, 1484, 36);
+  // Minimalist Mobile-First layout: keep top margin clean negative space (show name floats above avatar)
 }}
 
 function drawEvidenceCard(active, t) {{
-  const cardX = 54, cardY = 64, cardW = 1430, cardH = 820;
+  const night = isNightTheme();
+  const cardX = night ? 130 : 96;
+  const cardY = night ? 68 : 148;
+  const cardW = night ? 1660 : 1320;
+  const cardH = night ? 796 : 660;
   ctx.save();
-  ctx.shadowColor = "rgba(35, 28, 20, 0.16)";
-  ctx.shadowBlur = 28;
-  ctx.shadowOffsetY = 10;
+  ctx.shadowColor = night ? "rgba(0, 0, 0, 0.45)" : "rgba(35, 28, 20, 0.14)";
+  ctx.shadowBlur = night ? 34 : 26;
+  ctx.shadowOffsetY = 8;
   ctx.fillStyle = "#ffffff";
-  roundRectPath(cardX, cardY, cardW, cardH, 16);
+  roundRectPath(cardX, cardY, cardW, cardH, night ? 10 : 6);
   ctx.fill();
   ctx.restore();
 
   ctx.save();
-  roundRectPath(cardX, cardY, cardW, cardH, 16);
+  roundRectPath(cardX, cardY, cardW, cardH, night ? 10 : 6);
   ctx.clip();
 
   const key = active ? active.asset_key : "";
   const im = imgCache[key];
   if (im && im.complete && im.naturalWidth > 0) {{
-    const pad = 14;
+    const pad = 4;
     const innerW = cardW - pad * 2;
     const innerH = cardH - pad * 2;
     const scale = Math.min(innerW / im.naturalWidth, innerH / im.naturalHeight);
@@ -293,71 +348,138 @@ function drawEvidenceCard(active, t) {{
   ctx.restore();
 }}
 
-function drawRightPanel(active) {{
-  const px = 1516, py = 64, pw = 350, ph = 820;
-  // Warm amber glow behind emblem (minimalist Reference-Info style)
-  const cx = px + pw / 2;
-  const cy = py + ph / 2 - 20;
-  const grad = ctx.createRadialGradient(cx, cy, 24, cx, cy, 210);
-  grad.addColorStop(0, "rgba(235, 140, 58, 0.34)");
-  grad.addColorStop(0.6, "rgba(235, 140, 58, 0.12)");
-  grad.addColorStop(1, "rgba(235, 140, 58, 0.0)");
+function drawRightPanel(active, centered = false) {{
+  const night = isNightTheme();
+  const pal = getPalette();
+  // Compact bottom-right emblem in deep_dive_night mode so charts/tables get full width
+  const cx = centered ? (W / 2) : (night ? 1824 : 1670);
+  const cy = centered ? 468 : (night ? 972 : 492);
+  const r = centered ? 168 : (night ? 52 : 122);
+  const glowR = centered ? 340 : (night ? 96 : 240);
+  const grad = ctx.createRadialGradient(cx, cy, centered ? 60 : (night ? 14 : 36), cx, cy, glowR);
+  if (night) {{
+    grad.addColorStop(0, "rgba(56, 189, 248, 0.36)");
+    grad.addColorStop(0.6, "rgba(56, 189, 248, 0.12)");
+    grad.addColorStop(1, "rgba(56, 189, 248, 0.0)");
+  }} else {{
+    grad.addColorStop(0, `rgba(${{pal.accentGlowRgb}}, 0.44)`);
+    grad.addColorStop(0.58, `rgba(${{pal.accentGlowRgb}}, 0.16)`);
+    grad.addColorStop(1, `rgba(${{pal.accentGlowRgb}}, 0.0)`);
+  }}
   ctx.fillStyle = grad;
-  ctx.fillRect(px, py, pw, ph);
+  ctx.fillRect(cx - glowR, cy - glowR, glowR * 2, glowR * 2);
+
+  // Subtle floating show title directly above circular avatar
+  const showName = MANIFEST.show_name || MANIFEST.badge_title || "引线简报";
+  if (centered || !night) {{
+    ctx.save();
+    ctx.font = (centered ? 'bold 38px ' : 'bold 28px ') + '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = centered ? 5 : 4;
+    ctx.strokeStyle = night ? "rgba(15, 23, 42, 0.85)" : pal.titleStrokeRgba;
+    ctx.strokeText(showName, cx, cy - r - (centered ? 38 : 28));
+    ctx.fillStyle = "#fffdf8";
+    ctx.fillText(showName, cx, cy - r - (centered ? 38 : 28));
+    ctx.restore();
+  }}
 
   // Circular emblem (optional host avatar or minimalist text emblem)
   const avatarIm = imgCache["__host_avatar__"];
   ctx.save();
-  ctx.shadowColor = "rgba(180, 95, 20, 0.22)";
-  ctx.shadowBlur = 20;
+  ctx.shadowColor = night ? "rgba(14, 165, 233, 0.30)" : `rgba(${{pal.accentGlowRgb}}, 0.28)`;
+  ctx.shadowBlur = 22;
   ctx.fillStyle = "#fffaf3";
   ctx.beginPath();
-  ctx.arc(cx, cy, 96, 0, Math.PI * 2);
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 
   if (avatarIm && avatarIm.complete && avatarIm.naturalWidth > 0) {{
     ctx.save();
     ctx.beginPath();
-    ctx.arc(cx, cy, 94, 0, Math.PI * 2);
+    ctx.arc(cx, cy, r - 2, 0, Math.PI * 2);
     ctx.clip();
-    const s = Math.max(188 / avatarIm.naturalWidth, 188 / avatarIm.naturalHeight);
+    const d = (r - 2) * 2;
+    const s = Math.max(d / avatarIm.naturalWidth, d / avatarIm.naturalHeight);
     const aw = avatarIm.naturalWidth * s;
     const ah = avatarIm.naturalHeight * s;
     ctx.drawImage(avatarIm, cx - aw / 2, cy - ah / 2, aw, ah);
     ctx.restore();
   }} else {{
     ctx.fillStyle = "#181a1f";
-    ctx.font = 'bold 32px "Microsoft YaHei", "PingFang SC", sans-serif';
+    ctx.font = (night && !centered ? 'bold 20px ' : 'bold 34px ') + '"Microsoft YaHei", "PingFang SC", sans-serif';
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(MANIFEST.badge_title || "参考信息", cx, cy - 10);
-    ctx.fillStyle = "#b45309";
-    ctx.font = 'bold 18px Consolas, monospace';
-    ctx.fillText(MANIFEST.badge_subtitle || "CITELINE", cx, cy + 24);
+    ctx.fillText(showName, cx, night && !centered ? cy : cy - 10);
+    if (!night || centered) {{
+      ctx.fillStyle = night ? "#0284c7" : pal.accentColor;
+      ctx.font = 'bold 18px Consolas, monospace';
+      ctx.fillText(MANIFEST.badge_subtitle || "CITELINE", cx, cy + 26);
+    }}
   }}
 
   ctx.save();
   ctx.beginPath();
-  ctx.arc(cx, cy, 96, 0, Math.PI * 2);
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = "#e68a3e";
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.lineWidth = night && !centered ? 3 : 4;
+  ctx.strokeStyle = night ? "#38bdf8" : pal.accentColor;
   ctx.stroke();
   ctx.restore();
 }}
 
+function splitBalancedSubtitleLines(text) {{
+  const mid = Math.floor(text.length / 2);
+  const punct = /[，、；：。,. ]/;
+  let best = -1;
+  let bestDist = 999;
+  for (let i = 6; i < text.length - 5; i++) {{
+    if (punct.test(text[i])) {{
+      const d = Math.abs(i - mid);
+      if (d < bestDist) {{
+        bestDist = d;
+        best = i + 1;
+      }}
+    }}
+  }}
+  if (best > 0 && bestDist <= 10) {{
+    return [text.slice(0, best).replace(/[，、；：]+$/, ""), text.slice(best).trim()];
+  }}
+  return [text.slice(0, mid), text.slice(mid)];
+}}
+
 function drawSubtitle(text) {{
   if (!text) return;
+  const showBar = MANIFEST.show_chapter_bar !== false;
+  const baseY = showBar ? 924 : 972;
+  const maxW = W - 160;
   ctx.save();
-  ctx.font = 'bold 40px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
-  ctx.lineWidth = 8;
-  ctx.strokeStyle = "#141414";
-  ctx.strokeText(text, W / 2, 946);
-  ctx.fillStyle = "#ffffff";
-  ctx.fillText(text, W / 2, 946);
+  ctx.font = 'bold 48px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+
+  if (ctx.measureText(text).width <= maxW) {{
+    ctx.lineWidth = 8;
+    ctx.strokeStyle = "#1f1d1b";
+    ctx.strokeText(text, W / 2, baseY, maxW);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(text, W / 2, baseY, maxW);
+  }} else {{
+    const lines = splitBalancedSubtitleLines(text);
+    ctx.font = 'bold 42px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = "#1f1d1b";
+    const lineH = 52;
+    const topY = baseY - lineH / 2;
+    for (let i = 0; i < lines.length; i++) {{
+      const ly = topY + i * lineH;
+      ctx.strokeText(lines[i], W / 2, ly, maxW);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(lines[i], W / 2, ly, maxW);
+    }}
+  }}
   ctx.restore();
 }}
 
@@ -399,9 +521,11 @@ function getChapterSpans() {{
 }}
 
 function drawChapterBar(active, t) {{
+  if (MANIFEST.show_chapter_bar === false) return;
+  const pal = getPalette();
   const barY = 1012;
   const barH = 68;
-  ctx.fillStyle = "#121418";
+  ctx.fillStyle = "#14161a";
   ctx.fillRect(0, barY, W, barH);
 
   const total = Math.max(1, MANIFEST.duration || 1);
@@ -410,7 +534,7 @@ function drawChapterBar(active, t) {{
   if (!spans.length) return;
   const activeCh = active ? active.chapter_id : spans[0].chapter_id;
 
-  ctx.font = 'bold 23px "Microsoft YaHei", "PingFang SC", sans-serif';
+  ctx.font = 'bold 24px "Microsoft YaHei", "PingFang SC", sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
@@ -420,32 +544,35 @@ function drawChapterBar(active, t) {{
     const segW = ((ch.end - ch.start) / total) * W;
     const isAct = ch.chapter_id === activeCh;
     if (isAct) {{
-      ctx.fillStyle = "rgba(230, 138, 62, 0.20)";
+      ctx.fillStyle = pal.chapterActiveBg;
       ctx.fillRect(sx, barY + 4, segW, barH - 4);
     }}
     if (i > 0) {{
       ctx.fillStyle = "#2b303a";
-      ctx.fillRect(Math.round(sx) - 1, barY + 12, 2, barH - 24);
+      ctx.fillRect(Math.round(sx) - 1, barY + 10, 2, barH - 20);
     }}
-    ctx.fillStyle = isAct ? "#f59e0b" : "#9ca3af";
-    ctx.fillText(ch.label, sx + segW / 2, barY + barH / 2 + 2);
+    ctx.fillStyle = isAct ? "#ffffff" : "#a3aab5";
+    ctx.fillText(ch.label, sx + segW / 2, barY + barH / 2 + 2, Math.max(40, segW - 16));
   }}
 
   // Top progress line drawn after segments so it aligns 1:1 with chapter dividers
   ctx.fillStyle = "#2b303a";
   ctx.fillRect(0, barY, W, 4);
   if (t >= 0) {{
-    ctx.fillStyle = "#e68a3e";
+    ctx.fillStyle = pal.accentColor;
     ctx.fillRect(0, barY, W * ratio, 4);
   }}
 }}
 
 window.renderAt = function(t) {{
   const active = getSentenceAt(t);
+  const isHostCenter = !!(active && active.shot_type === "host_center");
   drawPaperBackground();
   drawTopHeader(active);
-  drawEvidenceCard(active, t);
-  drawRightPanel(active);
+  if (!isHostCenter) {{
+    drawEvidenceCard(active, t);
+  }}
+  drawRightPanel(active, isHostCenter);
   drawSubtitle(getDisplaySubtitle(t));
   drawChapterBar(active, t);
 }};
@@ -453,10 +580,13 @@ window.renderAt = function(t) {{
 window.renderBase = function(activeIdx, showSubtitle) {{
   const arr = MANIFEST.sentences || [];
   const active = (activeIdx >= 0 && activeIdx < arr.length) ? arr[activeIdx] : (arr[0] || null);
+  const isHostCenter = !!(active && active.shot_type === "host_center");
   drawPaperBackground();
   drawTopHeader(active);
-  drawEvidenceCard(active, 0);
-  drawRightPanel(active);
+  if (!isHostCenter) {{
+    drawEvidenceCard(active, 0);
+  }}
+  drawRightPanel(active, isHostCenter);
   drawSubtitle(showSubtitle && active ? active.text : "");
   drawChapterBar(active, -1);
 }};
@@ -537,6 +667,64 @@ def _detect_video_encoder() -> list[str]:
     return ["-c:v", "libx264", "-preset", "fast", "-crf", "19"]
 
 
+def _blend_page_turn(
+    prev_arr: Any,
+    curr_arr: Any,
+    progress: float,
+    *,
+    bar_y: int,
+) -> Any:
+    """Render a crisp 12-frame right-to-left newspaper page-turn wipe with fold shadow in NumPy."""
+    import numpy as np
+
+    u = min(1.0, max(0.0, progress))
+    # Ease-out cubic for natural paper flick deceleration
+    p = 1.0 - (1.0 - u) ** 3
+    h, w, _ = curr_arr.shape
+    split_x = int(round(w * (1.0 - p)))
+    out = curr_arr.copy()
+    if split_x <= 0:
+        return out
+    if split_x < w:
+        out[:bar_y, :split_x] = prev_arr[:bar_y, :split_x]
+        # Subtle paper-curl highlight on the left edge of the turning page (10px)
+        hl_w = min(10, split_x)
+        hl_ramp = np.linspace(0.0, 0.22, hl_w, dtype=np.float32)[None, :, None]
+        left_slice = out[:bar_y, split_x - hl_w : split_x].astype(np.float32)
+        out[:bar_y, split_x - hl_w : split_x] = np.clip(
+            left_slice * (1.0 - hl_ramp) + 255.0 * hl_ramp, 0, 255
+        ).astype(np.uint8)
+        # Soft drop shadow cast onto the newly revealed page (44px)
+        sh_w = min(44, w - split_x)
+        if sh_w > 0:
+            sh_ramp = (1.0 - 0.26 * (1.0 - np.linspace(0.0, 1.0, sh_w, dtype=np.float32)) ** 2)[None, :, None]
+            right_slice = out[:bar_y, split_x : split_x + sh_w].astype(np.float32)
+            out[:bar_y, split_x : split_x + sh_w] = np.clip(right_slice * sh_ramp, 0, 255).astype(np.uint8)
+    else:
+        out[:bar_y, :] = prev_arr[:bar_y, :]
+    return out
+
+
+def _blend_crossfade(
+    prev_arr: Any,
+    curr_arr: Any,
+    progress: float,
+    *,
+    bar_y: int,
+) -> Any:
+    """Gentle 5-frame crossfade on intra-chapter card/shot transitions."""
+    import numpy as np
+
+    a = min(1.0, max(0.0, progress))
+    out = curr_arr.copy()
+    blended = (
+        prev_arr[:bar_y].astype(np.float32) * (1.0 - a)
+        + curr_arr[:bar_y].astype(np.float32) * a
+    )
+    out[:bar_y] = np.clip(blended, 0, 255).astype(np.uint8)
+    return out
+
+
 def render_video(
     manifest: dict[str, Any],
     out_mp4: Path,
@@ -615,9 +803,48 @@ def render_video(
         str(out_mp4),
     ]
 
-    bar_y = height - 64
-    orange_rgb = np.array([230, 138, 62], dtype=np.uint8)
+    def _hex_to_rgb(hex_str: str, fallback: tuple[int, int, int] = (230, 138, 62)) -> np.ndarray:
+        s = (hex_str or "").strip().lstrip("#")
+        if len(s) == 6:
+            try:
+                return np.array([int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)], dtype=np.uint8)
+            except ValueError:
+                pass
+        return np.array(fallback, dtype=np.uint8)
+
+    show_chapter_bar = manifest.get("show_chapter_bar", True)
+    bar_y = height - 68
+    pal_dict = manifest.get("palette") or {}
+    orange_rgb = _hex_to_rgb(str(pal_dict.get("accent_color") or "#e68a3e"))
     track_rgb = np.array([43, 48, 58], dtype=np.uint8)
+
+    sentences = manifest.get("sentences") or []
+    page_turn_frames = max(4, int(round(fps * 0.40)))
+    crossfade_frames = max(3, int(round(fps * 0.17)))
+
+    # Precompute transition windows: (start_frame, duration_frames, kind, from_key, to_key)
+    transitions: dict[int, tuple[str, tuple[int, bool], tuple[int, bool], float]] = {}
+    for fi in range(1, total_frames):
+        prev_key = frame_keys[fi - 1]
+        curr_key = frame_keys[fi]
+        if prev_key[0] == curr_key[0] or prev_key[0] < 0 or curr_key[0] < 0:
+            continue
+        prev_s = sentences[prev_key[0]]
+        curr_s = sentences[curr_key[0]]
+        is_ch_change = prev_s.get("chapter_id") != curr_s.get("chapter_id")
+        is_visual_change = (
+            prev_s.get("asset_key") != curr_s.get("asset_key")
+            or prev_s.get("shot_type") != curr_s.get("shot_type")
+        )
+        if is_ch_change:
+            span = min(page_turn_frames, total_frames - fi)
+            for off in range(span):
+                transitions[fi + off] = ("page_turn", prev_key, curr_key, (off + 1) / (span + 1))
+        elif is_visual_change:
+            span = min(crossfade_frames, total_frames - fi)
+            for off in range(span):
+                if (fi + off) not in transitions:
+                    transitions[fi + off] = ("crossfade", prev_key, curr_key, (off + 1) / (span + 1))
 
     ffmpeg_log_path = out_mp4.with_suffix(".ffmpeg.log")
     with ffmpeg_log_path.open("wb") as log_fh:
@@ -630,15 +857,25 @@ def render_video(
         assert proc.stdin is not None
         try:
             for frame_idx, state_key in enumerate(frame_keys):
-                arr = base_cache[state_key]
+                tr = transitions.get(frame_idx)
+                if tr is not None:
+                    kind, from_k, to_k, prog = tr
+                    if kind == "page_turn":
+                        arr = _blend_page_turn(base_cache[from_k], base_cache[to_k], prog, bar_y=bar_y if show_chapter_bar else height)
+                    else:
+                        arr = _blend_crossfade(base_cache[from_k], base_cache[to_k], prog, bar_y=bar_y if show_chapter_bar else height)
+                    is_ephemeral = True
+                else:
+                    arr = base_cache[state_key]
+                    is_ephemeral = False
                 ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
-                prog_px = int(round(width * ratio))
+                prog_px = int(round(width * ratio)) if show_chapter_bar else 0
                 if prog_px > 0:
                     arr[bar_y : bar_y + 4, :prog_px] = orange_rgb
                 if frame_idx in preview_targets:
                     Image.fromarray(arr).save(preview_dir / preview_targets[frame_idx])
                 proc.stdin.write(arr.tobytes())
-                if prog_px > 0:
+                if prog_px > 0 and not is_ephemeral:
                     arr[bar_y : bar_y + 4, :prog_px] = track_rgb
             proc.stdin.close()
             ret = proc.wait()

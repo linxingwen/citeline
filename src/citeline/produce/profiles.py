@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field
+
+
+class BrandPalette(BaseModel):
+    """Configurable visual palette tokens for ShowProfile rendering."""
+
+    paper_bg: str = Field(default="#e8dfd3")
+    paper_grid: str = Field(default="#dcd1c1")
+    accent_color: str = Field(default="#e68a3e")
+    accent_glow_rgb: str = Field(default="235, 140, 58")
+    title_stroke_rgba: str = Field(default="rgba(180, 105, 40, 0.58)")
+    chapter_active_bg: str = Field(default="#7c1d24")
 
 
 class ShowProfile(BaseModel):
@@ -18,6 +29,11 @@ class ShowProfile(BaseModel):
     header_subtitle: str = Field(default="公开信源读报")
     badge_title: str = Field(default="参考信息")
     badge_subtitle: str = Field(default="CITELINE")
+    visual_theme: Literal["reference_paper", "deep_dive_night"] = Field(default="reference_paper")
+    palette: BrandPalette = Field(default_factory=BrandPalette)
+    show_chapter_bar: bool = Field(default=True)
+    enable_intro_chime: bool = Field(default=True)
+    enable_page_turn_sfx: bool = Field(default=True)
 
     single_opening_template: str = Field(
         default="欢迎收看本期{show_name}。先来看{spoken_title}。",
@@ -70,6 +86,10 @@ DEEP_DIVE_PROFILE = ShowProfile(
     header_subtitle="长线议题拆解",
     badge_title="深度读报",
     badge_subtitle="CITELINE",
+    visual_theme="deep_dive_night",
+    show_chapter_bar=False,
+    enable_intro_chime=True,
+    enable_page_turn_sfx=False,
     single_opening_template="大家好，欢迎收看本期{show_name}。今天我们重点拆解{spoken_title}。",
     episode_opening_template="大家好，欢迎收看本期{show_name}。我们先从{spoken_title}谈起。",
     topic_transition_template="接下来把视线转向另一个值得深挖的议题，{spoken_title}。",
