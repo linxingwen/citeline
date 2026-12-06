@@ -657,8 +657,8 @@ def synthesize_voiceover(
     tts_python: Optional[str] = None,
     tts_script: Optional[str] = None,
     voice: Optional[str] = None,
-    speed: float = 1.12,
-    pause_ms: int = 110,
+    speed: float = 0.84,
+    pause_ms: int = 260,
 ) -> tuple[Path, Path]:
     """Run local OmniVoice TTS CLI to generate `vo.wav` and `timeline.json`."""
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON")
