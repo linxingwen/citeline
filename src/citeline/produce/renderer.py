@@ -36,24 +36,62 @@ def build_render_manifest(
             image_map[key] = p.as_uri() if p.exists() else ""
 
     lines_by_idx = {ln.line_id: ln for ln in script.lines}
-    synced_sentences: list[dict[str, Any]] = []
-    for s in raw_sentences:
-        idx = int(s["i"])
-        ln = lines_by_idx.get(idx)
-        asset_key = ""
+    has_tts_groups = any(ln.tts_group is not None for ln in script.lines)
+    grouped_lines: dict[int, list[Any]] = {}
+    if has_tts_groups:
+        for ln in script.lines:
+            if ln.tts_group is not None:
+                grouped_lines.setdefault(ln.tts_group, []).append(ln)
+
+    def _resolve_asset_key(ln: Any) -> str:
         if ln and ln.evidence_item_id and ln.highlight_quote:
             cand = make_asset_key(ln.evidence_item_id, ln.highlight_quote)
             if cand in assets:
-                asset_key = cand
-        if not asset_key and assets:
-            asset_key = next(iter(assets.keys()))
+                return cand
+        return next(iter(assets.keys())) if assets else ""
 
+    synced_sentences: list[dict[str, Any]] = []
+    sub_idx = 0
+    for s in raw_sentences:
+        idx = int(s["i"])
+        a_ts = float(s["a"])
+        b_ts = float(s["b"])
+        grp = grouped_lines.get(idx) if has_tts_groups else None
+        if grp:
+            total_chars = sum(max(1, len(x.display_text)) for x in grp)
+            cursor = a_ts
+            span = max(0.2, b_ts - a_ts)
+            for j, ln in enumerate(grp):
+                w = max(1, len(ln.display_text)) / total_chars
+                seg_end = b_ts if j == len(grp) - 1 else round(cursor + span * w, 3)
+                asset_key = _resolve_asset_key(ln)
+                synced_sentences.append(
+                    {
+                        "i": sub_idx,
+                        "text": ln.display_text,
+                        "a": round(cursor, 3),
+                        "b": seg_end,
+                        "chapter_id": ln.chapter_id,
+                        "claim_id": ln.claim_id or "",
+                        "asset_key": asset_key,
+                        "depth_level": ln.depth_level or "L1_timeline",
+                        "actor": ln.actor or "",
+                        "event_time": ln.event_time or "",
+                        "source_name": ln.source_name or (assets[asset_key].source_name if asset_key in assets else ""),
+                    }
+                )
+                cursor = seg_end
+                sub_idx += 1
+            continue
+
+        ln = lines_by_idx.get(idx)
+        asset_key = _resolve_asset_key(ln)
         synced_sentences.append(
             {
-                "i": idx,
+                "i": sub_idx,
                 "text": s["text"],
-                "a": float(s["a"]),
-                "b": float(s["b"]),
+                "a": a_ts,
+                "b": b_ts,
                 "chapter_id": ln.chapter_id if ln else script.chapters[0].chapter_id,
                 "claim_id": ln.claim_id if ln else "",
                 "asset_key": asset_key,
@@ -65,6 +103,7 @@ def build_render_manifest(
                 else "",
             }
         )
+        sub_idx += 1
 
     return {
         "topic_id": script.topic_id,

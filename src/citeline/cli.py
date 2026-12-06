@@ -335,8 +335,8 @@ def main(argv: list[str] | None = None) -> int:
             script = polish_script_with_llm(script, all_claims, llm)
 
         out_mp4 = args.out_mp4 or (out_dir / f"{script.topic_id}.mp4")
-        (out_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
         vo_lines_path = write_vo_lines(script, out_dir / "vo_lines.txt")
+        (out_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
 
         vo_wav = out_dir / "vo.wav"
         timeline_path = out_dir / "timeline.json"

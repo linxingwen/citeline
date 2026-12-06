@@ -372,3 +372,28 @@ def test_structural_news_worthiness_gate_blocks_stale_and_rule_only(tmp_path: Pa
     )
     assert not ok_stale
     assert any("时效阈值" in r for r in reasons_stale)
+
+
+def test_merged_tts_lines_split_subtitles_proportionally(tmp_path: Path) -> None:
+    brief, store = _make_sample_brief_and_store(tmp_path)
+    script = build_video_script(brief, store)
+    assets = capture_evidence_cards(brief, store, tmp_path / "cards", use_playwright=False)
+
+    vo_path = write_vo_lines(script, tmp_path / "vo_merged.txt", merge_sentences=True)
+    vo_lines = [ln for ln in vo_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    assert len(vo_lines) < len(script.lines)
+    assert all(ln.tts_group is not None for ln in script.lines)
+
+    timeline = {
+        "voice": "female_news_low",
+        "sampling_rate": 24000,
+        "duration": len(vo_lines) * 3.0,
+        "sentences": [
+            {"i": idx, "text": ln.split(" || ")[0], "a": idx * 3.0, "b": (idx + 1) * 3.0}
+            for idx, ln in enumerate(vo_lines)
+        ],
+    }
+    manifest = build_render_manifest(script, timeline, assets)
+    assert len(manifest["sentences"]) == len(script.lines)
+    assert manifest["sentences"][0]["a"] == 0.0
+    assert manifest["sentences"][-1]["b"] == len(vo_lines) * 3.0

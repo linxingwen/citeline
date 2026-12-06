@@ -37,6 +37,10 @@ class ScriptLine(BaseModel):
     actor: Optional[str] = None
     event_time: Optional[str] = None
     source_name: Optional[str] = None
+    tts_group: Optional[int] = Field(
+        default=None,
+        description="Index into merged TTS timeline.json sentences when multiple subtitle clauses share one TTS utterance.",
+    )
 
 
 class VideoScript(BaseModel):
@@ -590,16 +594,57 @@ def build_episode_script(
     )
 
 
-def write_vo_lines(script: VideoScript, out_path: Path) -> Path:
-    """Write dual-track `display_text || spoken_text` file for OmniVoice TTS."""
+def write_vo_lines(
+    script: VideoScript,
+    out_path: Path,
+    *,
+    merge_sentences: bool = True,
+    max_tts_chars: int = 56,
+) -> Path:
+    """Write dual-track `display_text || spoken_text` file for OmniVoice TTS.
+
+    When ``merge_sentences=True``, consecutive clauses sharing the same
+    ``(chapter_id, claim_id)`` are merged into natural complete sentences (up to
+    ``max_tts_chars``) so OmniVoice speaks in one continuous breath, while
+    ``ln.tts_group`` records the exact mapping back to single-line subtitles.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     buf: list[str] = [f"# topic: {script.topic_id}", f"# title: {script.title}"]
-    last_ch: Optional[str] = None
+
+    if not merge_sentences:
+        last_ch: Optional[str] = None
+        for idx, ln in enumerate(script.lines):
+            ln.tts_group = idx
+            if ln.chapter_id != last_ch:
+                buf.append(f"# chapter: {ln.chapter_id}")
+                last_ch = ln.chapter_id
+            buf.append(f"{ln.display_text} || {ln.spoken_text}")
+        out_path.write_text("\n".join(buf) + "\n", encoding="utf-8")
+        return out_path
+
+    groups: list[list[ScriptLine]] = []
     for ln in script.lines:
-        if ln.chapter_id != last_ch:
-            buf.append(f"# chapter: {ln.chapter_id}")
-            last_ch = ln.chapter_id
-        buf.append(f"{ln.display_text} || {ln.spoken_text}")
+        if groups:
+            prev = groups[-1]
+            same_scope = prev[0].chapter_id == ln.chapter_id and prev[0].claim_id == ln.claim_id
+            cur_len = sum(len(x.display_text) for x in prev) + len(prev)
+            if same_scope and (cur_len + len(ln.display_text) <= max_tts_chars):
+                prev.append(ln)
+                continue
+        groups.append([ln])
+
+    last_ch = None
+    for g_idx, grp in enumerate(groups):
+        ch_id = grp[0].chapter_id
+        if ch_id != last_ch:
+            buf.append(f"# chapter: {ch_id}")
+            last_ch = ch_id
+        for ln in grp:
+            ln.tts_group = g_idx
+        disp_joined = "，".join(x.display_text.rstrip("，。；！？") for x in grp) + "。"
+        spk_joined = "，".join(x.spoken_text.rstrip("，。；！？") for x in grp) + "。"
+        buf.append(f"{disp_joined} || {spk_joined}")
+
     out_path.write_text("\n".join(buf) + "\n", encoding="utf-8")
     return out_path
 
