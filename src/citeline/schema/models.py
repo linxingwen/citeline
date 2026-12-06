@@ -48,6 +48,7 @@ class UnifiedItem(BaseModel):
     published_at: datetime
     collected_at: datetime
     url: str = Field(..., min_length=1)
+    title: Optional[str] = Field(default=None, description="Optional article headline for publish attribution.")
     location_hint: Optional[str] = Field(default=None, description="Optional province/city/district hint.")
     raw_text: str = Field(..., description="Verbatim body text or ASR transcript, never summarized.")
     media_refs: list[str] = Field(default_factory=list, description="Local paths to media or timestamp segments.")
@@ -63,6 +64,7 @@ class UnifiedItem(BaseModel):
         collected_at: datetime,
         url: str,
         raw_text: str,
+        title: Optional[str] = None,
         location_hint: Optional[str] = None,
         media_refs: Optional[list[str]] = None,
     ) -> "UnifiedItem":
@@ -75,6 +77,7 @@ class UnifiedItem(BaseModel):
             published_at=published_at,
             collected_at=collected_at,
             url=url,
+            title=title,
             location_hint=location_hint,
             raw_text=raw_text,
             media_refs=media_refs or [],

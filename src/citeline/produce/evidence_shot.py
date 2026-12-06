@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from citeline.schema.models import InvestigationBrief, UnifiedItem
 from citeline.storage.archive import ArchiveStore
+from citeline.storage.snapshots import SnapshotStore
 
 
 class EvidenceCardAsset(BaseModel):
@@ -734,18 +735,38 @@ def _clip_rect(box: dict[str, float], page_w: float, page_h: float, pad_x: int =
     return {"x": x, "y": y, "width": w, "height": h}
 
 
+def _load_card_overrides(out_dir: Path, overrides: Optional[dict[str, str]] = None) -> dict[str, str]:
+    if overrides is not None:
+        return dict(overrides)
+    for candidate in (out_dir.parent / "card_overrides.json", out_dir / "card_overrides.json"):
+        if candidate.is_file():
+            try:
+                import json
+
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return {str(k): str(v) for k, v in raw.items()}
+            except Exception:
+                pass
+    return {}
+
+
 def capture_evidence_cards(
     brief: InvestigationBrief,
     store: ArchiveStore,
     out_dir: Path,
     *,
     prefer_live_webpage: bool = True,
+    prefer_snapshot: bool = False,
     use_playwright: bool = True,
     timeout_ms: int = 15000,
     force_recapture: bool = False,
+    card_overrides: Optional[dict[str, str]] = None,
 ) -> dict[str, EvidenceCardAsset]:
-    """Capture 2x-retina real-webpage cropped/spliced evidence cards with clean white fallback."""
+    """Capture 2x-retina real-webpage (or local anti-deletion snapshot) cropped/spliced evidence cards."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    overrides = _load_card_overrides(out_dir, card_overrides)
+    snap_store = SnapshotStore(store.root_dir)
 
     # Deduplicate (item_id, quote) pairs in script order
     targets: dict[str, tuple[str, str, str, str]] = {}
@@ -803,7 +824,10 @@ def capture_evidence_cards(
             # Check if all cards + optional photo for this item are already cached
             uncached_keys = [
                 k for k in keys_for_item
-                if force_recapture or not (out_dir / f"{k}.png").is_file() or (out_dir / f"{k}.png").stat().st_size <= 1024
+                if force_recapture
+                or k in overrides
+                or not (out_dir / f"{k}.png").is_file()
+                or (out_dir / f"{k}.png").stat().st_size <= 1024
             ]
             p_key = make_photo_asset_key(item_id)
             p_png = out_dir / f"{p_key}.png"
@@ -815,22 +839,35 @@ def capture_evidence_cards(
                 and (force_recapture or not p_png.is_file() or p_png.stat().st_size <= 2048)
             )
 
+            snap_uri = snap_store.resolve_snapshot_uri(item_id)
+            use_snap_first = prefer_snapshot or any(overrides.get(k) == "use_snapshot" for k in keys_for_item)
+            load_candidates = [u for u in ([snap_uri, url] if use_snap_first else [url, snap_uri]) if u]
+
             page_loaded = False
-            if is_web and (uncached_keys or want_photo):
-                try:
-                    live_page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-                    live_page.wait_for_timeout(2000 if is_bili else 1500)
-                    live_page.evaluate(_cleanup_webpage_script(is_bilibili=is_bili))
-                    live_page.wait_for_timeout(250)
-                    page_loaded = True
-                except Exception:
-                    page_loaded = False
+            if (is_web or snap_uri) and (uncached_keys or want_photo):
+                for target_url in load_candidates:
+                    try:
+                        resp = live_page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                        if resp is not None and target_url.startswith("http") and resp.status >= 400:
+                            continue
+                        live_page.wait_for_timeout(2000 if (is_bili and target_url.startswith("http")) else 1200)
+                        live_page.evaluate(_cleanup_webpage_script(is_bilibili=is_bili))
+                        live_page.wait_for_timeout(250)
+                        page_loaded = True
+                        break
+                    except Exception:
+                        page_loaded = False
 
             # Capture each quote card for this article
             for q_idx, key in enumerate(keys_for_item):
                 _, quote, depth_level, statement = targets[key]
                 png_path = out_dir / f"{key}.png"
-                is_first_for_item = q_idx == 0
+                override_mode = overrides.get(key, "")
+                is_first_for_item = (q_idx == 0)
+                if override_mode == "header_quote":
+                    is_first_for_item = True
+                elif override_mode == "quote_only":
+                    is_first_for_item = False
 
                 if key not in uncached_keys:
                     assets[key] = EvidenceCardAsset(
@@ -847,7 +884,7 @@ def capture_evidence_cards(
 
                 mode: Literal["live_webpage", "rendered_card"] = "rendered_card"
                 footer_text = _format_source_footer(item, source_name)
-                if page_loaded:
+                if page_loaded and override_mode != "fallback":
                     try:
                         found = live_page.evaluate(_highlight_live_page_script(quote, is_bilibili=is_bili))
                         live_page.wait_for_timeout(200)
@@ -1012,9 +1049,11 @@ def capture_episode_evidence_cards(
     out_dir: Path,
     *,
     prefer_live_webpage: bool = True,
+    prefer_snapshot: bool = False,
     use_playwright: bool = True,
     timeout_ms: int = 15000,
     force_recapture: bool = False,
+    card_overrides: Optional[dict[str, str]] = None,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture and merge deduplicated evidence cards across all topics in an episode."""
     merged: dict[str, EvidenceCardAsset] = {}
@@ -1024,9 +1063,11 @@ def capture_episode_evidence_cards(
             store,
             out_dir,
             prefer_live_webpage=prefer_live_webpage,
+            prefer_snapshot=prefer_snapshot,
             use_playwright=use_playwright,
             timeout_ms=timeout_ms,
             force_recapture=force_recapture,
+            card_overrides=card_overrides,
         )
         merged.update(sub)
     return merged

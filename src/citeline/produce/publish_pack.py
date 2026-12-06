@@ -1,0 +1,298 @@
+"""04_publish: Generate ready-to-publish Bilibili package (description with chapter timestamps & source URLs, audit table, metadata)."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+
+from citeline.produce.scriptwriter import VideoScript
+from citeline.schema.models import InvestigationBrief, UnifiedItem
+from citeline.storage.archive import ArchiveStore
+from citeline.storage.snapshots import SnapshotRecord, SnapshotStore
+
+
+class PublishedSourceEntry(BaseModel):
+    """One deduplicated primary source actually cited inside a chapter of the final video."""
+
+    chapter_id: str
+    chapter_label: str
+    item_id: str
+    source_name: str
+    title: str
+    url: str
+    published_date: str = ""
+    collected_date: str = ""
+    snapshot_path: str = ""
+    snapshot_sha256: str = ""
+    paywalled: bool = False
+
+
+class PublishPackResult(BaseModel):
+    """Paths and summary stats of the generated Bilibili publish package."""
+
+    publish_dir: str
+    description_path: str
+    sources_audit_path: str
+    meta_path: str
+    description_chars: int
+    chapter_count: int
+    source_count: int
+    sources: list[PublishedSourceEntry] = Field(default_factory=list)
+
+
+def _fmt_mmss(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def _clean_source_name(name: str) -> str:
+    return re.sub(r"^(RSSHub-|DailyHot-)", "", (name or "").strip()).strip() or "公开信源"
+
+
+def _derive_article_title(item: UnifiedItem, snap: Optional[SnapshotRecord]) -> str:
+    raw = (item.title or "").strip()
+    if not raw and snap and snap.page_title and "\ufffd" not in snap.page_title:
+        raw = snap.page_title.strip()
+        # Strip trailing site/channel suffixes like " - 澎湃新闻", "_直击现场_澎湃新闻", "_财新mini+"
+        for _ in range(2):
+            raw = re.split(r"\s*[-_|—–]\s*(?=[^-_|—–]{2,18}$)", raw, maxsplit=1)[0].strip()
+    if not raw or "\ufffd" in raw:
+        txt = re.sub(r"【[^】]{1,16}】", "", item.raw_text or "")
+        txt = re.sub(r"\s+", " ", txt).strip()
+        first = re.split(r"[。！？\n]", txt, maxsplit=1)[0].strip()
+        raw = first[:36]
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def _extract_chapter_timestamps(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    chapters = list(manifest.get("chapters") or [])
+    sentences = list(manifest.get("sentences") or [])
+    first_start: dict[str, float] = {}
+    for s in sentences:
+        cid = str(s.get("chapter_id") or "")
+        if cid and cid not in first_start:
+            first_start[cid] = float(s.get("a") or 0.0)
+    out: list[dict[str, Any]] = []
+    for idx, ch in enumerate(chapters):
+        cid = str(ch.get("chapter_id") or "")
+        sec = 0.0 if idx == 0 else first_start.get(cid, 0.0)
+        out.append(
+            {
+                "chapter_id": cid,
+                "label": str(ch.get("label") or ch.get("title") or cid),
+                "title": str(ch.get("title") or ch.get("label") or cid),
+                "start_sec": round(sec, 2),
+                "timestamp": _fmt_mmss(sec),
+            }
+        )
+    return out
+
+
+def _collect_cited_sources(
+    script: VideoScript,
+    manifest: dict[str, Any],
+    stores: list[ArchiveStore],
+) -> list[PublishedSourceEntry]:
+    chapter_labels = {
+        str(c.get("chapter_id") or ""): str(c.get("label") or c.get("title") or c.get("chapter_id") or "")
+        for c in (manifest.get("chapters") or [])
+    }
+    snap_stores = [SnapshotStore(st.root_dir) for st in stores]
+
+    def _lookup(item_id: str) -> tuple[Optional[UnifiedItem], Optional[SnapshotRecord], Optional[Path]]:
+        for st, sst in zip(stores, snap_stores):
+            it = st.get(item_id)
+            if it is not None:
+                snap = sst.get_snapshot(item_id)
+                spath = sst.snapshot_path(item_id)
+                return it, snap, spath
+        return None, None, None
+
+    seen: set[tuple[str, str]] = set()
+    entries: list[PublishedSourceEntry] = []
+    for ln in script.lines:
+        item_id = (ln.evidence_item_id or "").strip()
+        if not item_id:
+            continue
+        cid = ln.chapter_id or "main"
+        item, snap, spath = _lookup(item_id)
+        if item is None:
+            continue
+        dedup_key = (cid, item.url.strip() or item.item_id)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        entries.append(
+            PublishedSourceEntry(
+                chapter_id=cid,
+                chapter_label=chapter_labels.get(cid, cid),
+                item_id=item.item_id,
+                source_name=_clean_source_name(item.source_name),
+                title=_derive_article_title(item, snap),
+                url=item.url,
+                published_date=item.published_at.strftime("%Y-%m-%d") if item.published_at else "",
+                collected_date=item.collected_at.strftime("%Y-%m-%d") if item.collected_at else "",
+                snapshot_path=str(spath) if spath else "",
+                snapshot_sha256=(snap.sha256[:12] if snap else ""),
+                paywalled=bool(snap.paywalled) if snap else False,
+            )
+        )
+    return entries
+
+
+def _render_bilibili_description(
+    *,
+    show_name: str,
+    title: str,
+    chapters: list[dict[str, Any]],
+    sources: list[PublishedSourceEntry],
+    max_chars: int = 1950,
+) -> str:
+    def _build(title_limit: int) -> str:
+        lines: list[str] = []
+        clean_title = title[len(show_name) :].lstrip(" ：:|-") if title.startswith(show_name) else title
+        lines.append(f"【{show_name}】{clean_title}")
+        lines.append("本期所有事实陈述均对应公开一手信源，以下为精确章节时间轴与逐条原始出处链接：")
+        lines.append("")
+        if chapters:
+            lines.append("【章节导航】")
+            for ch in chapters:
+                lines.append(f"{ch['timestamp']} {ch['label']}")
+            lines.append("")
+
+        lines.append("【本期信源与原始链接】")
+        by_ch: dict[str, list[PublishedSourceEntry]] = {}
+        for src in sources:
+            by_ch.setdefault(src.chapter_id, []).append(src)
+
+        ch_order = [c["chapter_id"] for c in chapters] or list(by_ch.keys())
+        label_map = {c["chapter_id"]: c["label"] for c in chapters}
+        for cid in ch_order:
+            group = by_ch.get(cid) or []
+            if not group:
+                continue
+            lines.append(f"[{label_map.get(cid, cid)}]")
+            for src in group:
+                date_tag = f" (抓取:{src.collected_date})" if src.collected_date else ""
+                if title_limit > 0 and src.title:
+                    t = src.title if len(src.title) <= title_limit else (src.title[: title_limit - 1] + "…")
+                    lines.append(f"- {src.source_name}《{t}》 {src.url}{date_tag}")
+                else:
+                    lines.append(f"- {src.source_name}: {src.url}")
+        return "\n".join(lines).strip() + "\n"
+
+    for limit in (34, 18, 0):
+        candidate = _build(limit)
+        if len(candidate) <= max_chars:
+            return candidate
+    # Hard safety cap so it never exceeds Bilibili's 2000-char limit
+    return _build(0)[: max_chars - 24].rstrip() + "\n（完整信源见本地留档）\n"
+
+
+def _render_sources_audit_md(
+    *,
+    title: str,
+    chapters: list[dict[str, Any]],
+    sources: list[PublishedSourceEntry],
+) -> str:
+    lines: list[str] = [
+        f"# 本期一手信源与防删稿留档清单 — {title}",
+        "",
+        "## 章节时间轴",
+        "",
+    ]
+    for ch in chapters:
+        lines.append(f"- `{ch['timestamp']}` **{ch['label']}** — {ch['title']}")
+    lines.extend(
+        [
+            "",
+            "## 逐条信源审计表",
+            "",
+            "| 章节 | 媒体信源 | 标题 | 原始链接 | 发布日期 | 抓取日期 | 本地快照 | SHA-256 | 付费墙 |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for src in sources:
+        snap_cell = Path(src.snapshot_path).name if src.snapshot_path else "未留档"
+        pw_cell = "是" if src.paywalled else "否"
+        safe_title = src.title.replace("|", "\\|")
+        lines.append(
+            f"| {src.chapter_label} | {src.source_name} | {safe_title} | {src.url} | "
+            f"{src.published_date} | {src.collected_date} | `{snap_cell}` | `{src.snapshot_sha256}` | {pw_cell} |"
+        )
+    return "\n".join(lines).strip() + "\n"
+
+
+def generate_publish_pack(
+    *,
+    script: VideoScript,
+    manifest: dict[str, Any],
+    briefs_and_stores: list[tuple[InvestigationBrief, ArchiveStore]],
+    out_dir: Path,
+    mp4_path: Optional[Path] = None,
+    cover_path: Optional[Path] = None,
+    max_description_chars: int = 1950,
+) -> PublishPackResult:
+    """Build ready-to-publish Bilibili description, full source audit table, and publish metadata JSON."""
+    publish_dir = out_dir / "publish_pack"
+    publish_dir.mkdir(parents=True, exist_ok=True)
+
+    # Deduplicate stores by resolved root_dir
+    seen_roots: set[Path] = set()
+    stores: list[ArchiveStore] = []
+    for _, st in briefs_and_stores:
+        rp = st.root_dir.resolve()
+        if rp not in seen_roots:
+            seen_roots.add(rp)
+            stores.append(st)
+
+    chapters = _extract_chapter_timestamps(manifest)
+    sources = _collect_cited_sources(script, manifest, stores)
+    show_name = str(manifest.get("show_name") or "引线简报")
+    title = str(manifest.get("title") or script.title)
+
+    desc_text = _render_bilibili_description(
+        show_name=show_name,
+        title=title,
+        chapters=chapters,
+        sources=sources,
+        max_chars=max_description_chars,
+    )
+    desc_path = publish_dir / "bilibili_description.txt"
+    desc_path.write_text(desc_text, encoding="utf-8")
+
+    audit_md = _render_sources_audit_md(title=title, chapters=chapters, sources=sources)
+    audit_path = publish_dir / "sources_audit.md"
+    audit_path.write_text(audit_md, encoding="utf-8")
+
+    meta_payload = {
+        "topic_id": script.topic_id,
+        "show_name": show_name,
+        "title": title,
+        "duration": manifest.get("duration"),
+        "mp4_path": str(mp4_path) if mp4_path else "",
+        "cover_path": str(cover_path) if cover_path else "",
+        "description_path": str(desc_path),
+        "sources_audit_path": str(audit_path),
+        "description_chars": len(desc_text),
+        "chapters": chapters,
+        "source_count": len(sources),
+        "sources": [s.model_dump() for s in sources],
+    }
+    meta_path = publish_dir / "publish_meta.json"
+    meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return PublishPackResult(
+        publish_dir=str(publish_dir),
+        description_path=str(desc_path),
+        sources_audit_path=str(audit_path),
+        meta_path=str(meta_path),
+        description_chars=len(desc_text),
+        chapter_count=len(chapters),
+        source_count=len(sources),
+        sources=sources,
+    )

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 from citeline.collect.adapters import CollectorAdapter
+from citeline.schema.models import UnifiedItem
 from citeline.storage.archive import ArchiveStore
+from citeline.storage.snapshots import SnapshotStore
 
 
 @dataclass
@@ -15,17 +18,30 @@ class CollectStats:
     fetched: int = 0
     saved: int = 0
     skipped_duplicates: int = 0
+    snapshots_saved: int = 0
+    snapshot_errors: int = 0
     errors: list[str] = field(default_factory=list)
 
 
 class CollectRunner:
-    """Runs configured CollectorAdapters and persists items into ArchiveStore."""
+    """Runs configured CollectorAdapters and persists items into ArchiveStore (with optional anti-deletion snapshots)."""
 
-    def __init__(self, store: ArchiveStore) -> None:
+    def __init__(
+        self,
+        store: ArchiveStore,
+        *,
+        snapshot_store: Optional[SnapshotStore] = None,
+        save_snapshots: bool = False,
+        snapshot_use_playwright: bool = True,
+    ) -> None:
         self.store = store
+        self.snapshot_store = snapshot_store or (SnapshotStore(store.root_dir) if save_snapshots else None)
+        self.save_snapshots = save_snapshots
+        self.snapshot_use_playwright = snapshot_use_playwright
 
     def run(self, adapters: list[CollectorAdapter]) -> CollectStats:
         stats = CollectStats()
+        newly_saved: list[UnifiedItem] = []
         for adapter in adapters:
             try:
                 items = adapter.fetch()
@@ -36,6 +52,14 @@ class CollectRunner:
             for item in items:
                 if self.store.save(item):
                     stats.saved += 1
+                    newly_saved.append(item)
                 else:
                     stats.skipped_duplicates += 1
+        if self.save_snapshots and self.snapshot_store is not None and newly_saved:
+            snap_res = self.snapshot_store.capture_batch(
+                newly_saved,
+                use_playwright=self.snapshot_use_playwright,
+            )
+            stats.snapshots_saved = int(snap_res.get("saved", 0))
+            stats.snapshot_errors = int(snap_res.get("failed", 0))
         return stats

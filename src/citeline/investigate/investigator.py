@@ -22,6 +22,27 @@ from citeline.schema.models import (
     UnifiedItem,
 )
 from citeline.storage.archive import ArchiveStore
+from citeline.storage.snapshots import SnapshotStore, detect_paywall_text
+
+
+def prefer_non_paywalled_items(items: list[UnifiedItem], store: ArchiveStore) -> list[UnifiedItem]:
+    """Rank free authoritative sources ahead of paywalled items so briefs rely less on paywall fallbacks."""
+    snap_store = SnapshotStore(store.root_dir)
+    tier_rank = {
+        ActorLevel.CENTRAL_GOV: 0,
+        ActorLevel.LOCAL_GOV: 1,
+        ActorLevel.CENTRAL_MEDIA: 2,
+        ActorLevel.LOCAL_MEDIA: 3,
+        ActorLevel.COMMERCIAL_MEDIA: 4,
+        ActorLevel.INDIVIDUAL: 5,
+    }
+
+    def _sort_key(it: UnifiedItem) -> tuple[int, int, str]:
+        snap = snap_store.get_snapshot(it.item_id)
+        is_pw = (snap.paywalled if snap is not None else False) or detect_paywall_text(it.raw_text)
+        return (1 if is_pw else 0, tier_rank.get(it.actor_level, 9), it.published_at.isoformat())
+
+    return sorted(items, key=_sort_key)
 
 
 def normalize_claims_timeline(

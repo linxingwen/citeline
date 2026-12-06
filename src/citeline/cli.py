@@ -72,6 +72,14 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--sources", type=Path, required=True, help="Path to sources YAML")
     p_collect.add_argument("--data-dir", type=Path, default=None, help="Override data directory")
     p_collect.add_argument("--strict", action="store_true", help="Exit non-zero if any source adapter fails")
+    p_collect.add_argument("--no-snapshots", action="store_true", help="Skip saving anti-deletion local webpage snapshots")
+    p_collect.add_argument("--no-playwright-snapshots", action="store_true", help="Save raw HTML snapshots via httpx instead of MHTML via Playwright")
+
+    p_snap = sub.add_parser("snapshot", help="Archive local anti-deletion MHTML/HTML webpage snapshots for stored items")
+    p_snap.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_snap.add_argument("--brief", type=Path, action="append", default=None, help="Optional brief JSON(s) to snapshot only cited items")
+    p_snap.add_argument("--force", action="store_true", help="Recapture snapshots even if already archived")
+    p_snap.add_argument("--no-playwright", action="store_true", help="Fallback to raw HTML via httpx instead of Playwright MHTML")
 
     p_funnel = sub.add_parser("funnel", help="Run 02_investigate topic selection funnel")
     p_funnel.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
@@ -140,6 +148,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_prod.add_argument("--allow-ugc-sources", action="store_true", help="Allow unverified personal UGC/repost sources")
     p_prod.add_argument("--force-recapture", action="store_true", help="Ignore cached evidence card PNGs and recapture live pages")
+    p_prod.add_argument("--prefer-snapshot", action="store_true", help="Prefer local archived MHTML/HTML snapshots over live URLs when cropping cards")
+
+    p_pub = sub.add_parser("publish-pack", help="Export Bilibili description (timestamps + per-story URLs) and source audit pack")
+    p_pub.add_argument("--out-dir", type=Path, required=True, help="Episode output directory containing script.json and manifest.json")
+    p_pub.add_argument("--brief", type=Path, action="append", required=True, help="Brief JSON(s) in episode order")
+    p_pub.add_argument("--data-dir", type=Path, default=None, help="Default archive data directory")
+    p_pub.add_argument("--brief-data-dir", type=Path, action="append", default=None, help="Optional per-brief archive data directory")
+
+    p_rerender = sub.add_parser("rerender", help="Hot-rerender MP4 after card edits (auto-refreshes manifest base64 images, skips TTS)")
+    p_rerender.add_argument("--out-dir", type=Path, required=True, help="Episode output directory containing manifest.json and evidence_cards/")
+    p_rerender.add_argument("--out-mp4", type=Path, default=None, help="Optional output MP4 path (defaults to existing *.mp4 or <topic_id>.mp4)")
+    p_rerender.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
@@ -150,17 +170,124 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
-    data_dir = args.data_dir or cfg.data_dir
+    data_dir = getattr(args, "data_dir", None) or cfg.data_dir
     store = ArchiveStore(data_dir)
 
     if args.command == "collect":
         adapters = _build_adapters(args.sources, cfg)
-        stats = CollectRunner(store).run(adapters)
-        print(json.dumps({"fetched": stats.fetched, "saved": stats.saved, "skipped": stats.skipped_duplicates, "errors": stats.errors}, ensure_ascii=False))
+        stats = CollectRunner(
+            store,
+            save_snapshots=not args.no_snapshots,
+            snapshot_use_playwright=not args.no_playwright_snapshots,
+        ).run(adapters)
+        print(
+            json.dumps(
+                {
+                    "fetched": stats.fetched,
+                    "saved": stats.saved,
+                    "skipped": stats.skipped_duplicates,
+                    "snapshots_saved": stats.snapshots_saved,
+                    "snapshot_errors": stats.snapshot_errors,
+                    "errors": stats.errors,
+                },
+                ensure_ascii=False,
+            )
+        )
         if args.strict and stats.errors:
             return 1
         if stats.errors and stats.fetched == 0:
             return 1
+        return 0
+
+    if args.command == "snapshot":
+        from citeline.storage.snapshots import SnapshotStore
+
+        snap_store = SnapshotStore(store.root_dir)
+        if args.brief:
+            wanted_ids: list[str] = []
+            for bp in args.brief:
+                b = InvestigationBrief.model_validate_json(bp.read_text(encoding="utf-8"))
+                for c in b.claims:
+                    for cit in c.citations:
+                        if cit.item_id not in wanted_ids:
+                            wanted_ids.append(cit.item_id)
+            items = [it for iid in wanted_ids if (it := store.get(iid)) is not None]
+        else:
+            items = store.list_all()
+        res = snap_store.capture_batch(
+            items,
+            use_playwright=not args.no_playwright,
+            force=args.force,
+        )
+        print(json.dumps({"data_dir": str(store.root_dir), "items": len(items), **res}, ensure_ascii=False))
+        return 0
+
+    if args.command == "publish-pack":
+        from citeline.produce.publish_pack import generate_publish_pack
+        from citeline.produce.scriptwriter import VideoScript
+
+        out_dir = args.out_dir
+        script_obj = VideoScript.model_validate_json((out_dir / "script.json").read_text(encoding="utf-8"))
+        manifest_obj = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        b_dirs = args.brief_data_dir or []
+        pairs: list[tuple[InvestigationBrief, ArchiveStore]] = []
+        for idx, bp in enumerate(args.brief):
+            b = InvestigationBrief.model_validate_json(bp.read_text(encoding="utf-8"))
+            st = ArchiveStore(b_dirs[idx]) if idx < len(b_dirs) else store
+            pairs.append((b, st))
+        mp4s = sorted(out_dir.glob("*.mp4"))
+        covers = sorted(out_dir.glob("cover_*.png"))
+        pack = generate_publish_pack(
+            script=script_obj,
+            manifest=manifest_obj,
+            briefs_and_stores=pairs,
+            out_dir=out_dir,
+            mp4_path=mp4s[0] if mp4s else None,
+            cover_path=covers[0] if covers else None,
+        )
+        print(json.dumps(pack.model_dump(exclude={"sources"}), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "rerender":
+        import base64
+        from citeline.produce.renderer import render_video
+
+        out_dir = args.out_dir
+        m_path = out_dir / "manifest.json"
+        manifest_obj = json.loads(m_path.read_text(encoding="utf-8"))
+        cards_dir = out_dir / "evidence_cards"
+        refreshed = 0
+        for key in list((manifest_obj.get("images") or {}).keys()):
+            png = cards_dir / f"{key}.png"
+            if png.is_file():
+                b64 = base64.b64encode(png.read_bytes()).decode("ascii")
+                manifest_obj["images"][key] = f"data:image/png;base64,{b64}"
+                refreshed += 1
+        m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        audio_wav = out_dir / "vo_mixed.wav"
+        if not audio_wav.is_file():
+            audio_wav = out_dir / "vo.wav"
+        existing_mp4s = sorted(out_dir.glob("*.mp4"))
+        target_mp4 = args.out_mp4 or (existing_mp4s[0] if existing_mp4s else (out_dir / f"{manifest_obj.get('topic_id', 'episode')}.mp4"))
+        render_video(
+            manifest_obj,
+            target_mp4,
+            audio_wav,
+            fps=args.fps,
+            preview_dir=out_dir / "previews",
+            player_html_path=out_dir / "player.html",
+        )
+        print(
+            json.dumps(
+                {
+                    "mp4": str(target_mp4),
+                    "refreshed_images": refreshed,
+                    "audio": str(audio_wav),
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     if args.command == "funnel":
@@ -383,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
             briefs_and_stores,
             out_dir / "evidence_cards",
             prefer_live_webpage=not args.skip_live_shot,
+            prefer_snapshot=args.prefer_snapshot,
             force_recapture=args.force_recapture,
         )
         review_board_path, review_summary = generate_review_board_html(
@@ -462,6 +590,17 @@ def main(argv: list[str] | None = None) -> int:
                 host_sticker_path=args.host_avatar,
             )
 
+        from citeline.produce.publish_pack import generate_publish_pack
+
+        pack = generate_publish_pack(
+            script=script,
+            manifest=manifest,
+            briefs_and_stores=briefs_and_stores,
+            out_dir=out_dir,
+            mp4_path=out_mp4,
+            cover_path=cover_path,
+        )
+
         print(
             json.dumps(
                 {
@@ -470,6 +609,8 @@ def main(argv: list[str] | None = None) -> int:
                     "mp4": str(out_mp4),
                     "cover": str(cover_path) if cover_path else None,
                     "review_board": str(review_board_path),
+                    "publish_pack": pack.publish_dir,
+                    "description": pack.description_path,
                     "flagged_lines": review_summary["flagged_lines"],
                     "duration": manifest["duration"],
                     "sentences": len(manifest["sentences"]),
