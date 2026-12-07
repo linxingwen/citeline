@@ -1,13 +1,14 @@
-# Citeline《引线深度》（deep_dive）周末长专题分层信源模板
+# Citeline《引线深度》（deep_dive）免登录、高稳定分层信源模板（22 条已实测验活）
 # 定位：服务 10-15 分钟结构性拆解、跨国/历史对比、财政与产业纵深选题（对标《睡前消息》）。
+# 特性：零微信读书扫码、零 Cookie 维护；全部 enabled: true 条目均已通过 `citeline probe-sources` 实测可用。
 # 使用方式：
-#   1. 国内 RSSHub 路由需先启动 Docker Desktop 并运行 `python -m citeline up`
-#   2. 直连标准 RSS（adapter: rss）不依赖 Docker；海外源在启用系统代理时可按需将 enabled 改为 true
-#   3. 运行 `python -m citeline probe-sources --sources config/sources.deep_dive.example.yaml --include-disabled`
-#      实测连通性与条目数后，复制为本地 config/sources.deep_dive.local.yaml 启用。
+#   1. 国内 RSSHub 路由由 `citeline up` 自动拉起本地 Docker Desktop + RSSHub
+#   2. 标为 adapter: rss 的直连标准 RSS 完全不依赖 Docker，开箱即用（海外源走本机代理）
+#   3. 一键采集 + Stage 3 深度选品：
+#      `python -m citeline shortlist --sources config/sources.deep_dive.example.yaml --data-dir data/deep_dive_live --track deep_dive --llm-judge --synthesize`
 
 sources:
-  # === 1. 宏观统计、财政金融与司法公报（central_gov） ===
+  # === 1. 宏观统计、部委政策与央媒（central_gov / central_media） ===
   - name: "RSSHub-国家统计局数据发布"
     channel: "gov"
     actor_level: "central_gov"
@@ -22,58 +23,15 @@ sources:
     endpoint: "/gov/ndrc/xwdt"
     enabled: true
 
-  - name: "RSSHub-中国人民银行"
-    channel: "gov"
-    actor_level: "central_gov"
-    adapter: "rsshub"
-    endpoint: "/gov/pbc/goutongjiaoliu"
-    enabled: true
-
-  - name: "RSSHub-中国政府网最新政策"
-    channel: "gov"
-    actor_level: "central_gov"
-    adapter: "rsshub"
-    endpoint: "/gov/zhengce/zuixin"
-    enabled: true
-
-  - name: "RSSHub-最高人民法院"
-    channel: "gov"
-    actor_level: "central_gov"
-    adapter: "rsshub"
-    endpoint: "/gov/court/news"
-    enabled: true
-
-  - name: "RSSHub-教育部"
-    channel: "gov"
-    actor_level: "central_gov"
-    adapter: "rsshub"
-    endpoint: "/gov/moe/s78/A01"
-    enabled: true
-
-  - name: "RSSHub-人社部"
-    channel: "gov"
-    actor_level: "central_gov"
-    adapter: "rsshub"
-    endpoint: "/gov/mohrss/xwdt"
-    enabled: true
-
-  # === 2. 国内深度调查、思想评论与硬核产经（local_media / commercial_media） ===
-  - name: "RSSHub-澎湃思想市场"
+  - name: "人民网时政RSS"
     channel: "news_app"
-    actor_level: "local_media"
-    adapter: "rsshub"
-    endpoint: "/thepaper/list/25483"
-    location_hint: "上海"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "http://www.people.com.cn"
+    endpoint: "/rss/politics.xml"
     enabled: true
 
-  - name: "RSSHub-澎湃新闻财经"
-    channel: "news_app"
-    actor_level: "local_media"
-    adapter: "rsshub"
-    endpoint: "/thepaper/channel/25951"
-    location_hint: "上海"
-    enabled: true
-
+  # === 2. 国内深度调查、评论与硬核产经（local_media / commercial_media） ===
   - name: "RSSHub-南方周末"
     channel: "news_app"
     actor_level: "local_media"
@@ -110,14 +68,14 @@ sources:
     endpoint: "/huxiu/article"
     enabled: true
 
-  - name: "RSSHub-36氪深度"
+  - name: "RSSHub-观察者网头条"
     channel: "news_app"
     actor_level: "commercial_media"
     adapter: "rsshub"
-    endpoint: "/36kr/information/web_news"
+    endpoint: "/guancha/headline"
     enabled: true
 
-  # === 3. 跨国与区域对照信源（commercial_media，跨国制度/产业比较） ===
+  # === 3. 跨国与区域中文对照信源（commercial_media，跨国制度/产业比较） ===
   - name: "RSSHub-联合早报中国"
     channel: "news_app"
     actor_level: "commercial_media"
@@ -137,16 +95,64 @@ sources:
     actor_level: "commercial_media"
     adapter: "rsshub"
     endpoint: "/nikkei/cn"
-    enabled: false
+    enabled: true
 
-  # === 4. 全球科技、能源与科学政策直连 RSS（adapter: rss，不依赖 Docker，按代理环境开启） ===
-  - name: "Nature-News"
+  - name: "FT中文网RSS"
     channel: "news_app"
     actor_level: "commercial_media"
     adapter: "rss"
-    base_url: "https://www.nature.com"
-    endpoint: "/nature.rss"
-    enabled: false
+    base_url: "https://www.ftchinese.com"
+    endpoint: "/rss/feed"
+    enabled: true
+
+  - name: "BBC中文RSS"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://feeds.bbci.co.uk"
+    endpoint: "/zhongwen/simp/rss.xml"
+    enabled: true
+
+  # === 4. 全球产业、能源政策与顶级期刊直连 RSS（不依赖 Docker，极高稳定性） ===
+  - name: "Rest-of-World"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://restofworld.org"
+    endpoint: "/feed/"
+    enabled: true
+
+  - name: "Carbon-Brief"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://www.carbonbrief.org"
+    endpoint: "/feed/"
+    enabled: true
+
+  - name: "Economist-China"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://www.economist.com"
+    endpoint: "/china/rss.xml"
+    enabled: true
+
+  - name: "Economist-Finance"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://www.economist.com"
+    endpoint: "/finance-and-economics/rss.xml"
+    enabled: true
+
+  - name: "Economist-SciTech"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://www.economist.com"
+    endpoint: "/science-and-technology/rss.xml"
+    enabled: true
 
   - name: "MIT-Technology-Review"
     channel: "news_app"
@@ -154,7 +160,7 @@ sources:
     adapter: "rss"
     base_url: "https://www.technologyreview.com"
     endpoint: "/feed/"
-    enabled: false
+    enabled: true
 
   - name: "IEEE-Spectrum"
     channel: "news_app"
@@ -162,37 +168,28 @@ sources:
     adapter: "rss"
     base_url: "https://spectrum.ieee.org"
     endpoint: "/feeds/feed.rss"
+    enabled: true
+
+  - name: "Ars-Technica"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://feeds.arstechnica.com"
+    endpoint: "/arstechnica/index"
+    enabled: true
+
+  # === 5. 备选观察路由（当前 RSSHub 上游 503，默认关闭，日后可用 probe-sources --include-disabled 复查） ===
+  - name: "RSSHub-澎湃思想市场"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/thepaper/list/25483"
+    location_hint: "上海"
     enabled: false
 
-  # === 5. 地方治理与公共财政样本（全国均衡） ===
-  - name: "RSSHub-上观新闻"
-    channel: "news_app"
-    actor_level: "local_media"
+  - name: "RSSHub-最高人民法院"
+    channel: "gov"
+    actor_level: "central_gov"
     adapter: "rsshub"
-    endpoint: "/shobserver/home"
-    location_hint: "上海"
-    enabled: true
-
-  - name: "RSSHub-南方网广东要闻"
-    channel: "news_app"
-    actor_level: "local_media"
-    adapter: "rsshub"
-    endpoint: "/southcn/nfapp/column/38"
-    location_hint: "广东"
-    enabled: true
-
-  - name: "RSSHub-红星新闻"
-    channel: "news_app"
-    actor_level: "local_media"
-    adapter: "rsshub"
-    endpoint: "/cdsb/news"
-    location_hint: "四川"
-    enabled: true
-
-  - name: "RSSHub-极目新闻"
-    channel: "news_app"
-    actor_level: "local_media"
-    adapter: "rsshub"
-    endpoint: "/ctdsb/news"
-    location_hint: "湖北"
-    enabled: true
+    endpoint: "/gov/court/news"
+    enabled: false
