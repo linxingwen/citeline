@@ -115,6 +115,12 @@ class RuleBasedTopicScorer:
 _SHORTLIST_NOISE_RE = re.compile(
     r"(抽奖转发|明星八卦|粉丝控评|带货秒杀|恋情曝光|官宣分手|皮肤返场|抽卡概率|剧透预警|综艺首播|粉丝应援)"
 )
+_ROUTINE_MEETING_RE = re.compile(
+    r"(举办.{0,16}(?:研讨会|座谈会|培训班|宣讲会|论坛|年会)|召开.{0,12}(?:学习|传达|部署|动员|视频)会|开展.{0,10}调研考察|致贺信|致慰问信|表彰大会)"
+)
+_SUBSTANTIVE_POLICY_RE = re.compile(
+    r"(印发|施行|出台|修订|处罚|通报|调查组|典型案例|标准|补贴|增长\d|下降\d|遇难|事故|挂牌督办|并购|收购|采样)"
+)
 _PUBLIC_INTEREST_RE = re.compile(
     r"(通报|典型案例|条例|国标|新规|监管|调查组|事故|遇难|判决|裁定|预算|决算|补贴|医保|社保|养老|教育|高校|招生|物业|拆迁|违约|抽检|食品安全|芯片|并购|关税|利率|央行|最高法|最高检)"
 )
@@ -161,9 +167,13 @@ class ShortlistCandidate:
     silence_gaps: list[str] = field(default_factory=list)
     sample_links: list[dict[str, str]] = field(default_factory=list)
     items: list[UnifiedItem] = field(default_factory=list)
+    editorial_score: Optional[float] = None
+    dimension_scores: dict[str, float] = field(default_factory=dict)
+    topic_bucket: str = ""
+    editor_note: str = ""
 
     def to_summary_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "event_id": self.event_id,
             "title": self.title,
             "score": self.score,
@@ -176,6 +186,15 @@ class ShortlistCandidate:
             "silence_gaps": self.silence_gaps,
             "sample_links": self.sample_links,
         }
+        if self.editorial_score is not None:
+            out["editorial_score"] = self.editorial_score
+        if self.topic_bucket:
+            out["topic_bucket"] = self.topic_bucket
+        if self.editor_note:
+            out["editor_note"] = self.editor_note
+        if self.dimension_scores:
+            out["dimension_scores"] = self.dimension_scores
+        return out
 
 
 def build_event_shortlist(
@@ -287,7 +306,15 @@ def build_event_shortlist(
         pub_bonus = 1.5 if any(_PUBLIC_INTEREST_RE.search(it.raw_text[:400]) for it in g_items) else 0.0
         free_bonus = 1.5 if has_free_auth else 0.0
         pure_individual_penalty = -4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0
-        score = round(best_tier + convergence + pub_bonus + free_bonus + pure_individual_penalty, 2)
+        # Penalize routine ceremony/seminar press releases lacking concrete policy/data/incident deltas
+        is_routine = any(_ROUTINE_MEETING_RE.search(it.raw_text[:200]) for it in g_items) and not any(
+            _SUBSTANTIVE_POLICY_RE.search(it.raw_text[:300]) for it in g_items
+        )
+        routine_penalty = -3.8 if is_routine else 0.0
+        score = round(
+            max(0.0, best_tier + convergence + pub_bonus + free_bonus + pure_individual_penalty + routine_penalty),
+            2,
+        )
 
         rec_fmt: Literal["reference", "deep_dive"] = (
             "deep_dive" if (len(g_items) >= 4 and len(level_enums) >= 2 and pub_bonus > 0) else "reference"
@@ -331,22 +358,41 @@ def render_shortlist_markdown(
     candidates: list[ShortlistCandidate],
     *,
     generated_at: Optional[datetime] = None,
+    recommended_pack: Optional[list[ShortlistCandidate]] = None,
 ) -> str:
     """Render a concise editorial shortlist Markdown sheet for rapid human topic selection."""
     ts = (generated_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         f"# Citeline 备选选题推荐单（{ts}）",
         "",
-        f"共筛出 **{len(candidates)}** 个事件簇（按权威度、跨源印证与公共性排序）：",
+        f"共筛出 **{len(candidates)}** 个候选事件（按 8 维编辑部量表与权威印证排序）：",
         "",
     ]
+    if recommended_pack:
+        lines.append("## 本期推荐跨题材拼盘（直接可用）")
+        lines.append("")
+        for idx, p in enumerate(recommended_pack, start=1):
+            bkt = f"[{p.topic_bucket}] " if p.topic_bucket else ""
+            note = f" — {p.editor_note}" if p.editor_note else ""
+            lines.append(f"{idx}. **{bkt}{p.title}**（综合分 `{p.score}`）{note}")
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+
     for idx, c in enumerate(candidates, start=1):
         auth_tag = "含免费权威源" if c.has_free_authoritative else "需补一手免费源"
         fmt_tag = "深度专题 (`deep_dive`)" if c.recommended_format == "deep_dive" else "简报快讯 (`reference`)"
+        bkt_tag = f" ｜ **题材桶**：`{c.topic_bucket}`" if c.topic_bucket else ""
         lines.append(f"## {idx}. {c.title}")
         lines.append(
-            f"- **综合评分**：`{c.score}` ｜ **建议形态**：{fmt_tag} ｜ **信源状态**：{auth_tag}（{c.item_count} 条 / {len(c.distinct_sources)} 源）"
+            f"- **综合评分**：`{c.score}`{bkt_tag} ｜ **建议形态**：{fmt_tag} ｜ **信源状态**：{auth_tag}（{c.item_count} 条 / {len(c.distinct_sources)} 源）"
         )
+        if c.editor_note:
+            lines.append(f"- **总编点评**：{c.editor_note}")
+        if c.dimension_scores:
+            top_dims = sorted(c.dimension_scores.items(), key=lambda kv: kv[1], reverse=True)[:3]
+            dim_str = " / ".join(f"{k}:{v:g}" for k, v in top_dims)
+            lines.append(f"- **核心长板维**：{dim_str}")
         lines.append(f"- **覆盖来源**：{', '.join(c.distinct_sources[:6])}")
         if c.silence_gaps:
             lines.append(f"- **核查提示**：{'；'.join(c.silence_gaps)}")

@@ -98,7 +98,22 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--top-k", type=int, default=8, help="Maximum candidate topics to output (default: 8)")
     p_short.add_argument("--window-hours", type=int, default=72, help="Event clustering time window in hours (default: 72)")
     p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md)")
-    p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers when --sources is set")
+    p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama 8-dimension editorial judge on Stage 1 Top 20")
+    p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")
+
+    p_sync_bm = sub.add_parser("sync-benchmark", help="Sync golden Reference-Info & Bedtime News topics from GitHub archive")
+    p_sync_bm.add_argument("--ref-count", type=int, default=40, help="Number of latest Reference-Info episodes to sync (default: 40)")
+    p_sync_bm.add_argument("--main-count", type=int, default=20, help="Number of latest Bedtime News episodes to sync (default: 20)")
+    p_sync_bm.add_argument("--out", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Output benchmark JSON path")
+    p_sync_bm.add_argument("--proxy", default=None, help="Optional HTTP proxy URL (e.g. http://127.0.0.1:7896)")
+
+    p_eval = sub.add_parser("eval-shortlist", help="Evaluate shortlist ranking precision and noise leakage against golden benchmark")
+    p_eval.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Path to synced golden_topics.json")
+    p_eval.add_argument("--data-dir", type=Path, default=None, help="Archive directory supplying real negative/noise items")
+    p_eval.add_argument("--top-k", type=int, default=10, help="Top-K cutoff for evaluation (default: 10)")
+    p_eval.add_argument("--samples", type=int, default=12, help="Number of positives and negatives to mix (default: 12)")
+    p_eval.add_argument("--llm-judge", action="store_true", help="Evaluate with Stage 2 local Ollama 8-dimension editorial judge")
+    p_eval.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama")
 
     p_verify = sub.add_parser("verify", help="Verify an InvestigationBrief JSON via FactGate")
     p_verify.add_argument("--brief", type=Path, required=True, help="Path to InvestigationBrief JSON")
@@ -372,7 +387,71 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "sync-benchmark":
+        from citeline.investigate.benchmark import sync_benchmark_topics
+
+        ds = sync_benchmark_topics(
+            args.out,
+            reference_count=args.ref_count,
+            main_count=args.main_count,
+            proxy=args.proxy,
+        )
+        print(
+            json.dumps(
+                {
+                    "out": str(args.out),
+                    "reference_episodes": ds.reference_episodes,
+                    "main_episodes": ds.main_episodes,
+                    "total_topics": len(ds.topics),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "eval-shortlist":
+        from citeline.investigate.benchmark import BenchmarkDataset, evaluate_shortlist_against_benchmark
+        from citeline.investigate.editorial_judge import rerank_shortlist_with_llm
+        from citeline.investigate.funnel import build_event_shortlist
+
+        ds = BenchmarkDataset.model_validate_json(args.benchmark.read_text(encoding="utf-8"))
+        # Pick real routine/community/low-signal negative samples from archive
+        all_items = store.list_all()
+        neg_pool = [
+            it
+            for it in all_items
+            if it.actor_level.value == "individual"
+            or any(k in it.raw_text[:200] for k in ("研讨会", "座谈会", "视频会议", "学习", "论坛", "吃什么"))
+        ]
+        if len(neg_pool) < args.samples:
+            neg_pool = all_items[-args.samples :]
+
+        llm = None
+        if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
+            llm_chk = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
+            if llm_chk.ready or cfg.llm_fallback_base_url:
+                llm = build_llm_client(cfg)
+
+        def _rank(mixed_items, k):
+            stage1 = build_event_shortlist(mixed_items, window_hours=72, max_age_days=30, top_k=max(24, k * 2))
+            if llm is not None:
+                return rerank_shortlist_with_llm(stage1, llm, top_k=k)
+            return stage1[:k]
+
+        report = evaluate_shortlist_against_benchmark(
+            ds,
+            neg_pool,
+            rank_fn=_rank,
+            sample_positives=args.samples,
+            sample_negatives=args.samples,
+            top_k=args.top_k,
+        )
+        print(json.dumps({"mode": "llm_judge" if llm else "rules_only", **report}, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "shortlist":
+        from citeline.investigate.editorial_judge import pick_diverse_episode_pack, rerank_shortlist_with_llm
         from citeline.investigate.funnel import build_event_shortlist, render_shortlist_markdown
 
         if args.sources is not None:
@@ -380,20 +459,36 @@ def main(argv: list[str] | None = None) -> int:
             if not args.no_auto_start:
                 ensure_collect_services(cfg, adapters=adapters, auto_start=True)
             CollectRunner(store, save_snapshots=False).run(adapters)
+
+        stage1_k = max(20, args.top_k * 2) if args.llm_judge else args.top_k
         candidates = build_event_shortlist(
             store.list_all(),
             store=store,
             window_hours=args.window_hours,
-            top_k=args.top_k,
+            top_k=stage1_k,
         )
+        if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
+            llm_chk = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
+            if llm_chk.ready or cfg.llm_fallback_base_url:
+                llm = build_llm_client(cfg)
+                candidates = rerank_shortlist_with_llm(candidates, llm, top_k=args.top_k)
+            else:
+                candidates = candidates[: args.top_k]
+
+        rec_pack = pick_diverse_episode_pack(candidates, count=min(4, len(candidates)))
         md_path = args.out_md or (store.root_dir / "shortlist.md")
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(render_shortlist_markdown(candidates), encoding="utf-8")
+        md_path.write_text(
+            render_shortlist_markdown(candidates, recommended_pack=rec_pack),
+            encoding="utf-8",
+        )
         print(
             json.dumps(
                 {
                     "shortlist_md": str(md_path),
+                    "mode": "llm_judge" if args.llm_judge else "rules_only",
                     "count": len(candidates),
+                    "recommended_pack": [p.title for p in rec_pack],
                     "candidates": [c.to_summary_dict() for c in candidates],
                 },
                 ensure_ascii=False,

@@ -1,0 +1,195 @@
+"""Tests for 8-dimension Editorial Judge, non-linear scoring, routine-meeting penalty, and golden benchmark."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from citeline.investigate.benchmark import (
+    BenchmarkDataset,
+    BenchmarkTopic,
+    evaluate_shortlist_against_benchmark,
+    parse_archive_frontmatter,
+)
+from citeline.investigate.editorial_judge import (
+    EditorialScorecard,
+    compute_editorial_score,
+    pick_diverse_episode_pack,
+    rerank_shortlist_with_llm,
+)
+from citeline.investigate.funnel import ShortlistCandidate, build_event_shortlist, render_shortlist_markdown
+from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+
+
+def _item(title: str, raw_text: str, *, level: ActorLevel = ActorLevel.LOCAL_MEDIA, ch: Channel = Channel.NEWS_APP) -> UnifiedItem:
+    now = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
+    return UnifiedItem.create(
+        channel=ch,
+        actor_level=level,
+        source_name="测试源",
+        published_at=now,
+        collected_at=now,
+        url=f"https://example.com/{abs(hash(title))}",
+        title=title,
+        raw_text=raw_text,
+    )
+
+
+def test_nonlinear_peak_strength_editorial_scoring() -> None:
+    # Strong single/double-peak topic (like "34m crosswalk 12s green light") must score high despite macro_industry=0
+    sharp_topic = EditorialScorecard(
+        event_id="e1",
+        livelihood_scale=7.5,
+        institutional_friction=9.5,
+        quantifiable_anomaly=8.5,
+        accountability=7.0,
+        structural_signal=5.0,
+        macro_industry=0.0,
+        fact_delta=8.5,
+        verifiability=8.0,
+        topic_bucket="制度张力",
+        is_routine_fluff=False,
+        editor_note="基础设施设计与责任划分存在强烈现实张力",
+    )
+    routine_fluff = EditorialScorecard(
+        event_id="e2",
+        livelihood_scale=3.0,
+        institutional_friction=0.0,
+        quantifiable_anomaly=0.0,
+        accountability=0.0,
+        structural_signal=1.0,
+        macro_industry=4.0,
+        fact_delta=1.0,
+        verifiability=9.0,
+        topic_bucket="例行通稿/噪音",
+        is_routine_fluff=True,
+        editor_note="无实质政策落地的例行研讨会通稿",
+    )
+    s_sharp = compute_editorial_score(sharp_topic)
+    s_fluff = compute_editorial_score(routine_fluff)
+    assert s_sharp >= 8.5
+    assert s_fluff <= 1.5
+
+
+def test_stage1_demotes_routine_seminars_without_killing_real_policy() -> None:
+    seminar = _item(
+        "国家发展改革委举办第十六届中青年干部经济研讨会",
+        "国家发展改革委举办第十六届中青年干部经济研讨会，围绕高质量发展开展交流发言。",
+        level=ActorLevel.CENTRAL_GOV,
+        ch=Channel.GOV,
+    )
+    real_policy = _item(
+        "国家发展改革委印发新能源汽车充电设施补贴标准",
+        "国家发展改革委印发新能源汽车充电设施补贴标准，明确2026年补贴增长15%。",
+        level=ActorLevel.CENTRAL_GOV,
+        ch=Channel.GOV,
+    )
+    breaking = _item(
+        "天问二号探测器首次成功开展小行星采样",
+        "天问二号探测器首次成功开展小行星采样，取得深空探测重大突破。",
+        level=ActorLevel.CENTRAL_MEDIA,
+        ch=Channel.NEWS_APP,
+    )
+    cands = build_event_shortlist([seminar, real_policy, breaking], top_k=5)
+    titles = [c.title for c in cands]
+    assert titles.index(real_policy.title) < titles.index(seminar.title)
+    assert titles.index(breaking.title) < titles.index(seminar.title)
+
+
+def test_parse_archive_frontmatter_and_benchmark_eval() -> None:
+    md = """---
+title: 【参考信息682】零元面馆关停；极高发展水平
+description: 南京“零元面馆”殷巷店暂停营业，街道办称没有要求过。五部门动员退休医生中70岁以下下基层。34米宽的人行道，绿灯只有12秒，成都残疾男子被撞身亡。
+date: 2026-12-05T13:03:33.976Z
+---
+# Tabs
+"""
+    topics = parse_archive_frontmatter(md, show_type="reference", episode_num=682)
+    assert len(topics) == 3
+    assert "零元面馆" in topics[0].summary
+    assert topics[0].date == "2026-12-05"
+
+    ds = BenchmarkDataset(synced_at="2026-12-07T00:00:00Z", reference_episodes=1, topics=topics)
+    negs = [
+        _item("某部门举办第十六届青年研讨会", "某部门举办第十六届青年研讨会并开展交流发言。", level=ActorLevel.CENTRAL_GOV, ch=Channel.GOV),
+        _item("大家午饭吃什么随便聊聊", "大家午饭吃什么随便聊聊日常感想，无任何新闻事实。", level=ActorLevel.INDIVIDUAL),
+    ]
+    report = evaluate_shortlist_against_benchmark(
+        ds,
+        negs,
+        rank_fn=lambda mixed, k: build_event_shortlist(mixed, top_k=k),
+        sample_positives=3,
+        sample_negatives=2,
+        top_k=3,
+    )
+    assert report["top_k_precision"] >= 0.66
+
+
+def test_llm_rerank_and_diverse_pack_and_fallback() -> None:
+    class _FakeLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            return {
+                "scores": [
+                    {
+                        "event_id": "a",
+                        "livelihood_scale": 9,
+                        "institutional_friction": 8,
+                        "quantifiable_anomaly": 7,
+                        "accountability": 8,
+                        "structural_signal": 6,
+                        "macro_industry": 1,
+                        "fact_delta": 9,
+                        "verifiability": 9,
+                        "topic_bucket": "民生政策",
+                        "is_routine_fluff": False,
+                        "editor_note": "直接影响全国业主物业费权益",
+                    },
+                    {
+                        "event_id": "b",
+                        "livelihood_scale": 2,
+                        "institutional_friction": 0,
+                        "quantifiable_anomaly": 0,
+                        "accountability": 0,
+                        "structural_signal": 1,
+                        "macro_industry": 2,
+                        "fact_delta": 1,
+                        "verifiability": 8,
+                        "topic_bucket": "例行通稿/噪音",
+                        "is_routine_fluff": True,
+                        "editor_note": "例行会议通稿无实质增量",
+                    },
+                ]
+            }
+
+    c1 = ShortlistCandidate(
+        event_id="b",
+        title="某部委召开研讨会",
+        score=6.0,
+        recommended_format="reference",
+        item_count=1,
+        distinct_sources=["某部委"],
+        distinct_channels=["gov"],
+        distinct_actor_levels=["central_gov"],
+        has_free_authoritative=True,
+    )
+    c2 = ShortlistCandidate(
+        event_id="a",
+        title="最高法发布物业费典型案例",
+        score=5.0,
+        recommended_format="reference",
+        item_count=1,
+        distinct_sources=["澎湃新闻"],
+        distinct_channels=["news_app"],
+        distinct_actor_levels=["local_media"],
+        has_free_authoritative=True,
+    )
+    reranked = rerank_shortlist_with_llm([c1, c2], _FakeLLM(), top_k=2)
+    assert reranked[0].event_id == "a"
+    assert reranked[0].editor_note == "直接影响全国业主物业费权益"
+
+    pack = pick_diverse_episode_pack(reranked, count=4)
+    assert len(pack) == 1 and pack[0].event_id == "a"  # fluff excluded
+    md = render_shortlist_markdown(reranked, recommended_pack=pack)
+    assert "本期推荐跨题材拼盘" in md
+    assert "总编点评" in md
