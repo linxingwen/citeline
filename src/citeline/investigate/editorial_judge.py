@@ -107,7 +107,7 @@ class DeepDiveScorecard(BaseModel):
 
 
 def compute_deep_dive_score(card: DeepDiveScorecard) -> float:
-    """Top-3 composite peak aggregation for 10-15 min deep-dive topics (needs causal + comparative/data depth)."""
+    """Top-3 composite peak aggregation for 10-15 min deep-dive topics with causal-depth floor."""
     core_vals = sorted(
         [
             card.explanatory_chain,
@@ -120,10 +120,13 @@ def compute_deep_dive_score(card: DeepDiveScorecard) -> float:
         reverse=True,
     )
     p1, p2, p3 = core_vals[0], core_vals[1], core_vals[2]
-    base = 0.38 * p1 + 0.24 * p2 + 0.18 * p3 + 0.20 * card.verifiability
+    # Keep verifiability as a guardrail (0.10) so bland official press releases cannot outrank deep analysis
+    base = 0.42 * p1 + 0.28 * p2 + 0.20 * p3 + 0.10 * card.verifiability
+    if card.explanatory_chain < 5.0:
+        base *= 0.65
     penalty = 0.0
     if card.is_routine_fluff or card.topic_bucket == "例行通稿/噪音":
-        penalty += 4.0
+        penalty += 5.0
     if card.verifiability <= 2.5:
         penalty += 2.0
     return round(max(0.0, base - penalty), 2)
@@ -276,13 +279,17 @@ def _coerce_deep_dive_scorecard(raw: dict[str, Any], fallback_eid: str) -> Optio
 def _infer_deep_dive_bucket(card: DeepDiveScorecard, title: str = "") -> str:
     if card.is_routine_fluff:
         return "例行通稿/噪音"
-    if any(k in title for k in ("美国", "日本", "韩国", "越南", "新加坡", "欧洲", "俄", "印", "跨国", "关税", "海外")):
+    if any(k in title for k in ("美国", "白宫", "以色列", "内塔尼亚胡", "日本", "韩国", "越南", "新加坡", "欧洲", "俄", "印", "跨国", "关税", "海外")):
         return "国际与跨国对比"
-    if any(k in title for k in ("财政", "预算", "决算", "地方债", "税", "医保", "养老", "社保", "延退")):
-        return "财政与治理"
-    if any(k in title for k in ("能源", "核电", "光伏", "电网", "铁路", "基建", "高铁", "水利", "碳")):
+    if any(k in title for k in ("能源", "核电", "光伏", "电网", "铁路", "基建", "高铁", "水利", "隧道", "降水", "气候", "碳")):
         return "能源基建与环境"
-    if card.topic_bucket in DEEP_DIVE_BUCKETS and card.topic_bucket != "产业与科技":
+    if any(k in title for k in ("芯片", "半导体", "CUDA", "大模型", "国产模型", "AI", "量子", "自动驾驶", "机器人", "航天")):
+        return "产业与科技"
+    if any(k in title for k in ("财政", "预算", "决算", "地方债", "税", "医保", "养老", "社保", "延退", "康养", "三甲", "人口", "生育")):
+        return "财政与治理"
+    if any(k in title for k in ("被查", "受审", "公诉", "打虎", "高官", "反腐", "问责", "通报")):
+        return "财政与治理"
+    if card.topic_bucket in DEEP_DIVE_BUCKETS and card.topic_bucket not in ("产业与科技", "商业与制度剖析"):
         return card.topic_bucket
     dim_to_bucket = {
         "explanatory_chain": "商业与制度剖析",
@@ -364,7 +371,7 @@ def rerank_shortlist_with_llm(
                 c.editor_angle = card.editor_angle
                 c.recommended_format = "deep_dive"
                 rule_norm = min(10.0, max(0.0, c.score))
-                c.score = round(0.78 * ed_score + 0.22 * rule_norm, 2)
+                c.score = round(0.82 * ed_score + 0.18 * rule_norm, 2)
             elif isinstance(card, EditorialScorecard):
                 ed_score = compute_editorial_score(card)
                 c.editorial_score = ed_score

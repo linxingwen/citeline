@@ -499,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
             CollectRunner(store, save_snapshots=False).run(adapters)
 
         track = args.track
-        stage1_k = max(20, args.top_k * 2) if args.llm_judge else args.top_k
+        stage1_floor = 28 if track == "deep_dive" else 20
+        stage1_k = max(stage1_floor, args.top_k * 2) if args.llm_judge else args.top_k
         candidates = build_event_shortlist(
             store.list_all(),
             store=store,

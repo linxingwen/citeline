@@ -116,7 +116,11 @@ _SHORTLIST_NOISE_RE = re.compile(
     r"(抽奖转发|明星八卦|粉丝控评|带货秒杀|恋情曝光|官宣分手|皮肤返场|抽卡概率|剧透预警|综艺首播|粉丝应援)"
 )
 _ROUTINE_MEETING_RE = re.compile(
-    r"(举办.{0,16}(?:研讨会|座谈会|培训班|宣讲会|论坛|年会)|召开.{0,12}(?:学习|传达|部署|动员|视频)会|开展.{0,10}调研考察|致贺信|致慰问信|表彰大会)"
+    r"(举办.{0,16}(?:研讨会|座谈会|培训班|宣讲会|论坛|年会)|"
+    r"(?:主持)?召开.{0,14}(?:学习|传达|部署|动员|视频|座谈|推进|专题)会|"
+    r"(?:战略经济|宏观经济政策)对话(?:成功)?(?:召开|举行)|"
+    r"开展.{0,10}调研考察|会见.{0,12}(?:一行|代表团)|出席.{0,12}(?:开幕式|闭幕式|峰会|论坛)|"
+    r"致贺信|致慰问信|表彰大会)"
 )
 _SUBSTANTIVE_POLICY_RE = re.compile(
     r"(印发|施行|出台|修订|处罚|通报|调查组|典型案例|标准|补贴|增长\d|下降\d|遇难|事故|挂牌督办|并购|收购|采样)"
@@ -125,15 +129,33 @@ _PUBLIC_INTEREST_RE = re.compile(
     r"(通报|典型案例|条例|国标|新规|监管|调查组|事故|遇难|判决|裁定|预算|决算|补贴|医保|社保|养老|教育|高校|招生|物业|拆迁|违约|抽检|食品安全|芯片|并购|关税|利率|央行|最高法|最高检)"
 )
 _DEEP_DIVE_SIGNAL_RE = re.compile(
-    r"(财政|地方债|税收|转移支付|预算|决算|人口|老龄化|出生率|延退|延迟退休|产业|产业链|供应链|产能|基建|铁路|电网|能源|核电|光伏|新能源|芯片|半导体|航天|白皮书|统计公报|研究报告|改革|试点|制度|模式|跨国|海外|越南|日本|韩国|美国|欧洲|新加坡|对比|历史|十年|转型|并购|重组)"
+    r"(财政|地方债|税收|转移支付|预算|决算|人口|老龄化|出生率|延退|延迟退休|医保|社保|养老|警力|校园安全|"
+    r"产业链|供应链|产能|基建|铁路|隧道|电网|能源|核电|光伏|芯片|半导体|航天|气候|降水|粮食|"
+    r"白皮书|统计公报|研报|研究报告|年报|裁判文书|工业利润|外资|关税|跨国|海外|越南|日本|韩国|美国|欧洲|新加坡|对比|十年|并购)"
 )
 _CLEAN_TOKEN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_headline_text(raw: str) -> str:
+    txt = _HTML_TAG_RE.sub("", raw or "").strip()
+    txt = re.sub(r"\s+", " ", txt)
+    # Strip trailing wire-service body after "|" (e.g. "Headline | Body snippet...")
+    if " | " in txt:
+        head = txt.split(" | ", 1)[0].strip()
+        if len(head) >= 6:
+            txt = head
+    elif "|" in txt and txt.find("|") >= 8 and len(txt) > 36:
+        head = txt.split("|", 1)[0].strip()
+        if len(head) >= 6:
+            txt = head
+    return txt
 
 
 def _headline_for_item(item: UnifiedItem) -> str:
     if item.title and item.title.strip():
-        return item.title.strip()
-    first = (item.raw_text or "").splitlines()[0].strip()
+        return _clean_headline_text(item.title)
+    first = _clean_headline_text((item.raw_text or "").splitlines()[0])
     for sep in ("。", "！", "？", "；"):
         pos = first.find(sep)
         if 6 <= pos <= 42:
@@ -245,7 +267,9 @@ def build_event_shortlist(
     ordered = sorted(cleaned, key=lambda x: x.published_at)
     window = timedelta(hours=eff_window_hours)
 
-    # Each group: (union_bigrams, union_event_tokens, items_list)
+    # Each group: (anchor_bigrams, anchor_event_tokens, items_list) - compare against anchor to prevent cluster drift
+    eff_jaccard = max(title_jaccard, 0.34) if track == "deep_dive" else title_jaccard
+    min_shared_toks = 3 if track == "deep_dive" else 2
     groups: list[tuple[set[str], set[str], list[UnifiedItem]]] = []
     for it in ordered:
         bg = _title_bigrams(_headline_for_item(it))
@@ -253,31 +277,40 @@ def build_event_shortlist(
         best_idx = -1
         best_sim = 0.0
         for idx, (g_bg, g_toks, g_items) in enumerate(groups):
-            if abs(it.published_at - g_items[-1].published_at) > window:
+            if abs(it.published_at - g_items[0].published_at) > window:
                 continue
             sim = _jaccard(bg, g_bg)
             shared_toks = len(toks & g_toks)
-            if sim >= title_jaccard or shared_toks >= 2:
+            if sim >= eff_jaccard or (shared_toks >= min_shared_toks and sim >= 0.10):
                 rank_val = sim + shared_toks * 0.15
                 if rank_val > best_sim:
                     best_sim = rank_val
                     best_idx = idx
         if best_idx >= 0:
-            g_bg, g_toks, g_items = groups[best_idx]
-            g_bg.update(bg)
-            g_toks.update(toks)
+            _, _, g_items = groups[best_idx]
             g_items.append(it)
         else:
             groups.append((set(bg), set(toks), [it]))
 
-    tier_weight = {
-        ActorLevel.CENTRAL_GOV: 3.5,
-        ActorLevel.LOCAL_GOV: 3.0,
-        ActorLevel.CENTRAL_MEDIA: 2.5,
-        ActorLevel.LOCAL_MEDIA: 2.2,
-        ActorLevel.COMMERCIAL_MEDIA: 1.2,
-        ActorLevel.INDIVIDUAL: 0.3,
-    }
+    if track == "deep_dive":
+        # Give professional investigative, financial, international, and science media a level starting line
+        tier_weight = {
+            ActorLevel.CENTRAL_GOV: 2.6,
+            ActorLevel.LOCAL_GOV: 2.4,
+            ActorLevel.CENTRAL_MEDIA: 2.4,
+            ActorLevel.LOCAL_MEDIA: 2.5,
+            ActorLevel.COMMERCIAL_MEDIA: 2.5,
+            ActorLevel.INDIVIDUAL: 0.3,
+        }
+    else:
+        tier_weight = {
+            ActorLevel.CENTRAL_GOV: 3.5,
+            ActorLevel.LOCAL_GOV: 3.0,
+            ActorLevel.CENTRAL_MEDIA: 2.5,
+            ActorLevel.LOCAL_MEDIA: 2.2,
+            ActorLevel.COMMERCIAL_MEDIA: 1.2,
+            ActorLevel.INDIVIDUAL: 0.3,
+        }
     tier_priority = {
         ActorLevel.CENTRAL_GOV: 5,
         ActorLevel.LOCAL_GOV: 4,
@@ -298,15 +331,26 @@ def build_event_shortlist(
         lead = max(g_items, key=lambda x: (tier_priority.get(x.actor_level, 0), x.published_at.timestamp()))
         title = _headline_for_item(lead)
 
-        # Check whether cluster has at least one free authoritative source
-        has_free_auth = False
-        for it in g_items:
-            if it.actor_level in (
+        # Check whether cluster has at least one free authoritative/institutional source
+        auth_levels = (
+            (
                 ActorLevel.CENTRAL_GOV,
                 ActorLevel.LOCAL_GOV,
                 ActorLevel.CENTRAL_MEDIA,
                 ActorLevel.LOCAL_MEDIA,
-            ):
+                ActorLevel.COMMERCIAL_MEDIA,
+            )
+            if track == "deep_dive"
+            else (
+                ActorLevel.CENTRAL_GOV,
+                ActorLevel.LOCAL_GOV,
+                ActorLevel.CENTRAL_MEDIA,
+                ActorLevel.LOCAL_MEDIA,
+            )
+        )
+        has_free_auth = False
+        for it in g_items:
+            if it.actor_level in auth_levels:
                 snap = snap_store.get_snapshot(it.item_id) if snap_store else None
                 is_pw = (snap.paywalled if snap else False) or detect_paywall_text(it.raw_text)
                 if not is_pw:
@@ -318,18 +362,21 @@ def build_event_shortlist(
         pub_bonus = 1.5 if any(_PUBLIC_INTEREST_RE.search(it.raw_text[:400]) for it in g_items) else 0.0
         deep_bonus = 0.0
         if track == "deep_dive":
-            if any(_DEEP_DIVE_SIGNAL_RE.search(it.raw_text[:500]) for it in g_items):
+            if any(_DEEP_DIVE_SIGNAL_RE.search(it.raw_text[:600]) for it in g_items):
                 deep_bonus += 2.0
+            # Reward long-form investigative/analytical reporting over one-line wire flashes
+            if any(len(it.raw_text or "") >= 550 for it in g_items):
+                deep_bonus += 1.0
             span_hours = (max(it.published_at for it in g_items) - min(it.published_at for it in g_items)).total_seconds() / 3600.0
             if span_hours >= 24.0 or len(sources) >= 2:
                 deep_bonus += 0.8
         free_bonus = 1.5 if has_free_auth else 0.0
         pure_individual_penalty = -4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0
-        # Penalize routine ceremony/seminar press releases lacking concrete policy/data/incident deltas
-        is_routine = any(_ROUTINE_MEETING_RE.search(it.raw_text[:200]) for it in g_items) and not any(
-            _SUBSTANTIVE_POLICY_RE.search(it.raw_text[:300]) for it in g_items
+        # Penalize routine ceremony/seminar/diplomatic-dialogue press releases lacking concrete policy/data deltas
+        is_routine = any(_ROUTINE_MEETING_RE.search(it.raw_text[:240]) for it in g_items) and not any(
+            _SUBSTANTIVE_POLICY_RE.search(it.raw_text[:320]) for it in g_items
         )
-        routine_penalty = -3.8 if is_routine else 0.0
+        routine_penalty = -5.0 if (is_routine and track == "deep_dive") else (-3.8 if is_routine else 0.0)
         score = round(
             max(
                 0.0,

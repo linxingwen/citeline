@@ -392,3 +392,61 @@ def test_deep_dive_sources_template_loads_cleanly() -> None:
     assert len(sources) >= 20
     assert any(s.adapter == "rss" for s in sources)
     assert any(s.adapter == "rsshub" for s in sources)
+
+
+def test_deep_dive_fair_starting_line_html_cleanup_and_no_cross_topic_merge() -> None:
+    now = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
+    gov_symposium = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="某部委",
+        published_at=now,
+        collected_at=now,
+        url="https://example.gov.cn/symposium",
+        title="某主任主持召开民营企业座谈会听取意见",
+        raw_text="某主任主持召开民营企业座谈会，围绕抓好经济工作落实听取与会代表意见建议。",
+    )
+    deep_commercial = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.COMMERCIAL_MEDIA,
+        source_name="联合早报",
+        published_at=now,
+        collected_at=now,
+        url="https://example.com/cross-border",
+        title="<b>跨国产业链与外资变化深度观察 |</b> 详细正文",
+        raw_text="跨国产业链与外资变化深度观察，涵盖日本、越南与东南亚关税及十年对比。" + "详实分析内容。" * 100,
+    )
+    unrelated_a = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.LOCAL_MEDIA,
+        source_name="媒体A",
+        published_at=now,
+        collected_at=now,
+        url="https://example.com/korea",
+        title="韩国紧急戒严风波两年后仍零终审",
+        raw_text="韩国紧急戒严风波两年后仍零终审，引发社会对宪政制度的持续讨论。",
+    )
+    unrelated_b = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.COMMERCIAL_MEDIA,
+        source_name="媒体B",
+        published_at=now,
+        collected_at=now,
+        url="https://example.com/us",
+        title="获任美国白宫新闻秘书并发表强硬表态",
+        raw_text="美国白宫宣布新任新闻秘书人选，就对外政策发表强硬表态。",
+    )
+
+    cands = build_event_shortlist(
+        [gov_symposium, deep_commercial, unrelated_a, unrelated_b],
+        track="deep_dive",
+        top_k=5,
+    )
+    titles = [c.title for c in cands]
+    # HTML tags & wire body suffix stripped
+    assert "跨国产业链与外资变化深度观察" in titles
+    assert all("<b>" not in t for t in titles)
+    # Deep commercial long-form outranks routine gov symposium
+    assert titles.index("跨国产业链与外资变化深度观察") < titles.index(gov_symposium.title)
+    # Unrelated Korea & US stories must stay separate clusters
+    assert len(cands) == 4
