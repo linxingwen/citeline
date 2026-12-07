@@ -350,3 +350,25 @@ def ensure_local_llm(
         endpoint=base_url,
         hint="已尝试启动 `ollama serve` 但超时未响应，请检查本机 Ollama 应用状态。",
     )
+
+
+def probe_ytdlp(
+    *,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    find_spec_fn: Optional[Callable[[str], Any]] = None,
+) -> dict[str, Any]:
+    """Optional dependency probe for yt-dlp (CLI executable or project venv Python module)."""
+    import importlib.util
+
+    finder = find_spec_fn or importlib.util.find_spec
+    exe = which_fn("yt-dlp")
+    if exe:
+        return {"available": True, "mode": "cli", "path": exe, "hint": ""}
+    if finder("yt_dlp") is not None:
+        return {"available": True, "mode": "module", "path": sys.executable, "hint": ""}
+    return {
+        "available": False,
+        "mode": None,
+        "path": None,
+        "hint": "可选视频采集依赖未安装（不影响图文流程）；如需启用 yt-dlp 字幕/音轨采集，请在项目虚拟环境中运行 `pip install yt-dlp`。",
+    }

@@ -436,3 +436,130 @@ def pick_diverse_episode_pack(
             picked_bgs.append(_title_bigrams(c.title))
             picked_ids.add(c.event_id)
     return picked
+
+
+class SynthesizedProposal(BaseModel):
+    """Stage 3 cross-story deep-dive proposal combining 1-3 related candidates into one contestable thesis."""
+
+    proposal_id: str = Field(..., min_length=1)
+    title: str = Field(..., min_length=1)
+    thesis: str = Field(..., min_length=1)
+    source_event_ids: list[str] = Field(default_factory=list)
+    why_deep_dive: str = Field(default="")
+    three_angles: list[str] = Field(default_factory=list)
+    topic_bucket: str = Field(default="商业与制度剖析")
+    score: float = Field(default=7.5, ge=0.0, le=10.0)
+
+
+_SYNTHESIS_SYSTEM_PROMPT = """你是一位顶级深度时政与产经专栏总编（对标马督工《睡前消息》主节目水准）。
+现在给你最多 25 条已经过初筛的新闻候选事件，请你完成 **Stage 3 跨条合成提案**，提炼出最多 3 个最值得做 10–15 分钟周末深度专题的王牌大题。
+
+核心要求：
+1. **优先跨条拼合**：主动寻找 2–3 条存在因果链、数据反差（如“工业利润+16% vs 社零+1%”）、产业链上下游或跨国对照关系的候选事件，合并为一个大命题；若单条本身极具长周期纵深（如大型调查/跨国产业），也可单条成题。
+2. **必须是“可证伪论点”，严禁写“论文题目”**：
+   - 坏例子（禁止）：“三甲医院转型康养产业的路径与成效”（无观点、不可争论）
+   - 好例子（推荐）：“三甲医院下场做康养，本质是用医保与编制信用补贴老龄化消费，而非商业模式跑通”
+3. **零幻觉引用**：`source_event_ids` 只能填写输入候选列表中真实存在的 `event_id`，严禁编造。
+4. 给出 3 条简洁的深挖追问（历史纵深 / 跨国区域对照 / 财政与利益链）。
+
+严格输出 JSON：
+{
+  "proposals": [
+    {
+      "proposal_id": "P1",
+      "title": "不超过26字的硬核专题标题",
+      "thesis": "不超过48字的一句话可证伪核心论点",
+      "source_event_ids": ["eid1", "eid2"],
+      "why_deep_dive": "不超过45字，说明为何值得做15分钟长专题",
+      "three_angles": ["历史问：...", "对照问：...", "财政/利益问：..."],
+      "topic_bucket": "产业与科技|财政与治理|国际与跨国对比|社会结构与人口|能源基建与环境|商业与制度剖析",
+      "score": 8.5
+    }
+  ]
+}"""
+
+
+def synthesize_deep_dive_proposals(
+    candidates: list[ShortlistCandidate],
+    llm: Any,
+    *,
+    golden_examples: Optional[list[str]] = None,
+    max_proposals: int = 3,
+) -> list[SynthesizedProposal]:
+    """Run Stage 3 cross-story synthesis to combine related candidates into contestable deep-dive proposals."""
+    if not candidates or llm is None:
+        return []
+
+    pool = [c for c in candidates if c.topic_bucket != "例行通稿/噪音"][:20]
+    if not pool:
+        pool = candidates[:20]
+    ref_to_eid = {f"E{idx}": c.event_id for idx, c in enumerate(pool, start=1)}
+    valid_ids = set(ref_to_eid.values())
+
+    payload: dict[str, Any] = {
+        "candidates": [
+            {
+                "event_id": f"E{idx}",
+                "title": c.title,
+                "sources": c.distinct_sources[:3],
+                "topic_bucket": c.topic_bucket,
+                "score": c.score,
+                "snippet": (c.items[0].raw_text[:140] if c.items else ""),
+            }
+            for idx, c in enumerate(pool, start=1)
+        ]
+    }
+    if golden_examples:
+        payload["style_reference_examples"] = [g[:90] for g in golden_examples[:4]]
+
+    try:
+        resp = llm.complete_json(
+            system_prompt=_SYNTHESIS_SYSTEM_PROMPT,
+            user_prompt=json.dumps(payload, ensure_ascii=False),
+        )
+        rows = resp.get("proposals") if isinstance(resp, dict) else None
+        if not isinstance(rows, list):
+            return []
+        proposals: list[SynthesizedProposal] = []
+        for idx, row in enumerate(rows[: max(1, max_proposals)], start=1):
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()[:36]
+            thesis = str(row.get("thesis") or "").strip()[:80]
+            if not title or not thesis:
+                continue
+            raw_ids = row.get("source_event_ids") or []
+            clean_ids: list[str] = []
+            for raw_id in raw_ids:
+                s_id = str(raw_id).strip()
+                if s_id in ref_to_eid:
+                    clean_ids.append(ref_to_eid[s_id])
+                elif s_id in valid_ids:
+                    clean_ids.append(s_id)
+            if not clean_ids:
+                continue
+            bucket = str(row.get("topic_bucket") or "商业与制度剖析").strip()
+            if bucket not in DEEP_DIVE_BUCKETS:
+                bucket = "商业与制度剖析"
+            try:
+                sc = max(0.0, min(10.0, float(row.get("score", 7.5))))
+            except (TypeError, ValueError):
+                sc = 7.5
+            angles = [str(a).strip()[:60] for a in (row.get("three_angles") or []) if str(a).strip()][:3]
+            proposals.append(
+                SynthesizedProposal(
+                    proposal_id=str(row.get("proposal_id") or f"P{idx}").strip(),
+                    title=title,
+                    thesis=thesis,
+                    source_event_ids=list(dict.fromkeys(clean_ids)),
+                    why_deep_dive=str(row.get("why_deep_dive") or "").strip()[:80],
+                    three_angles=angles,
+                    topic_bucket=bucket,
+                    score=round(sc, 2),
+                )
+            )
+        proposals.sort(key=lambda p: p.score, reverse=True)
+        return proposals
+    except Exception as exc:  # noqa: BLE001
+        print(f"[citeline] Stage 3 synthesis failed, skipping proposals: {exc}", file=sys.stderr)
+        return []

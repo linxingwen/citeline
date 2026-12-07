@@ -17,7 +17,7 @@ from citeline.runtime_deps import ensure_collect_services, ensure_local_llm
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
-from citeline.investigate.llm import LLMClient, OpenAICompatibleClient, build_llm_client
+from citeline.investigate.llm import LLMClient, OpenAICompatibleClient, build_llm_client, build_synth_llm_client
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -101,6 +101,8 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--max-age-days", type=int, default=None, help="Freshness cutoff in days (default: 14 for reference, 45 for deep_dive)")
     p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md or shortlist_deep_dive.md)")
     p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama editorial judge on Stage 1 Top 20")
+    p_short.add_argument("--synthesize", action="store_true", help="Run Stage 3 cross-story deep-dive proposal synthesis (uses CITELINE_SYNTH_LLM_* if configured, else primary LLM)")
+    p_short.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Optional golden benchmark JSON for Stage 3 style reference")
     p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")
 
     p_sync_bm = sub.add_parser("sync-benchmark", help="Sync golden Reference-Info & Bedtime News topics from GitHub archive")
@@ -489,7 +491,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "shortlist":
-        from citeline.investigate.editorial_judge import pick_diverse_episode_pack, rerank_shortlist_with_llm
+        from citeline.investigate.editorial_judge import (
+            pick_diverse_episode_pack,
+            rerank_shortlist_with_llm,
+            synthesize_deep_dive_proposals,
+        )
         from citeline.investigate.funnel import build_event_shortlist, render_shortlist_markdown
 
         if args.sources is not None:
@@ -500,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
 
         track = args.track
         stage1_floor = 28 if track == "deep_dive" else 20
-        stage1_k = max(stage1_floor, args.top_k * 2) if args.llm_judge else args.top_k
+        stage1_k = max(stage1_floor, args.top_k * 2) if (args.llm_judge or args.synthesize) else args.top_k
         candidates = build_event_shortlist(
             store.list_all(),
             store=store,
@@ -517,12 +523,39 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 candidates = candidates[: args.top_k]
 
+        synthesized = []
+        if args.synthesize:
+            if cfg.llm_base_url and not cfg.synth_llm_base_url:
+                ensure_local_llm(cfg, auto_start=not args.no_auto_start)
+            synth_llm = build_synth_llm_client(cfg)
+            if synth_llm is not None:
+                golden_refs: list[str] = []
+                if args.benchmark and args.benchmark.is_file():
+                    try:
+                        from citeline.investigate.benchmark import BenchmarkDataset
+
+                        bm = BenchmarkDataset.model_validate_json(args.benchmark.read_text(encoding="utf-8"))
+                        golden_refs = [t.summary for t in bm.topics if t.show_type == "main"][:8]
+                    except Exception:
+                        golden_refs = []
+                synthesized = synthesize_deep_dive_proposals(
+                    candidates,
+                    synth_llm,
+                    golden_examples=golden_refs or None,
+                    max_proposals=3,
+                )
+
         rec_pack = pick_diverse_episode_pack(candidates, track=track)
         default_md = "shortlist_deep_dive.md" if track == "deep_dive" else "shortlist.md"
         md_path = args.out_md or (store.root_dir / default_md)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(
-            render_shortlist_markdown(candidates, recommended_pack=rec_pack, track=track),
+            render_shortlist_markdown(
+                candidates,
+                recommended_pack=rec_pack,
+                track=track,
+                synthesized_proposals=synthesized or None,
+            ),
             encoding="utf-8",
         )
         print(
@@ -532,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
                     "track": track,
                     "mode": "llm_judge" if args.llm_judge else "rules_only",
                     "count": len(candidates),
+                    "synthesized_proposals": [p.model_dump() for p in synthesized],
                     "recommended_pack": [p.title for p in rec_pack],
                     "candidates": [c.to_summary_dict() for c in candidates],
                 },
@@ -944,6 +978,10 @@ def _probe_toolchain(*, deep: bool = False) -> dict[str, Any]:
             pw_info["msedge_launch"] = False
             pw_info["error"] = str(exc)[:200]
     tools["playwright"] = pw_info
+
+    from citeline.runtime_deps import probe_ytdlp
+
+    tools["yt_dlp"] = probe_ytdlp()
     return tools
 
 

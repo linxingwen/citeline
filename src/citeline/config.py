@@ -50,6 +50,11 @@ class CitelineConfig:
     llm_fallback_base_url: str = ""
     llm_fallback_api_key: str = ""
     llm_fallback_model: str = ""
+    synth_llm_base_url: str = ""
+    synth_llm_api_key: str = ""
+    synth_llm_model: str = ""
+    transcript_backend: str = "auto"
+    ytdlp_cookies_from_browser: str = ""
 
     @classmethod
     def from_env(cls, env_file: Path | str = ".env") -> "CitelineConfig":
@@ -67,6 +72,11 @@ class CitelineConfig:
             llm_fallback_base_url=os.getenv("CITELINE_LLM_FALLBACK_BASE_URL", ""),
             llm_fallback_api_key=os.getenv("CITELINE_LLM_FALLBACK_API_KEY", ""),
             llm_fallback_model=os.getenv("CITELINE_LLM_FALLBACK_MODEL", ""),
+            synth_llm_base_url=os.getenv("CITELINE_SYNTH_LLM_BASE_URL", ""),
+            synth_llm_api_key=os.getenv("CITELINE_SYNTH_LLM_API_KEY", ""),
+            synth_llm_model=os.getenv("CITELINE_SYNTH_LLM_MODEL", ""),
+            transcript_backend=os.getenv("CITELINE_TRANSCRIPT_BACKEND", "auto"),
+            ytdlp_cookies_from_browser=os.getenv("CITELINE_YTDLP_COOKIES_FROM_BROWSER", ""),
         )
 
 

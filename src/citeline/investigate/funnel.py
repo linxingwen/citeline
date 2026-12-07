@@ -438,6 +438,7 @@ def render_shortlist_markdown(
     generated_at: Optional[datetime] = None,
     recommended_pack: Optional[list[ShortlistCandidate]] = None,
     track: Literal["reference", "deep_dive"] = "reference",
+    synthesized_proposals: Optional[list[Any]] = None,
 ) -> str:
     """Render a concise editorial shortlist Markdown sheet for rapid human topic selection."""
     ts = (generated_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
@@ -456,6 +457,26 @@ def render_shortlist_markdown(
         subtitle,
         "",
     ]
+    if synthesized_proposals:
+        cand_by_id = {c.event_id: c for c in candidates}
+        lines.append("## Stage 3 跨条深度提案（可证伪论点 · 对标《睡前消息》）")
+        lines.append("")
+        for p in synthesized_proposals:
+            lines.append(f"### {p.proposal_id}. [{p.topic_bucket}] {p.title}（提案分 `{p.score}`）")
+            lines.append(f"- **可证伪核心论点**：{p.thesis}")
+            if p.why_deep_dive:
+                lines.append(f"- **深度价值**：{p.why_deep_dive}")
+            if p.three_angles:
+                lines.append(f"- **建议三问切入**：{' ｜ '.join(p.three_angles)}")
+            if p.source_event_ids:
+                joined = "；".join(
+                    f"`{eid}` {cand_by_id[eid].title}" if eid in cand_by_id else f"`{eid}`"
+                    for eid in p.source_event_ids
+                )
+                lines.append(f"- **拼合来源事件**：{joined}")
+            lines.append("")
+        lines.append("---")
+        lines.append("")
     if recommended_pack:
         lines.append(pack_title)
         lines.append("")

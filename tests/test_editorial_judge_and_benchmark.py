@@ -20,6 +20,7 @@ from citeline.investigate.editorial_judge import (
     compute_editorial_score,
     pick_diverse_episode_pack,
     rerank_shortlist_with_llm,
+    synthesize_deep_dive_proposals,
 )
 from citeline.investigate.funnel import ShortlistCandidate, build_event_shortlist, render_shortlist_markdown
 from citeline.schema.models import ActorLevel, Channel, UnifiedItem
@@ -450,3 +451,55 @@ def test_deep_dive_fair_starting_line_html_cleanup_and_no_cross_topic_merge() ->
     assert titles.index("跨国产业链与外资变化深度观察") < titles.index(gov_symposium.title)
     # Unrelated Korea & US stories must stay separate clusters
     assert len(cands) == 4
+
+
+def test_stage3_cross_story_synthesis_maps_short_refs_and_drops_hallucinated_ids() -> None:
+    c1 = ShortlistCandidate(
+        event_id="real_eid_1",
+        title="2026年1-10月规模以上工业企业利润增长16.0%",
+        score=8.0,
+        recommended_format="deep_dive",
+        item_count=1,
+        distinct_sources=["国家统计局"],
+        distinct_channels=["gov"],
+        distinct_actor_levels=["central_gov"],
+        has_free_authoritative=True,
+        track="deep_dive",
+    )
+    c2 = ShortlistCandidate(
+        event_id="real_eid_2",
+        title="2026年1-10月社零总额增长1.0%",
+        score=7.8,
+        recommended_format="deep_dive",
+        item_count=1,
+        distinct_sources=["国家统计局"],
+        distinct_channels=["gov"],
+        distinct_actor_levels=["central_gov"],
+        has_free_authoritative=True,
+        track="deep_dive",
+    )
+
+    class _FakeSynthLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            return {
+                "proposals": [
+                    {
+                        "proposal_id": "P1",
+                        "title": "利润涨16%而消费仅涨1%：谁在赚这轮周期的钱？",
+                        "thesis": "工业利润高增与终端消费低迷并存，说明利润增长主要来自上游成本回落与出口而非内需扩张",
+                        "source_event_ids": ["E1", "E2", "E999_FAKE"],
+                        "why_deep_dive": "两组国家统计局同日数据构成强烈结构反差",
+                        "three_angles": ["历史问：过去五年利润与社零剪刀差", "对照问：日韩出口型复苏期", "财政问：税收结构变化"],
+                        "topic_bucket": "财政与治理",
+                        "score": 8.9,
+                    }
+                ]
+            }
+
+    props = synthesize_deep_dive_proposals([c1, c2], _FakeSynthLLM(), max_proposals=3)
+    assert len(props) == 1
+    assert props[0].source_event_ids == ["real_eid_1", "real_eid_2"]
+    assert props[0].score == 8.9
+    md = render_shortlist_markdown([c1, c2], track="deep_dive", synthesized_proposals=props)
+    assert "Stage 3 跨条深度提案" in md
+    assert "可证伪核心论点" in md

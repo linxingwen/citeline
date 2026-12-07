@@ -140,3 +140,15 @@ def build_llm_client(cfg: Any) -> Optional[Any]:
     if not clients:
         return None
     return clients[0] if len(clients) == 1 else FallbackLLMClient(clients)
+
+
+def build_synth_llm_client(cfg: Any) -> Optional[Any]:
+    """Build Stage-3 synthesis LLM client (dedicated CITELINE_SYNTH_LLM_* if configured, else primary client)."""
+    s_url = getattr(cfg, "synth_llm_base_url", "")
+    s_key = getattr(cfg, "synth_llm_api_key", "")
+    s_model = getattr(cfg, "synth_llm_model", "")
+    primary = build_llm_client(cfg)
+    if s_url and s_key and s_model:
+        synth = OpenAICompatibleClient(base_url=s_url, api_key=s_key, model=s_model)
+        return FallbackLLMClient([synth, primary]) if primary is not None else synth
+    return primary

@@ -9,18 +9,14 @@ from urllib.parse import urlparse
 
 import httpx
 
-from citeline.collect.adapters import TranscriptResult, normalize_bilinote_payload
+from citeline.collect.adapters import TranscriptAdapter, TranscriptResult, normalize_bilinote_payload
+from citeline.collect.ytdlp_adapter import YtDlpTranscriptAdapter, canonicalize_media_url
 from citeline.schema.models import ActorLevel, UnifiedItem
 
 
 def canonicalize_video_url(media_url: str) -> str:
-    """Strip tracking query parameters from Bilibili/short-video URLs for clean archival."""
-    parsed = urlparse(media_url.strip())
-    host = (parsed.hostname or "").lower()
-    if "bilibili.com" in host and "/video/" in parsed.path:
-        path = parsed.path if parsed.path.endswith("/") else f"{parsed.path}/"
-        return f"https://www.bilibili.com{path}"
-    return media_url.strip()
+    """Strip tracking query parameters from Bilibili/YouTube/short-video URLs for clean archival."""
+    return canonicalize_media_url(media_url)
 
 
 def _infer_platform(media_url: str) -> str:
@@ -163,3 +159,81 @@ class BiliNoteTranscriptAdapter:
             location_hint=location_hint,
             segments_ref=payload.get("segments_path"),
         )
+
+
+class FallbackTranscriptAdapter:
+    """Try primary TranscriptAdapter (e.g. BiliNote) and gracefully degrade to fallback (e.g. yt-dlp)."""
+
+    def __init__(self, primary: TranscriptAdapter, fallback: TranscriptAdapter) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.last_backend: str = ""
+        self.last_primary_error: str = ""
+
+    def transcribe(self, media_url: str) -> TranscriptResult:
+        try:
+            res = self.primary.transcribe(media_url)
+            self.last_backend = type(self.primary).__name__
+            self.last_primary_error = ""
+            return res
+        except Exception as exc:  # noqa: BLE001 - intentional graceful fallback
+            self.last_primary_error = f"{type(exc).__name__}: {exc}"
+            res = self.fallback.transcribe(media_url)
+            self.last_backend = type(self.fallback).__name__
+            return res
+
+    def collect_item(
+        self,
+        *,
+        media_url: str,
+        source_name: str,
+        published_at: datetime | None = None,
+        actor_level: ActorLevel = ActorLevel.INDIVIDUAL,
+        location_hint: str | None = None,
+    ) -> UnifiedItem:
+        try:
+            item = self.primary.collect_item(  # type: ignore[attr-defined]
+                media_url=media_url,
+                source_name=source_name,
+                published_at=published_at,
+                actor_level=actor_level,
+                location_hint=location_hint,
+            )
+            self.last_backend = type(self.primary).__name__
+            self.last_primary_error = ""
+            return item
+        except Exception as exc:  # noqa: BLE001
+            self.last_primary_error = f"{type(exc).__name__}: {exc}"
+            item = self.fallback.collect_item(  # type: ignore[attr-defined]
+                media_url=media_url,
+                source_name=source_name,
+                published_at=published_at,
+                actor_level=actor_level,
+                location_hint=location_hint,
+            )
+            self.last_backend = type(self.fallback).__name__
+            return item
+
+
+def build_transcript_adapter(
+    cfg: Any,
+    *,
+    backend: str | None = None,
+    cache_dir: Any = None,
+    asr_fn: Any = None,
+) -> TranscriptAdapter:
+    """Factory selecting BiliNote, yt-dlp, or auto (BiliNote -> yt-dlp fallback) by config."""
+    mode = (backend or getattr(cfg, "transcript_backend", "auto") or "auto").strip().lower()
+    bili = BiliNoteTranscriptAdapter(base_url=getattr(cfg, "bilinote_url", "http://127.0.0.1:8483"))
+    data_dir = getattr(cfg, "data_dir", None)
+    eff_cache = cache_dir or ((data_dir / "ytdlp_cache") if hasattr(data_dir, "__truediv__") else "data/ytdlp_cache")
+    yt = YtDlpTranscriptAdapter(
+        cache_dir=eff_cache,
+        cookies_from_browser=getattr(cfg, "ytdlp_cookies_from_browser", "") or None,
+        asr_fn=asr_fn,
+    )
+    if mode == "bilinote":
+        return bili
+    if mode in ("ytdlp", "yt-dlp"):
+        return yt
+    return FallbackTranscriptAdapter(primary=bili, fallback=yt)
