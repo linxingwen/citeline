@@ -10,10 +10,11 @@ description: >-
 # 参考信息风格视频制作 SOP
 
 ## 0. 文风与结构参考基准（避免单一模板过拟合）
-- 核心文稿存档仓库：`bedtimenews/bedtimenews-archive-contents`（《睡前消息》《参考信息》《每日新闻》Markdown 文稿归档）
-- 在线阅读站：`https://archive.bedtime.news/`
+- 核心文稿存档仓库（**优先直读**）：`bedtimenews/bedtimenews-archive-contents`（《睡前消息》《参考信息》《每日新闻》原始 Markdown，按 `zh/reference/.../*.md` 直读全文）
+- 在线阅读站：`https://archive.bedtime.news/`（Wiki.js 前端 SPA；若浏览器白屏或加载慢，直接改查上方 GitHub Markdown 仓库）
 - 播客站点仓库：`bedtimenews/podcasts`
 - 第三方镜像/抓取仓库：`mdark-org/btnews`、`AlkeySheng/Beforegoingtobednews`
+- **参考使用场景**：`funnel`/`shortlist` 选题权重（民生契约+地方治理+官方通报）、`scriptwriter` 客观中立口径与多条新闻自然过渡节奏。
 
 ## 1. 前置检查
 1. 确认目标 `brief.json` 已通过 `FactGate` 且 `evidence_gaps` 为空（或已明确补充说明）。

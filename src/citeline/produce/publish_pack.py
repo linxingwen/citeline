@@ -41,6 +41,7 @@ class PublishPackResult(BaseModel):
     description_chars: int
     chapter_count: int
     source_count: int
+    recommended_tags: list[str] = Field(default_factory=list)
     sources: list[PublishedSourceEntry] = Field(default_factory=list)
 
 
@@ -227,6 +228,28 @@ def _render_sources_audit_md(
     return "\n".join(lines).strip() + "\n"
 
 
+def _build_recommended_tags(
+    *,
+    show_name: str,
+    chapters: list[dict[str, Any]],
+    max_tags: int = 8,
+) -> list[str]:
+    """Generate 6-8 clean Bilibili tags (show name + news defaults + chapter labels, max 10 allowed)."""
+    tags: list[str] = []
+    for seed in (show_name, "资讯", "社会热点"):
+        s = seed.strip()
+        if s and s not in tags:
+            tags.append(s)
+    for ch in chapters:
+        raw = str(ch.get("label") or ch.get("title") or "").strip()
+        clean = re.sub(r"^[一二三四五六七八九十\d]+[·、.．\s-]+", "", raw).strip()
+        if clean and len(clean) <= 12 and clean not in tags:
+            tags.append(clean)
+        if len(tags) >= max_tags:
+            break
+    return tags[: min(max_tags, 10)]
+
+
 def generate_publish_pack(
     *,
     script: VideoScript,
@@ -269,10 +292,13 @@ def generate_publish_pack(
     audit_path = publish_dir / "sources_audit.md"
     audit_path.write_text(audit_md, encoding="utf-8")
 
+    recommended_tags = _build_recommended_tags(show_name=show_name, chapters=chapters)
     meta_payload = {
         "topic_id": script.topic_id,
         "show_name": show_name,
         "title": title,
+        "recommended_zone": "资讯",
+        "recommended_tags": recommended_tags,
         "duration": manifest.get("duration"),
         "mp4_path": str(mp4_path) if mp4_path else "",
         "cover_path": str(cover_path) if cover_path else "",
@@ -294,5 +320,6 @@ def generate_publish_pack(
         description_chars=len(desc_text),
         chapter_count=len(chapters),
         source_count=len(sources),
+        recommended_tags=recommended_tags,
         sources=sources,
     )

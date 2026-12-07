@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import timedelta
-from typing import Iterable, Protocol
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+import hashlib
+import re
+from typing import Any, Iterable, Literal, Optional, Protocol
 
 from citeline.schema.models import ActorLevel, Channel, UnifiedItem
 
@@ -108,3 +110,248 @@ class RuleBasedTopicScorer:
         if any(any(dom in (it.url or "").lower() for dom in _DOMESTIC_PRIMARY_DOMAINS) for it in cluster.items):
             bonus += 1.0
         return round(cluster.resonance_score + bonus, 2)
+
+
+_SHORTLIST_NOISE_RE = re.compile(
+    r"(抽奖转发|明星八卦|粉丝控评|带货秒杀|恋情曝光|官宣分手|皮肤返场|抽卡概率|剧透预警|综艺首播|粉丝应援)"
+)
+_PUBLIC_INTEREST_RE = re.compile(
+    r"(通报|典型案例|条例|国标|新规|监管|调查组|事故|遇难|判决|裁定|预算|决算|补贴|医保|社保|养老|教育|高校|招生|物业|拆迁|违约|抽检|食品安全|芯片|并购|关税|利率|央行|最高法|最高检)"
+)
+_CLEAN_TOKEN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+
+
+def _headline_for_item(item: UnifiedItem) -> str:
+    if item.title and item.title.strip():
+        return item.title.strip()
+    first = (item.raw_text or "").splitlines()[0].strip()
+    for sep in ("。", "！", "？", "；"):
+        pos = first.find(sep)
+        if 6 <= pos <= 42:
+            return first[:pos]
+    return first[:42]
+
+
+def _title_bigrams(text: str) -> set[str]:
+    clean = _CLEAN_TOKEN_RE.sub("", text or "")
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+@dataclass
+class ShortlistCandidate:
+    """Ranked event-level candidate topic produced by the upgraded shortlist funnel."""
+
+    event_id: str
+    title: str
+    score: float
+    recommended_format: Literal["reference", "deep_dive"]
+    item_count: int
+    distinct_sources: list[str]
+    distinct_channels: list[str]
+    distinct_actor_levels: list[str]
+    has_free_authoritative: bool
+    silence_gaps: list[str] = field(default_factory=list)
+    sample_links: list[dict[str, str]] = field(default_factory=list)
+    items: list[UnifiedItem] = field(default_factory=list)
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "title": self.title,
+            "score": self.score,
+            "recommended_format": self.recommended_format,
+            "item_count": self.item_count,
+            "distinct_sources": self.distinct_sources,
+            "distinct_channels": self.distinct_channels,
+            "distinct_actor_levels": self.distinct_actor_levels,
+            "has_free_authoritative": self.has_free_authoritative,
+            "silence_gaps": self.silence_gaps,
+            "sample_links": self.sample_links,
+        }
+
+
+def build_event_shortlist(
+    items: Iterable[UnifiedItem],
+    *,
+    store: Optional[Any] = None,
+    window_hours: int = 72,
+    max_age_days: int = 14,
+    title_jaccard: float = 0.28,
+    top_k: int = 8,
+) -> list[ShortlistCandidate]:
+    """Cluster recent items into real-world events (without fixed keyword blind spots) and rank by editorial value."""
+    from citeline.investigate.events import detect_silence_gaps, extract_event_tokens
+    from citeline.storage.snapshots import SnapshotStore, detect_paywall_text
+
+    cleaned: list[UnifiedItem] = []
+    for it in items:
+        txt = (it.raw_text or "").strip()
+        if len(txt) < 16:
+            continue
+        if _SHORTLIST_NOISE_RE.search(txt[:300]):
+            continue
+        cleaned.append(it)
+
+    if not cleaned:
+        return []
+
+    if max_age_days > 0:
+        anchor_ts = max(it.published_at for it in cleaned)
+        cutoff = anchor_ts - timedelta(days=max_age_days)
+        cleaned = [it for it in cleaned if it.published_at >= cutoff]
+        if not cleaned:
+            return []
+
+    snap_store = SnapshotStore(store.root_dir) if store is not None else None
+    ordered = sorted(cleaned, key=lambda x: x.published_at)
+    window = timedelta(hours=window_hours)
+
+    # Each group: (union_bigrams, union_event_tokens, items_list)
+    groups: list[tuple[set[str], set[str], list[UnifiedItem]]] = []
+    for it in ordered:
+        bg = _title_bigrams(_headline_for_item(it))
+        toks = extract_event_tokens(it)
+        best_idx = -1
+        best_sim = 0.0
+        for idx, (g_bg, g_toks, g_items) in enumerate(groups):
+            if abs(it.published_at - g_items[-1].published_at) > window:
+                continue
+            sim = _jaccard(bg, g_bg)
+            shared_toks = len(toks & g_toks)
+            if sim >= title_jaccard or shared_toks >= 2:
+                rank_val = sim + shared_toks * 0.15
+                if rank_val > best_sim:
+                    best_sim = rank_val
+                    best_idx = idx
+        if best_idx >= 0:
+            g_bg, g_toks, g_items = groups[best_idx]
+            g_bg.update(bg)
+            g_toks.update(toks)
+            g_items.append(it)
+        else:
+            groups.append((set(bg), set(toks), [it]))
+
+    tier_weight = {
+        ActorLevel.CENTRAL_GOV: 3.5,
+        ActorLevel.LOCAL_GOV: 3.0,
+        ActorLevel.CENTRAL_MEDIA: 2.5,
+        ActorLevel.LOCAL_MEDIA: 2.2,
+        ActorLevel.COMMERCIAL_MEDIA: 1.2,
+        ActorLevel.INDIVIDUAL: 0.3,
+    }
+    tier_priority = {
+        ActorLevel.CENTRAL_GOV: 5,
+        ActorLevel.LOCAL_GOV: 4,
+        ActorLevel.CENTRAL_MEDIA: 3,
+        ActorLevel.LOCAL_MEDIA: 2,
+        ActorLevel.COMMERCIAL_MEDIA: 1,
+        ActorLevel.INDIVIDUAL: 0,
+    }
+
+    candidates: list[ShortlistCandidate] = []
+    for _, _, g_items in groups:
+        sources = list(dict.fromkeys(re.sub(r"^(RSSHub-|DailyHot-)", "", it.source_name).strip() for it in g_items))
+        channels = sorted({it.channel.value for it in g_items})
+        levels = sorted({it.actor_level.value for it in g_items})
+        level_enums = {it.actor_level for it in g_items}
+
+        # Pick best headline from highest-authority item
+        lead = max(g_items, key=lambda x: (tier_priority.get(x.actor_level, 0), x.published_at.timestamp()))
+        title = _headline_for_item(lead)
+
+        # Check whether cluster has at least one free authoritative source
+        has_free_auth = False
+        for it in g_items:
+            if it.actor_level in (
+                ActorLevel.CENTRAL_GOV,
+                ActorLevel.LOCAL_GOV,
+                ActorLevel.CENTRAL_MEDIA,
+                ActorLevel.LOCAL_MEDIA,
+            ):
+                snap = snap_store.get_snapshot(it.item_id) if snap_store else None
+                is_pw = (snap.paywalled if snap else False) or detect_paywall_text(it.raw_text)
+                if not is_pw:
+                    has_free_auth = True
+                    break
+
+        best_tier = max(tier_weight.get(lv, 0.5) for lv in level_enums)
+        convergence = min(len(sources) - 1, 4) * 1.4 + min(len(channels) - 1, 3) * 1.5
+        pub_bonus = 1.5 if any(_PUBLIC_INTEREST_RE.search(it.raw_text[:400]) for it in g_items) else 0.0
+        free_bonus = 1.5 if has_free_auth else 0.0
+        pure_individual_penalty = -4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0
+        score = round(best_tier + convergence + pub_bonus + free_bonus + pure_individual_penalty, 2)
+
+        rec_fmt: Literal["reference", "deep_dive"] = (
+            "deep_dive" if (len(g_items) >= 4 and len(level_enums) >= 2 and pub_bonus > 0) else "reference"
+        )
+        eid = hashlib.sha1(f"{title}::{g_items[0].item_id}".encode("utf-8")).hexdigest()[:10]
+        sample_links = [
+            {
+                "source_name": re.sub(r"^(RSSHub-|DailyHot-)", "", it.source_name).strip(),
+                "title": _headline_for_item(it),
+                "url": it.url,
+                "published_at": it.published_at.strftime("%Y-%m-%d"),
+            }
+            for it in sorted(
+                g_items,
+                key=lambda x: (tier_priority.get(x.actor_level, 0), x.published_at.timestamp()),
+                reverse=True,
+            )[:4]
+        ]
+        candidates.append(
+            ShortlistCandidate(
+                event_id=eid,
+                title=title,
+                score=score,
+                recommended_format=rec_fmt,
+                item_count=len(g_items),
+                distinct_sources=sources,
+                distinct_channels=channels,
+                distinct_actor_levels=levels,
+                has_free_authoritative=has_free_auth,
+                silence_gaps=detect_silence_gaps(g_items),
+                sample_links=sample_links,
+                items=g_items,
+            )
+        )
+
+    candidates.sort(key=lambda c: (c.score, c.item_count), reverse=True)
+    return candidates[: max(1, top_k)]
+
+
+def render_shortlist_markdown(
+    candidates: list[ShortlistCandidate],
+    *,
+    generated_at: Optional[datetime] = None,
+) -> str:
+    """Render a concise editorial shortlist Markdown sheet for rapid human topic selection."""
+    ts = (generated_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        f"# Citeline 备选选题推荐单（{ts}）",
+        "",
+        f"共筛出 **{len(candidates)}** 个事件簇（按权威度、跨源印证与公共性排序）：",
+        "",
+    ]
+    for idx, c in enumerate(candidates, start=1):
+        auth_tag = "含免费权威源" if c.has_free_authoritative else "需补一手免费源"
+        fmt_tag = "深度专题 (`deep_dive`)" if c.recommended_format == "deep_dive" else "简报快讯 (`reference`)"
+        lines.append(f"## {idx}. {c.title}")
+        lines.append(
+            f"- **综合评分**：`{c.score}` ｜ **建议形态**：{fmt_tag} ｜ **信源状态**：{auth_tag}（{c.item_count} 条 / {len(c.distinct_sources)} 源）"
+        )
+        lines.append(f"- **覆盖来源**：{', '.join(c.distinct_sources[:6])}")
+        if c.silence_gaps:
+            lines.append(f"- **核查提示**：{'；'.join(c.silence_gaps)}")
+        lines.append("- **代表性原文**：")
+        for lk in c.sample_links:
+            lines.append(f"  - {lk['source_name']}（{lk['published_at']}）：[{lk['title']}]({lk['url']})")
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"

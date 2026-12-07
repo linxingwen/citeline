@@ -87,6 +87,19 @@ def main(argv: list[str] | None = None) -> int:
     p_funnel.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_funnel.add_argument("--keywords", type=Path, default=None, help="Optional keywords YAML")
 
+    p_probe = sub.add_parser("probe-sources", help="Probe configured 01_collect source routes for reachability and item count")
+    p_probe.add_argument("--sources", type=Path, required=True, help="Path to sources YAML")
+    p_probe.add_argument("--include-disabled", action="store_true", help="Also probe disabled entries")
+    p_probe.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers")
+
+    p_short = sub.add_parser("shortlist", help="Build ranked event-level topic shortlist (and Markdown sheet) from archived items")
+    p_short.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
+    p_short.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to collect before building shortlist")
+    p_short.add_argument("--top-k", type=int, default=8, help="Maximum candidate topics to output (default: 8)")
+    p_short.add_argument("--window-hours", type=int, default=72, help="Event clustering time window in hours (default: 72)")
+    p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md)")
+    p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers when --sources is set")
+
     p_verify = sub.add_parser("verify", help="Verify an InvestigationBrief JSON via FactGate")
     p_verify.add_argument("--brief", type=Path, required=True, help="Path to InvestigationBrief JSON")
     p_verify.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
@@ -333,6 +346,58 @@ def main(argv: list[str] | None = None) -> int:
                     "audio": str(audio_wav),
                 },
                 ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if args.command == "probe-sources":
+        from citeline.collect.source_probe import probe_sources_config
+
+        if not args.no_auto_start:
+            adapters = _build_adapters(args.sources, cfg)
+            ensure_collect_services(cfg, adapters=adapters, auto_start=True)
+        results = probe_sources_config(args.sources, cfg, include_disabled=args.include_disabled)
+        ok_n = sum(1 for r in results if r.ok)
+        print(
+            json.dumps(
+                {
+                    "total": len(results),
+                    "ok": ok_n,
+                    "failed": len(results) - ok_n,
+                    "results": [r.to_dict() for r in results],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "shortlist":
+        from citeline.investigate.funnel import build_event_shortlist, render_shortlist_markdown
+
+        if args.sources is not None:
+            adapters = _build_adapters(args.sources, cfg)
+            if not args.no_auto_start:
+                ensure_collect_services(cfg, adapters=adapters, auto_start=True)
+            CollectRunner(store, save_snapshots=False).run(adapters)
+        candidates = build_event_shortlist(
+            store.list_all(),
+            store=store,
+            window_hours=args.window_hours,
+            top_k=args.top_k,
+        )
+        md_path = args.out_md or (store.root_dir / "shortlist.md")
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_shortlist_markdown(candidates), encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "shortlist_md": str(md_path),
+                    "count": len(candidates),
+                    "candidates": [c.to_summary_dict() for c in candidates],
+                },
+                ensure_ascii=False,
+                indent=2,
             )
         )
         return 0

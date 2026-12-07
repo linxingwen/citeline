@@ -1,0 +1,263 @@
+# Citeline 全国均衡媒体分层信源配置模板（6大层级）
+# 使用方式：
+#   1. 启动 Docker Desktop 后运行 `python -m citeline up`
+#   2. 运行 `python -m citeline probe-sources --sources config/sources.editorial.example.yaml`
+#      实测各路由可达性与条目数，再复制为本地 config/sources.multi.local.yaml 启用已验活路由。
+
+sources:
+  # === 1. 中央部委与司法监管（central_gov） ===
+  - name: "RSSHub-中国政府网最新政策"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/zhengce/zuixin"
+    enabled: true
+
+  - name: "RSSHub-国家发改委"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/ndrc/xwdt"
+    enabled: true
+
+  - name: "RSSHub-国家统计局"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/stats/sj/zxfb"
+    enabled: true
+
+  - name: "RSSHub-应急管理部"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/mem/gk/sgcc"
+    enabled: true
+
+  - name: "RSSHub-市场监管总局"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/samr/xgxx"
+    enabled: true
+
+  - name: "RSSHub-教育部"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/moe/s78/A01"
+    enabled: true
+
+  - name: "RSSHub-人社部"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/mohrss/xwdt"
+    enabled: true
+
+  - name: "RSSHub-国家卫健委"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/nhc/xwfb"
+    enabled: true
+
+  - name: "RSSHub-最高人民法院"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/court/news"
+    enabled: true
+
+  - name: "RSSHub-中国人民银行"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/pbc/goutongjiaoliu"
+    enabled: true
+
+  # === 2. 地方政务公开（local_gov，全国均衡示例，按 probe-sources 验活后按需启用） ===
+  - name: "RSSHub-北京市政府政务公开"
+    channel: "gov"
+    actor_level: "local_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/beijing/kw/tzgg"
+    location_hint: "北京"
+    enabled: false
+
+  - name: "RSSHub-广东省政府政务公开"
+    channel: "gov"
+    actor_level: "local_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/guangdong/tqyb/tfxtq"
+    location_hint: "广东"
+    enabled: false
+
+  # === 3. 央媒（central_media） ===
+  - name: "人民网时政频道"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "http://www.people.com.cn"
+    endpoint: "/rss/politics.xml"
+    enabled: true
+
+  - name: "RSSHub-人民网财经"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rsshub"
+    endpoint: "/people/finance"
+    enabled: true
+
+  - name: "RSSHub-新华网时政"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rsshub"
+    endpoint: "/xinhuanet/politics"
+    enabled: true
+
+  - name: "RSSHub-中国新闻网"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rsshub"
+    endpoint: "/chinanews"
+    enabled: true
+
+  # === 4. 地方党报与全国强调查都市报（local_media，全国均衡覆盖） ===
+  - name: "RSSHub-澎湃新闻时事"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/thepaper/channel/25950"
+    location_hint: "上海"
+    enabled: true
+
+  - name: "RSSHub-澎湃新闻财经"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/thepaper/channel/25951"
+    location_hint: "上海"
+    enabled: true
+
+  - name: "RSSHub-新京报快讯"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/bjnews/realtime"
+    location_hint: "北京"
+    enabled: true
+
+  - name: "RSSHub-南方周末"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/infzm/2"
+    location_hint: "广东"
+    enabled: true
+
+  - name: "RSSHub-南方网广东要闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/southcn/nfapp/column/38"
+    location_hint: "广东"
+    enabled: true
+
+  - name: "RSSHub-上观新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/shobserver/home"
+    location_hint: "上海"
+    enabled: true
+
+  - name: "RSSHub-界面新闻中国"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/jiemian/lists/4"
+    enabled: true
+
+  - name: "RSSHub-第一财经快讯"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/yicai/brief"
+    enabled: true
+
+  - name: "RSSHub-每日经济新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/nbd"
+    location_hint: "四川"
+    enabled: true
+
+  - name: "RSSHub-红星新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/cdsb/news"
+    location_hint: "四川"
+    enabled: true
+
+  - name: "RSSHub-极目新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/ctdsb/news"
+    location_hint: "湖北"
+    enabled: true
+
+  # === 5. 商业/财经/海外中文（commercial_media） ===
+  - name: "RSSHub-财新网"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rsshub"
+    endpoint: "/caixin/latest"
+    enabled: true
+
+  - name: "RSSHub-联合早报"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rsshub"
+    endpoint: "/zaobao/realtime/china"
+    enabled: true
+
+  - name: "RSSHub-财联社电报"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rsshub"
+    endpoint: "/cls/telegraph"
+    enabled: true
+
+  - name: "DailyHot-澎湃新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "dailyhot"
+    endpoint: "/thepaper"
+    enabled: true
+
+  # === 6. 微信公众号（wechat / wewe-rss，订阅地方融媒体与政务首发后填入） ===
+  - name: "WeWeRSS-地方融媒体示例"
+    channel: "wechat"
+    actor_level: "local_media"
+    adapter: "wewe_rss"
+    endpoint: "/feeds/example.json"
+    enabled: false
+
+  # === 7. 社交与短视频舆情雷达（individual，仅用于发现热度，不单独作为事实依据） ===
+  - name: "DailyHot-知乎热榜"
+    channel: "news_app"
+    actor_level: "individual"
+    adapter: "dailyhot"
+    endpoint: "/zhihu"
+    enabled: true
+
+  - name: "DailyHot-B站热门"
+    channel: "short_video"
+    actor_level: "individual"
+    adapter: "dailyhot"
+    endpoint: "/bilibili"
+    enabled: true
