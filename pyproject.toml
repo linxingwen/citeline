@@ -25,6 +25,9 @@ llm = [
 browser = [
     "playwright>=1.45.0",
 ]
+reach = [
+    "agent-reach==1.6.1",
+]
 
 [project.scripts]
 citeline = "citeline.cli:main"

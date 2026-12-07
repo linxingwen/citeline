@@ -372,3 +372,25 @@ def probe_ytdlp(
         "path": None,
         "hint": "可选视频采集依赖未安装（不影响图文流程）；如需启用 yt-dlp 字幕/音轨采集，请在项目虚拟环境中运行 `pip install yt-dlp`。",
     }
+
+
+def probe_agent_reach(
+    *,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    find_spec_fn: Optional[Callable[[str], Any]] = None,
+) -> dict[str, Any]:
+    """Optional dependency probe for agent-reach==1.6.1 (CLI or project venv module)."""
+    import importlib.util
+
+    finder = find_spec_fn or importlib.util.find_spec
+    exe = which_fn("agent-reach")
+    if exe:
+        return {"available": True, "mode": "cli", "path": exe, "hint": ""}
+    if finder("agent_reach") is not None:
+        return {"available": True, "mode": "module", "path": sys.executable, "hint": ""}
+    return {
+        "available": False,
+        "mode": None,
+        "path": None,
+        "hint": "可选跨平台按需读取依赖未安装（不影响常规流程）；如需启用，请在项目虚拟环境中运行 `pip install agent-reach==1.6.1`（或 `pip install -e .[reach]`）。",
+    }

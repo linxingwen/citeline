@@ -92,6 +92,15 @@ def main(argv: list[str] | None = None) -> int:
     p_probe.add_argument("--include-disabled", action="store_true", help="Also probe disabled entries")
     p_probe.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers")
 
+    p_reach = sub.add_parser("reach", help="On-demand read-only platform lookup via optional agent-reach==1.6.1")
+    p_reach.add_argument("reach_mode", choices=("read", "search"), help="On-demand action: 'read' a URL or 'search' a platform")
+    p_reach.add_argument("target", help="URL (for read) or channel name like bilibili/youtube/xueqiu/reddit/v2ex (for search)")
+    p_reach.add_argument("query", nargs="?", default="", help="Search query when reach_mode is 'search'")
+    p_reach.add_argument("--limit", type=int, default=5, help="Max items for search (default: 5)")
+    p_reach.add_argument("--backend", default=None, help="Optional backend override (e.g. public-web)")
+    p_reach.add_argument("--data-dir", type=Path, default=None, help="Archive data directory (used when --save is set)")
+    p_reach.add_argument("--save", action="store_true", help="Save fetched items into ArchiveStore")
+
     p_short = sub.add_parser("shortlist", help="Build ranked event-level topic shortlist (and Markdown sheet) from archived items")
     p_short.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_short.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to collect before building shortlist")
@@ -388,6 +397,60 @@ def main(argv: list[str] | None = None) -> int:
                     "ok": ok_n,
                     "failed": len(results) - ok_n,
                     "results": [r.to_dict() for r in results],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "reach":
+        from citeline.collect.agent_reach_adapter import AgentReachAdapter, AgentReachError
+
+        adapter = AgentReachAdapter(backend=args.backend, limit=args.limit)
+        try:
+            if args.reach_mode == "read":
+                items = adapter.read_url(args.target, backend=args.backend)
+            else:
+                items = adapter.search(args.target, args.query, limit=args.limit, backend=args.backend)
+        except AgentReachError as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": exc.code,
+                        "must_stop": exc.must_stop,
+                        "error": str(exc),
+                        "hint": exc.hint,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
+
+        saved_n = 0
+        if args.save:
+            for it in items:
+                if store.save(it):
+                    saved_n += 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "count": len(items),
+                    "saved": saved_n,
+                    "items": [
+                        {
+                            "item_id": it.item_id,
+                            "source_name": it.source_name,
+                            "title": it.title,
+                            "url": it.url,
+                            "published_at": it.published_at.isoformat(),
+                            "snippet": it.raw_text[:200],
+                        }
+                        for it in items
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1010,9 +1073,10 @@ def _probe_toolchain(*, deep: bool = False) -> dict[str, Any]:
             pw_info["error"] = str(exc)[:200]
     tools["playwright"] = pw_info
 
-    from citeline.runtime_deps import probe_ytdlp
+    from citeline.runtime_deps import probe_agent_reach, probe_ytdlp
 
     tools["yt_dlp"] = probe_ytdlp()
+    tools["agent_reach"] = probe_agent_reach()
     return tools
 
 
