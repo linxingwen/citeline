@@ -190,8 +190,8 @@ def test_render_data_cards_html_and_pillow_png_dimensions(tmp_path: Path) -> Non
         html_paper = build_data_card_html(sp, profile=REFERENCE_PROFILE)
         assert sp.title in html_night
         assert sp.source_attribution in html_night
-        assert "#0f172a" in html_night
-        assert "#f8f5ef" in html_paper
+        assert "#141619" in html_night
+        assert "#f7f4ee" in html_paper
 
         png = render_data_card_png(sp, tmp_path / f"{sp.card_id}.png", profile=DEEP_DIVE_PROFILE, card_page=None)
         assert png.is_file()

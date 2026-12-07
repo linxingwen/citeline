@@ -102,6 +102,8 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md or shortlist_deep_dive.md)")
     p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama editorial judge on Stage 1 Top 20")
     p_short.add_argument("--synthesize", action="store_true", help="Run Stage 3 cross-story deep-dive proposal synthesis (uses CITELINE_SYNTH_LLM_* if configured, else primary LLM)")
+    p_short.add_argument("--export-synth-pack", type=Path, default=None, help="Export compact Stage-3 candidate JSON pack for external strong models (e.g. subq-savant-1.4)")
+    p_short.add_argument("--import-proposals", type=Path, default=None, help="Import externally synthesized Stage-3 proposals JSON and render into shortlist Markdown")
     p_short.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Optional golden benchmark JSON for Stage 3 style reference")
     p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")
 
@@ -492,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "shortlist":
         from citeline.investigate.editorial_judge import (
+            SynthesizedProposal,
             pick_diverse_episode_pack,
             rerank_shortlist_with_llm,
             synthesize_deep_dive_proposals,
@@ -523,8 +526,36 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 candidates = candidates[: args.top_k]
 
-        synthesized = []
-        if args.synthesize:
+        synthesized: list[SynthesizedProposal] = []
+        if args.export_synth_pack is not None:
+            args.export_synth_pack.parent.mkdir(parents=True, exist_ok=True)
+            export_payload = {
+                "track": track,
+                "candidates": [
+                    {
+                        "event_id": c.event_id,
+                        "title": c.title,
+                        "sources": c.distinct_sources[:4],
+                        "topic_bucket": c.topic_bucket,
+                        "score": c.score,
+                        "snippet": (c.items[0].raw_text[:240] if c.items else ""),
+                    }
+                    for c in candidates[:25]
+                ],
+            }
+            args.export_synth_pack.write_text(json.dumps(export_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        if args.import_proposals is not None and args.import_proposals.is_file():
+            raw_imp = json.loads(args.import_proposals.read_text(encoding="utf-8"))
+            rows_imp = raw_imp.get("proposals") if isinstance(raw_imp, dict) else raw_imp
+            if isinstance(rows_imp, list):
+                valid_eids = {c.event_id for c in candidates}
+                for row in rows_imp:
+                    if isinstance(row, dict):
+                        p = SynthesizedProposal.model_validate(row)
+                        p = p.model_copy(update={"source_event_ids": [e for e in p.source_event_ids if e in valid_eids]})
+                        synthesized.append(p)
+        elif args.synthesize:
             if cfg.llm_base_url and not cfg.synth_llm_base_url:
                 ensure_local_llm(cfg, auto_start=not args.no_auto_start)
             synth_llm = build_synth_llm_client(cfg)

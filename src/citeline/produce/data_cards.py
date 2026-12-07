@@ -1,4 +1,4 @@
-"""Stage C-2: Deterministic 1320x660 data chart & comparison table evidence cards for deep_dive/reference."""
+"""Stage C-2: Editorial print-grade 1320x660 data chart & Booktabs table cards (Economist/Caixin style)."""
 
 from __future__ import annotations
 
@@ -19,45 +19,46 @@ def make_visual_card_asset_key(card_id: str) -> str:
 
 def _theme_tokens(profile: Optional[ShowProfile]) -> dict[str, str]:
     is_night = (profile.visual_theme if profile else "deep_dive_night") == "deep_dive_night"
-    accent = profile.palette.accent_color if profile else "#e68a3e"
     if is_night:
+        # Charcoal editorial dark-print palette (zero neon SaaS glow)
         return {
-            "bg": "#0f172a",
-            "panel": "#162238",
-            "border": "#2b3e5d",
-            "title": "#f8fafc",
-            "sub": "#94a3b8",
-            "text": "#e2e8f0",
-            "grid": "rgba(148, 163, 184, 0.18)",
-            "accent": accent,
-            "accent2": "#38bdf8",
-            "row_alt": "rgba(30, 41, 59, 0.72)",
-            "hdr_bg": "#1e3a5f",
-            "footer": "#94a3b8",
-            "badge_bg": "rgba(230, 138, 62, 0.18)",
-            "badge_fg": "#fbbf24",
+            "bg": "#141619",
+            "rule": "#2e333a",
+            "rule_strong": "#d4d8df",
+            "tag_red": "#d63638",
+            "title": "#f2f4f7",
+            "sub": "#9aa3af",
+            "text": "#dce1e8",
+            "grid": "rgba(212, 216, 223, 0.14)",
+            "zero": "rgba(212, 216, 223, 0.55)",
+            "series_primary": "#4f83a8",
+            "series_lead": "#d63638",
+            "series_neg": "#c96a2b",
+            "area_fill": "rgba(79, 131, 168, 0.10)",
+            "footer": "#8c95a3",
         }
+    # Crisp print-paper palette (Economist / Caixin / FT)
     return {
-        "bg": "#f8f5ef",
-        "panel": "#ffffff",
-        "border": "#dcd1c1",
-        "title": "#1f2937",
-        "sub": "#6b7280",
-        "text": "#1f2937",
-        "grid": "rgba(107, 114, 128, 0.18)",
-        "accent": "#b91c1c",
-        "accent2": accent,
-        "row_alt": "#f3efe8",
-        "hdr_bg": "#efe8dc",
-        "footer": "#6b7280",
-        "badge_bg": "rgba(185, 28, 28, 0.10)",
-        "badge_fg": "#b91c1c",
+        "bg": "#f7f4ee",
+        "rule": "#d4cec2",
+        "rule_strong": "#181a1d",
+        "tag_red": "#c8102e",
+        "title": "#121417",
+        "sub": "#575e66",
+        "text": "#1f2328",
+        "grid": "rgba(24, 26, 29, 0.13)",
+        "zero": "rgba(24, 26, 29, 0.65)",
+        "series_primary": "#2c5d7c",
+        "series_lead": "#c8102e",
+        "series_neg": "#b4532a",
+        "area_fill": "rgba(44, 93, 124, 0.09)",
+        "footer": "#5c646d",
     }
 
 
 def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
-    w, h = 1180, 410
-    pad_l, pad_r, pad_t, pad_b = 80, 40, 40, 86
+    w, h = 1196, 404
+    pad_l, pad_r, pad_t, pad_b = 76, 32, 38, 80
     plot_w = w - pad_l - pad_r
     plot_h = h - pad_t - pad_b
 
@@ -73,18 +74,26 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
 
     zero_y = _y(0.0)
     parts: list[str] = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">']
-    # Horizontal gridlines (4 steps)
+
     for step in range(5):
         gv = min_v + span * (step / 4.0)
         gy = _y(gv)
-        parts.append(f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{tok["grid"]}" stroke-width="1.5"/>')
         parts.append(
-            f'<text x="{pad_l - 12}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" font-size="16">{gv:g}</text>'
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{tok["grid"]}" stroke-width="1"/>'
         )
+        parts.append(
+            f'<text x="{pad_l - 14}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" '
+            f'font-size="15" style="font-variant-numeric: tabular-nums;">{gv:g}</text>'
+        )
+
+    # Crisp editorial zero baseline
+    parts.append(
+        f'<line x1="{pad_l}" y1="{zero_y:.1f}" x2="{w - pad_r}" y2="{zero_y:.1f}" stroke="{tok["zero"]}" stroke-width="1.5"/>'
+    )
 
     n = max(1, len(series))
     slot = plot_w / n
-    bar_w = min(96.0, slot * 0.56)
+    bar_w = min(84.0, slot * 0.48)
     for idx, pt in enumerate(series):
         v = float(pt.get("value", 0.0))
         unit = html.escape(str(pt.get("unit") or ""))
@@ -93,12 +102,14 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
         bx = cx - bar_w / 2.0
         yv = _y(v)
         by = min(yv, zero_y)
-        bh = max(4.0, abs(zero_y - yv))
-        fill = "#f87171" if v < 0 else (tok["accent"] if idx == 0 else tok["accent2"])
-        parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="8" fill="{fill}"/>')
-        val_y = by - 10 if v >= 0 else by + bh + 24
+        bh = max(3.0, abs(zero_y - yv))
+        fill = tok["series_neg"] if v < 0 else (tok["series_lead"] if idx == 0 else tok["series_primary"])
+        # Sharp architectural corners (rx=0), zero toy rounded pills
+        parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" fill="{fill}"/>')
+        val_y = by - 10 if v >= 0 else by + bh + 22
         parts.append(
-            f'<text x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{tok["title"]}" font-size="20" font-weight="700">{v:g}{unit}</text>'
+            f'<text x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{tok["title"]}" '
+            f'font-size="19" font-weight="700" style="font-variant-numeric: tabular-nums;">{v:g}{unit}</text>'
         )
         parts.append(
             f'<text x="{cx:.1f}" y="{h - 14}" text-anchor="middle" fill="{tok["text"]}" font-size="18">{lbl}</text>'
@@ -109,8 +120,8 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
 
 
 def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
-    w, h = 1180, 410
-    pad_l, pad_r, pad_t, pad_b = 80, 64, 48, 72
+    w, h = 1196, 404
+    pad_l, pad_r, pad_t, pad_b = 76, 56, 46, 68
     inner_pad_x = 68
     plot_w = w - pad_l - pad_r - inner_pad_x * 2
     plot_h = h - pad_t - pad_b
@@ -131,9 +142,14 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
     for step in range(5):
         gv = lo + span * (step / 4.0)
         gy = _y(gv)
-        parts.append(f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{tok["grid"]}" stroke-width="1.5"/>')
+        stroke_c = tok["zero"] if step == 0 else tok["grid"]
+        sw = "1.5" if step == 0 else "1"
         parts.append(
-            f'<text x="{pad_l - 12}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" font-size="16">{gv:.1f}</text>'
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{stroke_c}" stroke-width="{sw}"/>'
+        )
+        parts.append(
+            f'<text x="{pad_l - 14}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" '
+            f'font-size="15" style="font-variant-numeric: tabular-nums;">{gv:.1f}</text>'
         )
 
     n = len(series)
@@ -147,34 +163,49 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
         cy = _y(float(pt.get("value", 0.0)))
         coords.append((cx, cy, pt))
 
+    base_y = pad_t + plot_h
+    if len(coords) >= 2:
+        area_pts = (
+            f"{coords[0][0]:.1f},{base_y:.1f} "
+            + " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
+            + f" {coords[-1][0]:.1f},{base_y:.1f}"
+        )
+        parts.append(f'<polygon points="{area_pts}" fill="{tok["area_fill"]}"/>')
+
     poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
     parts.append(
-        f'<polyline fill="none" stroke="{tok["accent2"]}" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" points="{poly_pts}"/>'
+        f'<polyline fill="none" stroke="{tok["series_primary"]}" stroke-width="3.5" '
+        f'stroke-linecap="square" stroke-linejoin="miter" points="{poly_pts}"/>'
     )
-    for cx, cy, pt in coords:
+    for idx, (cx, cy, pt) in enumerate(coords):
         v = float(pt.get("value", 0.0))
         unit = html.escape(str(pt.get("unit") or ""))
         lbl = html.escape(str(pt.get("label") or ""))
-        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="8" fill="{tok["accent"]}" stroke="{tok["panel"]}" stroke-width="3"/>')
+        dot_fill = tok["series_lead"] if idx == len(coords) - 1 else tok["series_primary"]
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="{dot_fill}" stroke="{tok["bg"]}" stroke-width="2"/>')
         parts.append(
-            f'<text x="{cx:.1f}" y="{cy - 16:.1f}" text-anchor="middle" fill="{tok["title"]}" font-size="20" font-weight="700">{v:g}{unit}</text>'
+            f'<text x="{cx:.1f}" y="{cy - 14:.1f}" text-anchor="middle" fill="{tok["title"]}" '
+            f'font-size="19" font-weight="700" style="font-variant-numeric: tabular-nums;">{v:g}{unit}</text>'
         )
         parts.append(
-            f'<text x="{cx:.1f}" y="{h - 24}" text-anchor="middle" fill="{tok["text"]}" font-size="18">{lbl}</text>'
+            f'<text x="{cx:.1f}" y="{h - 18}" text-anchor="middle" fill="{tok["text"]}" font-size="18">{lbl}</text>'
         )
     parts.append("</svg>")
     return "\n".join(parts)
 
 
-def _render_table_html(spec: VisualDataCardSpec, tok: dict[str, str]) -> str:
+def _render_table_html(spec: VisualDataCardSpec) -> str:
+    """Booktabs-style editorial three-line comparison table (no boxed header fills or zebra clutter)."""
     th_cells = "".join(f"<th>{html.escape(col)}</th>" for col in spec.columns)
     row_blocks: list[str] = []
-    for idx, row in enumerate(spec.rows):
-        cls = ' class="alt"' if idx % 2 == 1 else ""
-        tds = "".join(f"<td>{html.escape(cell)}</td>" for cell in row)
-        row_blocks.append(f"<tr{cls}>{tds}</tr>")
+    for row in spec.rows:
+        tds = []
+        for idx, cell in enumerate(row):
+            cls = ' class="lead-col"' if idx == 0 else ""
+            tds.append(f"<td{cls}>{html.escape(cell)}</td>")
+        row_blocks.append(f"<tr>{''.join(tds)}</tr>")
     return f"""
-    <table class="cmp-table">
+    <table class="booktabs">
       <thead><tr>{th_cells}</tr></thead>
       <tbody>{''.join(row_blocks)}</tbody>
     </table>
@@ -186,12 +217,12 @@ def build_data_card_html(
     *,
     profile: Optional[ShowProfile] = None,
 ) -> str:
-    """Build a crisp 1320x660 HTML+SVG visual data card styled by ShowProfile theme & palette."""
+    """Build a crisp 1320x660 editorial print-style infographic card (Economist/Caixin aesthetic)."""
     tok = _theme_tokens(profile or DEEP_DIVE_PROFILE)
-    type_badge = {
-        "bar_chart": "数据对比",
-        "line_chart": "趋势演化",
-        "comparison_table": "结构对照表",
+    kicker = {
+        "bar_chart": "数据核查 · 指标对照",
+        "line_chart": "数据核查 · 走势演化",
+        "comparison_table": "结构对照 · 公开文本梳理",
     }.get(spec.card_type, "数据核查")
 
     if spec.card_type == "bar_chart":
@@ -199,7 +230,7 @@ def build_data_card_html(
     elif spec.card_type == "line_chart":
         body_inner = _render_line_chart_svg(spec.series, tok)
     else:
-        body_inner = _render_table_html(spec, tok)
+        body_inner = _render_table_html(spec)
 
     sub_html = f'<div class="sub">{html.escape(spec.subtitle)}</div>' if spec.subtitle else ""
     return f"""<!DOCTYPE html>
@@ -214,98 +245,117 @@ def build_data_card_html(
     background: {tok["bg"]};
     color: {tok["text"]};
     font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
-    padding: 28px 34px;
-    display: flex;
-    flex-direction: column;
-  }}
-  .card {{
-    flex: 1;
-    background: {tok["panel"]};
-    border: 2px solid {tok["border"]};
-    border-radius: 18px;
-    padding: 28px 36px 20px 36px;
+    font-variant-numeric: tabular-nums;
+    padding: 36px 62px 28px 62px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
   }}
-  .hdr {{
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    margin-bottom: 12px;
+  .top-rule {{
+    position: relative;
+    border-top: 1.5px solid {tok["rule"]};
+    padding-top: 18px;
   }}
-  .title-wrap {{ flex: 1; }}
+  .red-tag {{
+    position: absolute;
+    top: -1.5px;
+    left: 0;
+    width: 58px;
+    height: 7px;
+    background: {tok["tag_red"]};
+  }}
+  .hdr-row {{
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 24px;
+  }}
   .title {{
-    font-size: 32px;
+    font-size: 34px;
     font-weight: 800;
     color: {tok["title"]};
-    letter-spacing: 0.5px;
-    line-height: 1.25;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }}
+  .kicker {{
+    font-size: 16px;
+    font-weight: 600;
+    color: {tok["tag_red"]};
+    letter-spacing: 0.04em;
+    white-space: nowrap;
   }}
   .sub {{
-    margin-top: 6px;
+    margin-top: 8px;
     font-size: 18px;
     color: {tok["sub"]};
-  }}
-  .badge {{
-    padding: 8px 18px;
-    border-radius: 999px;
-    background: {tok["badge_bg"]};
-    color: {tok["badge_fg"]};
-    font-size: 18px;
-    font-weight: 700;
-    white-space: nowrap;
+    line-height: 1.35;
   }}
   .viz {{
     flex: 1;
     display: flex;
     align-items: center;
     justify-content: center;
-    overflow: hidden;
+    padding: 8px 0;
   }}
-  .cmp-table {{
+  .booktabs {{
     width: 100%;
     border-collapse: collapse;
-    font-size: 22px;
+    font-size: 21px;
+    border-top: 2.5px solid {tok["rule_strong"]};
+    border-bottom: 2px solid {tok["rule_strong"]};
   }}
-  .cmp-table th {{
-    background: {tok["hdr_bg"]};
-    color: {tok["title"]};
+  .booktabs th {{
     text-align: left;
-    padding: 16px 20px;
+    padding: 15px 18px;
+    font-size: 19px;
     font-weight: 800;
-    border-bottom: 2px solid {tok["border"]};
+    color: {tok["title"]};
+    border-bottom: 1.5px solid {tok["rule_strong"]};
   }}
-  .cmp-table td {{
-    padding: 16px 20px;
+  .booktabs td {{
+    padding: 18px 18px;
     border-bottom: 1px solid {tok["grid"]};
     color: {tok["text"]};
-    line-height: 1.4;
+    line-height: 1.45;
+    vertical-align: top;
   }}
-  .cmp-table tr.alt td {{
-    background: {tok["row_alt"]};
+  .booktabs tbody tr:last-child td {{
+    border-bottom: none;
   }}
-  .footer {{
-    margin-top: 10px;
-    text-align: right;
-    font-size: 17px;
+  .booktabs td.lead-col {{
+    font-weight: 700;
+    color: {tok["title"]};
+    width: 22%;
+  }}
+  .footer-bar {{
+    border-top: 1px solid {tok["rule"]};
+    padding-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 16px;
     color: {tok["footer"]};
-    letter-spacing: 0.3px;
+  }}
+  .brand-mark {{
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: {tok["sub"]};
   }}
 </style>
 </head>
 <body>
-  <div class="card">
-    <div class="hdr">
-      <div class="title-wrap">
-        <div class="title">{html.escape(spec.title)}</div>
-        {sub_html}
-      </div>
-      <div class="badge">{type_badge}</div>
+  <div class="top-rule">
+    <div class="red-tag"></div>
+    <div class="hdr-row">
+      <div class="title">{html.escape(spec.title)}</div>
+      <div class="kicker">{kicker}</div>
     </div>
-    <div class="viz">{body_inner}</div>
-    <div class="footer">{html.escape(spec.source_attribution)}</div>
+    {sub_html}
+  </div>
+  <div class="viz">{body_inner}</div>
+  <div class="footer-bar">
+    <span class="brand-mark">CITELINE DATA</span>
+    <span>{html.escape(spec.source_attribution)}</span>
   </div>
 </body>
 </html>"""
@@ -315,9 +365,11 @@ def _render_pillow_fallback(spec: VisualDataCardSpec, png_path: Path, profile: O
     tok = _theme_tokens(profile or DEEP_DIVE_PROFILE)
     img = Image.new("RGB", (1320, 660), tok["bg"])
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle((28, 28, 1292, 632), radius=18, fill=tok["panel"], outline=tok["border"], width=2)
-    draw.text((64, 56), spec.title[:36], fill=tok["title"])
-    draw.text((64, 592), spec.source_attribution[:60], fill=tok["footer"])
+    draw.line((62, 36, 1258, 36), fill=tok["rule"], width=2)
+    draw.rectangle((62, 36, 120, 43), fill=tok["tag_red"])
+    draw.text((62, 58), spec.title[:36], fill=tok["title"])
+    draw.line((62, 608, 1258, 608), fill=tok["rule"], width=1)
+    draw.text((62, 620), spec.source_attribution[:60], fill=tok["footer"])
     png_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(png_path, format="PNG")
     return png_path

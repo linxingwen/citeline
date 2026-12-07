@@ -15,6 +15,10 @@ description: >-
 - 播客站点仓库：`bedtimenews/podcasts`
 - 第三方镜像/抓取仓库：`mdark-org/btnews`、`AlkeySheng/Beforegoingtobednews`
 - **参考使用场景**：`funnel`/`shortlist` 选题权重（民生契约+地方治理+官方通报）、`scriptwriter` 客观中立口径与多条新闻自然过渡节奏。
+- **Stage 3 跨条深度选题终审 3 层冗余链（防止单一模型失效）**：
+  1. **Tier 1（Agent 首选，零额外 API 费）**：运行 `citeline shortlist --track deep_dive --export-synth-pack data/deep_dive_live/synth_pack.json`，将候选包 + `data/benchmark/golden_topics.json`（60 期《睡前消息》）交由 `subq-savant-1.4` MCP 跨条合成 3 个可证伪深度提案，再用 `--import-proposals` 回填渲染；若 `subq` 限流或不可用，通过 `list_opencode_free_models` 自动切换其他可用长上下文免费模型。
+  2. **Tier 2（CLI 独立强模型）**：在 `.env` 配置 `CITELINE_SYNTH_LLM_BASE_URL / API_KEY / MODEL` 后，`citeline shortlist --track deep_dive --synthesize` 自动调用独立强模型并内置回退主模型。
+  3. **Tier 3（本地离线保底）**：所有外部端点不可用时，自动降级为本机 Ollama（`qwen2.5:7b`）短编号 `E1..E20` 跨条合成，确保流水线永不中断。
 
 ## 1. 前置检查
 1. 确认目标 `brief.json` 已通过 `FactGate` 且 `evidence_gaps` 为空（或已明确补充说明）。
