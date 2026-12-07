@@ -95,10 +95,12 @@ def main(argv: list[str] | None = None) -> int:
     p_short = sub.add_parser("shortlist", help="Build ranked event-level topic shortlist (and Markdown sheet) from archived items")
     p_short.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_short.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to collect before building shortlist")
+    p_short.add_argument("--track", choices=("reference", "deep_dive"), default="reference", help="Editorial track: 'reference' (briefs) or 'deep_dive' (weekend deep-dive)")
     p_short.add_argument("--top-k", type=int, default=8, help="Maximum candidate topics to output (default: 8)")
-    p_short.add_argument("--window-hours", type=int, default=72, help="Event clustering time window in hours (default: 72)")
-    p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md)")
-    p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama 8-dimension editorial judge on Stage 1 Top 20")
+    p_short.add_argument("--window-hours", type=int, default=None, help="Event clustering time window in hours (default: 72 for reference, 168 for deep_dive)")
+    p_short.add_argument("--max-age-days", type=int, default=None, help="Freshness cutoff in days (default: 14 for reference, 45 for deep_dive)")
+    p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md or shortlist_deep_dive.md)")
+    p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama editorial judge on Stage 1 Top 20")
     p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")
 
     p_sync_bm = sub.add_parser("sync-benchmark", help="Sync golden Reference-Info & Bedtime News topics from GitHub archive")
@@ -110,9 +112,10 @@ def main(argv: list[str] | None = None) -> int:
     p_eval = sub.add_parser("eval-shortlist", help="Evaluate shortlist ranking precision and noise leakage against golden benchmark")
     p_eval.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Path to synced golden_topics.json")
     p_eval.add_argument("--data-dir", type=Path, default=None, help="Archive directory supplying real negative/noise items")
+    p_eval.add_argument("--track", choices=("reference", "deep_dive", "both"), default="both", help="Track(s) to evaluate against Reference-Info / Bedtime News golden sets")
     p_eval.add_argument("--top-k", type=int, default=10, help="Top-K cutoff for evaluation (default: 10)")
     p_eval.add_argument("--samples", type=int, default=12, help="Number of positives and negatives to mix (default: 12)")
-    p_eval.add_argument("--llm-judge", action="store_true", help="Evaluate with Stage 2 local Ollama 8-dimension editorial judge")
+    p_eval.add_argument("--llm-judge", action="store_true", help="Evaluate with Stage 2 local Ollama editorial judge")
     p_eval.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama")
 
     p_verify = sub.add_parser("verify", help="Verify an InvestigationBrief JSON via FactGate")
@@ -433,21 +436,55 @@ def main(argv: list[str] | None = None) -> int:
             if llm_chk.ready or cfg.llm_fallback_base_url:
                 llm = build_llm_client(cfg)
 
-        def _rank(mixed_items, k):
-            stage1 = build_event_shortlist(mixed_items, window_hours=72, max_age_days=30, top_k=max(24, k * 2))
-            if llm is not None:
-                return rerank_shortlist_with_llm(stage1, llm, top_k=k)
-            return stage1[:k]
+        def _eval_one_track(track_name: str, show_filter: str) -> dict[str, Any]:
+            def _rank(mixed_items, k):
+                stage1 = build_event_shortlist(
+                    mixed_items,
+                    track=track_name,  # type: ignore[arg-type]
+                    window_hours=168 if track_name == "deep_dive" else 72,
+                    max_age_days=45 if track_name == "deep_dive" else 30,
+                    top_k=max(24, k * 2),
+                )
+                if llm is not None:
+                    return rerank_shortlist_with_llm(
+                        stage1,
+                        llm,
+                        track=track_name,  # type: ignore[arg-type]
+                        top_k=k,
+                    )
+                return stage1[:k]
 
-        report = evaluate_shortlist_against_benchmark(
-            ds,
-            neg_pool,
-            rank_fn=_rank,
-            sample_positives=args.samples,
-            sample_negatives=args.samples,
-            top_k=args.top_k,
-        )
-        print(json.dumps({"mode": "llm_judge" if llm else "rules_only", **report}, ensure_ascii=False, indent=2))
+            return evaluate_shortlist_against_benchmark(
+                ds,
+                neg_pool,
+                rank_fn=_rank,
+                show_filter=show_filter,  # type: ignore[arg-type]
+                sample_positives=args.samples,
+                sample_negatives=args.samples,
+                top_k=args.top_k,
+            )
+
+        mode_tag = "llm_judge" if llm else "rules_only"
+        if args.track == "both":
+            out_payload = {
+                "mode": mode_tag,
+                "track": "both",
+                "reference_eval": _eval_one_track("reference", "reference"),
+                "deep_dive_eval": _eval_one_track("deep_dive", "main"),
+            }
+        elif args.track == "deep_dive":
+            out_payload = {
+                "mode": mode_tag,
+                "track": "deep_dive",
+                **_eval_one_track("deep_dive", "main"),
+            }
+        else:
+            out_payload = {
+                "mode": mode_tag,
+                "track": "reference",
+                **_eval_one_track("reference", "reference"),
+            }
+        print(json.dumps(out_payload, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "shortlist":
@@ -460,32 +497,37 @@ def main(argv: list[str] | None = None) -> int:
                 ensure_collect_services(cfg, adapters=adapters, auto_start=True)
             CollectRunner(store, save_snapshots=False).run(adapters)
 
+        track = args.track
         stage1_k = max(20, args.top_k * 2) if args.llm_judge else args.top_k
         candidates = build_event_shortlist(
             store.list_all(),
             store=store,
+            track=track,
             window_hours=args.window_hours,
+            max_age_days=args.max_age_days,
             top_k=stage1_k,
         )
         if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
             llm_chk = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
             if llm_chk.ready or cfg.llm_fallback_base_url:
                 llm = build_llm_client(cfg)
-                candidates = rerank_shortlist_with_llm(candidates, llm, top_k=args.top_k)
+                candidates = rerank_shortlist_with_llm(candidates, llm, track=track, top_k=args.top_k)
             else:
                 candidates = candidates[: args.top_k]
 
-        rec_pack = pick_diverse_episode_pack(candidates, count=min(4, len(candidates)))
-        md_path = args.out_md or (store.root_dir / "shortlist.md")
+        rec_pack = pick_diverse_episode_pack(candidates, track=track)
+        default_md = "shortlist_deep_dive.md" if track == "deep_dive" else "shortlist.md"
+        md_path = args.out_md or (store.root_dir / default_md)
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(
-            render_shortlist_markdown(candidates, recommended_pack=rec_pack),
+            render_shortlist_markdown(candidates, recommended_pack=rec_pack, track=track),
             encoding="utf-8",
         )
         print(
             json.dumps(
                 {
                     "shortlist_md": str(md_path),
+                    "track": track,
                     "mode": "llm_judge" if args.llm_judge else "rules_only",
                     "count": len(candidates),
                     "recommended_pack": [p.title for p in rec_pack],

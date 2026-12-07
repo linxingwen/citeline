@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,15 @@ CORE_DIMENSIONS = (
     "macro_industry",
 )
 
+DEEP_DIVE_CORE_DIMENSIONS = (
+    "explanatory_chain",
+    "comparative_horizon",
+    "thesis_contestability",
+    "structural_impact",
+    "data_richness",
+    "institutional_friction",
+)
+
 TOPIC_BUCKETS = (
     "民生政策",
     "制度张力",
@@ -26,6 +35,16 @@ TOPIC_BUCKETS = (
     "社会切面",
     "宏观产业",
     "公共安全",
+    "例行通稿/噪音",
+)
+
+DEEP_DIVE_BUCKETS = (
+    "产业与科技",
+    "财政与治理",
+    "国际与跨国对比",
+    "社会结构与人口",
+    "能源基建与环境",
+    "商业与制度剖析",
     "例行通稿/噪音",
 )
 
@@ -70,6 +89,46 @@ def compute_editorial_score(card: EditorialScorecard) -> float:
     return round(max(0.0, base - penalty), 2)
 
 
+class DeepDiveScorecard(BaseModel):
+    """Structured 7-dimension editorial assessment for one weekend deep-dive candidate."""
+
+    event_id: str
+    explanatory_chain: float = Field(default=0.0, ge=0.0, le=10.0)
+    comparative_horizon: float = Field(default=0.0, ge=0.0, le=10.0)
+    thesis_contestability: float = Field(default=0.0, ge=0.0, le=10.0)
+    structural_impact: float = Field(default=0.0, ge=0.0, le=10.0)
+    data_richness: float = Field(default=0.0, ge=0.0, le=10.0)
+    institutional_friction: float = Field(default=0.0, ge=0.0, le=10.0)
+    verifiability: float = Field(default=0.0, ge=0.0, le=10.0)
+    topic_bucket: str = Field(default="产业与科技")
+    is_routine_fluff: bool = Field(default=False)
+    editor_note: str = Field(default="")
+    editor_angle: str = Field(default="")
+
+
+def compute_deep_dive_score(card: DeepDiveScorecard) -> float:
+    """Top-3 composite peak aggregation for 10-15 min deep-dive topics (needs causal + comparative/data depth)."""
+    core_vals = sorted(
+        [
+            card.explanatory_chain,
+            card.comparative_horizon,
+            card.thesis_contestability,
+            card.structural_impact,
+            card.data_richness,
+            card.institutional_friction,
+        ],
+        reverse=True,
+    )
+    p1, p2, p3 = core_vals[0], core_vals[1], core_vals[2]
+    base = 0.38 * p1 + 0.24 * p2 + 0.18 * p3 + 0.20 * card.verifiability
+    penalty = 0.0
+    if card.is_routine_fluff or card.topic_bucket == "例行通稿/噪音":
+        penalty += 4.0
+    if card.verifiability <= 2.5:
+        penalty += 2.0
+    return round(max(0.0, base - penalty), 2)
+
+
 _JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考信息》《睡前消息》的选品标准），负责从候选新闻中挑出真正“重要”或“极具讨论价值”的选题。
 
 请对每条候选事件按以下 8 个维度打 0–10 分（整数或一位小数）：
@@ -103,6 +162,44 @@ _JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考
       "topic_bucket": "民生政策|制度张力|司法问责|社会切面|宏观产业|公共安全|例行通稿/噪音",
       "is_routine_fluff": false,
       "editor_note": "不超过28字的一句话总编点评"
+    }
+  ]
+}"""
+
+
+_DEEP_DIVE_SYSTEM_PROMPT = """你是一位资深深度时政与产经专栏主编（对标《睡前消息》10–15分钟深度专题标准），负责从候选事件中挑出**值得花一整期做结构性拆解、跨时空对照与数据核查**的周末专题。
+
+请对每条候选事件按以下 7 个维度打 0–10 分（整数或一位小数）：
+1. explanatory_chain（解释链条与因果纵深）：能否从单个新闻切口层层推导出背后的财政约束、制度激励、产业链规律或治理机制（而非只复述表面新闻）。
+2. comparative_horizon（跨时空坐标）：是否具备跨国对照（如中国 vs 越南/日韩/新加坡/欧美）、区域对照或 5–30 年历史演化对照价值。
+3. thesis_contestability（论点张力与可争议性）：能否提炼出清晰、有边界、可被正反辩论的观点（如“拆球场不如收税”），而不是“大家都同意的正确废话”。
+4. structural_impact（结构性长期影响）：是否牵动人口老龄化、地方财政、产业升级、能源基建、教育/医疗/司法长期趋势。
+5. data_richness（数据与图表延展度）：是否有公开统计公报、财报、年报、工程参数或裁判文书支撑 10–15 分钟图表化展开。
+6. institutional_friction（制度与现实摩擦度）：政策目标、规则设计与基层/市场真实运行之间的错位。
+7. verifiability（一手证据底线维）：能否找到部委/统计局/权威媒体/国际机构公开资料核实。
+注意：**例行研讨会、座谈会、培训班、纯明星八卦或无纵深的一句话快讯，将 is_routine_fluff 设为 true 且 topic_bucket 设为 "例行通稿/噪音"**。
+
+标杆参照：
+- 高分正样本：《广东与越南广宁探索“一地两检”及跨境产业分工演变》（explanatory_chain=9, comparative_horizon=9.5, thesis_contestability=8, structural_impact=8.5, data_richness=8, verifiability=8.5）
+- 高分正样本：《新加坡高薪公务员加薪同时宣布延退：财政纪律与老龄化治理对照》（explanatory_chain=8.5, comparative_horizon=9.5, thesis_contestability=8.5, structural_impact=9, institutional_friction=8, verifiability=8.5）
+- 低分负样本：《某部委举办第十六届中青年干部经济研讨会》（explanatory_chain=1, is_routine_fluff=true, topic_bucket="例行通稿/噪音"）
+
+请严格输出 JSON 对象：
+{
+  "scores": [
+    {
+      "event_id": "原样返回",
+      "explanatory_chain": 0,
+      "comparative_horizon": 0,
+      "thesis_contestability": 0,
+      "structural_impact": 0,
+      "data_richness": 0,
+      "institutional_friction": 0,
+      "verifiability": 0,
+      "topic_bucket": "产业与科技|财政与治理|国际与跨国对比|社会结构与人口|能源基建与环境|商业与制度剖析|例行通稿/噪音",
+      "is_routine_fluff": false,
+      "editor_note": "不超过28字的深度价值点评",
+      "editor_angle": "不超过36字的一句话建议切入论点或核心追问"
     }
   ]
 }"""
@@ -153,18 +250,67 @@ def _infer_bucket_from_card(card: EditorialScorecard, title: str = "") -> str:
     return dim_to_bucket.get(best_dim, "民生政策")
 
 
+def _coerce_deep_dive_scorecard(raw: dict[str, Any], fallback_eid: str) -> Optional[DeepDiveScorecard]:
+    try:
+        eid = str(raw.get("event_id") or fallback_eid).strip()
+        if not eid:
+            return None
+        clean: dict[str, Any] = {"event_id": eid}
+        for field in (*DEEP_DIVE_CORE_DIMENSIONS, "verifiability"):
+            val = raw.get(field, 0.0)
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                num = 0.0
+            clean[field] = max(0.0, min(10.0, num))
+        bucket = str(raw.get("topic_bucket") or "产业与科技").strip()
+        clean["topic_bucket"] = bucket if bucket in DEEP_DIVE_BUCKETS else "产业与科技"
+        clean["is_routine_fluff"] = bool(raw.get("is_routine_fluff", False))
+        clean["editor_note"] = str(raw.get("editor_note") or "").strip()[:60]
+        clean["editor_angle"] = str(raw.get("editor_angle") or "").strip()[:80]
+        return DeepDiveScorecard(**clean)
+    except Exception:
+        return None
+
+
+def _infer_deep_dive_bucket(card: DeepDiveScorecard, title: str = "") -> str:
+    if card.is_routine_fluff:
+        return "例行通稿/噪音"
+    if any(k in title for k in ("美国", "日本", "韩国", "越南", "新加坡", "欧洲", "俄", "印", "跨国", "关税", "海外")):
+        return "国际与跨国对比"
+    if any(k in title for k in ("财政", "预算", "决算", "地方债", "税", "医保", "养老", "社保", "延退")):
+        return "财政与治理"
+    if any(k in title for k in ("能源", "核电", "光伏", "电网", "铁路", "基建", "高铁", "水利", "碳")):
+        return "能源基建与环境"
+    if card.topic_bucket in DEEP_DIVE_BUCKETS and card.topic_bucket != "产业与科技":
+        return card.topic_bucket
+    dim_to_bucket = {
+        "explanatory_chain": "商业与制度剖析",
+        "comparative_horizon": "国际与跨国对比",
+        "thesis_contestability": "商业与制度剖析",
+        "structural_impact": "社会结构与人口",
+        "data_richness": "财政与治理",
+        "institutional_friction": "财政与治理",
+    }
+    best_dim = max(DEEP_DIVE_CORE_DIMENSIONS, key=lambda d: getattr(card, d, 0.0))
+    return dim_to_bucket.get(best_dim, "产业与科技")
+
+
 def rerank_shortlist_with_llm(
     candidates: list[ShortlistCandidate],
     llm: Any,
     *,
+    track: Literal["reference", "deep_dive"] = "reference",
     batch_size: int = 5,
     top_k: int = 8,
 ) -> list[ShortlistCandidate]:
-    """Run Stage 2 8-dimension LLM editorial scoring on Stage 1 candidates with graceful fallback."""
+    """Run Stage 2 LLM editorial scoring (8-dim reference or 7-dim deep_dive) with graceful fallback."""
     if not candidates or llm is None:
         return candidates[: max(1, top_k)]
 
-    scored_map: dict[str, EditorialScorecard] = {}
+    is_deep = track == "deep_dive"
+    sys_prompt = _DEEP_DIVE_SYSTEM_PROMPT if is_deep else _JUDGE_SYSTEM_PROMPT
+    scored_map: dict[str, Any] = {}
     for start in range(0, len(candidates), max(1, batch_size)):
         batch = candidates[start : start + max(1, batch_size)]
         payload = [
@@ -174,45 +320,69 @@ def rerank_shortlist_with_llm(
                 "sources": c.distinct_sources[:5],
                 "actor_levels": c.distinct_actor_levels,
                 "has_free_authoritative": c.has_free_authoritative,
-                "snippet": (c.items[0].raw_text[:200] if c.items else ""),
+                "snippet": (c.items[0].raw_text[:260 if is_deep else 200] if c.items else ""),
             }
             for c in batch
         ]
         user_prompt = json.dumps({"candidates": payload}, ensure_ascii=False)
         try:
-            resp = llm.complete_json(system_prompt=_JUDGE_SYSTEM_PROMPT, user_prompt=user_prompt)
+            resp = llm.complete_json(system_prompt=sys_prompt, user_prompt=user_prompt)
             rows = resp.get("scores") if isinstance(resp, dict) else None
             if isinstance(rows, list):
                 for idx, row in enumerate(rows):
                     if not isinstance(row, dict):
                         continue
                     fb_eid = batch[idx].event_id if idx < len(batch) else ""
-                    card = _coerce_scorecard(row, fb_eid)
+                    card = (
+                        _coerce_deep_dive_scorecard(row, fb_eid)
+                        if is_deep
+                        else _coerce_scorecard(row, fb_eid)
+                    )
                     if card is not None:
                         scored_map[card.event_id] = card
         except Exception as exc:  # noqa: BLE001
             print(f"[citeline] editorial judge batch failed, keeping Stage-1 scores: {exc}", file=sys.stderr)
 
     for c in candidates:
+        c.track = track
         card = scored_map.get(c.event_id)
         if card is not None:
-            ed_score = compute_editorial_score(card)
-            c.editorial_score = ed_score
-            c.dimension_scores = {
-                "livelihood_scale": card.livelihood_scale,
-                "institutional_friction": card.institutional_friction,
-                "quantifiable_anomaly": card.quantifiable_anomaly,
-                "accountability": card.accountability,
-                "structural_signal": card.structural_signal,
-                "macro_industry": card.macro_industry,
-                "fact_delta": card.fact_delta,
-                "verifiability": card.verifiability,
-            }
-            c.topic_bucket = _infer_bucket_from_card(card, c.title)
-            c.editor_note = card.editor_note
-            # Blend 75% LLM editorial score + 25% Stage-1 rule authority/convergence score (normalized to 0-10)
-            rule_norm = min(10.0, max(0.0, c.score))
-            c.score = round(0.75 * ed_score + 0.25 * rule_norm, 2)
+            if is_deep and isinstance(card, DeepDiveScorecard):
+                ed_score = compute_deep_dive_score(card)
+                c.editorial_score = ed_score
+                c.dimension_scores = {
+                    "explanatory_chain": card.explanatory_chain,
+                    "comparative_horizon": card.comparative_horizon,
+                    "thesis_contestability": card.thesis_contestability,
+                    "structural_impact": card.structural_impact,
+                    "data_richness": card.data_richness,
+                    "institutional_friction": card.institutional_friction,
+                    "verifiability": card.verifiability,
+                }
+                c.topic_bucket = _infer_deep_dive_bucket(card, c.title)
+                c.editor_note = card.editor_note
+                c.editor_angle = card.editor_angle
+                c.recommended_format = "deep_dive"
+                rule_norm = min(10.0, max(0.0, c.score))
+                c.score = round(0.78 * ed_score + 0.22 * rule_norm, 2)
+            elif isinstance(card, EditorialScorecard):
+                ed_score = compute_editorial_score(card)
+                c.editorial_score = ed_score
+                c.dimension_scores = {
+                    "livelihood_scale": card.livelihood_scale,
+                    "institutional_friction": card.institutional_friction,
+                    "quantifiable_anomaly": card.quantifiable_anomaly,
+                    "accountability": card.accountability,
+                    "structural_signal": card.structural_signal,
+                    "macro_industry": card.macro_industry,
+                    "fact_delta": card.fact_delta,
+                    "verifiability": card.verifiability,
+                }
+                c.topic_bucket = _infer_bucket_from_card(card, c.title)
+                c.editor_note = card.editor_note
+                # Blend 75% LLM editorial score + 25% Stage-1 rule authority/convergence score (normalized to 0-10)
+                rule_norm = min(10.0, max(0.0, c.score))
+                c.score = round(0.75 * ed_score + 0.25 * rule_norm, 2)
 
     candidates.sort(key=lambda c: (c.score, c.item_count), reverse=True)
     return candidates[: max(1, top_k)]
@@ -221,11 +391,13 @@ def rerank_shortlist_with_llm(
 def pick_diverse_episode_pack(
     candidates: list[ShortlistCandidate],
     *,
-    count: int = 4,
+    count: Optional[int] = None,
+    track: Literal["reference", "deep_dive"] = "reference",
 ) -> list[ShortlistCandidate]:
     """Greedily pick a top-scoring episode portfolio covering distinct topic buckets without duplicate stories."""
     from citeline.investigate.funnel import _jaccard, _title_bigrams
 
+    eff_count = count if count is not None else (2 if track == "deep_dive" else 4)
     eligible = [c for c in candidates if c.topic_bucket != "例行通稿/噪音"]
     if not eligible:
         eligible = list(candidates)
@@ -239,7 +411,7 @@ def pick_diverse_episode_pack(
 
     # Pass 1: highest-scoring non-duplicate candidate from each distinct topic bucket
     for c in eligible:
-        if len(picked) >= count:
+        if len(picked) >= eff_count:
             break
         bucket = c.topic_bucket or "综合"
         if bucket not in used_buckets and not _is_near_dup(c):
@@ -250,7 +422,7 @@ def pick_diverse_episode_pack(
     # Pass 2: fill remaining slots with highest remaining non-duplicate scores
     picked_ids = {c.event_id for c in picked}
     for c in eligible:
-        if len(picked) >= count:
+        if len(picked) >= eff_count:
             break
         if c.event_id not in picked_ids and not _is_near_dup(c):
             picked.append(c)

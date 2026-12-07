@@ -102,17 +102,92 @@ def _needed_services(cfg: Any, adapters: Optional[list[Any]]) -> dict[str, str]:
     return needed
 
 
+def _find_docker_desktop_exe() -> Optional[str]:
+    """Locate Docker Desktop executable on Windows/macOS (overridable via CITELINE_DOCKER_DESKTOP_EXE)."""
+    env_exe = os.getenv("CITELINE_DOCKER_DESKTOP_EXE", "").strip()
+    if env_exe:
+        return env_exe if Path(env_exe).exists() else None
+    if os.name == "nt":
+        candidates = [
+            Path(os.getenv("ProgramFiles", r"C:\Program Files")) / "Docker" / "Docker" / "Docker Desktop.exe",
+            Path(r"C:\Program Files\Docker\Docker\Docker Desktop.exe"),
+            Path(os.getenv("LOCALAPPDATA", "")) / "Docker" / "Docker Desktop.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+    elif sys.platform == "darwin":
+        if Path("/Applications/Docker.app").exists():
+            return "/Applications/Docker.app"
+    return None
+
+
+def _is_docker_daemon_down_error(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    markers = (
+        "dockerdesktoplinuxengine",
+        "cannot connect to the docker daemon",
+        "error during connect",
+        "the system cannot find the file specified",
+        "daemon is not running",
+        "is the docker daemon running",
+    )
+    return any(m in low for m in markers)
+
+
+def _ensure_docker_daemon_ready(
+    docker_bin: str,
+    *,
+    run_fn: Callable[..., Any],
+    popen_fn: Callable[[list[str]], Any],
+    docker_desktop_exe: Optional[str] = None,
+    wait_timeout_s: float = 60.0,
+) -> bool:
+    """Launch Docker Desktop when the local daemon is stopped and wait until `docker info` succeeds."""
+    exe = _find_docker_desktop_exe() if docker_desktop_exe is None else docker_desktop_exe
+    if not exe:
+        return False
+    cmd = ["open", "-a", exe] if (sys.platform == "darwin" and exe.endswith(".app")) else [exe]
+    try:
+        popen_fn(cmd)
+    except Exception:
+        return False
+
+    print("[citeline] 检测到 Docker Engine 未运行，正在自动拉起 Docker Desktop...", file=sys.stderr)
+    deadline = time.monotonic() + max(2.0, wait_timeout_s)
+    while time.monotonic() < deadline:
+        try:
+            chk = run_fn(
+                [docker_bin, "info"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            if getattr(chk, "returncode", 1) == 0:
+                print("[citeline] Docker Desktop 已就绪。", file=sys.stderr)
+                return True
+        except Exception:
+            pass
+        time.sleep(2.0)
+    return False
+
+
 def ensure_collect_services(
     cfg: Any,
     *,
     adapters: Optional[list[Any]] = None,
     auto_start: bool = True,
     wait_timeout_s: float = 15.0,
+    daemon_wait_timeout_s: float = 60.0,
     probe_fn: Callable[[str], bool] = _default_probe,
     run_fn: Callable[..., Any] = subprocess.run,
+    popen_fn: Callable[[list[str]], Any] = _default_popen_detached,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
+    docker_desktop_exe: Optional[str] = None,
 ) -> ServicePreflightResult:
-    """Probe needed local collect services and auto-start stopped Docker containers if needed."""
+    """Probe needed local collect services and auto-start Docker Desktop & stopped containers if needed."""
     needed = _needed_services(cfg, adapters)
     res = ServicePreflightResult()
     down: dict[str, str] = {}
@@ -153,6 +228,29 @@ def ensure_collect_services(
         res.still_down = sorted(down.keys())
         res.hints.append(f"调用 docker start 失败 ({exc})，请确认 Docker Desktop 已启动。")
         return res
+
+    if getattr(proc, "returncode", 1) != 0:
+        err_msg = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+        if _is_docker_daemon_down_error(err_msg) and _ensure_docker_daemon_ready(
+            docker_bin,
+            run_fn=run_fn,
+            popen_fn=popen_fn,
+            docker_desktop_exe=docker_desktop_exe,
+            wait_timeout_s=daemon_wait_timeout_s,
+        ):
+            try:
+                proc = run_fn(
+                    [docker_bin, "start", *containers],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                )
+            except Exception as exc:  # noqa: BLE001
+                res.still_down = sorted(down.keys())
+                res.hints.append(f"Docker Desktop 启动后调用 docker start 仍失败 ({exc})。")
+                return res
 
     if getattr(proc, "returncode", 1) != 0:
         err_msg = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()

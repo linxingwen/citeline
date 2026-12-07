@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from citeline.config import load_sources_config
 from citeline.investigate.benchmark import (
     BenchmarkDataset,
     BenchmarkTopic,
@@ -13,7 +14,9 @@ from citeline.investigate.benchmark import (
     parse_archive_frontmatter,
 )
 from citeline.investigate.editorial_judge import (
+    DeepDiveScorecard,
     EditorialScorecard,
+    compute_deep_dive_score,
     compute_editorial_score,
     pick_diverse_episode_pack,
     rerank_shortlist_with_llm,
@@ -193,3 +196,199 @@ def test_llm_rerank_and_diverse_pack_and_fallback() -> None:
     md = render_shortlist_markdown(reranked, recommended_pack=pack)
     assert "本期推荐跨题材拼盘" in md
     assert "总编点评" in md
+
+
+def test_deep_dive_scoring_and_penalties() -> None:
+    strong = DeepDiveScorecard(
+        event_id="d1",
+        explanatory_chain=9.0,
+        comparative_horizon=9.5,
+        thesis_contestability=8.5,
+        structural_impact=8.5,
+        data_richness=8.0,
+        institutional_friction=7.5,
+        verifiability=8.5,
+        topic_bucket="国际与跨国对比",
+        is_routine_fluff=False,
+        editor_note="具备跨国与财政双维度纵深",
+        editor_angle="跨境口岸效率如何重塑珠三角与越南产业链分工？",
+    )
+    weak_single = DeepDiveScorecard(
+        event_id="d2",
+        explanatory_chain=7.0,
+        comparative_horizon=1.0,
+        thesis_contestability=1.0,
+        structural_impact=2.0,
+        data_richness=1.0,
+        institutional_friction=2.0,
+        verifiability=7.0,
+    )
+    fluff = DeepDiveScorecard(
+        event_id="d3",
+        explanatory_chain=2.0,
+        comparative_horizon=1.0,
+        thesis_contestability=1.0,
+        structural_impact=2.0,
+        data_richness=1.0,
+        institutional_friction=1.0,
+        verifiability=8.0,
+        topic_bucket="例行通稿/噪音",
+        is_routine_fluff=True,
+    )
+    assert compute_deep_dive_score(strong) >= 8.8
+    assert compute_deep_dive_score(weak_single) < 5.5
+    assert compute_deep_dive_score(fluff) <= 1.0
+
+
+def test_deep_dive_track_window_retains_30_day_structural_topic() -> None:
+    now = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
+    recent_brief = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.LOCAL_MEDIA,
+        source_name="测试源A",
+        published_at=now,
+        collected_at=now,
+        url="https://example.com/recent",
+        title="某景区周末客流创今年新高",
+        raw_text="某景区周末客流创今年新高，周边酒店入住率达到九成以上。",
+    )
+    older_structural = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="国家统计局",
+        published_at=now - timedelta(days=30),
+        collected_at=now,
+        url="https://example.com/older-structural",
+        title="全国地方财政预算与人口老龄化十年对比公报发布",
+        raw_text="国家统计局发布地方财政预算与人口老龄化十年对比研究报告，揭示跨区域转移支付结构性变化。",
+    )
+
+    ref_cands = build_event_shortlist([recent_brief, older_structural], track="reference", top_k=5)
+    deep_cands = build_event_shortlist([recent_brief, older_structural], track="deep_dive", top_k=5)
+
+    assert all("老龄化" not in c.title for c in ref_cands)
+    assert any("老龄化" in c.title for c in deep_cands)
+    assert deep_cands[0].title == older_structural.title
+    assert deep_cands[0].track == "deep_dive"
+
+
+def test_deep_dive_llm_rerank_pack_and_markdown() -> None:
+    class _FakeDeepLLM:
+        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+            assert "explanatory_chain" in system_prompt
+            return {
+                "scores": [
+                    {
+                        "event_id": "dd1",
+                        "explanatory_chain": 9.0,
+                        "comparative_horizon": 9.5,
+                        "thesis_contestability": 8.5,
+                        "structural_impact": 9.0,
+                        "data_richness": 8.5,
+                        "institutional_friction": 8.0,
+                        "verifiability": 9.0,
+                        "topic_bucket": "国际与跨国对比",
+                        "is_routine_fluff": False,
+                        "editor_note": "高薪与延退并行的财政治理范本",
+                        "editor_angle": "新加坡为何敢在延退同时给公务员加薪？",
+                    },
+                    {
+                        "event_id": "dd2",
+                        "explanatory_chain": 1.0,
+                        "comparative_horizon": 0.0,
+                        "thesis_contestability": 0.0,
+                        "structural_impact": 1.0,
+                        "data_richness": 0.0,
+                        "institutional_friction": 0.0,
+                        "verifiability": 8.0,
+                        "topic_bucket": "例行通稿/噪音",
+                        "is_routine_fluff": True,
+                        "editor_note": "例行会议无纵深",
+                        "editor_angle": "",
+                    },
+                ]
+            }
+
+    c1 = ShortlistCandidate(
+        event_id="dd2",
+        title="某部委召开年度交流会",
+        score=5.5,
+        recommended_format="deep_dive",
+        item_count=1,
+        distinct_sources=["某部委"],
+        distinct_channels=["gov"],
+        distinct_actor_levels=["central_gov"],
+        has_free_authoritative=True,
+        track="deep_dive",
+    )
+    c2 = ShortlistCandidate(
+        event_id="dd1",
+        title="新加坡公务员加薪并宣布延退",
+        score=5.0,
+        recommended_format="deep_dive",
+        item_count=2,
+        distinct_sources=["联合早报", "财新网"],
+        distinct_channels=["news_app"],
+        distinct_actor_levels=["commercial_media"],
+        has_free_authoritative=False,
+        track="deep_dive",
+    )
+    ranked = rerank_shortlist_with_llm([c1, c2], _FakeDeepLLM(), track="deep_dive", top_k=2)
+    assert ranked[0].event_id == "dd1"
+    assert ranked[0].editor_angle == "新加坡为何敢在延退同时给公务员加薪？"
+    assert ranked[0].topic_bucket == "国际与跨国对比"
+
+    pack = pick_diverse_episode_pack(ranked, track="deep_dive")
+    assert len(pack) == 1 and pack[0].event_id == "dd1"
+    md = render_shortlist_markdown(ranked, recommended_pack=pack, track="deep_dive")
+    assert "引线深度" in md
+    assert "本期主推与备选周末专题" in md
+    assert "建议切入论点" in md
+
+
+def test_benchmark_eval_show_filter_isolates_main_topics() -> None:
+    ds = BenchmarkDataset(
+        synced_at="2026-12-07T00:00:00Z",
+        reference_episodes=1,
+        main_episodes=1,
+        topics=[
+            BenchmarkTopic(
+                topic_key="reference_682_1",
+                show_type="reference",
+                episode_num=682,
+                episode_title="【参考信息682】",
+                summary="南京零元面馆停业引发社区公益讨论。",
+            ),
+            BenchmarkTopic(
+                topic_key="main_999_1",
+                show_type="main",
+                episode_num=999,
+                episode_title="【睡前消息999】",
+                summary="广东与越南广宁跨境产业协作与地方财政对比分析。",
+            ),
+        ],
+    )
+    negs = [
+        _item("某部门举办青年研讨会", "某部门举办青年研讨会并开展交流发言。", level=ActorLevel.CENTRAL_GOV, ch=Channel.GOV),
+    ]
+    report = evaluate_shortlist_against_benchmark(
+        ds,
+        negs,
+        rank_fn=lambda mixed, k: build_event_shortlist(mixed, track="deep_dive", top_k=k),
+        show_filter="main",
+        sample_positives=5,
+        sample_negatives=1,
+        top_k=1,
+    )
+    assert report["show_filter"] == "main"
+    assert report["positives_tested"] == 1
+    assert report["top_k_precision"] == 1.0
+
+
+def test_deep_dive_sources_template_loads_cleanly() -> None:
+    cfg_path = Path("config/sources.deep_dive.example.yaml")
+    assert cfg_path.is_file()
+    sources = load_sources_config(cfg_path)
+    assert len(sources) >= 20
+    assert any(s.adapter == "rss" for s in sources)
+    assert any(s.adapter == "rsshub" for s in sources)

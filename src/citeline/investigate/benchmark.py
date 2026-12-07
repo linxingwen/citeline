@@ -209,13 +209,18 @@ def evaluate_shortlist_against_benchmark(
     negative_items: list[UnifiedItem],
     *,
     rank_fn: Callable[[list[UnifiedItem], int], list[Any]],
+    show_filter: Literal["all", "reference", "main"] = "all",
     sample_positives: int = 12,
     sample_negatives: int = 12,
     top_k: int = 10,
 ) -> dict[str, Any]:
     """Mix golden benchmark positive topics with real negative/noise items and measure precision & noise leakage."""
     anchor_dt = datetime(2026, 12, 7, 8, 0, tzinfo=timezone.utc)
-    pos_topics = dataset.topics[:sample_positives]
+    if show_filter == "all":
+        pool = list(dataset.topics)
+    else:
+        pool = [t for t in dataset.topics if t.show_type == show_filter]
+    pos_topics = pool[:sample_positives]
     pos_items = [_benchmark_topic_to_item(t, anchor_dt) for t in pos_topics]
     pos_urls = {it.url for it in pos_items}
 
@@ -254,6 +259,7 @@ def evaluate_shortlist_against_benchmark(
     eval_k = max(1, min(top_k, len(ranked)))
     missed_pos = [t.summary[:40] for t, it in zip(pos_topics, pos_items) if it.url not in hit_urls][:6]
     return {
+        "show_filter": show_filter,
         "positives_tested": len(pos_items),
         "negatives_tested": len(neg_items),
         "top_k": eval_k,

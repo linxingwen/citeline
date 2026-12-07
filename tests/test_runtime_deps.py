@@ -68,10 +68,60 @@ def test_ensure_collect_services_returns_recovery_hint_when_docker_fails() -> No
         probe_fn=lambda _: False,
         run_fn=lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="Cannot connect to the Docker daemon"),
         which_fn=lambda _: "docker",
+        docker_desktop_exe="",
     )
     assert res.all_ready is False
     assert set(res.still_down) == {"dailyhot", "rsshub", "wewe_rss"}
     assert res.hints and "Docker" in res.hints[0]
+
+
+def test_ensure_collect_services_auto_starts_docker_desktop_when_daemon_down() -> None:
+    cfg = CitelineConfig()
+    adapters = [
+        RssHubAdapter(
+            name="rss",
+            base_url="http://localhost:1200",
+            endpoint="/thepaper/featured",
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.LOCAL_MEDIA,
+        )
+    ]
+    state = {"start_calls": 0, "probes": 0, "spawned": []}
+
+    def fake_probe(url: str) -> bool:
+        state["probes"] += 1
+        return state["probes"] >= 2
+
+    def fake_run(cmd: list[str], **kwargs) -> SimpleNamespace:
+        if cmd[1] == "start":
+            state["start_calls"] += 1
+            if state["start_calls"] == 1:
+                return SimpleNamespace(returncode=1, stdout="", stderr="open //./pipe/dockerDesktopLinuxEngine: failed")
+            return SimpleNamespace(returncode=0, stdout="citeline-rsshub\n", stderr="")
+        if cmd[1] == "info":
+            return SimpleNamespace(returncode=0, stdout="Server Version: 27.0\n", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    def fake_popen(cmd: list[str]) -> SimpleNamespace:
+        state["spawned"].append(cmd)
+        return SimpleNamespace(pid=999)
+
+    res = ensure_collect_services(
+        cfg,
+        adapters=adapters,
+        auto_start=True,
+        wait_timeout_s=3.0,
+        daemon_wait_timeout_s=5.0,
+        probe_fn=fake_probe,
+        run_fn=fake_run,
+        popen_fn=fake_popen,
+        which_fn=lambda _: "docker",
+        docker_desktop_exe=r"C:\Program Files\Docker\Docker\Docker Desktop.exe",
+    )
+    assert res.all_ready is True
+    assert res.started == ["rsshub"]
+    assert state["spawned"] == [[r"C:\Program Files\Docker\Docker\Docker Desktop.exe"]]
+    assert state["start_calls"] == 2
 
 
 def test_ensure_local_llm_auto_starts_ollama_serve() -> None:

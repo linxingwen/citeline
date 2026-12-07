@@ -124,6 +124,9 @@ _SUBSTANTIVE_POLICY_RE = re.compile(
 _PUBLIC_INTEREST_RE = re.compile(
     r"(通报|典型案例|条例|国标|新规|监管|调查组|事故|遇难|判决|裁定|预算|决算|补贴|医保|社保|养老|教育|高校|招生|物业|拆迁|违约|抽检|食品安全|芯片|并购|关税|利率|央行|最高法|最高检)"
 )
+_DEEP_DIVE_SIGNAL_RE = re.compile(
+    r"(财政|地方债|税收|转移支付|预算|决算|人口|老龄化|出生率|延退|延迟退休|产业|产业链|供应链|产能|基建|铁路|电网|能源|核电|光伏|新能源|芯片|半导体|航天|白皮书|统计公报|研究报告|改革|试点|制度|模式|跨国|海外|越南|日本|韩国|美国|欧洲|新加坡|对比|历史|十年|转型|并购|重组)"
+)
 _CLEAN_TOKEN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 
 
@@ -171,12 +174,15 @@ class ShortlistCandidate:
     dimension_scores: dict[str, float] = field(default_factory=dict)
     topic_bucket: str = ""
     editor_note: str = ""
+    track: Literal["reference", "deep_dive"] = "reference"
+    editor_angle: str = ""
 
     def to_summary_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "event_id": self.event_id,
             "title": self.title,
             "score": self.score,
+            "track": self.track,
             "recommended_format": self.recommended_format,
             "item_count": self.item_count,
             "distinct_sources": self.distinct_sources,
@@ -192,6 +198,8 @@ class ShortlistCandidate:
             out["topic_bucket"] = self.topic_bucket
         if self.editor_note:
             out["editor_note"] = self.editor_note
+        if self.editor_angle:
+            out["editor_angle"] = self.editor_angle
         if self.dimension_scores:
             out["dimension_scores"] = self.dimension_scores
         return out
@@ -201,14 +209,18 @@ def build_event_shortlist(
     items: Iterable[UnifiedItem],
     *,
     store: Optional[Any] = None,
-    window_hours: int = 72,
-    max_age_days: int = 14,
+    track: Literal["reference", "deep_dive"] = "reference",
+    window_hours: Optional[int] = None,
+    max_age_days: Optional[int] = None,
     title_jaccard: float = 0.28,
     top_k: int = 8,
 ) -> list[ShortlistCandidate]:
     """Cluster recent items into real-world events (without fixed keyword blind spots) and rank by editorial value."""
     from citeline.investigate.events import detect_silence_gaps, extract_event_tokens
     from citeline.storage.snapshots import SnapshotStore, detect_paywall_text
+
+    eff_window_hours = window_hours if window_hours is not None else (168 if track == "deep_dive" else 72)
+    eff_max_age_days = max_age_days if max_age_days is not None else (45 if track == "deep_dive" else 14)
 
     cleaned: list[UnifiedItem] = []
     for it in items:
@@ -222,16 +234,16 @@ def build_event_shortlist(
     if not cleaned:
         return []
 
-    if max_age_days > 0:
+    if eff_max_age_days > 0:
         anchor_ts = max(it.published_at for it in cleaned)
-        cutoff = anchor_ts - timedelta(days=max_age_days)
+        cutoff = anchor_ts - timedelta(days=eff_max_age_days)
         cleaned = [it for it in cleaned if it.published_at >= cutoff]
         if not cleaned:
             return []
 
     snap_store = SnapshotStore(store.root_dir) if store is not None else None
     ordered = sorted(cleaned, key=lambda x: x.published_at)
-    window = timedelta(hours=window_hours)
+    window = timedelta(hours=eff_window_hours)
 
     # Each group: (union_bigrams, union_event_tokens, items_list)
     groups: list[tuple[set[str], set[str], list[UnifiedItem]]] = []
@@ -304,6 +316,13 @@ def build_event_shortlist(
         best_tier = max(tier_weight.get(lv, 0.5) for lv in level_enums)
         convergence = min(len(sources) - 1, 4) * 1.4 + min(len(channels) - 1, 3) * 1.5
         pub_bonus = 1.5 if any(_PUBLIC_INTEREST_RE.search(it.raw_text[:400]) for it in g_items) else 0.0
+        deep_bonus = 0.0
+        if track == "deep_dive":
+            if any(_DEEP_DIVE_SIGNAL_RE.search(it.raw_text[:500]) for it in g_items):
+                deep_bonus += 2.0
+            span_hours = (max(it.published_at for it in g_items) - min(it.published_at for it in g_items)).total_seconds() / 3600.0
+            if span_hours >= 24.0 or len(sources) >= 2:
+                deep_bonus += 0.8
         free_bonus = 1.5 if has_free_auth else 0.0
         pure_individual_penalty = -4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0
         # Penalize routine ceremony/seminar press releases lacking concrete policy/data/incident deltas
@@ -312,12 +331,23 @@ def build_event_shortlist(
         )
         routine_penalty = -3.8 if is_routine else 0.0
         score = round(
-            max(0.0, best_tier + convergence + pub_bonus + free_bonus + pure_individual_penalty + routine_penalty),
+            max(
+                0.0,
+                best_tier
+                + convergence
+                + pub_bonus
+                + deep_bonus
+                + free_bonus
+                + pure_individual_penalty
+                + routine_penalty,
+            ),
             2,
         )
 
         rec_fmt: Literal["reference", "deep_dive"] = (
-            "deep_dive" if (len(g_items) >= 4 and len(level_enums) >= 2 and pub_bonus > 0) else "reference"
+            "deep_dive"
+            if (track == "deep_dive" or (len(g_items) >= 4 and len(level_enums) >= 2 and pub_bonus > 0))
+            else "reference"
         )
         eid = hashlib.sha1(f"{title}::{g_items[0].item_id}".encode("utf-8")).hexdigest()[:10]
         sample_links = [
@@ -347,6 +377,7 @@ def build_event_shortlist(
                 silence_gaps=detect_silence_gaps(g_items),
                 sample_links=sample_links,
                 items=g_items,
+                track=track,
             )
         )
 
@@ -359,22 +390,35 @@ def render_shortlist_markdown(
     *,
     generated_at: Optional[datetime] = None,
     recommended_pack: Optional[list[ShortlistCandidate]] = None,
+    track: Literal["reference", "deep_dive"] = "reference",
 ) -> str:
     """Render a concise editorial shortlist Markdown sheet for rapid human topic selection."""
     ts = (generated_at or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M UTC")
+    if track == "deep_dive":
+        header = f"# Citeline《引线深度》周末专题备选单（{ts}）"
+        subtitle = f"共筛出 **{len(candidates)}** 个深度候选议题（按 7 维深度编辑部量表与长周期结构信号排序）："
+        pack_title = "## 本期主推与备选周末专题（Top 2）"
+    else:
+        header = f"# Citeline 备选选题推荐单（引线简报 · {ts}）"
+        subtitle = f"共筛出 **{len(candidates)}** 个候选事件（按 8 维编辑部量表与权威印证排序）："
+        pack_title = "## 本期推荐跨题材拼盘（直接可用）"
+
     lines = [
-        f"# Citeline 备选选题推荐单（{ts}）",
+        header,
         "",
-        f"共筛出 **{len(candidates)}** 个候选事件（按 8 维编辑部量表与权威印证排序）：",
+        subtitle,
         "",
     ]
     if recommended_pack:
-        lines.append("## 本期推荐跨题材拼盘（直接可用）")
+        lines.append(pack_title)
         lines.append("")
         for idx, p in enumerate(recommended_pack, start=1):
             bkt = f"[{p.topic_bucket}] " if p.topic_bucket else ""
             note = f" — {p.editor_note}" if p.editor_note else ""
-            lines.append(f"{idx}. **{bkt}{p.title}**（综合分 `{p.score}`）{note}")
+            role = "（主推）" if (track == "deep_dive" and idx == 1) else ("（备选）" if track == "deep_dive" else "")
+            lines.append(f"{idx}. **{bkt}{p.title}**{role}（综合分 `{p.score}`）{note}")
+            if p.editor_angle:
+                lines.append(f"   - 建议切入论点：{p.editor_angle}")
         lines.append("")
         lines.append("---")
         lines.append("")
@@ -387,6 +431,8 @@ def render_shortlist_markdown(
         lines.append(
             f"- **综合评分**：`{c.score}`{bkt_tag} ｜ **建议形态**：{fmt_tag} ｜ **信源状态**：{auth_tag}（{c.item_count} 条 / {len(c.distinct_sources)} 源）"
         )
+        if c.editor_angle:
+            lines.append(f"- **建议切入论点**：{c.editor_angle}")
         if c.editor_note:
             lines.append(f"- **总编点评**：{c.editor_note}")
         if c.dimension_scores:
