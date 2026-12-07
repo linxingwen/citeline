@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Optional
 
+from citeline.produce.data_cards import make_visual_card_asset_key
 from citeline.produce.evidence_shot import EvidenceCardAsset, make_asset_key, make_photo_asset_key
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
 from citeline.produce.scriptwriter import VideoScript
@@ -48,6 +49,10 @@ def build_render_manifest(
                 grouped_lines.setdefault(ln.tts_group, []).append(ln)
 
     def _resolve_asset_key(ln: Any) -> str:
+        if ln and getattr(ln, "visual_card_id", None):
+            vc_cand = make_visual_card_asset_key(ln.visual_card_id)
+            if vc_cand in assets:
+                return vc_cand
         if ln and getattr(ln, "shot_type", None) == "news_photo" and ln.evidence_item_id:
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:

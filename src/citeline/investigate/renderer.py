@@ -70,6 +70,27 @@ def render_brief_markdown(
                 lines.append(f"  - 后续回应 `{later.claim_id}`：{later.statement}")
         lines.append("")
 
+    if brief.inquiry_points:
+        axis_names = {
+            "historical": "历史纵深对照",
+            "comparative": "跨国/跨区域对照",
+            "fiscal_incentive": "财政与利益链核查",
+        }
+        lines.append("## 深度三问核查进度")
+        lines.append("")
+        for pt in brief.inquiry_points:
+            tag = "已覆盖" if pt.status == "covered" else "待补证"
+            cids = f"（支撑声明：{', '.join(pt.supporting_claim_ids)}）" if pt.supporting_claim_ids else ""
+            lines.append(f"- **[{tag}] {axis_names.get(pt.axis, pt.axis)}**：{pt.question}{cids}")
+        lines.append("")
+
+    if brief.visual_cards:
+        lines.append("## 可视化图表与对比表规格")
+        lines.append("")
+        for vc in brief.visual_cards:
+            lines.append(f"- **`{vc.card_id}`**（`{vc.card_type}`）：{vc.title} — {vc.source_attribution}")
+        lines.append("")
+
     if brief.evidence_gaps:
         lines.append("## 待补充核查缺口")
         lines.append("")

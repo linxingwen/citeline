@@ -128,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--title", required=True, help="Human-readable investigation title")
     p_inv.add_argument("--keyword", default=None, help="Optional keyword filter on archived raw_text")
     p_inv.add_argument("--max-items", type=int, default=5, help="Maximum archived items passed to LLM (default: 5)")
+    p_inv.add_argument("--mode", choices=("reference", "deep_dive"), default="reference", help="Investigation mode: 'reference' or 'deep_dive' (3-question inquiry + data cards)")
     p_inv.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval for L2/L3 gaps")
     p_inv.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_inv.add_argument("--brief-out", type=Path, default=None, help="Optional output brief JSON path")
@@ -605,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
             title=args.title,
             keyword=args.keyword,
             max_items=args.max_items,
+            mode=args.mode,
             web_supplement=args.web_supplement,
             brief_out=args.brief_out,
             markdown_out=args.markdown_out,
@@ -771,6 +773,7 @@ def main(argv: list[str] | None = None) -> int:
             prefer_live_webpage=not args.skip_live_shot,
             prefer_snapshot=args.prefer_snapshot,
             force_recapture=args.force_recapture,
+            profile=profile,
         )
         review_board_path, review_summary = generate_review_board_html(
             script,
@@ -1099,6 +1102,7 @@ def run_investigate_command(
     title: str,
     keyword: str | None = None,
     max_items: int = 5,
+    mode: str = "reference",
     web_supplement: bool = False,
     brief_out: Path | None = None,
     markdown_out: Path | None = None,
@@ -1120,6 +1124,7 @@ def run_investigate_command(
         retriever=retriever,
         detect_shifts=True,
         supplemental_hints=[keyword] if keyword else None,
+        mode=mode,  # type: ignore[arg-type]
     )
     if outcome.passed and outcome.brief is not None:
         if brief_out is not None:

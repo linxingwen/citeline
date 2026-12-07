@@ -7,7 +7,7 @@ import inspect
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
@@ -420,6 +420,7 @@ class Investigator:
         retriever: EvidenceRetriever | None = None,
         detect_shifts: bool = False,
         supplemental_hints: list[str] | None = None,
+        mode: Literal["reference", "deep_dive"] = "reference",
     ) -> InvestigationOutcome:
         if not items:
             return InvestigationOutcome(
@@ -482,14 +483,44 @@ class Investigator:
             gaps = detect_evidence_gaps(claims)
 
         shifts: list[StanceShift] = list(outcome.brief.stance_shifts)
-        if detect_shifts and len(claims) >= 2 and not shifts:
+        if (detect_shifts or mode == "deep_dive") and len(claims) >= 2 and not shifts:
             shifts = self._synthesize_stance_shifts(claims)
+
+        inquiry_points = list(outcome.brief.inquiry_points)
+        visual_cards = list(outcome.brief.visual_cards)
+        core_question = outcome.brief.core_question
+        if mode == "deep_dive":
+            from citeline.investigate.deep_inquiry import extract_visual_data_cards, run_deep_inquiry_loop
+
+            claims, inquiry_points, deep_gaps = run_deep_inquiry_loop(
+                self,
+                topic_id=topic_id,
+                title=title,
+                base_claims=claims,
+                retriever=retriever,
+                existing_ids={it.item_id for it in scoped_items},
+            )
+            claims = normalize_claim_depths(claims, self.store)
+            gaps = list(dict.fromkeys([*detect_evidence_gaps(claims), *deep_gaps]))
+            if not visual_cards:
+                visual_cards = extract_visual_data_cards(
+                    title,
+                    claims,
+                    self.store,
+                    stance_shifts=shifts,
+                    llm=self.llm,
+                )
+            if not core_question and inquiry_points:
+                core_question = inquiry_points[0].question
 
         final_brief = outcome.brief.model_copy(
             update={
                 "claims": claims,
                 "stance_shifts": shifts,
                 "evidence_gaps": gaps,
+                "inquiry_points": inquiry_points,
+                "visual_cards": visual_cards,
+                "core_question": core_question,
             }
         )
         final_gate = self.gate.verify_brief(final_brief)

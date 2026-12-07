@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -146,6 +146,30 @@ class StanceShift(BaseModel):
     shift_summary: str = Field(..., min_length=1)
 
 
+class DeepInquiryPoint(BaseModel):
+    """One structured deep-dive inquiry axis (historical / comparative / fiscal_incentive)."""
+
+    axis: Literal["historical", "comparative", "fiscal_incentive"]
+    question: str = Field(..., min_length=1)
+    query_hints: list[str] = Field(default_factory=list)
+    supporting_claim_ids: list[str] = Field(default_factory=list)
+    status: Literal["covered", "gap"] = "gap"
+
+
+class VisualDataCardSpec(BaseModel):
+    """Fact-grounded structured chart or comparison table card specification for 03_produce."""
+
+    card_id: str = Field(..., min_length=1)
+    card_type: Literal["comparison_table", "bar_chart", "line_chart"]
+    title: str = Field(..., min_length=1)
+    subtitle: str = Field(default="")
+    source_attribution: str = Field(..., min_length=1)
+    supporting_claim_ids: list[str] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+    series: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class InvestigationBrief(BaseModel):
     """Structured investigation output before human review (02_investigate -> human gate)."""
 
@@ -154,6 +178,8 @@ class InvestigationBrief(BaseModel):
     claims: list[FactClaim] = Field(..., min_length=1)
     stance_shifts: list[StanceShift] = Field(default_factory=list)
     evidence_gaps: list[str] = Field(default_factory=list)
+    inquiry_points: list[DeepInquiryPoint] = Field(default_factory=list)
+    visual_cards: list[VisualDataCardSpec] = Field(default_factory=list)
     short_label: Optional[str] = Field(
         default=None,
         description="Complete 4-7 char editorial label for progress bar (no mid-word truncation).",

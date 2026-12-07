@@ -170,6 +170,10 @@ class ScriptLine(BaseModel):
         default=None,
         description="Index into merged TTS timeline.json sentences when multiple subtitle clauses share one TTS utterance.",
     )
+    visual_card_id: Optional[str] = Field(
+        default=None,
+        description="Optional VisualDataCardSpec.card_id (chart/table card) bound to this line.",
+    )
 
 
 class VideoScript(BaseModel):
@@ -452,6 +456,11 @@ def build_video_script(
         "ch_l3": "再看公开的经济社会与统计数据。",
     }
 
+    claim_to_vcard: dict[str, str] = {}
+    for vc in brief.visual_cards:
+        for sup_cid in vc.supporting_claim_ids:
+            claim_to_vcard.setdefault(sup_cid, vc.card_id)
+
     seen_chapters: set[str] = set()
     for cid, claim in selected_claims:
         cit = claim.citations[0]
@@ -470,6 +479,7 @@ def build_video_script(
                     source_name=src_name,
                 )
 
+        pre_len = len(lines)
         _add_narration(
             cid,
             _polish_for_spoken_narration(claim.statement),
@@ -478,6 +488,10 @@ def build_video_script(
             quote=cit.quote,
             source_name=src_name,
         )
+        bound_vcard = claim_to_vcard.get(claim.claim_id)
+        if bound_vcard and len(lines) > pre_len:
+            for ln in lines[pre_len:]:
+                ln.visual_card_id = bound_vcard
         # Re-bind each emitted clause to its highest-overlap citation when claim has multiple citations
         if len(claim.citations) > 1:
             for ln in reversed(lines):

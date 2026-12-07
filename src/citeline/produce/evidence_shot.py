@@ -8,7 +8,7 @@ import html
 import io
 import re
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -762,6 +762,7 @@ def capture_evidence_cards(
     timeout_ms: int = 15000,
     force_recapture: bool = False,
     card_overrides: Optional[dict[str, str]] = None,
+    profile: Optional[Any] = None,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture 2x-retina real-webpage (or local anti-deletion snapshot) cropped/spliced evidence cards."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -795,6 +796,23 @@ def capture_evidence_cards(
                 image_path=str(png_path),
                 capture_mode="rendered_card",
             )
+        if brief.visual_cards:
+            from citeline.produce.data_cards import make_visual_card_asset_key, render_data_card_png
+
+            for vspec in brief.visual_cards:
+                vkey = make_visual_card_asset_key(vspec.card_id)
+                vpng = out_dir / f"{vkey}.png"
+                render_data_card_png(vspec, vpng, profile=profile, card_page=None)
+                assets[vkey] = EvidenceCardAsset(
+                    asset_key=vkey,
+                    item_id=vspec.card_id,
+                    source_name=vspec.source_attribution,
+                    source_url="",
+                    depth_level="L3_public_data",
+                    quote=vspec.title,
+                    image_path=str(vpng),
+                    capture_mode="rendered_card",
+                )
         return assets
 
     import httpx
@@ -1039,6 +1057,25 @@ def capture_evidence_cards(
                     except Exception:
                         pass
 
+        if brief.visual_cards:
+            from citeline.produce.data_cards import make_visual_card_asset_key, render_data_card_png
+
+            for vspec in brief.visual_cards:
+                vkey = make_visual_card_asset_key(vspec.card_id)
+                vpng = out_dir / f"{vkey}.png"
+                if force_recapture or not vpng.is_file() or vpng.stat().st_size <= 1024:
+                    render_data_card_png(vspec, vpng, profile=profile, card_page=card_page)
+                assets[vkey] = EvidenceCardAsset(
+                    asset_key=vkey,
+                    item_id=vspec.card_id,
+                    source_name=vspec.source_attribution,
+                    source_url="",
+                    depth_level="L3_public_data",
+                    quote=vspec.title,
+                    image_path=str(vpng),
+                    capture_mode="rendered_card",
+                )
+
         browser.close()
 
     return assets
@@ -1054,6 +1091,7 @@ def capture_episode_evidence_cards(
     timeout_ms: int = 15000,
     force_recapture: bool = False,
     card_overrides: Optional[dict[str, str]] = None,
+    profile: Optional[Any] = None,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture and merge deduplicated evidence cards across all topics in an episode."""
     merged: dict[str, EvidenceCardAsset] = {}
@@ -1068,6 +1106,7 @@ def capture_episode_evidence_cards(
             timeout_ms=timeout_ms,
             force_recapture=force_recapture,
             card_overrides=card_overrides,
+            profile=profile,
         )
         merged.update(sub)
     return merged
