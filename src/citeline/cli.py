@@ -13,6 +13,7 @@ import httpx
 from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter, WeweRssAdapter
 from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
+from citeline.runtime_deps import ensure_collect_services, ensure_local_llm
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
@@ -74,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--strict", action="store_true", help="Exit non-zero if any source adapter fails")
     p_collect.add_argument("--no-snapshots", action="store_true", help="Skip saving anti-deletion local webpage snapshots")
     p_collect.add_argument("--no-playwright-snapshots", action="store_true", help="Save raw HTML snapshots via httpx instead of MHTML via Playwright")
+    p_collect.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker collect containers")
 
     p_snap = sub.add_parser("snapshot", help="Archive local anti-deletion MHTML/HTML webpage snapshots for stored items")
     p_snap.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
@@ -99,15 +101,19 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_inv.add_argument("--brief-out", type=Path, default=None, help="Optional output brief JSON path")
     p_inv.add_argument("--markdown-out", type=Path, default=None, help="Optional output Markdown path")
+    p_inv.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama when unreachable")
 
     p_doc = sub.add_parser("doctor", help="Check .env, LLM config, local services, and production toolchain")
     p_doc.add_argument("--env-file", type=Path, default=Path(".env"), help="Path to .env file")
     p_doc.add_argument("--deep", action="store_true", help="Also launch Edge via Playwright and probe LLM endpoints with a tiny JSON call")
 
+    sub.add_parser("up", help="Preflight and auto-start local Docker collect containers and local Ollama")
+
     p_ep = sub.add_parser("episode", help="One-command episode: snapshot -> produce -> publish pack from an episode YAML")
     p_ep.add_argument("--spec", type=Path, required=True, help="Episode YAML (profile, briefs, out_dir, options)")
     p_ep.add_argument("--stage", choices=("script", "review", "all"), default="all", help="Execution gate passed to produce")
     p_ep.add_argument("--no-snapshots", action="store_true", help="Skip the pre-produce webpage snapshot step")
+    p_ep.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama when polish_llm is enabled")
 
     p_rev = sub.add_parser("review", help="Launch lightweight human-review web UI")
     p_rev.add_argument("--brief", type=Path, default=None, help="Path to a single InvestigationBrief JSON")
@@ -125,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--top-k", type=int, default=2, help="Number of top funnel clusters to investigate (default: 2)")
     p_run.add_argument("--max-items", type=int, default=5, help="Maximum archived items per topic (default: 5)")
     p_run.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval")
+    p_run.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker services or Ollama")
 
     p_prod = sub.add_parser("produce", help="Run 03_produce: script -> TTS -> evidence cards -> MP4")
     p_prod.add_argument("--brief", type=Path, action="append", required=True, help="Verified InvestigationBrief JSON (repeatable for multi-topic episodes)")
@@ -176,14 +183,43 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
+    if args.command == "up":
+        svc_res = ensure_collect_services(cfg, auto_start=True)
+        llm_res = ensure_local_llm(cfg, auto_start=True)
+        payload = {
+            "services": {
+                "ready": svc_res.ready,
+                "started": svc_res.started,
+                "still_down": svc_res.still_down,
+                "hints": svc_res.hints,
+            },
+            "llm": {
+                "ready": llm_res.ready,
+                "started": llm_res.started,
+                "endpoint": llm_res.endpoint,
+                "hint": llm_res.hint,
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if (svc_res.all_ready and llm_res.ready) else 1
+
     if args.command == "episode":
-        return run_episode_command(cfg, args.spec, stage=args.stage, snapshots=not args.no_snapshots)
+        return run_episode_command(
+            cfg,
+            args.spec,
+            stage=args.stage,
+            snapshots=not args.no_snapshots,
+            auto_start=not args.no_auto_start,
+        )
 
     data_dir = getattr(args, "data_dir", None) or cfg.data_dir
     store = ArchiveStore(data_dir)
 
     if args.command == "collect":
         adapters = _build_adapters(args.sources, cfg)
+        preflight = ensure_collect_services(cfg, adapters=adapters, auto_start=not args.no_auto_start)
+        for hint in preflight.hints:
+            print(f"[citeline] {hint}", file=sys.stderr)
         stats = CollectRunner(
             store,
             save_snapshots=not args.no_snapshots,
@@ -197,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
                     "skipped": stats.skipped_duplicates,
                     "snapshots_saved": stats.snapshots_saved,
                     "snapshot_errors": stats.snapshot_errors,
+                    "preflight_started": preflight.started,
+                    "preflight_hints": preflight.hints,
                     "errors": stats.errors,
                 },
                 ensure_ascii=False,
@@ -348,6 +386,15 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 1
+        llm_check = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
+        if not llm_check.ready and not cfg.llm_fallback_base_url:
+            print(
+                json.dumps(
+                    {"error": f"LLM endpoint unreachable: {llm_check.endpoint}", "hint": llm_check.hint},
+                    ensure_ascii=False,
+                )
+            )
+            return 1
         llm = build_llm_client(cfg)
         return run_investigate_command(
             store=store,
@@ -398,8 +445,21 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 1
-        llm = build_llm_client(cfg)
         adapters = _build_adapters(args.sources, cfg) if args.sources is not None else []
+        if adapters:
+            svc_check = ensure_collect_services(cfg, adapters=adapters, auto_start=not args.no_auto_start)
+            for hint in svc_check.hints:
+                print(f"[citeline] {hint}", file=sys.stderr)
+        llm_check = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
+        if not llm_check.ready and not cfg.llm_fallback_base_url:
+            print(
+                json.dumps(
+                    {"error": f"LLM endpoint unreachable: {llm_check.endpoint}", "hint": llm_check.hint},
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+        llm = build_llm_client(cfg)
         briefs_dir = args.briefs_dir or (data_dir / "briefs")
         kw_tuple: tuple[str, ...] | None = None
         if args.keywords is not None:
@@ -576,15 +636,19 @@ def main(argv: list[str] | None = None) -> int:
 
         cover_path = None
         if args.cover:
-            first_bg = Path(next(iter(assets.values())).image_path) if assets else None
-            hl1 = make_clean_short_label(briefs_and_stores[0][0], max_len=12)
-            hl2 = make_clean_short_label(briefs_and_stores[1][0], max_len=12) if len(briefs_and_stores) > 1 else ""
+            photo_candidates = sorted((out_dir / "evidence_cards").glob("photo_*.png"), key=lambda p: p.stat().st_size, reverse=True)
+            first_bg = photo_candidates[0] if photo_candidates else (
+                Path(next(iter(assets.values())).image_path) if assets else None
+            )
+            hl1 = make_clean_short_label(briefs_and_stores[0][0], max_len=8)
+            hl2 = make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
             cover_path = generate_episode_cover(
                 out_dir / f"cover_{out_mp4.stem}.png",
                 hl1,
                 hl2,
                 bg_image_path=first_bg,
                 host_sticker_path=args.host_avatar,
+                glow_rgb=profile.palette.accent_glow_rgb,
             )
 
         from citeline.produce.publish_pack import generate_publish_pack
@@ -749,6 +813,7 @@ def run_episode_command(
     *,
     stage: str = "all",
     snapshots: bool = True,
+    auto_start: bool = True,
 ) -> int:
     """Orchestrate snapshot -> produce (incl. publish pack) for one episode described by a YAML spec."""
     import yaml
@@ -758,6 +823,8 @@ def run_episode_command(
     if not brief_entries:
         print(json.dumps({"error": "episode spec requires a non-empty 'briefs' list"}, ensure_ascii=False))
         return 1
+    if spec.get("polish_llm"):
+        ensure_local_llm(cfg, auto_start=auto_start)
     base = spec_path.parent
 
     def _p(value: Any) -> Path:

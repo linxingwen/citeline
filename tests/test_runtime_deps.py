@@ -1,0 +1,139 @@
+"""Tests for local Docker collect services and Ollama preflight/auto-start logic."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from citeline.cli import main as cli_main
+from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter
+from citeline.config import CitelineConfig
+from citeline.runtime_deps import ensure_collect_services, ensure_local_llm
+from citeline.schema.models import ActorLevel, Channel
+
+
+def test_ensure_collect_services_auto_starts_only_down_needed_containers() -> None:
+    cfg = CitelineConfig()
+    adapters = [
+        DailyHotApiAdapter(
+            name="hot",
+            base_url="http://localhost:6688",
+            endpoint="/weibo",
+            channel=Channel.WEIBO,
+            actor_level=ActorLevel.COMMERCIAL_MEDIA,
+        ),
+        RssHubAdapter(
+            name="rss",
+            base_url="http://localhost:1200",
+            endpoint="/thepaper/featured",
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.LOCAL_MEDIA,
+        ),
+    ]
+    calls = {"rss_probes": 0, "docker_cmds": []}
+
+    def fake_probe(url: str) -> bool:
+        if ":6688" in url:
+            return True
+        if ":1200" in url:
+            calls["rss_probes"] += 1
+            return calls["rss_probes"] >= 2
+        return False
+
+    def fake_run(cmd: list[str], **kwargs) -> SimpleNamespace:
+        calls["docker_cmds"].append(cmd)
+        return SimpleNamespace(returncode=0, stdout="citeline-rsshub\n", stderr="")
+
+    res = ensure_collect_services(
+        cfg,
+        adapters=adapters,
+        auto_start=True,
+        wait_timeout_s=3.0,
+        probe_fn=fake_probe,
+        run_fn=fake_run,
+        which_fn=lambda _: "docker",
+    )
+    assert res.all_ready is True
+    assert res.started == ["rsshub"]
+    assert "dailyhot" in res.ready
+    assert calls["docker_cmds"] == [["docker", "start", "citeline-rsshub"]]
+
+
+def test_ensure_collect_services_returns_recovery_hint_when_docker_fails() -> None:
+    cfg = CitelineConfig()
+    res = ensure_collect_services(
+        cfg,
+        auto_start=True,
+        probe_fn=lambda _: False,
+        run_fn=lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="Cannot connect to the Docker daemon"),
+        which_fn=lambda _: "docker",
+    )
+    assert res.all_ready is False
+    assert set(res.still_down) == {"dailyhot", "rsshub", "wewe_rss"}
+    assert res.hints and "Docker" in res.hints[0]
+
+
+def test_ensure_local_llm_auto_starts_ollama_serve() -> None:
+    cfg = CitelineConfig(llm_base_url="http://localhost:11434/v1", llm_api_key="ollama", llm_model="qwen2.5:7b")
+    state = {"probes": 0, "spawned": []}
+
+    def fake_probe(url: str) -> bool:
+        assert url == "http://localhost:11434/api/tags"
+        state["probes"] += 1
+        return state["probes"] >= 2
+
+    def fake_popen(cmd: list[str]) -> SimpleNamespace:
+        state["spawned"].append(cmd)
+        return SimpleNamespace(pid=12345)
+
+    res = ensure_local_llm(
+        cfg,
+        auto_start=True,
+        wait_timeout_s=3.0,
+        probe_fn=fake_probe,
+        popen_fn=fake_popen,
+        which_fn=lambda _: "ollama",
+    )
+    assert res.ready is True
+    assert res.started is True
+    assert state["spawned"] == [["ollama", "serve"]]
+
+
+def test_ensure_local_llm_skips_remote_cloud_endpoint() -> None:
+    cfg = CitelineConfig(llm_base_url="https://api.deepseek.com/v1", llm_api_key="sk-1", llm_model="deepseek-chat")
+    res = ensure_local_llm(cfg, probe_fn=lambda _: False)
+    assert res.ready is True
+    assert res.started is False
+
+
+def test_cli_up_and_investigate_fail_fast_with_hint(capsys, tmp_path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "CITELINE_LLM_BASE_URL=http://localhost:11434/v1\nCITELINE_LLM_API_KEY=ollama\nCITELINE_LLM_MODEL=qwen2.5:7b\n",
+        encoding="utf-8",
+    )
+    with (
+        patch("citeline.cli.ensure_collect_services") as mock_svc,
+        patch("citeline.cli.ensure_local_llm") as mock_llm,
+    ):
+        mock_svc.return_value = SimpleNamespace(ready=["dailyhot"], started=["dailyhot"], still_down=[], hints=[], all_ready=True)
+        mock_llm.return_value = SimpleNamespace(ready=True, started=True, endpoint="http://localhost:11434/v1", hint="")
+        rc = cli_main(["up"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["services"]["started"] == ["dailyhot"]
+        assert out["llm"]["started"] is True
+
+    with patch("citeline.cli.ensure_local_llm") as mock_llm:
+        mock_llm.return_value = SimpleNamespace(
+            ready=False,
+            started=False,
+            endpoint="http://localhost:11434/v1",
+            hint="本地 Ollama 未启动，请先在终端执行 `ollama serve`。",
+        )
+        rc = cli_main(["investigate", "--topic-id", "t1", "--title", "demo", "--no-auto-start"])
+        assert rc == 1
+        err_out = json.loads(capsys.readouterr().out)
+        assert "unreachable" in err_out["error"]
+        assert "ollama serve" in err_out["hint"]
