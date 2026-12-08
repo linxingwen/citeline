@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from typing import Any, Optional, Protocol
 from urllib.parse import urlparse
 
@@ -21,16 +22,136 @@ def _is_loopback(url: str) -> bool:
     return host in ("localhost", "127.0.0.1", "::1")
 
 
-class OpenAICompatibleClient:
-    """Lazy-importing OpenAI-compatible client (supports DeepSeek, Qwen, Ollama, OpenAI, etc.)."""
+def _is_ollama_endpoint(url: str) -> bool:
+    parsed = urlparse(url)
+    return _is_loopback(url) and (parsed.port == 11434)
 
-    def __init__(self, *, base_url: str, api_key: str, model: str, temperature: float = 0.0) -> None:
+
+_VALID_REASONING_EFFORTS = frozenset({"off", "low", "high", "xhigh"})
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+
+
+def _repair_json_text(raw: str) -> str:
+    """Repair common LLM JSON glitches: trailing commas and unescaped ASCII quotes inside Chinese strings."""
+    # 1) Remove trailing commas before } or ]
+    s = re.sub(r",(\s*[}\]])", r"\1", raw)
+    # 2) Escape ASCII quotes flanked by CJK/punctuation inside string values (not JSON structural delimiters)
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(s)
+    for i, ch in enumerate(s):
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            out.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            if not in_str:
+                in_str = True
+                out.append(ch)
+            else:
+                # Look ahead past whitespace for valid JSON string-closing delimiters
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                if j >= n or s[j] in (",", "}", "]", ":"):
+                    in_str = False
+                    out.append(ch)
+                else:
+                    # Unescaped inner quote inside string value -> escape it
+                    out.append('\\"')
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _extract_json_object(content: str) -> dict[str, Any]:
+    """Robustly parse a JSON object from model output (tolerating fences, trailing commas, and unescaped inner quotes)."""
+    text = (content or "").strip()
+    if not text:
+        return {}
+    candidates = [text]
+    m = _JSON_FENCE_RE.search(text)
+    if m:
+        candidates.append(m.group(1).strip())
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start : end + 1])
+
+    for cand in candidates:
+        for attempt in (cand, _repair_json_text(cand)):
+            try:
+                parsed = json.loads(attempt)
+                if isinstance(parsed, dict):
+                    return dict(parsed)
+            except json.JSONDecodeError:
+                continue
+    raise ValueError(f"Could not extract valid JSON object from response: {text[:160]}")
+
+
+def resolve_openai_model_id(
+    base_url: str,
+    configured_model: str,
+    *,
+    api_key: str = "",
+    timeout_sec: float = 5.0,
+) -> str:
+    """Resolve 'auto' model ID by querying GET <base_url>/models on OpenAI-compatible servers."""
+    if configured_model.strip().lower() != "auto":
+        return configured_model.strip()
+    models_url = base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    with httpx.Client(trust_env=not _is_loopback(base_url), timeout=timeout_sec) as client:
+        resp = client.get(models_url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        if data and isinstance(data[0], dict) and data[0].get("id"):
+            return str(data[0]["id"]).strip()
+    raise RuntimeError(f"No loaded model returned by {models_url}")
+
+
+class OpenAICompatibleClient:
+    """Lazy-importing OpenAI-compatible client (supports Atomic Engine, DeepSeek, Qwen, Ollama, OpenAI, etc.)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        temperature: float = 0.0,
+        timeout_sec: float = 180.0,
+        reasoning_effort: str = "",
+    ) -> None:
         if not base_url or not api_key or not model:
             raise ValueError("base_url, api_key, and model must all be non-empty")
+        effort = (reasoning_effort or "").strip().lower()
+        if effort and effort not in _VALID_REASONING_EFFORTS:
+            raise ValueError(
+                f"Unsupported reasoning_effort={effort!r}; expected one of {sorted(_VALID_REASONING_EFFORTS)}"
+            )
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
         self.temperature = temperature
+        self.timeout_sec = max(10.0, float(timeout_sec))
+        self.reasoning_effort = effort
+        self._resolved_model: Optional[str] = None
+
+    def _effective_model(self) -> str:
+        if self._resolved_model:
+            return self._resolved_model
+        self._resolved_model = resolve_openai_model_id(
+            self.base_url,
+            self.model,
+            api_key=self.api_key,
+        )
+        return self._resolved_model
 
     def complete_json(
         self,
@@ -41,12 +162,25 @@ class OpenAICompatibleClient:
     ) -> dict[str, Any]:
         from openai import OpenAI  # pragma: no cover - requires live SDK call
 
-        http_client = httpx.Client(trust_env=False, timeout=120.0) if _is_loopback(self.base_url) else None
-        extra_kwargs: dict[str, Any] = {}
-        if _is_loopback(self.base_url):
-            extra_kwargs["extra_body"] = {"options": {"num_ctx": 12288}}
+        http_client = (
+            httpx.Client(trust_env=False, timeout=self.timeout_sec)
+            if _is_loopback(self.base_url)
+            else httpx.Client(timeout=self.timeout_sec)
+        )
+        extra_body: dict[str, Any] = {}
+        if _is_ollama_endpoint(self.base_url):
+            extra_body["options"] = {"num_ctx": 12288}
+        if self.reasoning_effort:
+            extra_body["reasoning_effort"] = self.reasoning_effort
+        extra_kwargs: dict[str, Any] = {"extra_body": extra_body} if extra_body else {}
+        model_id = self._effective_model()
         try:
-            client = OpenAI(base_url=self.base_url, api_key=self.api_key, http_client=http_client)
+            client = OpenAI(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                http_client=http_client,
+                timeout=self.timeout_sec,
+            )
             fmt: dict[str, Any] = (
                 {
                     "type": "json_schema",
@@ -60,7 +194,7 @@ class OpenAICompatibleClient:
             )
             try:
                 response = client.chat.completions.create(
-                    model=self.model,
+                    model=model_id,
                     temperature=self.temperature,
                     response_format=fmt,  # type: ignore[arg-type]
                     messages=[
@@ -70,23 +204,44 @@ class OpenAICompatibleClient:
                     **extra_kwargs,
                 )
             except Exception:
-                if json_schema is None:
-                    raise
-                response = client.chat.completions.create(
-                    model=self.model,
-                    temperature=self.temperature,
-                    response_format={"type": "json_object"},
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    **extra_kwargs,
-                )
+                if json_schema is not None:
+                    try:
+                        response = client.chat.completions.create(
+                            model=model_id,
+                            temperature=self.temperature,
+                            response_format={"type": "json_object"},
+                            messages=[
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            **extra_kwargs,
+                        )
+                    except Exception:
+                        # Fallback without server-side response_format (handles strict 502 structured_output_failed)
+                        response = client.chat.completions.create(
+                            model=model_id,
+                            temperature=self.temperature,
+                            messages=[
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            **extra_kwargs,
+                        )
+                else:
+                    # Fallback without server-side response_format (handles strict 502 structured_output_failed)
+                    response = client.chat.completions.create(
+                        model=model_id,
+                        temperature=self.temperature,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        **extra_kwargs,
+                    )
             content = response.choices[0].message.content or "{}"
-            return dict(json.loads(content))
+            return _extract_json_object(content)
         finally:
-            if http_client is not None:
-                http_client.close()
+            http_client.close()
 
 
 class FallbackLLMClient:
@@ -128,15 +283,30 @@ class FallbackLLMClient:
 def build_llm_client(cfg: Any) -> Optional[Any]:
     """Build primary (+ optional fallback) LLM client from CitelineConfig; None when unconfigured."""
     clients: list[Any] = []
+    timeout_sec = float(getattr(cfg, "llm_timeout_sec", 180.0) or 180.0)
+    reasoning_effort = str(getattr(cfg, "llm_reasoning_effort", "") or "").strip().lower()
     if cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
         clients.append(
-            OpenAICompatibleClient(base_url=cfg.llm_base_url, api_key=cfg.llm_api_key, model=cfg.llm_model)
+            OpenAICompatibleClient(
+                base_url=cfg.llm_base_url,
+                api_key=cfg.llm_api_key,
+                model=cfg.llm_model,
+                timeout_sec=timeout_sec,
+                reasoning_effort=reasoning_effort,
+            )
         )
     fb_url = getattr(cfg, "llm_fallback_base_url", "")
     fb_key = getattr(cfg, "llm_fallback_api_key", "")
     fb_model = getattr(cfg, "llm_fallback_model", "")
     if fb_url and fb_key and fb_model:
-        clients.append(OpenAICompatibleClient(base_url=fb_url, api_key=fb_key, model=fb_model))
+        clients.append(
+            OpenAICompatibleClient(
+                base_url=fb_url,
+                api_key=fb_key,
+                model=fb_model,
+                timeout_sec=timeout_sec,
+            )
+        )
     if not clients:
         return None
     return clients[0] if len(clients) == 1 else FallbackLLMClient(clients)
@@ -147,8 +317,14 @@ def build_synth_llm_client(cfg: Any) -> Optional[Any]:
     s_url = getattr(cfg, "synth_llm_base_url", "")
     s_key = getattr(cfg, "synth_llm_api_key", "")
     s_model = getattr(cfg, "synth_llm_model", "")
+    timeout_sec = float(getattr(cfg, "llm_timeout_sec", 180.0) or 180.0)
     primary = build_llm_client(cfg)
     if s_url and s_key and s_model:
-        synth = OpenAICompatibleClient(base_url=s_url, api_key=s_key, model=s_model)
+        synth = OpenAICompatibleClient(
+            base_url=s_url,
+            api_key=s_key,
+            model=s_model,
+            timeout_sec=timeout_sec,
+        )
         return FallbackLLMClient([synth, primary]) if primary is not None else synth
     return primary

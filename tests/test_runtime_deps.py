@@ -9,6 +9,7 @@ from unittest.mock import patch
 from citeline.cli import main as cli_main
 from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter
 from citeline.config import CitelineConfig
+from citeline.investigate.llm import OpenAICompatibleClient, _extract_json_object
 from citeline.runtime_deps import ensure_collect_services, ensure_local_llm
 from citeline.schema.models import ActorLevel, Channel
 
@@ -155,6 +156,74 @@ def test_ensure_local_llm_skips_remote_cloud_endpoint() -> None:
     res = ensure_local_llm(cfg, probe_fn=lambda _: False)
     assert res.ready is True
     assert res.started is False
+
+
+def test_ensure_local_llm_atomic_engine_probes_models_and_never_spawns_ollama() -> None:
+    cfg = CitelineConfig(
+        llm_base_url="http://127.0.0.1:8080/v1",
+        llm_api_key="local-atomic-engine",
+        llm_model="auto",
+        llm_start_hint=r"D:\AtomicEngine\启动Qwen4-35B.bat",
+    )
+    probed: list[str] = []
+    spawned: list[list[str]] = []
+
+    def fake_probe_ok(url: str) -> bool:
+        probed.append(url)
+        return True
+
+    res_ok = ensure_local_llm(
+        cfg,
+        auto_start=True,
+        probe_fn=fake_probe_ok,
+        popen_fn=lambda cmd: spawned.append(cmd),
+        which_fn=lambda _: "ollama",
+    )
+    assert res_ok.ready is True
+    assert res_ok.started is False
+    assert probed == ["http://127.0.0.1:8080/v1/models"]
+    assert spawned == []
+
+    # When port 8080 is offline, must return start_hint and STILL never spawn ollama (VRAM isolation!)
+    res_down = ensure_local_llm(
+        cfg,
+        auto_start=True,
+        probe_fn=lambda _: False,
+        popen_fn=lambda cmd: spawned.append(cmd),
+        which_fn=lambda _: "ollama",
+    )
+    assert res_down.ready is False
+    assert spawned == []
+    assert "启动Qwen4-35B.bat" in res_down.hint
+
+
+def test_openai_client_validates_reasoning_effort_whitelist() -> None:
+    c = OpenAICompatibleClient(
+        base_url="http://127.0.0.1:8080/v1",
+        api_key="local-atomic-engine",
+        model="auto",
+        timeout_sec=180.0,
+        reasoning_effort="off",
+    )
+    assert c.timeout_sec == 180.0
+    assert c.reasoning_effort == "off"
+
+    import pytest
+
+    with pytest.raises(ValueError, match="Unsupported reasoning_effort"):
+        OpenAICompatibleClient(
+            base_url="http://127.0.0.1:8080/v1",
+            api_key="local-atomic-engine",
+            model="auto",
+            reasoning_effort="medium",
+        )
+
+
+def test_extract_json_object_repairs_unescaped_inner_chinese_quotes() -> None:
+    broken = '```json\n{\n  "title": "从"吃空饷"看退而不休",\n  "score": 8.5,\n}\n```'
+    parsed = _extract_json_object(broken)
+    assert parsed["score"] == 8.5
+    assert "吃空饷" in parsed["title"]
 
 
 def test_cli_up_and_investigate_fail_fast_with_hint(capsys, tmp_path) -> None:

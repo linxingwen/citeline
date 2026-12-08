@@ -293,6 +293,11 @@ def _ollama_tags_url(base_url: str) -> str:
     return f"{scheme}://{netloc}/api/tags"
 
 
+def _is_ollama_local_url(base_url: str) -> bool:
+    parsed = urlparse(base_url)
+    return _is_loopback_url(base_url) and (parsed.port == 11434)
+
+
 def ensure_local_llm(
     cfg: Any,
     *,
@@ -302,13 +307,30 @@ def ensure_local_llm(
     popen_fn: Callable[[list[str]], Any] = _default_popen_detached,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
 ) -> LLMPreflightResult:
-    """Probe local Ollama endpoint and auto-start `ollama serve` in background when unreachable."""
+    """Probe local OpenAI-compatible LLM (e.g. Atomic Engine /v1/models or Ollama /api/tags).
+
+    Only auto-starts `ollama serve` when explicitly configured on Ollama port 11434 so non-Ollama
+    local engines (such as Atomic Engine on 127.0.0.1:8080) never suffer VRAM contention.
+    """
     base_url = str(getattr(cfg, "llm_base_url", "") or "").strip()
     if not base_url:
         return LLMPreflightResult(ready=False, endpoint="", hint="未配置 CITELINE_LLM_BASE_URL。")
 
     if not _is_loopback_url(base_url):
         return LLMPreflightResult(ready=True, endpoint=base_url)
+
+    # Generic local OpenAI-compatible engine (e.g. Atomic Engine on :8080/v1): probe /models and NEVER spawn Ollama
+    if not _is_ollama_local_url(base_url):
+        models_url = base_url.rstrip("/") + "/models"
+        if probe_fn(models_url):
+            return LLMPreflightResult(ready=True, endpoint=base_url)
+        start_hint = str(getattr(cfg, "llm_start_hint", "") or "").strip()
+        hint_msg = (
+            f"本地 OpenAI 兼容模型服务未启动 ({models_url})，请先运行启动脚本：{start_hint}"
+            if start_hint
+            else f"本地 OpenAI 兼容模型服务未启动 ({models_url})，请先启动本地推理引擎。"
+        )
+        return LLMPreflightResult(ready=False, endpoint=base_url, hint=hint_msg)
 
     tags_url = _ollama_tags_url(base_url)
     if probe_fn(tags_url):

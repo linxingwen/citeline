@@ -47,6 +47,9 @@ class CitelineConfig:
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_timeout_sec: float = 180.0
+    llm_reasoning_effort: str = ""
+    llm_start_hint: str = ""
     llm_fallback_base_url: str = ""
     llm_fallback_api_key: str = ""
     llm_fallback_model: str = ""
@@ -69,6 +72,9 @@ class CitelineConfig:
             llm_base_url=os.getenv("CITELINE_LLM_BASE_URL", ""),
             llm_api_key=os.getenv("CITELINE_LLM_API_KEY", ""),
             llm_model=os.getenv("CITELINE_LLM_MODEL", ""),
+            llm_timeout_sec=float(os.getenv("CITELINE_LLM_TIMEOUT_SEC", "180") or "180"),
+            llm_reasoning_effort=os.getenv("CITELINE_LLM_REASONING_EFFORT", "").strip().lower(),
+            llm_start_hint=os.getenv("CITELINE_LLM_START_HINT", "").strip(),
             llm_fallback_base_url=os.getenv("CITELINE_LLM_FALLBACK_BASE_URL", ""),
             llm_fallback_api_key=os.getenv("CITELINE_LLM_FALLBACK_API_KEY", ""),
             llm_fallback_model=os.getenv("CITELINE_LLM_FALLBACK_MODEL", ""),

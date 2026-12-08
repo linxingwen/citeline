@@ -1091,7 +1091,13 @@ def _probe_llm_endpoints(cfg: CitelineConfig, *, deep: bool = False) -> dict[str
         entry: dict[str, Any] = {"base_url": base_url, "model": model}
         if deep:
             try:
-                OpenAICompatibleClient(base_url=base_url, api_key=api_key, model=model).complete_json(
+                OpenAICompatibleClient(
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    timeout_sec=cfg.llm_timeout_sec,
+                    reasoning_effort=cfg.llm_reasoning_effort if label == "primary" else "",
+                ).complete_json(
                     system_prompt='Reply with JSON {"ok": true}.',
                     user_prompt="ping",
                 )
