@@ -141,7 +141,9 @@ class EvidenceRetriever(Protocol):
     def retrieve(self, *, query_hints: list[str], exclude_ids: set[str]) -> list[UnifiedItem]: ...
 
 
-_GENERIC_RULE_HINTS = frozenset({"规定", "办法", "公告", "通报", "国务院", "政府", "部门", "调查"})
+_GENERIC_RULE_HINTS = frozenset(
+    {"条例", "规定", "办法", "公告", "通报", "预算", "决算", "细则", "意见", "通知", "方案", "标准", "国务院", "政府", "部门", "调查"}
+)
 
 
 class ArchiveRuleRetriever:
@@ -153,6 +155,8 @@ class ArchiveRuleRetriever:
 
     def retrieve(self, *, query_hints: list[str], exclude_ids: set[str]) -> list[UnifiedItem]:
         clean_hints = [h.strip() for h in query_hints if h and h.strip()]
+        if not clean_hints:
+            return []
         specific_hints = [h for h in clean_hints if h not in _GENERIC_RULE_HINTS]
         candidates: list[tuple[int, UnifiedItem]] = []
         for item in self.store.list_all():
@@ -160,11 +164,11 @@ class ArchiveRuleRetriever:
                 continue
             if item.actor_level not in (ActorLevel.CENTRAL_GOV, ActorLevel.LOCAL_GOV, ActorLevel.CENTRAL_MEDIA):
                 continue
-            specific_hits = sum(1 for hint in specific_hints if hint in item.raw_text)
-            all_hits = sum(1 for hint in clean_hints if hint in item.raw_text)
-            # Require at least one topic-specific match when specific hints exist (prevents unrelated rules leaking)
+            hay = f"{item.title or ''}\n{item.raw_text}"
+            specific_hits = sum(1 for hint in specific_hints if hint in hay)
             if specific_hints and specific_hits == 0:
                 continue
+            all_hits = sum(1 for hint in clean_hints if hint in hay)
             if all_hits > 0:
                 candidates.append((specific_hits * 3 + all_hits, item))
         candidates.sort(key=lambda pair: pair[0], reverse=True)
@@ -229,12 +233,14 @@ Rules (strictly enforced by deterministic FactGate):
    - "L3_public_data": public quantitative data (budgets, fiscal self-sufficiency ratios, inspection counts) when present in sources.
 6. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
 7. Journalistic objectivity: attribute claims to their speaker/source (e.g. "官方通报称", "受访者表示"). Before an official accident or legal conclusion is issued, NEVER use verbs implying intentional human agency (e.g. "引燃", "蓄意", "故意"); describe observable physical facts neutrally (e.g. "燃烧的物体").
-8. Source credibility ladder & 1-claim-1-fact atomicity: NEVER rely on unverified personal UGC/repost accounts when official notices or licensed media reports exist for the same fact; NEVER merge two unrelated facts or two different responses into a single claim (each claim's statement must be directly proved by its primary citation quote).
-9. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (avoid citing the exact same quote for every claim).
-10. Return ONLY a JSON object matching this structure:
+8. Source credibility ladder & strict topic focus: NEVER rely on unverified personal UGC/repost accounts when official notices or licensed media reports exist for the same fact; NEVER merge two unrelated facts into one claim; if a source is a multi-story digest/roundup (e.g. "能源早报", "财经早报", "要闻速览"), extract ONLY facts strictly about the given investigation title and IGNORE all other unrelated company announcements or items in that digest.
+9. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (NEVER cite empty news wire datelines like "新华社北京X月X日电" or "本报讯").
+10. Also output a concise "short_label" (4-7 Chinese characters, semantically complete without agency/year prefixes like "国家统计局：" or "2026年", e.g. "最高检金融反腐", "11月CPI与PPI", "医保基金预付", "国网招聘泄题").
+11. Return ONLY a JSON object matching this structure:
 {
   "topic_id": "example-topic",
   "title": "Concise Investigation Title",
+  "short_label": "4到7字完整短标题",
   "claims": [
     {
       "claim_id": "C1",
@@ -446,8 +452,13 @@ class Investigator:
         else:
             scoped_items = sorted(items, key=lambda x: x.published_at)
         total_chars = sum(len(it.raw_text) for it in scoped_items)
-        if total_chars > 2500:
-            outcome = self._investigate_chunked(topic_id=topic_id, title=title, items=scoped_items)
+        if total_chars > 5000:
+            outcome = self._investigate_chunked(
+                topic_id=topic_id,
+                title=title,
+                items=scoped_items,
+                max_claims_target=8 if mode == "reference" else 16,
+            )
         else:
             outcome = self._investigate_batch(topic_id=topic_id, title=title, items=scoped_items)
 
@@ -458,9 +469,9 @@ class Investigator:
         attempts = outcome.attempts
         gaps = detect_evidence_gaps(claims)
 
-        # Proactive L2/L3 evidence retrieval when gaps exist and a retriever is provided
-        if gaps and retriever is not None:
-            hints = list(supplemental_hints or []) + ["条例", "规定", "预算", "决算", "通报", "公告"]
+        # Proactive L2/L3 evidence retrieval when gaps exist and topic-specific hints are available
+        if gaps and retriever is not None and supplemental_hints:
+            hints = [h for h in supplemental_hints if h and h.strip()]
             extra_items = retriever.retrieve(
                 query_hints=hints,
                 exclude_ids={it.item_id for it in scoped_items},
@@ -586,19 +597,28 @@ class Investigator:
         topic_id: str,
         title: str,
         items: list[UnifiedItem],
+        max_claims_target: int = 12,
     ) -> InvestigationOutcome:
         merged_claims = []
         seen_quotes: set[str] = set()
         total_attempts = 0
 
         for item in items:
-            for chunk in self._split_item_chunks(item, max_chars=1800):
-                outcome = self._investigate_batch(
-                    topic_id=topic_id,
-                    title=title,
-                    items=[item],
-                    text_overrides=[chunk],
-                )
+            if len(merged_claims) >= max_claims_target:
+                break
+            for chunk in self._split_item_chunks(item, max_chars=2400):
+                if len(merged_claims) >= max_claims_target:
+                    break
+                try:
+                    outcome = self._investigate_batch(
+                        topic_id=topic_id,
+                        title=title,
+                        items=[item],
+                        text_overrides=[chunk],
+                    )
+                except Exception:
+                    total_attempts += 1
+                    continue
                 total_attempts += outcome.attempts
                 if outcome.passed and outcome.brief is not None:
                     for claim in outcome.brief.claims:

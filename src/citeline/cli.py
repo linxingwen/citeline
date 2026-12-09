@@ -168,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
     p_rev.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
 
+    p_studio = sub.add_parser("studio", help="Launch Citeline Studio all-in-one local web workbench")
+    p_studio.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_studio.add_argument("--port", type=int, default=8766, help="Local HTTP port (default: 8766)")
+    p_studio.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
+
     p_run = sub.add_parser("run", help="Run daily pipeline: optional collect -> funnel -> top-K investigate")
     p_run.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to collect before funnel")
     p_run.add_argument("--keywords", type=Path, default=None, help="Optional keywords YAML for funnel")
@@ -187,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--episode-title", default=None, help="Optional title override for multi-topic episodes")
     p_prod.add_argument("--profile", default="reference", help="Show profile name ('reference', 'deep_dive') or custom YAML/JSON path")
     p_prod.add_argument("--cover", action="store_true", help="Also generate a 1920x1080 broadcast cover PNG")
+    p_prod.add_argument("--cover-line1", default=None, help="Optional manual override for cover headline line 1")
+    p_prod.add_argument("--cover-line2", default=None, help="Optional manual override for cover headline line 2")
     p_prod.add_argument("--host-avatar", type=Path, default=None, help="Optional host avatar/sticker PNG for badge and cover")
     p_prod.add_argument("--tts-python", default=None, help="Override TTS python executable")
     p_prod.add_argument("--tts-script", default=None, help="Override TTS script path")
@@ -255,6 +262,16 @@ def main(argv: list[str] | None = None) -> int:
             stage=args.stage,
             snapshots=not args.no_snapshots,
             auto_start=not args.no_auto_start,
+        )
+
+    if args.command == "studio":
+        from citeline.studio.server import run_studio_server
+
+        return run_studio_server(
+            cfg,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
         )
 
     data_dir = getattr(args, "data_dir", None) or cfg.data_dir
@@ -613,10 +630,21 @@ def main(argv: list[str] | None = None) -> int:
             rows_imp = raw_imp.get("proposals") if isinstance(raw_imp, dict) else raw_imp
             if isinstance(rows_imp, list):
                 valid_eids = {c.event_id for c in candidates}
-                for row in rows_imp:
+                short_map = {f"E{idx}": c.event_id for idx, c in enumerate(candidates[:25], start=1)}
+                for idx, row in enumerate(rows_imp, start=1):
                     if isinstance(row, dict):
-                        p = SynthesizedProposal.model_validate(row)
-                        p = p.model_copy(update={"source_event_ids": [e for e in p.source_event_ids if e in valid_eids]})
+                        norm = dict(row)
+                        norm.setdefault("proposal_id", f"P{idx}")
+                        if "source_event_ids" not in norm and "event_refs" in norm:
+                            norm["source_event_ids"] = norm.pop("event_refs")
+                        if "why_deep_dive" not in norm and "why_deep" in norm:
+                            norm["why_deep_dive"] = norm.pop("why_deep")
+                        if "three_angles" not in norm and "inquiry_angles" in norm:
+                            norm["three_angles"] = norm.pop("inquiry_angles")
+                        raw_refs = norm.get("source_event_ids") or []
+                        mapped_refs = [short_map.get(str(r).strip(), str(r).strip()) for r in raw_refs]
+                        norm["source_event_ids"] = [e for e in mapped_refs if e in valid_eids]
+                        p = SynthesizedProposal.model_validate(norm)
                         synthesized.append(p)
         elif args.synthesize:
             if cfg.llm_base_url and not cfg.synth_llm_base_url:
@@ -896,6 +924,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
+        print(f"[produce] (1/5) 抓取证据卡与生成审片板 ({len(briefs_and_stores)} 条选题)...", file=sys.stderr, flush=True)
         assets = capture_episode_evidence_cards(
             briefs_and_stores,
             out_dir / "evidence_cards",
@@ -904,6 +933,7 @@ def main(argv: list[str] | None = None) -> int:
             force_recapture=args.force_recapture,
             profile=profile,
         )
+        print(f"[produce] (1/5) 证据卡就绪：共 {len(assets)} 项，正在生成审片板...", file=sys.stderr, flush=True)
         review_board_path, review_summary = generate_review_board_html(
             script,
             assets,
@@ -927,19 +957,22 @@ def main(argv: list[str] | None = None) -> int:
         vo_wav = out_dir / "vo.wav"
         timeline_path = out_dir / "timeline.json"
         if not args.skip_tts:
+            print("[produce] (2/5) 正在调用 OmniVoice GPU 合成配音（含单句增量缓存）...", file=sys.stderr, flush=True)
             synthesize_voiceover(
                 vo_lines_path,
                 vo_wav,
                 timeline_path,
                 tts_python=args.tts_python,
                 tts_script=args.tts_script,
-                voice=args.voice,
+                voice=args.voice or profile.tts_voice,
                 speed=profile.tts_speed,
                 pause_ms=profile.tts_pause_ms,
             )
+            print("[produce] (2/5) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
         wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
 
+        print(f"[produce] (3/5) 构建渲染清单与混音广播音效（实测语速 {wpm_audit.get('wpm', '?')} 字/分）...", file=sys.stderr, flush=True)
         manifest = build_render_manifest(
             script,
             timeline,
@@ -959,6 +992,7 @@ def main(argv: list[str] | None = None) -> int:
             enable_page_turn=profile.enable_page_turn_sfx,
         )
 
+        print(f"[produce] (4/5) 正在渲染 1080p{args.fps} 成片：{out_mp4.name} ...", file=sys.stderr, flush=True)
         render_video(
             manifest,
             out_mp4,
@@ -967,6 +1001,7 @@ def main(argv: list[str] | None = None) -> int:
             preview_dir=out_dir / "previews",
             player_html_path=out_dir / "player.html",
         )
+        print("[produce] (4/5) 视频渲染完成，正在生成封面与 B 站发布包...", file=sys.stderr, flush=True)
 
         cover_path = None
         if args.cover:
@@ -974,8 +1009,10 @@ def main(argv: list[str] | None = None) -> int:
             first_bg = photo_candidates[0] if photo_candidates else (
                 Path(next(iter(assets.values())).image_path) if assets else None
             )
-            hl1 = make_clean_short_label(briefs_and_stores[0][0], max_len=8)
-            hl2 = make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
+            hl1 = (args.cover_line1 or "").strip() or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
+            hl2 = (args.cover_line2 or "").strip() or (
+                make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
+            )
             cover_path = generate_episode_cover(
                 out_dir / f"cover_{out_mp4.stem}.png",
                 hl1,
@@ -1250,7 +1287,7 @@ def run_investigate_command(
     """Execute 02_investigate pipeline and print structured JSON outcome."""
     items = prefilter_items(store.list_all())
     if keyword:
-        items = [it for it in items if keyword in it.raw_text]
+        items = [it for it in items if keyword in (it.title or "") or keyword in it.raw_text]
     retriever = (
         CompositeRetriever([ArchiveRuleRetriever(store), GovWebRetriever()])
         if web_supplement
@@ -1262,7 +1299,7 @@ def run_investigate_command(
         items=items,
         max_items=max_items,
         retriever=retriever,
-        detect_shifts=True,
+        detect_shifts=(mode == "deep_dive"),
         supplemental_hints=[keyword] if keyword else None,
         mode=mode,  # type: ignore[arg-type]
     )

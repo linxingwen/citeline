@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Citeline Studio · 本地新闻制片工作台</title>
+  <link rel="stylesheet" href="/static/studio.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-rule"></span>
+      <div>
+        <div class="brand-title">CITELINE STUDIO</div>
+        <div class="brand-sub">证据先行 · 本地全流程制片工作台</div>
+      </div>
+    </div>
+
+    <div class="status-strip">
+      <span class="pill" id="pill-docker"><span class="dot"></span>Docker 采集</span>
+      <span class="pill" id="pill-llm"><span class="dot"></span>本地 LLM</span>
+      <a class="link-btn" id="link-llm-monitor" href="http://127.0.0.1:8080/" target="_blank" rel="noopener">8080 监控</a>
+
+      <label class="model-picker" title="按工作块切换本地模型档位（自动热切换，无需改配置）">
+        <span>模型档位</span>
+        <select id="select-model">
+          <option value="">默认（按 .env）</option>
+        </select>
+      </label>
+
+      <button class="btn btn-dark" id="btn-up">拉起服务</button>
+      <button class="btn btn-ghost-dark" id="btn-refresh-status" title="刷新服务与模型状态">刷新</button>
+    </div>
+  </header>
+
+  <div class="workspace-shell">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <span class="section-kicker">EPISODES / 期次</span>
+        <button class="btn btn-accent btn-sm" id="btn-new-episode">+ 新建期次</button>
+      </div>
+      <div class="episode-list" id="episode-list"></div>
+      <div class="sidebar-foot">
+        <div class="hint-line">单卡单并发保护已开启</div>
+        <div class="hint-line" id="hint-model-tip">选品推荐 IQ2/IQ3 · 深度攻坚推荐 Q4</div>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <div id="empty-state" class="empty-state">
+        <h2>选择或新建一期视频开始制作</h2>
+        <p>左侧可直接打开已有期次，或点击「+ 新建期次」创建《引线简报》或《引线深度》工作区。</p>
+      </div>
+
+      <div id="episode-view" class="episode-view hidden">
+        <section class="ep-banner">
+          <div>
+            <div class="ep-meta-row">
+              <span class="track-tag" id="ep-track-tag">参考简报</span>
+              <span class="maturity-tag" id="ep-maturity-tag">已实战闭环</span>
+              <span class="mono muted" id="ep-id-label"></span>
+            </div>
+            <h1 class="ep-title" id="ep-title"></h1>
+            <div class="ep-sub" id="ep-tagline"></div>
+          </div>
+          <div class="ep-banner-actions">
+            <button class="btn btn-outline" id="btn-open-folder">打开输出目录</button>
+            <button class="btn btn-outline" id="btn-reload-ep">刷新期次</button>
+          </div>
+        </section>
+
+        <nav class="step-tabs" id="step-tabs">
+          <button class="step-tab active" data-step="shortlist">
+            <span class="step-num">01</span>
+            <span>选品台</span>
+          </button>
+          <button class="step-tab" data-step="investigate">
+            <span class="step-num">02</span>
+            <span>核查台</span>
+          </button>
+          <button class="step-tab" data-step="review">
+            <span class="step-num">03</span>
+            <span>审稿与审图</span>
+          </button>
+          <button class="step-tab" data-step="publish">
+            <span class="step-num">04</span>
+            <span>出片与发布</span>
+          </button>
+        </nav>
+
+        <!-- Step 1: Shortlist -->
+        <section class="step-panel active" id="panel-shortlist">
+          <div class="toolbar-card">
+            <div class="toolbar-row">
+              <label class="chk"><input type="checkbox" id="sl-collect" checked /> 先抓取最新信源</label>
+              <label class="chk"><input type="checkbox" id="sl-judge" checked /> 本地 LLM 评审打分</label>
+              <label class="chk" id="wrap-sl-synth"><input type="checkbox" id="sl-synth" /> Stage 3 跨条深度综合</label>
+              <label class="inline-field">Top-K <input type="number" id="sl-topk" value="8" min="1" max="30" /></label>
+              <button class="btn btn-accent" id="btn-run-shortlist">运行采集与选品</button>
+            </div>
+            <div class="toolbar-row secondary">
+              <button class="btn btn-outline btn-sm" id="btn-ref-ai-pick">借力网页 AI：挑 4 条简报拼盘</button>
+              <button class="btn btn-outline btn-sm hidden" id="btn-synth-export">借力网页 AI：导出深度候选包</button>
+              <button class="btn btn-outline btn-sm hidden" id="btn-synth-import-open">导入深度提案 JSON</button>
+              <details class="adv-details">
+                <summary>高级附加参数</summary>
+                <input type="text" id="sl-extra-args" placeholder="例如：--window-hours 120 --max-age-days 30" />
+              </details>
+            </div>
+          </div>
+
+          <div class="split-header">
+            <h3>候选选题列表（勾选后进入第 2 步核查）</h3>
+            <div class="inline-actions">
+              <span class="muted" id="selected-count">已勾选 0 条</span>
+              <button class="btn btn-dark btn-sm" id="btn-go-investigate">带所选进入核查 →</button>
+            </div>
+          </div>
+
+          <div id="shortlist-proposals" class="card-grid"></div>
+          <div id="shortlist-candidates" class="card-grid"></div>
+          <details class="raw-box">
+            <summary>查看原始 shortlist Markdown</summary>
+            <pre id="shortlist-raw-md" class="code-view">尚未生成 shortlist.md</pre>
+          </details>
+        </section>
+
+        <!-- Step 2: Investigate -->
+        <section class="step-panel" id="panel-investigate">
+          <div class="toolbar-card">
+            <div class="toolbar-row">
+              <label class="chk"><input type="checkbox" id="inv-web-sup" /> 启用 .gov.cn 自动补证</label>
+              <label class="inline-field">单题最大素材 <input type="number" id="inv-max-items" value="5" min="1" max="15" /></label>
+              <button class="btn btn-accent" id="btn-run-investigate">一键串行核查所选选题</button>
+              <button class="btn btn-outline btn-sm" id="btn-add-manual-topic">+ 手动加 1 条选题</button>
+            </div>
+            <div class="toolbar-row secondary">
+              <input type="text" id="reach-url-input" class="grow-input" placeholder="库外补证：粘贴外部文章/公告/视频链接，直接抓正文入库（citeline reach）" />
+              <button class="btn btn-outline btn-sm" id="btn-reach-ingest">补证入库</button>
+              <details class="adv-details">
+                <summary>高级附加参数</summary>
+                <input type="text" id="inv-extra-args" placeholder="附加 CLI 参数" />
+              </details>
+            </div>
+          </div>
+
+          <div class="sub-block">
+            <h3>待核查选题队列</h3>
+            <div id="topic-queue" class="topic-queue"></div>
+          </div>
+
+          <div class="sub-block">
+            <div class="split-header">
+              <h3>已生成的核查简报（brief.json）</h3>
+              <span class="muted" id="briefs-count">0 份</span>
+            </div>
+            <div id="briefs-list" class="brief-grid"></div>
+          </div>
+        </section>
+
+        <!-- Step 3: Script & Evidence Cards -->
+        <section class="step-panel" id="panel-review">
+          <div id="quality-banner" class="quality-banner hidden"></div>
+          <div class="toolbar-card">
+            <div class="toolbar-row">
+              <label class="inline-field">节目模板 <select id="prod-profile"></select></label>
+              <label class="chk"><input type="checkbox" id="prod-host-avatar" checked /> 挂载本机主持人头像</label>
+              <button class="btn btn-dark" id="btn-produce-script">闸门 1：仅生成口播稿</button>
+              <button class="btn btn-accent" id="btn-produce-review">闸门 2：抓取证据卡与审片板</button>
+            </div>
+            <div class="toolbar-row secondary">
+              <label class="chk"><input type="checkbox" id="prod-prefer-snap" /> 优先用本地防删快照</label>
+              <label class="chk"><input type="checkbox" id="prod-polish" /> LLM 口语润色</label>
+              <label class="chk"><input type="checkbox" id="prod-allow-archive" /> 允许旧闻回顾</label>
+              <label class="chk"><input type="checkbox" id="prod-allow-ugc" /> 允许 UGC 信源</label>
+              <label class="inline-field">单题最大条数 <input type="number" id="prod-max-claims" placeholder="默认" min="1" max="30" /></label>
+              <a class="btn btn-outline btn-sm hidden" id="link-review-board" target="_blank" rel="noopener">新标签打开完整审片板</a>
+              <details class="adv-details">
+                <summary>高级附加参数</summary>
+                <input type="text" id="prod-extra-args" placeholder="例如：--force-recapture" />
+              </details>
+            </div>
+          </div>
+
+          <div class="review-split">
+            <div class="review-col">
+              <div class="split-header">
+                <h3>口播稿在线编辑（vo_lines.txt）</h3>
+                <div class="inline-actions">
+                  <span class="badge" id="vo-warn-badge">未生成</span>
+                  <button class="btn btn-outline btn-sm" id="btn-copy-vo-ai">复制给网页 AI 润色</button>
+                  <button class="btn btn-dark btn-sm" id="btn-save-vo">保存修改</button>
+                </div>
+              </div>
+              <textarea id="vo-editor" class="vo-editor" spellcheck="false" placeholder="先点击「闸门 1：仅生成口播稿」生成 vo_lines.txt..."></textarea>
+              <div id="vo-long-list" class="vo-long-list"></div>
+            </div>
+
+            <div class="review-col">
+              <div class="split-header">
+                <h3>证据卡与信息图（拖入 PNG 直接覆盖）</h3>
+                <span class="muted" id="cards-count">0 张</span>
+              </div>
+              <div id="cards-grid" class="cards-grid"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 4: Render & Publish -->
+        <section class="step-panel" id="panel-publish">
+          <div class="toolbar-card">
+            <div class="toolbar-row">
+              <label class="chk"><input type="checkbox" id="pub-cover" checked /> 同步生成双安全区封面</label>
+              <button class="btn btn-accent" id="btn-produce-all">闸门 3：全量配音渲染 + 封面</button>
+              <button class="btn btn-dark" id="btn-rerender">仅换图热重渲（跳过 TTS）</button>
+            </div>
+            <div class="toolbar-row secondary">
+              <label class="inline-field">封面第 1 行 <input type="text" id="pub-cover-l1" style="width:150px;" placeholder="留空自动提炼" /></label>
+              <label class="inline-field">封面第 2 行 <input type="text" id="pub-cover-l2" style="width:150px;" placeholder="留空自动提炼" /></label>
+            </div>
+          </div>
+
+          <div class="publish-split">
+            <div class="publish-col">
+              <h3>成片预览与封面</h3>
+              <div id="video-preview-wrap" class="media-box">
+                <div class="muted">尚未渲染出 MP4 成片</div>
+              </div>
+              <div id="cover-preview-wrap" class="cover-box"></div>
+            </div>
+
+            <div class="publish-col">
+              <div class="split-header">
+                <h3>B 站发布文案与时间戳</h3>
+                <div class="inline-actions">
+                  <button class="btn btn-dark btn-sm" id="btn-copy-desc">一键复制简介</button>
+                  <button class="btn btn-outline btn-sm" id="btn-copy-audit">复制信源审计表</button>
+                </div>
+              </div>
+              <textarea id="pub-desc-text" class="pub-textarea" readonly placeholder="全量渲染完成后自动生成 B 站简介、章节时间戳与来源清单..."></textarea>
+              <details class="raw-box">
+                <summary>查看信源审计清单（sources_audit.md）</summary>
+                <pre id="pub-audit-text" class="code-view"></pre>
+              </details>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- Bottom Live Log Drawer -->
+  <section class="log-drawer" id="log-drawer">
+    <div class="log-drawer-head" id="log-drawer-toggle">
+      <div class="log-title-wrap">
+        <span class="dot" id="job-dot"></span>
+        <strong id="job-title">运行日志（空闲）</strong>
+        <span class="mono muted" id="job-meta"></span>
+      </div>
+      <div class="inline-actions" onclick="event.stopPropagation()">
+        <button class="btn btn-ghost-dark btn-sm hidden" id="btn-cancel-job">停止当前任务</button>
+        <button class="btn btn-ghost-dark btn-sm" id="btn-copy-error">复制报错给网页 AI</button>
+        <button class="btn btn-ghost-dark btn-sm" id="btn-toggle-log">展开/收起</button>
+      </div>
+    </div>
+    <pre class="log-body" id="log-body"></pre>
+  </section>
+
+  <!-- Modal: Create Episode -->
+  <div class="modal-backdrop hidden" id="modal-new-ep">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>新建期次工作区</h3>
+        <button class="icon-btn" data-close="modal-new-ep">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>期次 ID（英文/数字，用于目录名）</span>
+          <input type="text" id="new-ep-id" placeholder="例如：ep02 或 deep01" />
+        </label>
+        <label class="field">
+          <span>期次标题</span>
+          <input type="text" id="new-ep-title" placeholder="例如：引线简报 第 2 期" />
+        </label>
+        <label class="field">
+          <span>栏目轨道</span>
+          <select id="new-ep-track">
+            <option value="reference">《引线简报》（reference · 4 条拼盘 · 已实战闭环）</option>
+            <option value="deep_dive">《引线深度》（deep_dive · 跨条综合 · 可扩展）</option>
+          </select>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-outline" data-close="modal-new-ep">取消</button>
+        <button class="btn btn-accent" id="btn-confirm-new-ep">创建工作区</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Web AI Bridge (Export / Import / Raw Brief) -->
+  <div class="modal-backdrop hidden" id="modal-bridge">
+    <div class="modal modal-wide">
+      <div class="modal-head">
+        <h3 id="bridge-title">网页版 AI 协同桥接</h3>
+        <button class="icon-btn" data-close="modal-bridge">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted" id="bridge-desc"></p>
+        <textarea id="bridge-textarea" class="bridge-textarea" spellcheck="false"></textarea>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-outline" data-close="modal-bridge">关闭</button>
+        <button class="btn btn-dark hidden" id="btn-bridge-copy">一键复制全部</button>
+        <button class="btn btn-accent hidden" id="btn-bridge-import">确认导入并生成选题单</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

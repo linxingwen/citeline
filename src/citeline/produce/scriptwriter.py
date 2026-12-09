@@ -116,13 +116,26 @@ def _pick_best_citation_for_clause(
     return max(eligible, key=lambda cit: clause_quote_overlap(clause, cit.quote))
 
 
+_SHORT_LABEL_PREFIX_RE = re.compile(
+    r"^(?:真实信源|事实核查|关于|[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦)\s*[｜|：:]\s*|"
+    r"(?:国家统计局|国家发改委|国家医保局|国家能源局|中国政府网|新华社|人民网|国务院|外交部|商务部|工信部|财政部)\s*[：:]\s*|"
+    r"20\d{2}年(?:前?\d+个?月|\d+月份|\d+月)?)"
+)
+
+
 def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> str:
     """Derive a complete, human-readable 4-7 char chapter label without mid-word truncation."""
     if brief.short_label and brief.short_label.strip():
-        return brief.short_label.strip()
-    s = re.sub(r"^(真实信源|事实核查|关于|贵州|中国)", "", brief.title)
-    s = re.sub(r"[《》]", "", s)
-    s = re.sub(r"(事实核查|争议报道|引才争议|核查|致\d+人遇难|致\d+死|事故)$", "", s).strip()
+        return brief.short_label.strip()[: max_len + 1]
+    s = (brief.title or "").strip()
+    for _ in range(3):
+        nxt = _SHORT_LABEL_PREFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    s = re.sub(r"^(贵州|中国)", "", s)
+    s = re.sub(r"[《》“”\"'：:｜|]", "", s)
+    s = re.sub(r"(事实核查|争议报道|引才争议|核查|致\d+人遇难|致\d+死|事故|同比上涨[\d.]+%|同比下降[\d.]+%)$", "", s).strip()
     if len(s) <= max_len:
         return s or brief.title[:max_len]
     # Remove intermediate highway/admin modifiers before snapping to semantic suffixes
@@ -130,13 +143,34 @@ def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> st
     if 3 <= len(compact) <= max_len:
         return compact
     # Prefer snapping to natural 2-4 char semantic suffixes rather than slicing a word in half
-    for suffix in ("师范生", "隧道火灾", "火灾", "条例", "通报", "争议", "事件", "风波"):
+    for suffix in (
+        "师范生",
+        "隧道火灾",
+        "火灾",
+        "典型案例",
+        "管理办法",
+        "泄题",
+        "预付",
+        "消费价格",
+        "公诉",
+        "反腐",
+        "腐败",
+        "条例",
+        "通报",
+        "争议",
+        "事件",
+        "风波",
+    ):
         pos = s.find(suffix)
         if pos != -1:
             if pos + len(suffix) <= max_len + 1:
                 return s[: pos + len(suffix)]
             if len(s[:2] + suffix) <= max_len + 1:
                 return s[:2] + suffix
+    # Split on whitespace/punctuation and pick cleanest lead phrase
+    parts = [p for p in re.split(r"[\s，,；;]+", s) if len(p) >= 2]
+    if parts and len(parts[0]) <= max_len + 1:
+        return parts[0]
     return s[:max_len]
 
 
@@ -188,10 +222,24 @@ class VideoScript(BaseModel):
 _DIGIT_CH = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"}
 
 
+def _int_to_cn_wan(num: int) -> str:
+    """Convert 5-8 digit integers (e.g. 416464) into clear spoken Chinese with 万 (41万6464) so TTS never misreads."""
+    wan, rem = divmod(num, 10000)
+    if rem == 0:
+        return f"{wan}万"
+    if rem < 1000:
+        return f"{wan}万零{rem}"
+    return f"{wan}万{rem}"
+
+
 def _normalize_spoken_text(text: str) -> str:
-    """Convert symbols/punctuation/years into natural spoken Chinese for TTS."""
+    """Convert symbols/punctuation/years/large numbers into natural spoken Chinese for TTS."""
     s = text.strip()
     s = re.sub(r"(\d{4})年", lambda m: "".join(_DIGIT_CH[ch] for ch in m.group(1)) + "年", s)
+    # Convert date/number ranges like "1—10月" or "1-11月" to "1至10月" before replacing em-dash
+    s = re.sub(r"(\d+)\s*[—–\-]\s*(\d+)", r"\1至\2", s)
+    # Convert 5-8 digit integers before units (e.g. 416464亿元 -> 41万6464亿元) so TTS reads them cleanly
+    s = re.sub(r"(?<!\d)(\d{5,8})(?=(?:亿元|万元|元|吨|千瓦|辆|套|家|人|名|条|件))", lambda m: _int_to_cn_wan(int(m.group(1))), s)
     s = re.sub(r"(\d+(?:\.\d+)?)%", r"百分之\1", s)
     s = s.replace("《", "").replace("》", "")
     s = s.replace("“", "").replace("”", "")
@@ -206,9 +254,9 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     raw_parts = [p.strip() for p in re.split(r"[，。；！？、：]+", text) if p.strip()]
     clauses: list[str] = []
 
-    # Natural syntactic break tokens in Chinese (never pause right after "的")
-    break_after = ("了", "后", "中", "时", "称", "表示", "认为", "要求", "规定", "实施")
-    break_before = ("但", "而", "并", "与", "对", "在", "从", "被", "以及", "或者", "如果")
+    # Natural syntactic break tokens in Chinese (never pause right after "的" or split words like "中级"/"中国")
+    break_after = ("了", "之后", "以后", "过程中", "称", "表示", "认为", "要求", "规定", "实施", "宣布", "回应")
+    break_before = ("但", "而", "并", "与", "对", "在", "从", "被", "以及", "或者", "如果", "同时", "此外")
 
     def _split_long_clause(part: str) -> list[str]:
         if len(part) <= max_chars:
@@ -448,13 +496,25 @@ def build_video_script(
                 source_name=first_item.source_name if first_item else None,
             )
 
-    chapter_bridges: dict[str, Optional[str]] = {
-        "ch_hire": None,
-        "ch_reject": None,
-        "ch_resp": None,
-        "ch_l2": "对照现行规定与公开资料来看，",
-        "ch_l3": "再看公开的经济社会与统计数据。",
-    }
+    chapter_bridges: dict[str, Optional[str]] = (
+        {
+            "ch_hire": None,
+            "ch_reject": None,
+            "ch_resp": None,
+            "ch_l2": "从现行规则来看，",
+            "ch_l3": "从公开数据来看，",
+        }
+        if prof.profile_id != "deep_dive"
+        else {
+            "ch_hire": None,
+            "ch_reject": None,
+            "ch_resp": None,
+            "ch_l2": "对照现行规定与公开资料来看，",
+            "ch_l3": "再看公开的经济社会与统计数据。",
+        }
+    )
+
+    _EMPTY_DATELINE_RE = re.compile(r"^(?:新华社|中新社|人民网|本报)[\u4e00-\u9fff]{0,6}\d{1,2}月\d{1,2}日电[。，、\s]*$")
 
     claim_to_vcard: dict[str, str] = {}
     for vc in brief.visual_cards:
@@ -464,6 +524,8 @@ def build_video_script(
     seen_chapters: set[str] = set()
     for cid, claim in selected_claims:
         cit = claim.citations[0]
+        if _EMPTY_DATELINE_RE.match((cit.quote or "").strip()):
+            continue
         item = store.get(cit.item_id)
         src_name = item.source_name if item else "公开报道"
         if cid not in seen_chapters:

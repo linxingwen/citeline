@@ -53,6 +53,7 @@ class ShowProfile(BaseModel):
     include_stance_shifts: bool = Field(default=False)
     include_core_question: bool = Field(default=False)
 
+    tts_voice: str = Field(default="female_news_low")
     tts_speed: float = Field(default=0.84, gt=0.4, lt=1.8)
     tts_pause_ms: int = Field(default=260, ge=0)
     target_wpm_min: int = Field(default=240, ge=120)

@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import sys
+import time
 from typing import Any, Optional, Protocol
 from urllib.parse import urlparse
 
@@ -27,7 +29,12 @@ def _is_ollama_endpoint(url: str) -> bool:
     return _is_loopback(url) and (parsed.port == 11434)
 
 
-_VALID_REASONING_EFFORTS = frozenset({"off", "low", "high", "xhigh"})
+def _is_atomic_local_endpoint(url: str) -> bool:
+    """Detect non-Ollama local OpenAI-compatible inference engines (e.g. Atomic Engine on 8080)."""
+    return _is_loopback(url) and not _is_ollama_endpoint(url)
+
+
+_VALID_REASONING_EFFORTS = frozenset({"none", "off", "low", "high", "xhigh"})
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
 
 
@@ -69,8 +76,47 @@ def _repair_json_text(raw: str) -> str:
     return "".join(out)
 
 
+def _salvage_truncated_json(raw: str) -> str | None:
+    """Salvage a truncated JSON object (e.g. cut off mid-claim by max_tokens) by closing open brackets."""
+    s = raw.strip()
+    if not s.startswith("{"):
+        return None
+    # Walk backwards to find the last complete '}' inside a claims array or object
+    idx = s.rfind("}")
+    while idx > 0:
+        prefix = s[: idx + 1]
+        # Count unclosed brackets outside strings
+        stack: list[str] = []
+        in_str = False
+        esc = False
+        for ch in prefix:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\":
+                esc = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                continue
+            if in_str:
+                continue
+            if ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]" and stack and stack[-1] == ch:
+                stack.pop()
+        candidate = prefix + "".join(reversed(stack))
+        try:
+            parsed = json.loads(_repair_json_text(candidate))
+            if isinstance(parsed, dict) and parsed:
+                return candidate
+        except json.JSONDecodeError:
+            idx = s.rfind("}", 0, idx)
+    return None
+
+
 def _extract_json_object(content: str) -> dict[str, Any]:
-    """Robustly parse a JSON object from model output (tolerating fences, trailing commas, and unescaped inner quotes)."""
+    """Robustly parse a JSON object from model output (tolerating fences, trailing commas, unescaped quotes, and truncation)."""
     text = (content or "").strip()
     if not text:
         return {}
@@ -91,7 +137,32 @@ def _extract_json_object(content: str) -> dict[str, Any]:
                     return dict(parsed)
             except json.JSONDecodeError:
                 continue
+
+    if start != -1:
+        salvaged = _salvage_truncated_json(text[start:])
+        if salvaged:
+            parsed = json.loads(_repair_json_text(salvaged))
+            if isinstance(parsed, dict):
+                return dict(parsed)
     raise ValueError(f"Could not extract valid JSON object from response: {text[:160]}")
+
+
+def list_openai_models(
+    base_url: str,
+    *,
+    api_key: str = "",
+    timeout_sec: float = 5.0,
+) -> list[str]:
+    """Query GET <base_url>/models and return all advertised model IDs."""
+    if not base_url:
+        return []
+    models_url = base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    with httpx.Client(trust_env=not _is_loopback(base_url), timeout=timeout_sec) as client:
+        resp = client.get(models_url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        return [str(entry["id"]).strip() for entry in data if isinstance(entry, dict) and entry.get("id")]
 
 
 def resolve_openai_model_id(
@@ -104,15 +175,10 @@ def resolve_openai_model_id(
     """Resolve 'auto' model ID by querying GET <base_url>/models on OpenAI-compatible servers."""
     if configured_model.strip().lower() != "auto":
         return configured_model.strip()
-    models_url = base_url.rstrip("/") + "/models"
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    with httpx.Client(trust_env=not _is_loopback(base_url), timeout=timeout_sec) as client:
-        resp = client.get(models_url, headers=headers)
-        resp.raise_for_status()
-        data = resp.json().get("data") or []
-        if data and isinstance(data[0], dict) and data[0].get("id"):
-            return str(data[0]["id"]).strip()
-    raise RuntimeError(f"No loaded model returned by {models_url}")
+    ids = list_openai_models(base_url, api_key=api_key, timeout_sec=timeout_sec)
+    if ids:
+        return ids[0]
+    raise RuntimeError(f"No loaded model returned by {base_url.rstrip('/')}/models")
 
 
 class OpenAICompatibleClient:
@@ -172,73 +238,81 @@ class OpenAICompatibleClient:
             extra_body["options"] = {"num_ctx": 12288}
         if self.reasoning_effort:
             extra_body["reasoning_effort"] = self.reasoning_effort
-        extra_kwargs: dict[str, Any] = {"extra_body": extra_body} if extra_body else {}
+        extra_kwargs: dict[str, Any] = {"max_tokens": 8192}
+        if extra_body:
+            extra_kwargs["extra_body"] = extra_body
         model_id = self._effective_model()
+        t0 = time.monotonic()
+        prompt_chars = len(system_prompt) + len(user_prompt)
+        print(f"[llm] calling {model_id} ({prompt_chars} chars)...", file=sys.stderr, flush=True)
         try:
             client = OpenAI(
                 base_url=self.base_url,
                 api_key=self.api_key,
                 http_client=http_client,
                 timeout=self.timeout_sec,
+                max_retries=0,
             )
-            fmt: dict[str, Any] = (
-                {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "citeline_brief",
-                        "schema": json_schema,
-                    },
-                }
-                if json_schema is not None
-                else {"type": "json_object"}
-            )
-            try:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
+            # Local Atomic Engine (strata-poly) can stall or return 502 on complex json_schema grammar;
+            # use direct completion + robust JSON extraction/repair for fast, reliable local inference.
+            if _is_atomic_local_endpoint(self.base_url):
                 response = client.chat.completions.create(
                     model=model_id,
                     temperature=self.temperature,
-                    response_format=fmt,  # type: ignore[arg-type]
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
+                    messages=messages,
                     **extra_kwargs,
                 )
-            except Exception:
-                if json_schema is not None:
-                    try:
-                        response = client.chat.completions.create(
-                            model=model_id,
-                            temperature=self.temperature,
-                            response_format={"type": "json_object"},
-                            messages=[
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            **extra_kwargs,
-                        )
-                    except Exception:
-                        # Fallback without server-side response_format (handles strict 502 structured_output_failed)
-                        response = client.chat.completions.create(
-                            model=model_id,
-                            temperature=self.temperature,
-                            messages=[
-                                {"role": "system", "content": system_prompt},
-                                {"role": "user", "content": user_prompt},
-                            ],
-                            **extra_kwargs,
-                        )
-                else:
-                    # Fallback without server-side response_format (handles strict 502 structured_output_failed)
+            else:
+                fmt: dict[str, Any] = (
+                    {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "citeline_brief",
+                            "schema": json_schema,
+                        },
+                    }
+                    if json_schema is not None
+                    else {"type": "json_object"}
+                )
+                try:
                     response = client.chat.completions.create(
                         model=model_id,
                         temperature=self.temperature,
-                        messages=[
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
+                        response_format=fmt,  # type: ignore[arg-type]
+                        messages=messages,
                         **extra_kwargs,
                     )
+                except Exception:
+                    if json_schema is not None:
+                        try:
+                            response = client.chat.completions.create(
+                                model=model_id,
+                                temperature=self.temperature,
+                                response_format={"type": "json_object"},
+                                messages=messages,
+                                **extra_kwargs,
+                            )
+                        except Exception:
+                            response = client.chat.completions.create(
+                                model=model_id,
+                                temperature=self.temperature,
+                                messages=messages,
+                                **extra_kwargs,
+                            )
+                    else:
+                        response = client.chat.completions.create(
+                            model=model_id,
+                            temperature=self.temperature,
+                            messages=messages,
+                            **extra_kwargs,
+                        )
             content = response.choices[0].message.content or "{}"
+            elapsed = time.monotonic() - t0
+            print(f"[llm] {model_id} done in {elapsed:.1f}s ({len(content)} chars)", file=sys.stderr, flush=True)
             return _extract_json_object(content)
         finally:
             http_client.close()

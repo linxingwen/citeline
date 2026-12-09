@@ -56,6 +56,10 @@ class CitelineConfig:
     synth_llm_base_url: str = ""
     synth_llm_api_key: str = ""
     synth_llm_model: str = ""
+    cloud_llm_base_url: str = ""
+    cloud_llm_api_key: str = ""
+    cloud_llm_models: tuple[str, ...] = ()
+    cloud_llm_label: str = "Cloud"
     transcript_backend: str = "auto"
     ytdlp_cookies_from_browser: str = ""
 
@@ -81,6 +85,14 @@ class CitelineConfig:
             synth_llm_base_url=os.getenv("CITELINE_SYNTH_LLM_BASE_URL", ""),
             synth_llm_api_key=os.getenv("CITELINE_SYNTH_LLM_API_KEY", ""),
             synth_llm_model=os.getenv("CITELINE_SYNTH_LLM_MODEL", ""),
+            cloud_llm_base_url=os.getenv("CITELINE_CLOUD_LLM_BASE_URL", "").strip(),
+            cloud_llm_api_key=os.getenv("CITELINE_CLOUD_LLM_API_KEY", "").strip(),
+            cloud_llm_models=tuple(
+                m.strip()
+                for m in os.getenv("CITELINE_CLOUD_LLM_MODELS", "").split(",")
+                if m.strip()
+            ),
+            cloud_llm_label=os.getenv("CITELINE_CLOUD_LLM_LABEL", "Cloud").strip() or "Cloud",
             transcript_backend=os.getenv("CITELINE_TRANSCRIPT_BACKEND", "auto"),
             ytdlp_cookies_from_browser=os.getenv("CITELINE_YTDLP_COOKIES_FROM_BROWSER", ""),
         )

@@ -24,20 +24,53 @@ GOVERNANCE_SIGNALS = (
     "问政",
     "赔偿",
     "公开",
+    "补贴",
+    "关税",
+    "医保",
+    "集采",
+    "专项债",
+    "以旧换新",
+    "反垄断",
+    "养老金",
+    "公积金",
+    "退市",
+    "算力",
+    "碳排放",
+    "新能源",
+    "化债",
+    "征求意见",
 )
 
-_BOOK_TITLE_RE = re.compile(r"《([^》]{2,24})》")
-_GOV_ORG_RE = re.compile(
-    r"([\u4e00-\u9fa5]{2,6}(?:自治县|县|市|区|省|教育局|财政局|人社局|市场监管局|公安局|国务院|教育部|司法部|人社部|财政部|应急管理部))"
+_BOOK_TITLE_RE = re.compile(r"《([^》]{2,32})》")
+_POLICY_CLAUSE_RE = re.compile(
+    r"关于(?:印发|进一步|推动|促进|加强|规范|做好|开展|完善|深化|实施)?[《〈]?([\u4e00-\u9fa5A-Za-z0-9]{3,22})[》〉]?(?:的通知|的意见|的公告|的决定|的批复|若干措施|实施方案|工作方案|管理办法|实施细则|行动计划|指导意见)"
 )
+_POLICY_STRIP_PREFIX_RE = re.compile(r"^(?:20\d{2}年(?:度)?|全国|国家|关于|印发|推动|促进|加强|进一步|深入推进)")
+_POLICY_STRIP_SUFFIX_RE = re.compile(r"(?:若干措施|实施方案|工作方案|管理办法|实施细则|行动计划|指导意见|暂行办法|试行|通知|意见|公告|办法|条例)$")
+_GOV_ORG_RE = re.compile(
+    r"(国家发改委|发改委|国家统计局|市场监管总局|金融监管总局|国家医保局|国家卫健委|最高人民法院|最高法|最高检|中国人民银行|央行|证监会|工信部|商务部|住建部|网信办|[\u4e00-\u9fa5]{2,6}(?:自治县|县|市|区|省|教育局|财政局|人社局|市场监管局|公安局|国务院|教育部|司法部|人社部|财政部|应急管理部))"
+)
+_ORG_ALIAS_MAP = {
+    "国家发展和改革委员会": "国家发改委",
+    "国家发展改革委": "国家发改委",
+    "发改委": "国家发改委",
+    "最高人民法院": "最高法",
+    "中国人民银行": "央行",
+}
 _NOISE_TOKENS = frozenset(
     {"人民政府", "主管部门", "有关部门", "相关部门", "工作人员", "教育部", "自治区", "省市区"}
 )
 _BAD_PREFIX_RE = re.compile(r"^(?:一直|有关|相关|东西|南北|部分|其他|该|本|各)")
 
 
+def _normalize_policy_phrase(raw: str) -> str:
+    s = _POLICY_STRIP_PREFIX_RE.sub("", (raw or "").strip())
+    s = _POLICY_STRIP_SUFFIX_RE.sub("", s).strip("《》〈〉「」“” \t")
+    return s
+
+
 def extract_event_tokens(item: UnifiedItem) -> set[str]:
-    """Extract deterministic anchor tokens (location, book titles, orgs, governance terms)."""
+    """Extract deterministic anchor tokens (location, book titles, policy cores, orgs, governance terms)."""
     tokens: set[str] = set()
     if item.location_hint:
         for part in item.location_hint.split("/"):
@@ -45,14 +78,26 @@ def extract_event_tokens(item: UnifiedItem) -> set[str]:
             if len(p) >= 2:
                 tokens.add(p)
 
-    text = item.raw_text[:600]
+    text = f"{item.title or ''}\n{item.raw_text[:600]}"
+    for full_name, canonical in _ORG_ALIAS_MAP.items():
+        if full_name in text:
+            tokens.add(canonical)
+
     for title in _BOOK_TITLE_RE.findall(text):
         tokens.add(f"《{title}》")
+        core = _normalize_policy_phrase(title)
+        if 3 <= len(core) <= 14:
+            tokens.add(core)
+
+    for clause in _POLICY_CLAUSE_RE.findall(text):
+        core = _normalize_policy_phrase(clause)
+        if 3 <= len(core) <= 14:
+            tokens.add(core)
 
     for org in _GOV_ORG_RE.findall(text):
         if org in _NOISE_TOKENS or _BAD_PREFIX_RE.match(org):
             continue
-        tokens.add(org)
+        tokens.add(_ORG_ALIAS_MAP.get(org, org))
 
     for kw in GOVERNANCE_SIGNALS:
         if kw in text:

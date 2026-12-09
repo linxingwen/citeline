@@ -120,10 +120,11 @@ _ROUTINE_MEETING_RE = re.compile(
     r"(?:主持)?召开.{0,14}(?:学习|传达|部署|动员|视频|座谈|推进|专题)会|"
     r"(?:战略经济|宏观经济政策)对话(?:成功)?(?:召开|举行)|"
     r"开展.{0,10}调研考察|会见.{0,12}(?:一行|代表团)|出席.{0,12}(?:开幕式|闭幕式|峰会|论坛)|"
-    r"致贺信|致慰问信|表彰大会)"
+    r"致贺信|致慰问信|表彰大会|"
+    r"开展.{0,16}(?:逆回购|正回购)操作|人民币(?:对美元)?汇率中间价报)"
 )
 _SUBSTANTIVE_POLICY_RE = re.compile(
-    r"(印发|施行|出台|修订|处罚|通报|调查组|典型案例|标准|补贴|增长\d|下降\d|遇难|事故|挂牌督办|并购|收购|采样)"
+    r"(印发|施行|出台|修订|处罚|通报|调查组|典型案例|标准|补贴|增长\d|下降\d|遇难|事故|挂牌督办|并购|收购|采样|降息|降准|LPR|下调利率|上调利率)"
 )
 _PUBLIC_INTEREST_RE = re.compile(
     r"(通报|典型案例|条例|国标|新规|监管|调查组|事故|遇难|判决|裁定|预算|决算|补贴|医保|社保|养老|教育|高校|招生|物业|拆迁|违约|抽检|食品安全|芯片|并购|关税|利率|央行|最高法|最高检)"
@@ -262,6 +263,16 @@ def build_event_shortlist(
         cleaned = [it for it in cleaned if it.published_at >= cutoff]
         if not cleaned:
             return []
+
+    # Deduplicate same-URL articles collected across multiple runs (keep longest raw_text / newest)
+    dedup_by_url: dict[str, UnifiedItem] = {}
+    for it in cleaned:
+        norm_url = (it.url or "").split("#", 1)[0].strip().rstrip("/").lower()
+        key = norm_url or it.item_id
+        prev = dedup_by_url.get(key)
+        if prev is None or (len(it.raw_text or ""), it.published_at) > (len(prev.raw_text or ""), prev.published_at):
+            dedup_by_url[key] = it
+    cleaned = list(dedup_by_url.values())
 
     snap_store = SnapshotStore(store.root_dir) if store is not None else None
     ordered = sorted(cleaned, key=lambda x: x.published_at)
