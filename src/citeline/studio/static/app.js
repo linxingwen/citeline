@@ -170,6 +170,7 @@ async function selectEpisode(episodeId) {
   renderTopicQueue();
   renderBriefs(detail.briefs || []);
   renderQualityAndBranding(detail);
+  renderScriptEval(detail.script_eval || null);
   renderVoEditor(detail.vo || {});
   renderCards(detail.cards || []);
   renderPublish(detail);
@@ -424,6 +425,73 @@ function renderBriefs(briefs) {
     card.querySelector(".btn-raw-brief").addEventListener("click", () => openRawBriefModal(b.filename));
     box.appendChild(card);
   }
+}
+
+function formatScoreNum(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "0";
+  return Math.abs(n - Math.round(n)) < 0.05 ? String(Math.round(n)) : n.toFixed(1);
+}
+
+function renderScriptEval(ev) {
+  const box = $("script-eval-bar");
+  if (!box) return;
+  if (!ev || typeof ev.total_score !== "number") {
+    box.className = "script-eval-bar hidden";
+    box.innerHTML = "";
+    return;
+  }
+
+  const total = Number(ev.total_score);
+  const tier = total >= 82 ? "ok" : total >= 65 ? "warn" : "bad";
+  const grade = ev.grade ? ` (${escapeHtml(ev.grade)})` : "";
+  const dimsHtml = (ev.dimensions || [])
+    .map((d) => {
+      const ratio = d.max_score > 0 ? d.score / d.max_score : 1;
+      const dTier = ratio >= 0.85 ? "ok" : ratio >= 0.7 ? "warn" : "bad";
+      const tip = (d.issues || []).length ? ` title="${escapeHtml(d.issues.join("；"))}"` : "";
+      return `<span class="eval-dim-pill ${dTier}"${tip}>${escapeHtml(d.name || d.key)} ${formatScoreNum(d.score)}/${formatScoreNum(d.max_score)}</span>`;
+    })
+    .join("");
+
+  const topIssues = ev.top_issues || [];
+  const topicIssues = (ev.topics || []).filter((t) => (t.issues || []).length > 0);
+  let detailsHtml = "";
+  if (topIssues.length || topicIssues.length) {
+    const topListHtml = topIssues.length
+      ? `<ul class="eval-issue-list">${topIssues.map((iss) => `<li>${escapeHtml(iss)}</li>`).join("")}</ul>`
+      : "";
+    const topicsHtml = topicIssues
+      .map(
+        (t) =>
+          `<div class="eval-topic-block">` +
+          `<div class="eval-topic-title">${escapeHtml(t.title || t.topic_id)} <span class="mono muted">(${formatScoreNum(t.score)}分)</span></div>` +
+          `<ul class="eval-issue-list">${(t.issues || []).map((iss) => `<li>${escapeHtml(iss)}</li>`).join("")}</ul>` +
+          `</div>`
+      )
+      .join("");
+    const countLabel = [
+      topIssues.length ? `${topIssues.length} 条要点` : "",
+      topicIssues.length ? `${topicIssues.length} 条分题` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    detailsHtml =
+      `<details class="eval-details">` +
+      `<summary>查看待优化问题（${countLabel}）</summary>` +
+      `${topListHtml}${topicsHtml}` +
+      `</details>`;
+  }
+
+  box.className = `script-eval-bar ${tier}`;
+  box.innerHTML = `
+    <div class="eval-head">
+      <span class="eval-score-badge ${tier}">文稿专业评分 ${formatScoreNum(total)}/100${grade}</span>
+      ${ev.summary ? `<span class="eval-summary-inline">${escapeHtml(ev.summary)}</span>` : ""}
+    </div>
+    ${dimsHtml ? `<div class="eval-dims">${dimsHtml}</div>` : ""}
+    ${detailsHtml}
+  `;
 }
 
 function renderVoEditor(vo) {
@@ -819,6 +887,10 @@ function wireEvents() {
         body: JSON.stringify({ text: $("vo-editor").value }),
       });
       renderVoEditor(vo);
+      if ("script_eval" in vo) {
+        if (state.episodeDetail) state.episodeDetail.script_eval = vo.script_eval;
+        renderScriptEval(vo.script_eval || null);
+      }
       showToast("vo_lines.txt 已保存");
     } catch (err) { showToast(err.message); }
   });

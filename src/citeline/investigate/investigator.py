@@ -207,6 +207,18 @@ def normalize_claim_depths(claims: list[FactClaim], store: ArchiveStore) -> list
         normalized.append(
             claim.model_copy(update={"depth_level": new_depth}) if new_depth != claim.depth_level else claim
         )
+    # Ensure multi-claim statistical-release news briefs never lose all L1_timeline anchors when every claim has numbers
+    if len(normalized) >= 2 and not any(c.depth_level == InvestigationDepth.L1_TIMELINE for c in normalized):
+        dated_idx = max(
+            range(len(normalized)),
+            key=lambda i: (
+                normalized[i].event_time.timestamp() if normalized[i].event_time else 0.0,
+                -i,
+            ),
+        )
+        normalized[dated_idx] = normalized[dated_idx].model_copy(
+            update={"depth_level": InvestigationDepth.L1_TIMELINE}
+        )
     return normalized
 
 
@@ -223,8 +235,8 @@ def detect_evidence_gaps(claims: list[FactClaim]) -> list[str]:
 _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
-2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact or copy news datelines into "statement").
-3. Whenever a source mentions an official announcement, bureau response, or joint investigation team ("联合调查组" / "情况通报"), you MUST extract it as an explicit "L1_timeline" claim.
+2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact, do NOT copy news datelines, and NEVER extract hollow boilerplate sentences with zero concrete facts/numbers such as "某官员/统计师对某数据进行了解读" or "延续总体平稳、向新向优发展态势").
+3. Title-core priority: ALWAYS prioritize extracting the exact core numbers, sub-metrics, and direct trigger event mentioned in the investigation title FIRST (e.g., if the title is about "11月CPI同比上涨0.6%", extract the 11月 CPI/PPI breakdown and core drivers BEFORE any older prior-month macro figures). Whenever a source mentions an official announcement, bureau response, or joint investigation team ("联合调查组" / "情况通报"), extract it as an explicit "L1_timeline" claim.
 4. Whenever a source contains first-hand interviewee accounts, affected-party stories, or concrete impact details (e.g. named/aliased interviewees like "梅子", signed agreements, lost opportunities, wage/class suspension), you MUST extract them as dedicated "L1_timeline" claims rather than omitting personal testimony.
 5. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change. Set "event_time" to the actual date/time the event happened in the text (not the article publish date if different), or null if unspecified.
 5. Classify each claim STRICTLY:
@@ -437,20 +449,30 @@ class Investigator:
                 error="No archived items provided for investigation.",
             )
 
-        if max_items > 0 and len(items) > max_items:
-            # Prioritize diverse authoritative sources before slicing so high-volume blogs don't crowd out gov/central_media
-            auth_rank = {
-                ActorLevel.CENTRAL_GOV: 5,
-                ActorLevel.LOCAL_GOV: 4,
-                ActorLevel.CENTRAL_MEDIA: 3,
-                ActorLevel.LOCAL_MEDIA: 2,
-                ActorLevel.COMMERCIAL_MEDIA: 1,
-                ActorLevel.INDIVIDUAL: 0,
-            }
-            ranked = sorted(items, key=lambda x: (auth_rank.get(x.actor_level, 0), x.published_at), reverse=True)
-            scoped_items = sorted(ranked[:max_items], key=lambda x: x.published_at)
+        title_bg = {title[i : i + 2] for i in range(max(0, len(title) - 1))}
+        latest_ts = max(x.published_at for x in items).timestamp()
+        auth_rank = {
+            ActorLevel.CENTRAL_GOV: 5,
+            ActorLevel.LOCAL_GOV: 4,
+            ActorLevel.CENTRAL_MEDIA: 3,
+            ActorLevel.LOCAL_MEDIA: 2,
+            ActorLevel.COMMERCIAL_MEDIA: 1,
+            ActorLevel.INDIVIDUAL: 0,
+        }
+
+        def _item_relevance_key(x: UnifiedItem) -> tuple[float, int, float]:
+            head = f"{x.title or ''}\n{x.raw_text[:200]}"
+            hbg = {head[i : i + 2] for i in range(max(0, len(head) - 1))}
+            overlap = (len(title_bg & hbg) / max(1, len(title_bg))) if title_bg else 0.0
+            # Strongly prefer items matching the exact title/month and published within 7 days of latest
+            fresh_bonus = 0.25 if (latest_ts - x.published_at.timestamp()) <= 7 * 86400 else 0.0
+            return (round(overlap + fresh_bonus, 3), auth_rank.get(x.actor_level, 0), x.published_at.timestamp())
+
+        ranked = sorted(items, key=_item_relevance_key, reverse=True)
+        if max_items > 0 and len(ranked) > max_items:
+            scoped_items = ranked[:max_items]
         else:
-            scoped_items = sorted(items, key=lambda x: x.published_at)
+            scoped_items = ranked
         total_chars = sum(len(it.raw_text) for it in scoped_items)
         if total_chars > 5000:
             outcome = self._investigate_chunked(

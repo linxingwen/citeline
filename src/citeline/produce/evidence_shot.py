@@ -98,14 +98,17 @@ def _is_official_gov_page(url: str) -> bool:
 
 
 def _extract_lead_photo_url_script() -> str:
-    """JS helper that picks the best clean editorial lead photo from an article page (skipping logos/QR/stock agencies)."""
+    """JS helper that picks the best clean editorial lead photo STRICTLY inside the article body (never sidebars/related feeds)."""
     return """() => {
       const badRe = /(logo|icon|avatar|qrcode|qr_|banner|advert|ad_|loading|placeholder|emoji|watermark|share|btn|sprite|vcg|getty|shutterstock|alamy|icphoto)/i;
       const stockRe = /(视觉中国|vcg|东方ic|ic\\s*photo|getty|cfp|图虫创意|全景视觉|shutterstock|alamy)/i;
-      const imgs = Array.from(document.querySelectorAll('article img, main img, .article img, .content img, #artibody img, .text img, img'));
+      const bodySel = 'article, main, .article, .article-content, .left_zw, .content_main, #artibody, .news_txt, .rich_media_content, .TRS_Editor, .pages_content';
+      const skipAncestorSel = 'aside, footer, nav, header, .sidebar, .recommend, .related, .hot, .right, .right_ph, .news_list, .channel_list, [class*="recommend"], [class*="related"], [class*="sidebar"]';
+      const imgs = Array.from(document.querySelectorAll(`${bodySel} img`));
       let best = null;
       let bestScore = 0;
       for (const img of imgs) {
+        if (img.closest(skipAncestorSel)) continue;
         const src = img.currentSrc || img.src || img.getAttribute('data-src') || '';
         if (!src || !src.startsWith('http') || badRe.test(src)) continue;
         const cls = (img.className || '') + ' ' + (img.id || '') + ' ' + (img.alt || '');
@@ -119,10 +122,8 @@ def _extract_lead_photo_url_script() -> str:
         const ratio = w / Math.max(1, h);
         if (ratio < 0.65 || ratio > 2.4) continue;
         const area = w * h;
-        const inArticle = !!img.closest('article, main, .article, .content, #artibody, .text, .news_txt');
-        const score = area * (inArticle ? 2.0 : 1.0);
-        if (score > bestScore) {
-          bestScore = score;
+        if (area > bestScore) {
+          bestScore = area;
           best = src;
         }
       }
@@ -763,6 +764,7 @@ def capture_evidence_cards(
     force_recapture: bool = False,
     card_overrides: Optional[dict[str, str]] = None,
     profile: Optional[Any] = None,
+    script: Optional[Any] = None,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture 2x-retina real-webpage (or local anti-deletion snapshot) cropped/spliced evidence cards."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -776,6 +778,23 @@ def capture_evidence_cards(
             key = make_asset_key(cit.item_id, cit.quote)
             if key not in targets:
                 targets[key] = (cit.item_id, cit.quote, claim.depth_level.value, claim.statement)
+    # Also capture any exact verbatim highlight_quote re-anchored directly on script lines
+    if script is not None and getattr(script, "lines", None):
+        for ln in script.lines:
+            it_id = getattr(ln, "evidence_item_id", None)
+            hq = getattr(ln, "highlight_quote", None)
+            if not it_id or not hq:
+                continue
+            if store.get(it_id) is None:
+                continue
+            key = make_asset_key(it_id, hq)
+            if key not in targets:
+                targets[key] = (
+                    it_id,
+                    hq,
+                    getattr(ln, "depth_level", None) or "L1_timeline",
+                    getattr(ln, "display_text", "") or hq,
+                )
 
     assets: dict[str, EvidenceCardAsset] = {}
     if not targets:
@@ -1092,6 +1111,7 @@ def capture_episode_evidence_cards(
     force_recapture: bool = False,
     card_overrides: Optional[dict[str, str]] = None,
     profile: Optional[Any] = None,
+    script: Optional[Any] = None,
 ) -> dict[str, EvidenceCardAsset]:
     """Capture and merge deduplicated evidence cards across all topics in an episode."""
     merged: dict[str, EvidenceCardAsset] = {}
@@ -1107,6 +1127,7 @@ def capture_episode_evidence_cards(
             force_recapture=force_recapture,
             card_overrides=card_overrides,
             profile=profile,
+            script=script,
         )
         merged.update(sub)
     return merged

@@ -1,0 +1,956 @@
+"""Deterministic, reusable 100-point Broadcast Script Quality Evaluator."""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+from citeline.produce.scriptwriter import VideoScript, ScriptLine, verify_no_hallucinated_facts
+from citeline.schema.models import FactClaim, InvestigationBrief
+
+
+class DimensionScore(BaseModel):
+    """Score and diagnostic issues for one evaluation dimension."""
+
+    name: str
+    key: str
+    score: float
+    max_score: float
+    issues: list[str] = Field(default_factory=list)
+
+
+class TopicEvalSummary(BaseModel):
+    """Per-topic quality summary (0-100 scale)."""
+
+    topic_id: str
+    title: str
+    score: float
+    issues: list[str] = Field(default_factory=list)
+
+
+class ScriptEvalReport(BaseModel):
+    """Complete 100-point broadcast script evaluation report."""
+
+    total_score: float
+    grade: str
+    dimensions: list[DimensionScore]
+    topics: list[TopicEvalSummary]
+    summary: str
+    top_issues: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Generic linguistic & broadcast patterns (zero case-specific hardcoding)
+# ---------------------------------------------------------------------------
+
+_BOILERPLATE_TRANSITIONS = (
+    "再来看下一条消息",
+    "再来看下一条",
+    "接下来看下一条",
+    "下面来看下一条",
+    "再看下一条消息",
+)
+
+_MEDIA_PREFIX_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦|观察|周报|日报)\s*[｜|：:]|"
+    r"(?:真实信源|事实核查)\s*[：:])"
+)
+
+_DOUBLE_COL_SPACE_RE = re.compile(r"[\u4e00-\u9fff]\s+[\u4e00-\u9fff]")
+
+_ROBOTIC_BRIDGES = (
+    "从公开数据来看",
+    "从现行规则来看",
+    "从公开资料来看",
+    "从数据层面来看",
+)
+
+_BUREAUCRATIC_PHRASES = (
+    "予以保障",
+    "坚实保障",
+    "旨在",
+    "一体推进",
+    "专业化水平",
+    "总体平稳",
+    "良性运营",
+    "向新向优",
+    "紧紧围绕",
+    "统筹推进",
+    "扎实推进",
+    "有力有效",
+    "高质量发展",
+    "提供有力支撑",
+)
+
+_POLICY_SLOGAN_RE = re.compile(
+    r"(?:支持.{0,14}调配|确保.{0,16}(?:治疗|及时|有效)|予以.{0,6}保障|良性运营|"
+    r"专业化水平|一体推进|旨在|意义重大|高质量发展|提供有力支撑|全面加强|深入贯彻|扎实推进)"
+)
+
+_EMPTY_META_RE = re.compile(
+    r"(?:对.{0,28}(?:数据|情况|政策|报告|工作)进行解读|"
+    r"解读.{0,28}(?:数据|情况|政策|报告)$|"
+    r"召开(?:新闻)?发布会介绍.{0,20}(?:情况|数据)$|"
+    r"就.{0,24}(?:情况|数据)进行(?:介绍|说明|解读)$)"
+)
+
+_CLOSING_BEAT_RE = re.compile(
+    r"(?:回应|表示|介入调查|等待|通报|下一步|将坚持|提醒|建议|影响|意味着|"
+    r"累计|总体来看|换句话说|值得关注|后续|明确|厘清|表态|答复|立案|处理)"
+)
+
+_HANGING_QUOTE_RE = re.compile(
+    r"(?:发帖称|回应称|通报称|介绍称|强调称|发文称|表示|指出|透露|认为|称)$"
+)
+
+_CONTRAST_MARKERS_RE = re.compile(
+    r"(?:同比|环比|分别|其中|首次|转为|扩大|回落|上涨|下降|增长|翻倍|创.{0,4}新高|创.{0,4}新低)"
+)
+
+_METRIC_NUM_RE = re.compile(
+    r"\d+(?:\.\d+)?(?:%|个百分点|亿元|万元|元|件|人|名|家|套|辆|吨|小时|倍|项|起|次|个)"
+)
+
+_YEAR_MONTH_RE = re.compile(r"(?:20\d{2}年)?(?:前(\d{1,2})个月|1[—–\-至](\d{1,2})月份?|(?<!\d)(\d{1,2})月份?)")
+_YEAR_ONLY_RE = re.compile(r"(20\d{2})年")
+_RAW_YEAR_SPOKEN_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}年")
+_RAW_PERCENT_SPOKEN_RE = re.compile(r"\d+(?:\.\d+)?%")
+_PUNCT_SPACE_RE = re.compile(r"[，。；！？、：“”‘’《》\"'（）()\s·\-—–｜|]")
+
+
+def _grade_for_score(score: float) -> str:
+    if score >= 90.0:
+        return "S"
+    if score >= 82.0:
+        return "A"
+    if score >= 72.0:
+        return "B"
+    if score >= 60.0:
+        return "C"
+    return "D"
+
+
+def _clean_text(text: str) -> str:
+    return _PUNCT_SPACE_RE.sub("", text or "")
+
+
+def _bigrams(text: str) -> set[str]:
+    s = _clean_text(text)
+    if len(s) < 2:
+        return set()
+    return {s[i : i + 2] for i in range(len(s) - 1)}
+
+
+def _bigram_overlap(a: str, b: str) -> float:
+    bg_a = _bigrams(a)
+    bg_b = _bigrams(b)
+    if len(bg_a) < 5 or len(bg_b) < 5:
+        return 0.0
+    inter = len(bg_a & bg_b)
+    if inter < 4:
+        return 0.0
+    return inter / min(len(bg_a), len(bg_b))
+
+
+def _extract_title_time_anchor(title: str) -> tuple[Optional[int], Optional[int], bool]:
+    """Return (year, primary_month, is_ytd) extracted from brief.title."""
+    year_m = _YEAR_ONLY_RE.search(title or "")
+    year = int(year_m.group(1)) if year_m else None
+    ym = _YEAR_MONTH_RE.search(title or "")
+    if ym:
+        if ym.group(1):
+            return (year, int(ym.group(1)), True)
+        if ym.group(2):
+            return (year, int(ym.group(2)), True)
+        if ym.group(3):
+            return (year, int(ym.group(3)), False)
+    return (year, None, False)
+
+
+def _extract_core_numbers(text: str) -> set[str]:
+    """Extract non-date numeric metrics (e.g. 0.6%, 927亿元, 6件) from text."""
+    # Strip dates like 2026年11月9日 / 前11个月 / 1至11月
+    scrubbed = re.sub(r"20\d{2}年(?:\d{1,2}月份?(?:\d{1,2}日)?)?", " ", text or "")
+    scrubbed = re.sub(r"(?:前\d{1,2}个月|1[—–\-至]\d{1,2}月份?|\d{1,2}月份?(?:\d{1,2}日)?)", " ", scrubbed)
+    scrubbed = re.sub(r"20\d{2}届", " ", scrubbed)
+    nums: set[str] = set()
+    for m in re.finditer(r"\d+(?:\.\d+)?%?", scrubbed):
+        tok = m.group(0)
+        nums.add(tok)
+    return nums
+
+
+def _is_greeting_or_outro(line: ScriptLine) -> bool:
+    txt = (line.display_text or "").strip()
+    if line.shot_type == "host_center" and line.claim_id is None:
+        return True
+    if line.claim_id is None and any(
+        txt.startswith(p) for p in ("欢迎收看", "大家好", "好的，本期", "本期", "我们下期再见", "下期再见")
+    ):
+        return True
+    return False
+
+
+def _group_lines_by_topic(
+    script: VideoScript,
+    briefs: list[InvestigationBrief],
+) -> list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]]:
+    """Map script lines to (brief, topic_id, title, lines) tuples."""
+    if not briefs:
+        return [(None, script.topic_id, script.title, list(script.lines))]
+
+    if len(briefs) == 1:
+        b = briefs[0]
+        return [(b, b.topic_id, b.title, list(script.lines))]
+
+    lines_by_ch: dict[str, list[ScriptLine]] = {}
+    for ln in script.lines:
+        lines_by_ch.setdefault(ln.chapter_id, []).append(ln)
+
+    results: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]] = []
+    if len(script.chapters) == len(briefs):
+        for ch, b in zip(script.chapters, briefs):
+            results.append((b, b.topic_id, b.title, lines_by_ch.get(ch.chapter_id, [])))
+        return results
+
+    # Fallback: match by title or ep_t{idx+1}
+    used_chs: set[str] = set()
+    for idx, b in enumerate(briefs):
+        matched_ch = None
+        for ch in script.chapters:
+            if ch.chapter_id in used_chs:
+                continue
+            if ch.title == b.title or ch.chapter_id == f"ep_t{idx + 1}" or ch.chapter_id == b.topic_id:
+                matched_ch = ch
+                break
+        if matched_ch is None and idx < len(script.chapters) and script.chapters[idx].chapter_id not in used_chs:
+            matched_ch = script.chapters[idx]
+        if matched_ch is not None:
+            used_chs.add(matched_ch.chapter_id)
+            results.append((b, b.topic_id, b.title, lines_by_ch.get(matched_ch.chapter_id, [])))
+        else:
+            results.append((b, b.topic_id, b.title, []))
+    return results
+
+
+def _group_claim_blocks(lines: list[ScriptLine]) -> list[tuple[str, list[ScriptLine]]]:
+    """Group consecutive body lines belonging to the same claim_id."""
+    blocks: list[tuple[str, list[ScriptLine]]] = []
+    for ln in lines:
+        if ln.claim_id is None:
+            continue
+        if blocks and blocks[-1][0] == ln.claim_id:
+            blocks[-1][1].append(ln)
+        else:
+            blocks.append((ln.claim_id, [ln]))
+    return blocks
+
+
+def _is_empty_meta_text(text: str) -> bool:
+    if not _EMPTY_META_RE.search(text or ""):
+        return False
+    return len(_extract_core_numbers(text)) == 0
+
+
+def _is_slogan_claim_text(text: str) -> bool:
+    if not _POLICY_SLOGAN_RE.search(text or ""):
+        return False
+    return len(_extract_core_numbers(text)) == 0
+
+
+def _is_current_period_claim(claim: FactClaim, anchor_month: Optional[int]) -> bool:
+    if anchor_month is None:
+        return True
+    st = claim.statement or ""
+    if re.search(rf"(?:前{anchor_month}个月|1[—–\-至]{anchor_month}月份?|(?<!\d){anchor_month}月份?)", st):
+        return True
+    if claim.event_time is not None and claim.event_time.month == anchor_month:
+        # Ensure the statement itself does not explicitly anchor on a different month
+        other_m = _YEAR_MONTH_RE.search(st)
+        if other_m:
+            m_val = int(other_m.group(1) or other_m.group(2) or other_m.group(3))
+            return m_val == anchor_month
+        return True
+    return False
+
+
+def _is_high_salience_claim(claim: FactClaim) -> bool:
+    st = claim.statement or ""
+    if _is_empty_meta_text(st) or _is_slogan_claim_text(st):
+        return False
+    has_metric = bool(_METRIC_NUM_RE.search(st))
+    has_contrast = bool(_CONTRAST_MARKERS_RE.search(st))
+    return has_metric and (has_contrast or len(_extract_core_numbers(st)) >= 2)
+
+
+# ---------------------------------------------------------------------------
+# Six-dimension evaluators
+# ---------------------------------------------------------------------------
+
+
+def _eval_hook_transition(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
+    max_score = 20.0
+    issues: list[str] = []
+    per_topic: dict[str, tuple[float, list[str]]] = {}
+
+    boilerplate_hits = 0
+    transition_prefixes: dict[str, int] = {}
+
+    for _brief, tid, title, t_lines in topics:
+        t_score = max_score
+        t_issues: list[str] = []
+
+        # Collect opening lines before first claim_id (excluding pure host greeting)
+        opener_lines: list[ScriptLine] = []
+        first_claim_lines: list[ScriptLine] = []
+        first_cid: Optional[str] = None
+        for ln in t_lines:
+            if _is_greeting_or_outro(ln):
+                continue
+            if ln.claim_id is None and first_cid is None:
+                opener_lines.append(ln)
+            elif ln.claim_id is not None:
+                if first_cid is None:
+                    first_cid = ln.claim_id
+                if ln.claim_id == first_cid:
+                    first_claim_lines.append(ln)
+
+        inspect_openers = opener_lines if opener_lines else first_claim_lines[:1]
+        if not inspect_openers:
+            t_score -= 4.0
+            msg = f"[{title[:14]}] 缺少有效导语或开场句"
+            t_issues.append(msg)
+            issues.append(msg)
+            per_topic[tid] = (max(0.0, t_score), t_issues)
+            continue
+
+        for ol in inspect_openers:
+            txt = (ol.display_text or "").strip()
+            if any(bp in txt for bp in _BOILERPLATE_TRANSITIONS):
+                boilerplate_hits += 1
+                t_score -= 2.5
+                msg = f"[{title[:14]}] 使用套话转场「{txt[:16]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+            if _MEDIA_PREFIX_RE.search(txt):
+                t_score -= 2.5
+                msg = f"[{title[:14]}] 导语残留媒体栏目头「{txt[:16]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+            if _DOUBLE_COL_SPACE_RE.search(txt):
+                t_score -= 2.5
+                msg = f"[{title[:14]}] 导语含原始双栏空格标题「{txt[:20]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
+        # Track repeated transition opener strings across stories
+        lead_txt = (inspect_openers[0].display_text or "").strip()
+        if lead_txt:
+            transition_prefixes[lead_txt] = transition_prefixes.get(lead_txt, 0) + 1
+
+        # Check opening hook conciseness (<=30 chars for opening clause)
+        hook_candidates = [
+            (ol.display_text or "").strip()
+            for ol in inspect_openers
+            if not any(bp in (ol.display_text or "") for bp in _BOILERPLATE_TRANSITIONS)
+            and (ol.display_text or "").strip() not in ("先来看第一条", "第一条")
+        ]
+        hook_clause = hook_candidates[0] if hook_candidates else lead_txt
+        if len(hook_clause) > 30:
+            t_score -= 2.0
+            msg = f"[{title[:14]}] 开场导语过长（{len(hook_clause)}字 > 30字）"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        # Check if story starts with vague policy slogan before stating the news fact
+        first_claim_text = "，".join((x.display_text or "").strip() for x in first_claim_lines)
+        if first_claim_text and _is_slogan_claim_text(first_claim_text):
+            t_score -= 3.0
+            msg = f"[{title[:14]}] 首条正文以空泛政策意义句开篇，未先抛核心新闻事实"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        per_topic[tid] = (max(0.0, t_score), t_issues)
+
+    avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+
+    # Episode-level penalty for repeated identical transition lines across stories
+    repeat_penalty = 0.0
+    repeated_txts = {txt for txt, cnt in transition_prefixes.items() if cnt >= 2}
+    for txt, cnt in transition_prefixes.items():
+        if cnt >= 2:
+            repeat_penalty += min(4.0, 1.5 * (cnt - 1))
+            issues.append(f"多条新闻重复使用相同转场句「{txt[:16]}」（{cnt}次）")
+    if boilerplate_hits >= 2 and repeat_penalty == 0.0:
+        repeat_penalty += 2.0
+
+    if repeated_txts:
+        for _brief, tid, _title, t_lines in topics:
+            first_non_greet = next((ln for ln in t_lines if not _is_greeting_or_outro(ln)), None)
+            if first_non_greet and (first_non_greet.display_text or "").strip() in repeated_txts:
+                cur_s, cur_i = per_topic[tid]
+                per_topic[tid] = (max(0.0, cur_s - 2.0), cur_i)
+
+    final_score = round(max(0.0, min(max_score, avg_score - repeat_penalty)), 1)
+    dim = DimensionScore(
+        name="导语与转场",
+        key="hook_transition",
+        score=final_score,
+        max_score=max_score,
+        issues=issues,
+    )
+    return dim, per_topic
+
+
+def _eval_salience_contrast(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
+    max_score = 20.0
+    issues: list[str] = []
+    per_topic: dict[str, tuple[float, list[str]]] = {}
+
+    for brief, tid, title, t_lines in topics:
+        t_score = max_score
+        t_issues: list[str] = []
+        body_lines = [ln for ln in t_lines if ln.claim_id is not None]
+        body_text = "，".join(ln.display_text for ln in body_lines)
+        blocks = _group_claim_blocks(t_lines)
+
+        if not body_lines:
+            t_score = 0.0
+            msg = f"[{title[:14]}] 缺少正文事实陈述"
+            t_issues.append(msg)
+            issues.append(msg)
+            per_topic[tid] = (t_score, t_issues)
+            continue
+
+        # 1. Empty meta-sentence check
+        for cid, blines in blocks:
+            btext = "，".join(x.display_text for x in blines)
+            if _is_empty_meta_text(btext):
+                t_score -= 4.5
+                msg = f"[{title[:14]}] 存在空洞元话语「{btext[:24]}」（未给出实质结论）"
+                t_issues.append(msg)
+                issues.append(msg)
+
+        if brief is not None and brief.claims:
+            # 2. Title core numbers & entity coverage in body
+            title_nums = _extract_core_numbers(brief.title)
+            brief_all_text = "\n".join(c.statement for c in brief.claims)
+            grounded_title_nums = {n for n in title_nums if n in brief_all_text or n.rstrip("%") in brief_all_text}
+            missing_title_nums = [
+                n for n in sorted(grounded_title_nums)
+                if n not in body_text and n.rstrip("%") not in body_text
+            ]
+            if missing_title_nums:
+                t_score -= min(6.0, 4.0 * len(missing_title_nums))
+                msg = f"[{title[:14]}] 正文遗漏标题核心数字：{', '.join(missing_title_nums)}"
+                t_issues.append(msg)
+                issues.append(msg)
+
+            # 3. High-contrast / numeric detail claims coverage (scoped to current period)
+            _, anchor_month, _ = _extract_title_time_anchor(brief.title)
+            cur_claims = [c for c in brief.claims if _is_current_period_claim(c, anchor_month)]
+            pool = cur_claims if cur_claims else brief.claims
+            salient_claims = [c for c in pool if _is_high_salience_claim(c)]
+            if len(salient_claims) >= 2:
+                emitted_cids = {cid for cid, _ in blocks}
+                covered = 0
+                for sc in salient_claims:
+                    if sc.claim_id in emitted_cids:
+                        covered += 1
+                    else:
+                        sc_nums = _extract_core_numbers(sc.statement)
+                        if sc_nums:
+                            for _bcid, blines in blocks:
+                                btext = "，".join(x.display_text for x in blines)
+                                matched_nums = sum(1 for n in sc_nums if n in btext)
+                                if matched_nums >= max(1, (len(sc_nums) + 1) // 2) and _bigram_overlap(sc.statement, btext) >= 0.45:
+                                    covered += 1
+                                    break
+                target_cov = min(2, len(salient_claims))
+                if covered < target_cov:
+                    deficit = target_cov - covered
+                    penalty = 3.5 * deficit
+                    if len(salient_claims) >= 4 and covered <= 1:
+                        penalty = 6.0
+                    t_score -= penalty
+                    msg = (
+                        f"[{title[:14]}] 简报含 {len(salient_claims)} 条当期高反差数据事实，"
+                        f"文稿仅覆盖 {covered} 条"
+                    )
+                    t_issues.append(msg)
+                    issues.append(msg)
+
+        per_topic[tid] = (max(0.0, t_score), t_issues)
+
+    avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+    dim = DimensionScore(
+        name="重点与数据反差",
+        key="salience_contrast",
+        score=round(max(0.0, min(max_score, avg_score)), 1),
+        max_score=max_score,
+        issues=issues,
+    )
+    return dim, per_topic
+
+
+def _eval_narrative_structure(
+    script: VideoScript,
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
+    max_score = 20.0
+    issues: list[str] = []
+    per_topic: dict[str, tuple[float, list[str]]] = {}
+
+    bridge_counts: dict[str, int] = {}
+    for ln in script.lines:
+        txt = (ln.display_text or "").strip()
+        for br in _ROBOTIC_BRIDGES:
+            if br in txt:
+                bridge_counts[br] = bridge_counts.get(br, 0) + 1
+
+    for brief, tid, title, t_lines in topics:
+        t_score = max_score
+        t_issues: list[str] = []
+        blocks = _group_claim_blocks(t_lines)
+
+        if not blocks:
+            t_score = 4.0
+            msg = f"[{title[:14]}] 缺少结构化叙事段落"
+            t_issues.append(msg)
+            issues.append(msg)
+            per_topic[tid] = (t_score, t_issues)
+            continue
+
+        # 1. Inverted-pyramid check: core headline fact should precede generic policy slogans
+        title_nums = _extract_core_numbers(brief.title if brief else title)
+        first_slogan_idx: Optional[int] = None
+        first_core_idx: Optional[int] = None
+        for idx, (_cid, blines) in enumerate(blocks):
+            btext = "，".join(x.display_text for x in blines)
+            if first_slogan_idx is None and _is_slogan_claim_text(btext):
+                first_slogan_idx = idx
+            if first_core_idx is None:
+                has_title_num = bool(title_nums and any(n in btext or n.rstrip("%") in btext for n in title_nums))
+                has_concrete = len(_extract_core_numbers(btext)) > 0 or _bigram_overlap(btext, title) >= 0.35
+                if (has_title_num or has_concrete) and not _is_slogan_claim_text(btext) and not _is_empty_meta_text(btext):
+                    first_core_idx = idx
+
+        if first_slogan_idx is not None and first_core_idx is not None and first_slogan_idx < first_core_idx:
+            t_score -= 6.0
+            msg = f"[{title[:14]}] 违反倒金字塔结构：空泛意义/政策口号排在核心新闻事实之前"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        # 2. Closing / response / takeaway beat check
+        last_block_text = "，".join(x.display_text for x in blocks[-1][1])
+        has_closing = bool(_CLOSING_BEAT_RE.search(last_block_text))
+        if not has_closing and brief is not None and brief.closing_synthesis:
+            # Check if closing_synthesis text was emitted near end
+            tail_text = "，".join(ln.display_text for ln in t_lines[-4:])
+            if _bigram_overlap(tail_text, brief.closing_synthesis) >= 0.30:
+                has_closing = True
+        if not has_closing:
+            t_score -= 3.5
+            msg = f"[{title[:14]}] 结尾缺少回应、影响或收束落点，呈数据/事实悬空结束"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        # 3. Minimum beat completeness when brief has enough claims
+        if brief is not None and len(brief.claims) >= 3 and len(blocks) < 2:
+            t_score -= 2.5
+            msg = f"[{title[:14]}] 叙事层次过薄（仅 {len(blocks)} 条核心事实）"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        per_topic[tid] = (max(0.0, t_score), t_issues)
+
+    avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+
+    # Episode-level robotic bridge repetition penalty
+    bridge_penalty = 0.0
+    repeated_bridges = {br for br, cnt in bridge_counts.items() if cnt >= 2}
+    for br, cnt in bridge_counts.items():
+        if cnt >= 2:
+            bridge_penalty += min(6.0, 3.0 + 1.5 * (cnt - 2))
+            issues.append(f"机械过渡词「{br}」全片重复出现 {cnt} 次")
+    if repeated_bridges:
+        for _brief, tid, _title, t_lines in topics:
+            if any(any(br in (ln.display_text or "") for br in repeated_bridges) for ln in t_lines):
+                cur_s, cur_i = per_topic[tid]
+                per_topic[tid] = (max(0.0, cur_s - 2.5), cur_i)
+
+    final_score = round(max(0.0, min(max_score, avg_score - bridge_penalty)), 1)
+    dim = DimensionScore(
+        name="叙事结构",
+        key="narrative_structure",
+        score=final_score,
+        max_score=max_score,
+        issues=issues,
+    )
+    return dim, per_topic
+
+
+def _eval_conciseness_dedup(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
+    max_score = 15.0
+    issues: list[str] = []
+    per_topic: dict[str, tuple[float, list[str]]] = {}
+
+    for _brief, tid, title, t_lines in topics:
+        t_score = max_score
+        t_issues: list[str] = []
+        content_lines = [ln for ln in t_lines if not _is_greeting_or_outro(ln)]
+
+        # 1. Adjacent line bigram overlap within the same topic
+        dup_pairs = 0
+        for i in range(len(content_lines) - 1):
+            a_ln = content_lines[i]
+            b_ln = content_lines[i + 1]
+            a_txt = a_ln.display_text
+            b_txt = b_ln.display_text
+            ov = _bigram_overlap(a_txt, b_txt)
+            same_claim = a_ln.claim_id is not None and a_ln.claim_id == b_ln.claim_id
+            threshold = 0.65 if same_claim else 0.40
+            if ov >= threshold:
+                dup_pairs += 1
+                msg = f"[{title[:14]}] 相邻句高度重复（重叠率 {ov:.0%}）：「{a_txt[:14]}」/「{b_txt[:14]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
+        # Also check adjacent distinct claim blocks for duplicate reporting
+        blocks = _group_claim_blocks(t_lines)
+        for i in range(len(blocks) - 1):
+            a_text = "，".join(x.display_text for x in blocks[i][1])
+            b_text = "，".join(x.display_text for x in blocks[i + 1][1])
+            ov = _bigram_overlap(a_text, b_text)
+            if ov >= 0.40:
+                dup_pairs += 1
+                msg = f"[{title[:14]}] 相邻事实块重复表述（重叠率 {ov:.0%}，{blocks[i][0]}→{blocks[i + 1][0]}）"
+                t_issues.append(msg)
+                issues.append(msg)
+
+        if dup_pairs:
+            t_score -= min(6.0, 2.5 * dup_pairs)
+
+        # 2. Bureaucratic boilerplate density
+        full_text = "，".join(ln.display_text for ln in content_lines)
+        bureau_hits = [p for p in _BUREAUCRATIC_PHRASES if p in full_text]
+        if bureau_hits:
+            t_score -= min(5.0, 1.5 * len(bureau_hits))
+            msg = f"[{title[:14]}] 含公文套话：{'、'.join(bureau_hits[:4])}"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        # 3. Per-story word budget
+        char_count = len(_clean_text(full_text))
+        if char_count < 60:
+            t_score -= 2.5
+            msg = f"[{title[:14]}] 单条口播字数过短（{char_count}字 < 60字）"
+            t_issues.append(msg)
+            issues.append(msg)
+        elif char_count > 360:
+            t_score -= 2.5
+            msg = f"[{title[:14]}] 单条口播字数偏长（{char_count}字 > 360字）"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        per_topic[tid] = (max(0.0, t_score), t_issues)
+
+    avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+    dim = DimensionScore(
+        name="简洁与去冗余",
+        key="conciseness_dedup",
+        score=round(max(0.0, min(max_score, avg_score)), 1),
+        max_score=max_score,
+        issues=issues,
+    )
+    return dim, per_topic
+
+
+def _eval_temporal_coherence(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
+    max_score = 10.0
+    issues: list[str] = []
+    per_topic: dict[str, tuple[float, list[str]]] = {}
+    anchored_scores: list[float] = []
+
+    for brief, tid, title, t_lines in topics:
+        t_score = max_score
+        t_issues: list[str] = []
+
+        anchor_year, anchor_month, _is_ytd = _extract_title_time_anchor(brief.title if brief else title)
+        if anchor_month is None:
+            per_topic[tid] = (t_score, t_issues)
+            continue
+
+        # Verify whether current-period claims actually exist in the brief
+        has_current_claims = True
+        if brief is not None and brief.claims:
+            has_current_claims = any(_is_current_period_claim(c, anchor_month) for c in brief.claims)
+
+        if not has_current_claims:
+            per_topic[tid] = (t_score, t_issues)
+            anchored_scores.append(t_score)
+            continue
+
+        blocks = _group_claim_blocks(t_lines)
+        for cid, blines in blocks:
+            btext = "，".join(x.display_text for x in blines)
+            mentions_anchor = bool(
+                re.search(rf"(?:前{anchor_month}个月|1[—–\-至]{anchor_month}月份?|(?<!\d){anchor_month}月份?)", btext)
+            )
+            if mentions_anchor:
+                continue
+
+            # Check explicit prior-month citation in text
+            stale_month: Optional[int] = None
+            for m in _YEAR_MONTH_RE.finditer(btext):
+                m_val = int(m.group(1) or m.group(2) or m.group(3))
+                if m_val < anchor_month:
+                    # Allow only if explicitly framed as comparative reference (e.g. 比10月 / 较10月)
+                    prefix = btext[max(0, m.start() - 3) : m.start()]
+                    if any(cp in prefix for cp in ("比", "较", "与", "较上", "自")):
+                        continue
+                    stale_month = m_val
+                    break
+
+            # Also check event_time month if prior and no anchor mention
+            if stale_month is None:
+                ev_time = blines[0].event_time or ""
+                ev_m = re.match(r"(\d{4})-(\d{2})-\d{2}", ev_time)
+                if ev_m:
+                    ev_y, ev_mon = int(ev_m.group(1)), int(ev_m.group(2))
+                    if (anchor_year is None or ev_y == anchor_year) and ev_mon < anchor_month:
+                        if not any(kw in btext for kw in ("比上月", "较上月", "与上月")):
+                            stale_month = ev_mon
+
+            if stale_month is not None:
+                t_score -= 4.0
+                msg = (
+                    f"[{title[:14]}] 标题锚定 {anchor_month}月，但正文 {cid} 引用了"
+                    f"过时 {stale_month}月数据作为主体内容"
+                )
+                t_issues.append(msg)
+                issues.append(msg)
+
+        t_score = max(0.0, t_score)
+        per_topic[tid] = (t_score, t_issues)
+        anchored_scores.append(t_score)
+
+    if anchored_scores:
+        avg_score = sum(anchored_scores) / len(anchored_scores)
+    else:
+        avg_score = max_score
+
+    dim = DimensionScore(
+        name="时效一致性",
+        key="temporal_coherence",
+        score=round(max(0.0, min(max_score, avg_score)), 1),
+        max_score=max_score,
+        issues=issues,
+    )
+    return dim, per_topic
+
+
+def _eval_broadcast_factuality(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
+    max_score = 15.0
+    issues: list[str] = []
+    per_topic: dict[str, tuple[float, list[str]]] = {}
+
+    for brief, tid, title, t_lines in topics:
+        t_score = max_score
+        t_issues: list[str] = []
+
+        extra_parts = [title]
+        if brief is not None:
+            for opt in (brief.opening_hook, brief.closing_synthesis, brief.core_question):
+                if opt:
+                    extra_parts.append(opt)
+        extra_allowed = "\n".join(extra_parts)
+        source_claims = brief.claims if brief is not None else []
+
+        hallucination_hits = 0
+        hanging_quote_hits = 0
+        rhythm_hits = 0
+        norm_hits = 0
+
+        for ln in t_lines:
+            disp = (ln.display_text or "").strip()
+            spk = (ln.spoken_text or "").strip()
+
+            # 1. Hallucination / subjective hype check
+            if not _is_greeting_or_outro(ln) and source_claims:
+                if not verify_no_hallucinated_facts(source_claims, disp, extra_allowed_text=extra_allowed):
+                    hallucination_hits += 1
+                    msg = f"[{title[:14]}] 疑似未锚定数字或主观煽情：「{disp[:24]}」"
+                    t_issues.append(msg)
+                    issues.append(msg)
+
+            # 2. Hanging quote break check
+            stripped_disp = disp.rstrip("，。；！？：")
+            if _HANGING_QUOTE_RE.search(stripped_disp):
+                hanging_quote_hits += 1
+                msg = f"[{title[:14]}] 悬空引语断句：「{disp[:24]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
+            # 3. Clause length rhythm check
+            if not _is_greeting_or_outro(ln):
+                c_len = len(stripped_disp)
+                if c_len > 36 or (0 < c_len <= 4):
+                    rhythm_hits += 1
+                    msg = f"[{title[:14]}] 分句节奏异常（{c_len}字）：「{disp[:20]}」"
+                    t_issues.append(msg)
+                    issues.append(msg)
+
+            # 4. Spoken text year / percent normalization check
+            if (_RAW_YEAR_SPOKEN_RE.search(disp) and _RAW_YEAR_SPOKEN_RE.search(spk)) or (
+                _RAW_PERCENT_SPOKEN_RE.search(disp) and _RAW_PERCENT_SPOKEN_RE.search(spk)
+            ):
+                norm_hits += 1
+                msg = f"[{title[:14]}] spoken_text 未完成年份或百分比口语归一化：「{spk[:22]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
+        t_score -= min(10.0, 5.0 * hallucination_hits)
+        t_score -= min(4.5, 1.5 * hanging_quote_hits)
+        t_score -= min(3.0, 0.5 * rhythm_hits)
+        t_score -= min(3.0, 1.0 * norm_hits)
+
+        per_topic[tid] = (max(0.0, t_score), t_issues)
+
+    avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+    dim = DimensionScore(
+        name="播报规范与零幻觉",
+        key="broadcast_factuality",
+        score=round(max(0.0, min(max_score, avg_score)), 1),
+        max_score=max_score,
+        issues=issues,
+    )
+    return dim, per_topic
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+
+def evaluate_episode_script(
+    script: VideoScript,
+    briefs: list[InvestigationBrief],
+) -> ScriptEvalReport:
+    """Evaluate a multi-topic or single-topic VideoScript on a 100-point rubric."""
+    topics = _group_lines_by_topic(script, briefs)
+
+    dim_hook, pt_hook = _eval_hook_transition(topics)
+    dim_salience, pt_salience = _eval_salience_contrast(topics)
+    dim_struct, pt_struct = _eval_narrative_structure(script, topics)
+    dim_concise, pt_concise = _eval_conciseness_dedup(topics)
+    dim_time, pt_time = _eval_temporal_coherence(topics)
+    dim_fact, pt_fact = _eval_broadcast_factuality(topics)
+
+    dimensions = [dim_hook, dim_salience, dim_struct, dim_concise, dim_time, dim_fact]
+    total_score = round(sum(d.score for d in dimensions), 1)
+    grade = _grade_for_score(total_score)
+
+    topic_summaries: list[TopicEvalSummary] = []
+    for _brief, tid, title, _t_lines in topics:
+        t_total = (
+            pt_hook[tid][0]
+            + pt_salience[tid][0]
+            + pt_struct[tid][0]
+            + pt_concise[tid][0]
+            + pt_time[tid][0]
+            + pt_fact[tid][0]
+        )
+        t_issues = (
+            pt_hook[tid][1]
+            + pt_salience[tid][1]
+            + pt_struct[tid][1]
+            + pt_concise[tid][1]
+            + pt_time[tid][1]
+            + pt_fact[tid][1]
+        )
+        topic_summaries.append(
+            TopicEvalSummary(
+                topic_id=tid,
+                title=title,
+                score=round(max(0.0, min(100.0, t_total)), 1),
+                issues=t_issues,
+            )
+        )
+
+    # Prioritize top issues from lowest-scoring ratio dimensions first
+    ordered_dims = sorted(dimensions, key=lambda d: (d.score / max(1.0, d.max_score)))
+    top_issues: list[str] = []
+    seen: set[str] = set()
+    for d in ordered_dims:
+        for iss in d.issues:
+            if iss not in seen:
+                seen.add(iss)
+                top_issues.append(iss)
+            if len(top_issues) >= 8:
+                break
+        if len(top_issues) >= 8:
+            break
+
+    weakest = ordered_dims[0]
+    if total_score >= 82.0:
+        summary = (
+            f"文稿综合得分 {total_score}/100（{grade}级），整体符合专业播报标准；"
+            f"相对可优化项为「{weakest.name}」（{weakest.score}/{weakest.max_score:g}）。"
+        )
+    else:
+        summary = (
+            f"文稿综合得分 {total_score}/100（{grade}级），主要短板集中在「{weakest.name}」"
+            f"（{weakest.score}/{weakest.max_score:g}），共检出 {sum(len(d.issues) for d in dimensions)} 项待优化问题。"
+        )
+
+    return ScriptEvalReport(
+        total_score=total_score,
+        grade=grade,
+        dimensions=dimensions,
+        topics=topic_summaries,
+        summary=summary,
+        top_issues=top_issues,
+    )
+
+
+def format_eval_markdown(report: ScriptEvalReport) -> str:
+    """Format a ScriptEvalReport as a concise editorial Markdown report."""
+    lines: list[str] = [
+        f"## 文稿专业评分：{report.total_score:.1f}/100（{report.grade}级）",
+        "",
+        report.summary,
+        "",
+        "### 六维得分",
+        "",
+        "| 维度 | 得分 | 满分 | 主要问题 |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    for d in report.dimensions:
+        issue_preview = "；".join(d.issues[:2]) if d.issues else "无明显问题"
+        lines.append(f"| {d.name} (`{d.key}`) | {d.score:.1f} | {d.max_score:.0f} | {issue_preview} |")
+
+    if report.topics:
+        lines.extend(["", "### 分条评分", ""])
+        for t in report.topics:
+            t_iss = f" — {'；'.join(t.issues[:2])}" if t.issues else " — 表现良好"
+            lines.append(f"- **{t.title}**（`{t.topic_id}`）：**{t.score:.1f}/100**{t_iss}")
+
+    if report.top_issues:
+        lines.extend(["", "### 优先修复项", ""])
+        for iss in report.top_issues:
+            lines.append(f"- {iss}")
+
+    return "\n".join(lines) + "\n"

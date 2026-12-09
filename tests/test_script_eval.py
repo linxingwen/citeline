@@ -1,0 +1,354 @@
+"""Offline unit tests for the 100-point Broadcast Script Quality Evaluator."""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from citeline.produce.script_eval import (
+    DimensionScore,
+    ScriptEvalReport,
+    TopicEvalSummary,
+    evaluate_episode_script,
+    format_eval_markdown,
+)
+from citeline.produce.scriptwriter import ChapterSpec, ScriptLine, VideoScript
+from citeline.schema.models import CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth
+
+
+def _make_claim(
+    claim_id: str,
+    statement: str,
+    *,
+    depth: InvestigationDepth = InvestigationDepth.L1_TIMELINE,
+    event_time: datetime | None = None,
+    actor: str = "官方发布",
+) -> FactClaim:
+    return FactClaim(
+        claim_id=claim_id,
+        statement=statement,
+        depth_level=depth,
+        citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=len(statement), quote=statement)],
+        event_time=event_time,
+        actor=actor,
+    )
+
+
+def _make_line(
+    line_id: int,
+    chapter_id: str,
+    display_text: str,
+    *,
+    spoken_text: str | None = None,
+    claim_id: str | None = None,
+    shot_type: str = "editorial_clipping",
+    event_time: str | None = None,
+) -> ScriptLine:
+    spk = spoken_text
+    if spk is None:
+        spk = (
+            display_text.replace("2026年", "二零二六年")
+            .replace("0.6%", "百分之0.6")
+            .replace("5.3%", "百分之5.3")
+            .replace("23.6%", "百分之23.6")
+            .replace("5.7%", "百分之5.7")
+            .replace("0.3%", "百分之0.3")
+            .replace("0.7%", "百分之0.7")
+        )
+    return ScriptLine(
+        line_id=line_id,
+        chapter_id=chapter_id,
+        claim_id=claim_id,
+        display_text=display_text,
+        spoken_text=spk,
+        shot_type=shot_type,  # type: ignore[arg-type]
+        event_time=event_time,
+    )
+
+
+def _dim(report: ScriptEvalReport, key: str) -> DimensionScore:
+    for d in report.dimensions:
+        if d.key == key:
+            return d
+    raise AssertionError(f"Dimension {key!r} not found")
+
+
+def _sample_briefs() -> list[InvestigationBrief]:
+    brief_cpi = InvestigationBrief(
+        topic_id="t01_cpi",
+        title="2026年11月CPI同比上涨0.6%",
+        claims=[
+            _make_claim(
+                "C1",
+                "国家统计局数据显示，2026年11月全国居民消费价格同比上涨0.6%，城市上涨0.7%、农村上涨0.6%。",
+                depth=InvestigationDepth.L1_TIMELINE,
+                event_time=datetime(2026, 11, 30),
+                actor="国家统计局",
+            ),
+            _make_claim(
+                "C2",
+                "2026年11月鲜菜价格同比下降23.6%，影响CPI下降约0.47个百分点。",
+                depth=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 11, 30),
+                actor="国家统计局",
+            ),
+            _make_claim(
+                "C3",
+                "2026年11月全国PPI同比上涨5.3%，环比由上月上涨0.7%转为下降0.3%，总体看消费端价格运行温和。",
+                depth=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 11, 30),
+                actor="国家统计局",
+            ),
+            _make_claim(
+                "C4",
+                "10月份全国工业生产者出厂价格同比上涨5.7%，涨幅比上月扩大0.7个百分点。",
+                depth=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 10, 31),
+                actor="国家统计局",
+            ),
+            _make_claim(
+                "C5",
+                "国家统计局城市司负责人对2026年11月份CPI和PPI数据进行解读。",
+                depth=InvestigationDepth.L1_TIMELINE,
+                event_time=datetime(2026, 12, 9),
+                actor="国家统计局",
+            ),
+        ],
+    )
+    brief_med = InvestigationBrief(
+        topic_id="t02_med",
+        title="2026年前11个月医保基金预付927亿元",
+        claims=[
+            _make_claim(
+                "M1",
+                "2026年1至11月，全国339个统筹地区医保部门累计向定点医药机构预付医保基金927亿元。",
+                depth=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 11, 30),
+                actor="国家医保局",
+            ),
+            _make_claim(
+                "M2",
+                "医保基金预付制度建立以来，累计向各定点医药机构预付近2000亿元，有效缓解医院垫资压力。",
+                depth=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 11, 30),
+                actor="国家医保局",
+            ),
+            _make_claim(
+                "M3",
+                "医保基金预付制度支持医院更灵活地调配资金，确保患者得到及时有效的治疗，对其良性运营予以保障。",
+                depth=InvestigationDepth.L1_TIMELINE,
+                actor="国家医保局",
+            ),
+        ],
+    )
+    return [brief_cpi, brief_med]
+
+
+def test_good_broadcast_script_scores_high() -> None:
+    briefs = _sample_briefs()
+    script = VideoScript(
+        topic_id="ep_good",
+        title="物价与医保双简报",
+        chapters=[
+            ChapterSpec(chapter_id="ep_t1", label="一·11月物价", title=briefs[0].title),
+            ChapterSpec(chapter_id="ep_t2", label="二·医保预付", title=briefs[1].title),
+        ],
+        lines=[
+            _make_line(0, "ep_t1", "欢迎收看本期参考简报", shot_type="host_center"),
+            _make_line(1, "ep_t1", "先看物价最新数据，11月CPI同比上涨0.6%", shot_type="news_photo"),
+            _make_line(2, "ep_t1", "国家统计局公布，2026年11月全国居民消费价格同比上涨0.6%", claim_id="C1", event_time="2026-11-30"),
+            _make_line(3, "ep_t1", "其中城市上涨0.7%、农村上涨0.6%", claim_id="C1", event_time="2026-11-30"),
+            _make_line(4, "ep_t1", "分类别看，11月鲜菜价格同比下降23.6%", claim_id="C2", event_time="2026-11-30"),
+            _make_line(5, "ep_t1", "单这一项就拉低CPI约0.47个百分点", claim_id="C2", event_time="2026-11-30"),
+            _make_line(6, "ep_t1", "同期全国PPI同比上涨5.3%，环比由涨转降0.3%", claim_id="C3", event_time="2026-11-30"),
+            _make_line(7, "ep_t1", "总体来看消费端价格运行依然温和", claim_id="C3", event_time="2026-11-30"),
+            _make_line(8, "ep_t2", "再看民生医疗领域，医保预付规模创出新高", shot_type="news_photo"),
+            _make_line(9, "ep_t2", "2026年1至11月，全国339个统筹地区预付医保基金927亿元", claim_id="M1", event_time="2026-11-30"),
+            _make_line(10, "ep_t2", "自医保基金预付制度建立以来，累计预付已近2000亿元", claim_id="M2", event_time="2026-11-30"),
+            _make_line(11, "ep_t2", "官方表示，这笔周转金能直接缓解医院垫资压力", claim_id="M2", event_time="2026-11-30"),
+            _make_line(12, "ep_t2", "好的，本期简报就是这些，下期再见", shot_type="host_center"),
+        ],
+    )
+
+    report = evaluate_episode_script(script, briefs)
+    assert isinstance(report, ScriptEvalReport)
+    assert len(report.dimensions) == 6
+    assert sum(d.max_score for d in report.dimensions) == 100.0
+    assert report.total_score >= 85.0
+    assert report.grade in ("S", "A")
+    assert len(report.topics) == 2
+    assert all(isinstance(t, TopicEvalSummary) and t.score >= 85.0 for t in report.topics)
+
+    md = format_eval_markdown(report)
+    assert "文稿专业评分" in md
+    assert "hook_transition" in md
+
+
+def test_flawed_baseline_script_scores_below_65() -> None:
+    briefs = _sample_briefs()
+    script = VideoScript(
+        topic_id="ep_flawed",
+        title="反面基线示例",
+        chapters=[
+            ChapterSpec(chapter_id="ep_t1", label="一·CPI", title=briefs[0].title),
+            ChapterSpec(chapter_id="ep_t2", label="二·医保", title=briefs[1].title),
+        ],
+        lines=[
+            _make_line(0, "ep_t1", "欢迎收看本期简报", shot_type="host_center"),
+            _make_line(1, "ep_t1", "再来看下一条消息", shot_type="news_photo"),
+            _make_line(2, "ep_t1", "财经早报｜精准解读物价走势 2026年11月全国居民消费价格最新统计数据正式对外发布", shot_type="news_photo"),
+            _make_line(3, "ep_t1", "国家统计局城市司负责人对2026年11月份CPI和PPI数据进行解读", claim_id="C5", spoken_text="国家统计局城市司负责人对2026年11月份CPI和PPI数据进行解读"),
+            _make_line(4, "ep_t1", "从公开数据来看", claim_id="C4"),
+            _make_line(5, "ep_t1", "10月份全国工业生产者出厂价格同比上涨5.7%", claim_id="C4", spoken_text="10月份全国工业生产者出厂价格同比上涨5.7%", event_time="2026-10-31"),
+            _make_line(6, "ep_t1", "10月份工业生产者出厂价格同比上涨9.9%令人震惊", claim_id="C4", spoken_text="10月份工业生产者出厂价格同比上涨9.9%令人震惊", event_time="2026-10-31"),
+            _make_line(7, "ep_t2", "再来看下一条消息", shot_type="news_photo"),
+            _make_line(8, "ep_t2", "医保基金预付制度支持医院更灵活地调配资金", claim_id="M3"),
+            _make_line(9, "ep_t2", "确保患者得到及时有效的治疗，对其良性运营予以保障", claim_id="M3"),
+            _make_line(10, "ep_t2", "从公开数据来看", claim_id="M1"),
+            _make_line(11, "ep_t2", "有关负责人表示", claim_id="M1"),
+            _make_line(12, "ep_t2", "全国339个统筹地区医保部门预付医保基金", claim_id="M1"),
+            _make_line(13, "ep_t2", "好的，本期简报就是这些", shot_type="host_center"),
+        ],
+    )
+
+    report = evaluate_episode_script(script, briefs)
+    assert report.total_score < 65.0
+    assert report.grade in ("C", "D")
+    assert _dim(report, "hook_transition").score < 14.0
+    assert _dim(report, "salience_contrast").score < 14.0
+    assert _dim(report, "narrative_structure").score <= 13.0
+    assert _dim(report, "temporal_coherence").score <= 8.0
+    assert _dim(report, "broadcast_factuality").score <= 10.5
+    assert len(report.top_issues) > 0
+
+
+def test_dimension_hook_transition_flags_boilerplate_prefix_and_long_lead() -> None:
+    b1 = InvestigationBrief(
+        topic_id="t1",
+        title="能源早报｜风电装机突破5亿千瓦",
+        claims=[_make_claim("C1", "全国风电装机规模突破5亿千瓦，发电量同比增长12%。")],
+    )
+    b2 = InvestigationBrief(
+        topic_id="t2",
+        title="精准施策稳就业 各地出台高校毕业生补贴",
+        claims=[_make_claim("C1", "多地宣布向高校毕业生发放最高3000元求职补贴。")],
+    )
+    script = VideoScript(
+        topic_id="ep_hook",
+        title="测试导语",
+        chapters=[
+            ChapterSpec(chapter_id="ep_t1", label="一·风电", title=b1.title),
+            ChapterSpec(chapter_id="ep_t2", label="二·就业", title=b2.title),
+        ],
+        lines=[
+            _make_line(0, "ep_t1", "再来看下一条消息", shot_type="news_photo"),
+            _make_line(1, "ep_t1", "能源早报｜这是一条超过三十个字非常冗长而且带有媒体栏目头的开场导语测试句", shot_type="news_photo"),
+            _make_line(2, "ep_t1", "全国风电装机规模突破5亿千瓦，发电量同比增长12%", claim_id="C1"),
+            _make_line(3, "ep_t2", "再来看下一条消息", shot_type="news_photo"),
+            _make_line(4, "ep_t2", "精准施策稳就业 各地出台高校毕业生补贴", shot_type="news_photo"),
+            _make_line(5, "ep_t2", "多地宣布向高校毕业生发放最高3000元求职补贴", claim_id="C1"),
+        ],
+    )
+    rep = evaluate_episode_script(script, [b1, b2])
+    d = _dim(rep, "hook_transition")
+    assert d.score <= 13.0
+    joined = "\n".join(d.issues)
+    assert "套话转场" in joined
+    assert "媒体栏目头" in joined
+    assert "双栏空格" in joined
+    assert "过长" in joined
+
+
+def test_dimension_temporal_coherence_allows_comparative_context_and_flags_stale() -> None:
+    brief = InvestigationBrief(
+        topic_id="t_time",
+        title="2026年11月工业增加值增长5.4%",
+        claims=[
+            _make_claim("C1", "2026年11月全国工业增加值同比增长5.4%，比10月加快0.3个百分点。", event_time=datetime(2026, 11, 30)),
+            _make_claim("C2", "10月份全国工业增加值同比增长5.1%。", event_time=datetime(2026, 10, 31)),
+        ],
+    )
+    # Comparative reference inside current-period claim should pass with full score
+    good_script = VideoScript(
+        topic_id="s_good_time",
+        title=brief.title,
+        chapters=[ChapterSpec(chapter_id="ch1", label="一·工业", title=brief.title)],
+        lines=[
+            _make_line(0, "ch1", "11月工业增加值增长5.4%", shot_type="news_photo"),
+            _make_line(1, "ch1", "2026年11月全国工业增加值同比增长5.4%，比10月加快0.3个百分点", claim_id="C1", event_time="2026-11-30"),
+        ],
+    )
+    assert _dim(evaluate_episode_script(good_script, [brief]), "temporal_coherence").score == 10.0
+
+    # Emitting 10月份 as standalone main content should be penalized
+    stale_script = VideoScript(
+        topic_id="s_stale_time",
+        title=brief.title,
+        chapters=[ChapterSpec(chapter_id="ch1", label="一·工业", title=brief.title)],
+        lines=[
+            _make_line(0, "ch1", "11月工业增加值增长5.4%", shot_type="news_photo"),
+            _make_line(1, "ch1", "10月份全国工业增加值同比增长5.1%", claim_id="C2", event_time="2026-10-31"),
+        ],
+    )
+    stale_dim = _dim(evaluate_episode_script(stale_script, [brief]), "temporal_coherence")
+    assert stale_dim.score <= 6.0
+    assert any("过时 10月" in iss for iss in stale_dim.issues)
+
+
+def test_dimension_conciseness_and_broadcast_factuality_edge_cases() -> None:
+    brief = InvestigationBrief(
+        topic_id="t_dedup",
+        title="某培训机构考前密卷被指与真题重合",
+        claims=[
+            _make_claim("C1", "多名考生发帖称，某机构考前发放的加密题库与本次电工类笔试真题高度重合。"),
+            _make_claim("C2", "考生称该机构考前加密题库部分题干与本次电工类笔试真题完全一致。"),
+            _make_claim("C3", "有关部门回应称已介入调查，旨在持续提升考试安全专业化水平并予以保障。"),
+        ],
+    )
+    script = VideoScript(
+        topic_id="s_dedup",
+        title=brief.title,
+        chapters=[ChapterSpec(chapter_id="ch1", label="一·考题", title=brief.title)],
+        lines=[
+            _make_line(0, "ch1", "多名考生发帖称", claim_id="C1"),
+            _make_line(1, "ch1", "某机构考前发放的加密题库与本次电工类笔试真题高度重合", claim_id="C1"),
+            _make_line(2, "ch1", "某机构考前发放的加密题库与本次电工类笔试真题完全一致", claim_id="C2"),
+            _make_line(3, "ch1", "有关部门回应称", claim_id="C3"),
+            _make_line(4, "ch1", "已介入调查，旨在提升专业化水平并予以保障", claim_id="C3"),
+            _make_line(5, "ch1", "2026年涉案金额高达888万元", claim_id="C3", spoken_text="2026年涉案金额高达888万元"),
+        ],
+    )
+    rep = evaluate_episode_script(script, [brief])
+    d_conc = _dim(rep, "conciseness_dedup")
+    d_fact = _dim(rep, "broadcast_factuality")
+    assert d_conc.score < 12.0
+    assert any("重复" in iss for iss in d_conc.issues)
+    assert any("公文套话" in iss for iss in d_conc.issues)
+    assert d_fact.score < 10.0
+    assert any("悬空引语" in iss for iss in d_fact.issues)
+    assert any("疑似未锚定数字" in iss for iss in d_fact.issues)
+    assert any("spoken_text" in iss for iss in d_fact.issues)
+
+
+def test_single_topic_and_empty_briefs_graceful() -> None:
+    brief = _sample_briefs()[0]
+    script = VideoScript(
+        topic_id="single_ep",
+        title=brief.title,
+        chapters=[
+            ChapterSpec(chapter_id="ch_hire", label="事件起因", title="事件起因"),
+            ChapterSpec(chapter_id="ch_l3", label="公开数据", title="公开数据"),
+        ],
+        lines=[
+            _make_line(0, "ch_hire", "欢迎收看本期简报", shot_type="host_center"),
+            _make_line(1, "ch_hire", "2026年11月全国居民消费价格同比上涨0.6%", claim_id="C1", event_time="2026-11-30"),
+            _make_line(2, "ch_l3", "11月鲜菜价格同比下降23.6%，影响CPI下降约0.47个百分点", claim_id="C2", event_time="2026-11-30"),
+            _make_line(3, "ch_l3", "总体来看全国PPI环比转为下降0.3%，消费端运行温和", claim_id="C3", event_time="2026-11-30"),
+        ],
+    )
+    rep_single = evaluate_episode_script(script, [brief])
+    assert len(rep_single.topics) == 1
+    assert rep_single.total_score >= 80.0
+
+    rep_empty = evaluate_episode_script(script, [])
+    assert isinstance(rep_empty, ScriptEvalReport)
+    assert 0.0 <= rep_empty.total_score <= 100.0

@@ -98,7 +98,7 @@ class ProduceRequest(BaseModel):
     stage: str = Field(default="review")  # script | review | all
     cover: bool = True
     prefer_snapshot: bool = False
-    polish_llm: bool = False
+    polish_llm: bool = True
     allow_archive_topic: bool = False
     allow_ugc_sources: bool = False
     max_claims: int | None = None
@@ -191,6 +191,105 @@ def _parse_extra_args(raw: str) -> list[str]:
     if not text:
         return []
     return shlex.split(text)
+
+
+def _apply_vo_overrides(script: Any, vo_path: Path) -> Any:
+    """Overlay saved vo_lines.txt edits onto an in-memory VideoScript copy for live re-evaluation."""
+    if not vo_path.is_file():
+        return script
+    entries: list[tuple[str, str]] = []
+    for raw in vo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "||" in s:
+            disp, spk = s.split("||", 1)
+            entries.append((disp.strip(), spk.strip()))
+        else:
+            entries.append((s, s))
+    if not entries:
+        return script
+
+    grouped: dict[int, list[Any]] = {}
+    for ln in script.lines:
+        if ln.tts_group is not None:
+            grouped.setdefault(int(ln.tts_group), []).append(ln)
+    if not grouped or len(grouped) != len(entries):
+        return script
+
+    updated = script.model_copy(deep=True)
+    new_lines = []
+    for g_idx in sorted(grouped.keys()):
+        grp_lines = [ln for ln in updated.lines if ln.tts_group == g_idx]
+        disp, spk = entries[g_idx]
+        orig_disp = "，".join(x.display_text.rstrip("，。；！？") for x in grp_lines) + "。"
+        if disp == orig_disp:
+            new_lines.extend(grp_lines)
+        elif len(grp_lines) == 1:
+            grp_lines[0].display_text = disp
+            grp_lines[0].spoken_text = spk
+            new_lines.append(grp_lines[0])
+        else:
+            lead = grp_lines[0].model_copy(deep=True)
+            lead.display_text = disp
+            lead.spoken_text = spk
+            new_lines.append(lead)
+    updated.lines = new_lines
+    return updated
+
+
+def _compute_script_eval(
+    paths: dict[str, Path],
+    briefs_meta: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Safely evaluate video/script.json against briefs/*.json; returns None on missing or partial files."""
+    try:
+        script_path = paths["video_dir"] / "script.json"
+        if not script_path.is_file():
+            return None
+
+        brief_paths: list[Path] = []
+        if briefs_meta:
+            for item in briefs_meta:
+                p = Path(str(item.get("path") or ""))
+                if p.is_file():
+                    brief_paths.append(p)
+        else:
+            briefs_dir = paths["briefs_dir"]
+            if briefs_dir.is_dir():
+                brief_paths = sorted(
+                    p
+                    for p in briefs_dir.glob("*.json")
+                    if p.name not in ("episode.json", "manifest.json", "script.json", "timeline.json")
+                    and not p.name.endswith(".approved.json")
+                )
+        if not brief_paths:
+            return None
+
+        from citeline.produce.script_eval import evaluate_episode_script
+        from citeline.produce.scriptwriter import VideoScript
+        from citeline.schema.models import InvestigationBrief
+
+        script = VideoScript.model_validate_json(script_path.read_text(encoding="utf-8"))
+        vo_path = paths["video_dir"] / "vo_lines.txt"
+        try:
+            script = _apply_vo_overrides(script, vo_path)
+        except Exception:
+            pass
+
+        briefs: list[InvestigationBrief] = []
+        for bp in brief_paths:
+            try:
+                briefs.append(InvestigationBrief.model_validate_json(bp.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+        if not briefs:
+            return None
+
+        report = evaluate_episode_script(script, briefs)
+        return report.model_dump()
+    except Exception:
+        return None
 
 
 def create_studio_app(
@@ -368,6 +467,7 @@ def create_studio_app(
     def get_episode(episode_id: str) -> dict[str, Any]:
         try:
             detail = workspaces.get_episode_detail(episode_id)
+            paths = workspaces.get_paths(episode_id)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -378,6 +478,7 @@ def create_studio_app(
         detail["quality_warnings"] = audit_episode_quality(
             detail, has_host_avatar=bool(local_brand.get("host_avatar"))
         )
+        detail["script_eval"] = _compute_script_eval(paths, detail.get("briefs"))
         return detail
 
     @app.patch("/api/episodes/{episode_id}")
@@ -556,6 +657,11 @@ def create_studio_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         meta = detail["meta"]
+        # Persist user-edited titles/keywords so UI refresh keeps them
+        workspaces.update_meta(
+            episode_id,
+            {"selected_topics": [{"title": t.title.strip(), "keyword": t.keyword.strip()} for t in req.topics]},
+        )
         mode = "deep_dive" if meta.get("track") == "deep_dive" else "reference"
         briefs_dir = paths["briefs_dir"]
         briefs_dir.mkdir(parents=True, exist_ok=True)
@@ -777,14 +883,20 @@ def create_studio_app(
             cmd.extend(["--max-claims", str(req.max_claims)])
         cmd.extend(_parse_extra_args(req.extra_args))
 
-        stage_labels = {"script": "闸门 1：生成口播文稿", "review": "闸门 2：抓取证据卡与审片板", "all": "闸门 3：全量配音渲染与封面"}
+        stage_labels = {"script": "闸门 1：生成编导润色口播稿", "review": "闸门 2：抓取证据卡与审片板", "all": "闸门 3：全量配音渲染与封面"}
+        env_ovr = None
+        if req.polish_llm:
+            try:
+                env_ovr = _build_llm_env(req.model, config, smart_tier="fast")
+            except ValueError:
+                env_ovr = None
         try:
             rec = jobs.start_job(
                 kind=f"produce_{req.stage}",
                 title=stage_labels[req.stage],
                 commands=[cmd],
                 episode_id=episode_id,
-                env_overrides=_build_llm_env(req.model, config) if req.polish_llm else None,
+                env_overrides=env_ovr,
             )
             return rec.to_dict()
         except JobBusyError as exc:
@@ -807,7 +919,9 @@ def create_studio_app(
         vo_path = paths["video_dir"] / "vo_lines.txt"
         vo_path.parent.mkdir(parents=True, exist_ok=True)
         vo_path.write_text(req.text, encoding="utf-8")
-        return inspect_vo_lines(vo_path)
+        result = inspect_vo_lines(vo_path)
+        result["script_eval"] = _compute_script_eval(paths)
+        return result
 
     @app.post("/api/episodes/{episode_id}/cards/{filename}")
     async def upload_card(episode_id: str, filename: str, file: UploadFile = File(...)) -> dict[str, Any]:

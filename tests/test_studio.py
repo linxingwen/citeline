@@ -381,3 +381,149 @@ def test_cloud_llm_status_hides_key_and_env_routing(tmp_path: Path) -> None:
     assert env["CITELINE_LLM_BASE_URL"] == "https://api.deepseek.com/v1"
     assert env["CITELINE_LLM_MODEL"] == "deepseek-chat"
     assert env["CITELINE_LLM_API_KEY"] == "sk-secret-do-not-leak"
+
+
+def test_inverted_pyramid_narrative_order_and_no_hanging_quote(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from citeline.produce.scriptwriter import _split_subtitle_clauses, build_video_script
+    from citeline.schema.models import ActorLevel, Channel, CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    # 1) Never leave a hanging quote verb like "发帖称" at clause end
+    clauses = _split_subtitle_clauses("多名网友在社交平台发帖称，培训机构考前密卷与真题高度重合")
+    assert not any(c.endswith("发帖称") for c in clauses)
+
+    # 2) Undated incident must precede dated official response in narrative order
+    store = ArchiveStore(tmp_path / "arch")
+    now = datetime(2026, 12, 9, 8, 0, tzinfo=timezone.utc)
+    raw = "笔试结束后多名网友发帖称考前密卷与真题高度重合。12月8日国家电网纪委回应称相关部门已介入调查。"
+    it = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.LOCAL_MEDIA,
+        source_name="界面新闻",
+        published_at=now,
+        collected_at=now,
+        url="https://example.com/sg",
+        title="国家电网招聘笔试被指泄题",
+        raw_text=raw,
+    )
+    store.save(it)
+    c_resp = FactClaim(
+        claim_id="C1",
+        statement="12月8日国家电网纪委回应称相关部门已介入调查。",
+        depth_level=InvestigationDepth.L1_TIMELINE,
+        event_time=datetime(2026, 12, 8, tzinfo=timezone.utc),
+        citations=[CitationSpan(item_id=it.item_id, char_start=raw.index("12月8日"), char_end=len(raw), quote=raw[raw.index("12月8日"):])],
+    )
+    c_inc = FactClaim(
+        claim_id="C2",
+        statement="笔试结束后多名网友发帖称考前密卷与真题高度重合。",
+        depth_level=InvestigationDepth.L1_TIMELINE,
+        event_time=None,
+        citations=[CitationSpan(item_id=it.item_id, char_start=0, char_end=raw.index("12月8日"), quote=raw[:raw.index("12月8日")])],
+    )
+    brief = InvestigationBrief(topic_id="sg", title="国家电网招聘笔试被指泄题", claims=[c_resp, c_inc])
+    script = build_video_script(brief, store, include_intro_outro=False)
+    texts = [ln.display_text for ln in script.lines]
+    inc_pos = next(i for i, t in enumerate(texts) if "高度重合" in t)
+    resp_pos = next(i for i, t in enumerate(texts) if "介入调查" in t)
+    assert inc_pos < resp_pos
+
+
+def test_episode_detail_script_eval_absent_present_and_refresh(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from citeline.produce.scriptwriter import ChapterSpec, ScriptLine, VideoScript, write_vo_lines
+    from citeline.schema.models import CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth
+
+    client = _make_client(tmp_path)
+    r_create = client.post("/api/episodes", json={"episode_id": "ep_eval", "title": "评分测试期", "track": "reference"})
+    assert r_create.status_code == 200
+
+    # 1) Absent script.json / briefs -> script_eval is None
+    r_empty = client.get("/api/episodes/ep_eval")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["script_eval"] is None
+
+    ep_dir = tmp_path / "data" / "studio_episodes" / "ep_eval"
+    briefs_dir = ep_dir / "briefs"
+    video_dir = ep_dir / "video"
+
+    # 2) Corrupt script.json never breaks API
+    (video_dir / "script.json").write_text("{broken json", encoding="utf-8")
+    r_broken = client.get("/api/episodes/ep_eval")
+    assert r_broken.status_code == 200
+    assert r_broken.json()["script_eval"] is None
+
+    # 3) Valid brief + script.json -> returns full ScriptEvalReport dict
+    quote = "2026年11月份，全国居民消费价格同比上涨0.6%，环比下降0.1%。"
+    brief = InvestigationBrief(
+        topic_id="ep_eval-01",
+        title="2026年11月份全国居民消费价格同比上涨0.6%",
+        claims=[
+            FactClaim(
+                claim_id="C1",
+                statement=quote,
+                depth_level=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 11, 15, tzinfo=timezone.utc),
+                citations=[
+                    CitationSpan(
+                        item_id="a" * 32,
+                        char_start=0,
+                        char_end=len(quote),
+                        quote=quote,
+                    )
+                ],
+            )
+        ],
+    )
+    (briefs_dir / "t01_brief.json").write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+
+    script = VideoScript(
+        topic_id="ep_eval",
+        title="评分测试期",
+        chapters=[
+            ChapterSpec(chapter_id="ch_intro", label="导语", title="开场"),
+            ChapterSpec(chapter_id="ep_eval-01", label="消费价格", title=brief.title),
+        ],
+        lines=[
+            ScriptLine(
+                line_id=1,
+                chapter_id="ch_intro",
+                display_text="欢迎收看本期节目，先来看11月物价数据。",
+                spoken_text="欢迎收看本期节目，先来看11月物价数据。",
+                shot_type="host_center",
+            ),
+            ScriptLine(
+                line_id=2,
+                chapter_id="ep_eval-01",
+                claim_id="C1",
+                display_text="11月份全国居民消费价格同比上涨0.6%，环比下降0.1%。",
+                spoken_text="11月份全国居民消费价格同比上涨0.6%，环比下降0.1%。",
+                shot_type="news_photo",
+            ),
+        ],
+    )
+    vo_path = write_vo_lines(script, video_dir / "vo_lines.txt")
+    (video_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
+
+    r_ok = client.get("/api/episodes/ep_eval")
+    assert r_ok.status_code == 200
+    ev = r_ok.json()["script_eval"]
+    assert isinstance(ev, dict)
+    assert isinstance(ev["total_score"], (int, float))
+    assert 0 <= ev["total_score"] <= 100
+    assert isinstance(ev["grade"], str) and ev["grade"]
+    assert isinstance(ev["dimensions"], list) and len(ev["dimensions"]) == 6
+    assert isinstance(ev["topics"], list)
+    assert isinstance(ev["top_issues"], list)
+    assert isinstance(ev["summary"], str)
+
+    # 4) Saving vo_lines.txt refreshes script_eval cleanly
+    r_put = client.put("/api/episodes/ep_eval/script", json={"text": vo_path.read_text(encoding="utf-8")})
+    assert r_put.status_code == 200
+    put_body = r_put.json()
+    assert put_body["exists"] is True
+    assert isinstance(put_body["script_eval"], dict)
+    assert isinstance(put_body["script_eval"]["total_score"], (int, float))

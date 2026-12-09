@@ -93,14 +93,98 @@ def clause_quote_overlap(clause: str, quote: str) -> float:
     return len(bg_c & bg_q) / max(1, len(bg_c))
 
 
+_CLAUSE_NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
+
+
+def _extract_clause_numbers(text: str) -> list[str]:
+    """Extract numeric tokens (excluding bare 4-digit years) that anchor a factual clause."""
+    nums = []
+    for tok in _CLAUSE_NUM_RE.findall(text or ""):
+        plain = tok.rstrip("%")
+        if len(plain) == 4 and plain.startswith(("19", "20")) and not tok.endswith("%"):
+            continue
+        nums.append(tok)
+    return nums
+
+
+def _citation_match_score(clause: str, quote: str) -> float:
+    """Combine bigram overlap with exact numeric-token coverage for clause->citation binding."""
+    base = clause_quote_overlap(clause, quote)
+    nums = _extract_clause_numbers(clause)
+    if not nums:
+        return base
+    q = quote or ""
+    hits = sum(1 for tok in nums if tok in q or tok.rstrip("%") in q)
+    return base + 0.45 * (hits / len(nums))
+
+
+def _locate_exact_span_in_raw_text(clause: str, raw_text: str) -> Optional[str]:
+    """Locate the exact original sentence/sub-clause in raw_text matching clause numbers & wording.
+
+    Returns a verbatim substring of ``raw_text`` (12-80 chars) so Playwright highlights the
+    exact spoken fact even when the upstream claim citation truncated a trailing sub-clause.
+    """
+    if not clause or not raw_text:
+        return None
+    nums = _extract_clause_numbers(clause)
+    # Build verbatim candidate spans from sentence/semicolon segments and 1-2 comma windows
+    candidates: list[str] = []
+    for seg in re.split(r"[。！？；\n]+", raw_text):
+        seg_s = seg.strip()
+        if len(seg_s) < 8:
+            continue
+        if len(seg_s) <= 80:
+            candidates.append(seg_s)
+        parts = [p.strip() for p in re.split(r"[，,]", seg_s) if p.strip()]
+        for i in range(len(parts)):
+            single = parts[i]
+            if 8 <= len(single) <= 80 and single in raw_text:
+                candidates.append(single)
+            if i + 1 < len(parts):
+                start_pos = seg_s.find(parts[i])
+                end_pos = seg_s.find(parts[i + 1], start_pos + len(parts[i]))
+                if start_pos != -1 and end_pos != -1:
+                    pair = seg_s[start_pos : end_pos + len(parts[i + 1])].strip()
+                    if 10 <= len(pair) <= 85 and pair in raw_text:
+                        candidates.append(pair)
+    if not candidates:
+        return None
+
+    best_span: Optional[str] = None
+    best_score = 0.0
+    for cand in candidates:
+        if nums:
+            num_hits = sum(1 for tok in nums if tok in cand or tok.rstrip("%") in cand)
+            if num_hits == 0:
+                continue
+            num_ratio = num_hits / len(nums)
+        else:
+            num_ratio = 0.0
+        bg = clause_quote_overlap(clause, cand)
+        # Prefer tighter spans on near-ties so the red underline is surgical rather than a whole paragraph
+        length_bonus = 0.04 if len(cand) <= 45 else 0.0
+        score = bg + 0.65 * num_ratio + length_bonus
+        if score > best_score:
+            best_score = score
+            best_span = cand
+
+    if best_span is None:
+        return None
+    min_bg = 0.25 if nums else 0.45
+    if clause_quote_overlap(clause, best_span) < min_bg:
+        return None
+    return best_span
+
+
 def _pick_best_citation_for_clause(
     clause: str,
     citations: list[CitationSpan],
     store: ArchiveStore,
     *,
     allow_ugc_sources: bool = False,
+    prev_citation: Optional[CitationSpan] = None,
 ) -> CitationSpan:
-    """Bind each spoken clause to its best-matching citation (1-clause-1-evidence alignment)."""
+    """Bind each spoken clause to its best-matching citation with tie-break continuity."""
     if len(citations) == 1:
         return citations[0]
     eligible = [
@@ -113,7 +197,72 @@ def _pick_best_citation_for_clause(
             item=store.get(cit.item_id),
         )
     ] or citations
-    return max(eligible, key=lambda cit: clause_quote_overlap(clause, cit.quote))
+    scored = [(cit, _citation_match_score(clause, cit.quote)) for cit in eligible]
+    best_cit, best_score = max(scored, key=lambda pair: pair[1])
+    if prev_citation is not None:
+        for cit, sc in scored:
+            if cit.item_id == prev_citation.item_id and cit.quote == prev_citation.quote:
+                # Preserve visual continuity on ties / near-ties instead of jumping back to cit[0]
+                if best_score - sc <= 0.04:
+                    return cit
+                break
+    return best_cit
+
+
+def _resolve_clause_evidence(
+    clause: str,
+    claim: FactClaim,
+    store: Optional[ArchiveStore],
+    *,
+    allow_ugc_sources: bool = False,
+    prev_citation: Optional[CitationSpan] = None,
+) -> tuple[Optional[CitationSpan], Optional[str], Optional[str]]:
+    """Resolve (matched_citation, exact_highlight_quote, source_name) for one spoken clause.
+
+    1. Picks the best citation with numeric-coverage weighting and previous-clause tie continuity.
+    2. If the spoken clause carries concrete numbers missing from ``best_cit.quote`` (e.g. an
+       upstream truncated citation) or has low overlap, dynamically re-anchors ``highlight_quote``
+       to the verbatim matching sentence in the verified ``item.raw_text``.
+    """
+    if not claim.citations:
+        return (None, None, None)
+    if store is None:
+        best_cit = max(claim.citations, key=lambda c: _citation_match_score(clause, c.quote))
+        return (best_cit, best_cit.quote, "公开报道")
+
+    best_cit = _pick_best_citation_for_clause(
+        clause,
+        claim.citations,
+        store,
+        allow_ugc_sources=allow_ugc_sources,
+        prev_citation=prev_citation,
+    )
+    best_item = store.get(best_cit.item_id)
+    src_name = best_item.source_name if best_item else "公开报道"
+    chosen_quote = best_cit.quote
+
+    nums = _extract_clause_numbers(clause)
+    missing_num = any((tok not in chosen_quote and tok.rstrip("%") not in chosen_quote) for tok in nums)
+    low_overlap = clause_quote_overlap(clause, chosen_quote) < 0.30
+
+    if missing_num or low_overlap:
+        # Search best_cit's raw_text first, then other non-UGC citations in this claim
+        search_cits = [best_cit] + [
+            c for c in claim.citations if not (c.item_id == best_cit.item_id and c.quote == best_cit.quote)
+        ]
+        for cand_cit in search_cits:
+            cand_item = store.get(cand_cit.item_id)
+            if not cand_item or not cand_item.raw_text:
+                continue
+            if not allow_ugc_sources and is_low_credibility_ugc_source(
+                cand_item.source_name, cand_item.url, item=cand_item
+            ):
+                continue
+            reanchored = _locate_exact_span_in_raw_text(clause, cand_item.raw_text)
+            if reanchored and _citation_match_score(clause, reanchored) > _citation_match_score(clause, chosen_quote) + 0.08:
+                return (cand_cit, reanchored, cand_item.source_name or src_name)
+
+    return (best_cit, chosen_quote, src_name)
 
 
 _SHORT_LABEL_PREFIX_RE = re.compile(
@@ -123,10 +272,32 @@ _SHORT_LABEL_PREFIX_RE = re.compile(
 )
 
 
+def _visual_cn_len(text: str) -> float:
+    return sum(0.55 if ord(ch) < 128 else 1.0 for ch in text)
+
+
+def _trim_without_mid_token(text: str, max_visual: float) -> str:
+    """Trim text to max_visual Chinese-equivalent width without slicing ASCII words or numbers in half."""
+    if _visual_cn_len(text) <= max_visual:
+        return text
+    acc = 0.0
+    cut = len(text)
+    for idx, ch in enumerate(text):
+        w = 0.55 if ord(ch) < 128 else 1.0
+        if acc + w > max_visual:
+            cut = idx
+            break
+        acc += w
+    # Back off if we landed mid-ASCII word/number (e.g. "CPI" -> "CP" or "927" -> "92")
+    while cut > 2 and cut < len(text) and text[cut - 1].isascii() and text[cut - 1].isalnum() and text[cut].isascii() and text[cut].isalnum():
+        cut -= 1
+    return text[:cut].rstrip("与和及的：:，, ")
+
+
 def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> str:
-    """Derive a complete, human-readable 4-7 char chapter label without mid-word truncation."""
+    """Derive a complete, human-readable 4-7 char chapter label without mid-word or mid-number truncation."""
     if brief.short_label and brief.short_label.strip():
-        return brief.short_label.strip()[: max_len + 1]
+        return _trim_without_mid_token(brief.short_label.strip(), max_len + 1.2)
     s = (brief.title or "").strip()
     for _ in range(3):
         nxt = _SHORT_LABEL_PREFIX_RE.sub("", s).strip()
@@ -169,9 +340,9 @@ def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> st
                 return s[:2] + suffix
     # Split on whitespace/punctuation and pick cleanest lead phrase
     parts = [p for p in re.split(r"[\s，,；;]+", s) if len(p) >= 2]
-    if parts and len(parts[0]) <= max_len + 1:
+    if parts and _visual_cn_len(parts[0]) <= max_len + 1.2:
         return parts[0]
-    return s[:max_len]
+    return _trim_without_mid_token(s, max_len + 0.5)
 
 
 class ChapterSpec(BaseModel):
@@ -249,13 +420,188 @@ def _normalize_spoken_text(text: str) -> str:
     return s
 
 
+_SPOKEN_TITLE_PREFIX_RE = re.compile(
+    r"^(?:真实信源|事实核查|[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦|简报|日报|周报))\s*[｜|：:]\s*"
+)
+
+
+def _clean_spoken_title(title: str) -> str:
+    """Clean raw web/column prefixes and double-column spaces for natural broadcast narration."""
+    s = (title or "").strip()
+    for _ in range(3):
+        nxt = _SPOKEN_TITLE_PREFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    s = re.sub(r"(?:事实核查|核查)$", "", s).strip()
+    # Replace double-column web headline spaces between Chinese/numeric segments with Chinese comma
+    s = re.sub(r"(?<=[\u4e00-\u9fff0-9%])\s+(?=[\u4e00-\u9fff])", "，", s)
+    s = re.sub(r"\s+", " ", s).strip(" ，,：:|｜")
+    return s or (title or "").strip()
+
+
+_YEAR_RE = re.compile(r"(20\d{2})年")
+_YTD_MONTH_RE = re.compile(r"(?:前(\d{1,2})个月|1\s*[—–\-至到]\s*(\d{1,2})月)")
+_SINGLE_MONTH_RE = re.compile(r"(?<!前)(?<![—–\-至到\d])(\d{1,2})月份?(?![—–\-至到])")
+
+
+def _extract_title_temporal_anchor(title: str) -> tuple[Optional[int], Optional[int], bool]:
+    """Extract (year, month, is_ytd) from a brief title, e.g. '2026年11月' or '前11个月'."""
+    s = title or ""
+    ym = _YEAR_RE.search(s)
+    year = int(ym.group(1)) if ym else None
+    ytd = _YTD_MONTH_RE.search(s)
+    if ytd:
+        month = int(ytd.group(1) or ytd.group(2))
+        if 1 <= month <= 12:
+            return (year, month, True)
+    sm = _SINGLE_MONTH_RE.search(s)
+    if sm:
+        month = int(sm.group(1))
+        if 1 <= month <= 12:
+            return (year, month, False)
+    return (year, None, False)
+
+
+def _temporal_anchor_match_tier(claim: FactClaim, title: str) -> int:
+    """Return 2 (matches title time anchor), 1 (neutral/no conflict), or 0 (stale/prior-month mismatch)."""
+    t_year, t_month, t_is_ytd = _extract_title_temporal_anchor(title)
+    st = claim.statement or ""
+    if t_month is None:
+        if t_year is not None:
+            if f"{t_year}年" in st or (claim.event_time and claim.event_time.year == t_year):
+                return 2
+            other_years = [int(y) for y in _YEAR_RE.findall(st)]
+            if other_years and t_year not in other_years:
+                return 0
+        return 1
+
+    ytd_months = [int(m1 or m2) for m1, m2 in _YTD_MONTH_RE.findall(st) if 1 <= int(m1 or m2) <= 12]
+    single_months = [int(m) for m in _SINGLE_MONTH_RE.findall(st) if 1 <= int(m) <= 12]
+    mentioned_months = set(ytd_months + single_months)
+
+    if t_is_ytd:
+        if t_month in ytd_months or t_month in mentioned_months:
+            return 2
+    else:
+        if t_month in single_months or t_month in ytd_months:
+            return 2
+
+    if mentioned_months and t_month not in mentioned_months:
+        return 0
+
+    if claim.event_time is not None:
+        if claim.event_time.month == t_month and (t_year is None or claim.event_time.year == t_year):
+            return 2
+        if t_year is not None and claim.event_time.year == t_year and claim.event_time.month < t_month:
+            return 0
+    return 1
+
+
+_CONTRAST_MARKERS = (
+    "首次",
+    "转为",
+    "由降转涨",
+    "由涨转降",
+    "创新高",
+    "创新低",
+    "跃升",
+    "突破",
+    "翻倍",
+    "其中",
+    "分别",
+    "个百分点",
+)
+_SCALE_UNITS_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|亿元|万元|万|千瓦|吨|个统筹地区|件|起|人|名|家)")
+
+
+def _numeric_contrast_bonus(statement: str) -> float:
+    """Score concrete numeric specificity and high-contrast reversals/breakdowns."""
+    st = statement or ""
+    score = 0.0
+    nums = _SCALE_UNITS_RE.findall(st)
+    score += min(len(nums), 4) * 1.0
+    if "%" in st:
+        score += 1.0
+    if any(w in st for w in ("上涨", "增长", "上升")) and any(w in st for w in ("下降", "下跌", "回落", "减少")):
+        score += 1.5
+    for m in _CONTRAST_MARKERS:
+        if m in st:
+            score += 0.8
+    return score
+
+
+_EMPTY_META_RE = re.compile(
+    r"(?:对.{0,28}(?:数据|情况|政策|文件|报告|指标|条例|办法).{0,6}(?:进行解读|作出解读|进行介绍|予以解读|进行说明)|"
+    r"召开(?:新闻)?发布会(?:介绍|通报|解读)|出席(?:新闻)?发布会(?:介绍|通报|解读))"
+)
+_CONCRETE_FINDING_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?%|\d+(?:\.\d+)?(?:亿元|万元|万人|个百分点|件|起|倍)|(?:表示|指出|称|强调|透露)[：:])"
+)
+
+
+def _is_empty_meta_claim(statement: str) -> bool:
+    """Detect hollow meta-sentences that only state someone interpreted/introduced data without concrete findings."""
+    st = (statement or "").strip()
+    if not st:
+        return True
+    return bool(_EMPTY_META_RE.search(st) and not _CONCRETE_FINDING_RE.search(st))
+
+
+_POLICY_SLOGAN_MARKERS = (
+    "予以保障",
+    "坚实保障",
+    "良性运营",
+    "旨在",
+    "一体推进",
+    "专业化水平",
+    "高质量发展",
+    "提供有力支撑",
+    "确保患者得到",
+    "确保定点",
+    "支持医院更灵活",
+    "进一步提升",
+    "不断提升",
+    "持续推进",
+    "保驾护航",
+    "积极贡献",
+)
+
+
+def _is_generic_policy_slogan(statement: str) -> bool:
+    """Detect generic policy-benefit/significance slogans lacking concrete figures or actions."""
+    st = (statement or "").strip()
+    if not st or re.search(r"\d", st):
+        return False
+    return any(m in st for m in _POLICY_SLOGAN_MARKERS)
+
+
+_HANGING_QUOTE_SUFFIXES = (
+    "发帖称",
+    "回应称",
+    "回复称",
+    "发文称",
+    "通报称",
+    "表示",
+    "指出",
+    "认为",
+    "透露",
+    "强调",
+    "披露",
+    "介绍",
+    "提到",
+    "写道",
+    "称",
+)
+
+
 def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
-    """Split a sentence into natural spoken Chinese breath units (never mid-word)."""
-    raw_parts = [p.strip() for p in re.split(r"[，。；！？、：]+", text) if p.strip()]
+    """Split a sentence into natural spoken Chinese breath units (never mid-word or on enumeration pause '、')."""
+    raw_parts = [p.strip() for p in re.split(r"[，。；！？：]+", text) if p.strip()]
     clauses: list[str] = []
 
     # Natural syntactic break tokens in Chinese (never pause right after "的" or split words like "中级"/"中国")
-    break_after = ("了", "之后", "以后", "过程中", "称", "表示", "认为", "要求", "规定", "实施", "宣布", "回应")
+    break_after = ("了", "之后", "以后", "过程中", "要求", "规定", "实施", "宣布")
     break_before = ("但", "而", "并", "与", "对", "在", "从", "被", "以及", "或者", "如果", "同时", "此外")
 
     def _split_long_clause(part: str) -> list[str]:
@@ -286,11 +632,17 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
         is_short_date = len(cur) <= 12 and cur.endswith(("年", "月", "日", "底", "起", "初"))
         is_transition = len(cur) <= 8 and cur.startswith(forward_prefixes)
         is_short_opener = len(cur) <= 5 and not clauses
-        if (is_short_date or is_transition or is_short_opener) and i + 1 < len(pieces) and len(cur) + len(pieces[i + 1]) + 1 <= 26:
+        is_hanging_quote = cur.endswith(_HANGING_QUOTE_SUFFIXES) and i + 1 < len(pieces)
+        if is_hanging_quote and len(cur) + len(pieces[i + 1]) + 1 <= 48:
             pieces[i + 1] = f"{cur}，{pieces[i + 1]}"
             i += 1
             continue
-        if len(cur) < 6 and clauses and len(clauses[-1]) + len(cur) + 1 <= max_chars and not cur.startswith(forward_prefixes):
+        if (is_short_date or is_transition or is_short_opener) and i + 1 < len(pieces) and len(cur) + len(pieces[i + 1]) + 1 <= 34:
+            pieces[i + 1] = f"{cur}，{pieces[i + 1]}"
+            i += 1
+            continue
+        merge_back_limit = max_chars + 8 if len(cur) <= 4 else max_chars
+        if len(cur) < 6 and clauses and len(clauses[-1]) + len(cur) + 1 <= merge_back_limit and not cur.startswith(forward_prefixes):
             clauses[-1] = f"{clauses[-1]}，{cur}"
         else:
             clauses.append(cur)
@@ -316,19 +668,53 @@ def _polish_for_spoken_narration(statement: str) -> str:
 
 
 def _classify_chapter(claim: FactClaim) -> tuple[str, str, str]:
-    """Map a claim to (chapter_id, short_label, full_title)."""
+    """Map a claim to (chapter_id, short_label, full_title) following news inverted-pyramid order."""
     st = claim.statement
     if claim.depth_level == InvestigationDepth.L3_PUBLIC_DATA or any(
         k in st for k in ("生产总值", "财政", "一般公共预算", "医共体", "示范县")
     ):
-        return ("ch_l3", "财政底账", "地方财政与公共投入")
+        return ("ch_l3", "公开数据", "公开统计与财政底账")
     if claim.depth_level == InvestigationDepth.L2_RULES or "条例" in st:
-        return ("ch_l2", "条例对照", "事业单位招录法规对照")
-    if any(k in st for k in ("通报", "调查组", "工作人员称", "拒绝接受补偿", "赔偿标准", "补偿标准")):
-        return ("ch_resp", "通报与拉锯", "官方通报与补偿拉锯")
-    if any(k in st for k in ("不能聘用", "解除就业协议", "不能签订聘用合同", "未载明", "9人获准入编", "被拒的12名")):
-        return ("ch_reject", "口头拒聘", "到岗三月突遭口头拒聘")
-    return ("ch_hire", "引才到岗", "公费师范生招录到岗")
+        return ("ch_l2", "规则对照", "现行法规与专业对照")
+    if any(
+        k in st
+        for k in (
+            "通报",
+            "调查组",
+            "介入调查",
+            "回应",
+            "工作人员称",
+            "工作人员表示",
+            "负责人",
+            "答复",
+            "澄清",
+            "挂牌督办",
+            "立案",
+            "拒绝接受补偿",
+            "赔偿标准",
+            "补偿标准",
+        )
+    ):
+        return ("ch_resp", "各方回应", "官方通报与后续进展")
+    if any(
+        k in st
+        for k in (
+            "不能聘用",
+            "解除就业协议",
+            "不能签订聘用合同",
+            "未载明",
+            "9人获准入编",
+            "被拒的12名",
+            "发帖称",
+            "高度重合",
+            "涉嫌泄题",
+            "质疑",
+            "起火",
+            "遇难",
+        )
+    ):
+        return ("ch_reject", "争议焦点", "核心冲突与转折")
+    return ("ch_hire", "事件起因", "事件起因与背景")
 
 
 def build_video_script(
@@ -365,38 +751,85 @@ def build_video_script(
         return True
 
     # Select balanced claims across chapters so the video stays 2-3.5 minutes
+    non_ugc_claims = [c for c in brief.claims if not _claim_is_only_ugc(c)]
+    filtered_claims = [c for c in non_ugc_claims if not _is_empty_meta_claim(c.statement)]
+    candidate_pool = filtered_claims or non_ugc_claims or list(brief.claims)
+
     grouped: dict[str, list[FactClaim]] = {cid: [] for cid, _, _ in chapter_order}
-    for claim in brief.claims:
-        if _claim_is_only_ugc(claim):
-            continue
+    for claim in candidate_pool:
         cid, _, _ = _classify_chapter(claim)
         grouped[cid].append(claim)
 
+    _FILLER_STRIP_RE = re.compile(r"(?:发帖称|回应称|回复称|表示|指出|网友|多名|相关|本次|此次|以及|其中|[，。；！？、：“”‘’《》\s])")
+    _DATE_NUM_RE = re.compile(r"(?:20\d{2}年|\d{1,2}月份?|\d{1,2}日)")
+
+    def _non_date_numbers(st: str) -> set[str]:
+        cleaned = _DATE_NUM_RE.sub("", st or "")
+        return set(_NUMBER_TOKEN_RE.findall(cleaned))
+
     def _is_redundant(cand: FactClaim, existing: list[tuple[str, FactClaim]]) -> bool:
-        s1 = cand.statement
+        s1 = _FILLER_STRIP_RE.sub("", cand.statement or "")
         bg1 = {s1[i : i + 2] for i in range(max(0, len(s1) - 1))}
         if not bg1:
             return False
+        nums1 = _non_date_numbers(cand.statement)
         for _, prev in existing:
-            s2 = prev.statement
+            s2 = _FILLER_STRIP_RE.sub("", prev.statement or "")
             bg2 = {s2[i : i + 2] for i in range(max(0, len(s2) - 1))}
             if not bg2:
                 continue
-            jaccard = len(bg1 & bg2) / len(bg1 | bg2)
-            if jaccard >= 0.34:
+            inter = len(bg1 & bg2)
+            jaccard = inter / len(bg1 | bg2)
+            overlap = inter / max(1, min(len(bg1), len(bg2)))
+            nums2 = _non_date_numbers(prev.statement)
+            # Distinct quantitative facts sharing a subject/date prefix should not be over-deduplicated
+            if nums1 and nums2 and nums1 != nums2:
+                if jaccard >= 0.55:
+                    return True
+            elif jaccard >= 0.30 or overlap >= 0.42:
                 return True
         return False
 
-    def _chrono_key(c: FactClaim) -> tuple[str, str]:
+    clean_title = _clean_spoken_title(brief.title)
+    title_bg = {clean_title[i : i + 2] for i in range(max(0, len(clean_title) - 1))}
+
+    def _title_match_score(st: str) -> float:
+        if not title_bg or not st:
+            return 0.0
+        sbg = {st[i : i + 2] for i in range(max(0, len(st) - 1))}
+        return len(title_bg & sbg) / max(1, len(title_bg))
+
+    def _is_news_lead_claim(c: FactClaim) -> bool:
+        """Detect a current news-trigger announcement (e.g. '最高检发布典型案例共6件') that should lead before old background."""
+        st = c.statement
+        has_release_verb = any(v in st for v in ("发布", "公布", "印发", "宣布", "数据显示", "消息"))
+        return has_release_verb and _title_match_score(st) >= 0.28
+
+    def _chrono_key(c: FactClaim) -> tuple[int, int, str, str]:
+        lead_priority = 0 if _is_news_lead_claim(c) else 1
+        slogan_penalty = 1 if _is_generic_policy_slogan(c.statement) else 0
         if c.event_time is not None:
-            return (c.event_time.strftime("%Y-%m-%dT%H:%M:%S"), c.claim_id)
-        # Put undated compensation updates right before 2026-12-05 refusal
+            return (lead_priority, slogan_penalty, c.event_time.strftime("%Y-%m-%dT%H:%M:%S"), c.claim_id)
         if "赔偿标准" in c.statement or "补偿标准" in c.statement:
-            return ("2026-12-03T00:00:00", c.claim_id)
-        return ("9999-12-31T23:59:59", c.claim_id)
+            return (lead_priority, slogan_penalty, "2026-12-03T00:00:00", c.claim_id)
+        return (lead_priority, slogan_penalty, "9999-12-31T23:59:59", c.claim_id)
+
+    def _l3_rank_key(c: FactClaim) -> tuple[int, int, float, float, float, str]:
+        # (a) matches title time anchor & title bigrams first
+        tier = _temporal_anchor_match_tier(c, brief.title)
+        t_score = _title_match_score(c.statement)
+        title_bucket = 0 if t_score >= 0.22 else 1
+        # (b) newest event_time descending so current-month figures beat prior-month figures
+        ts_desc = -c.event_time.timestamp() if c.event_time is not None else 0.0
+        # (c) high-contrast/specific numeric detail bonus
+        contrast = _numeric_contrast_bonus(c.statement)
+        return (-tier, title_bucket, -t_score, ts_desc, -contrast, c.claim_id)
 
     for cid in grouped:
-        grouped[cid].sort(key=_chrono_key)
+        if cid == "ch_l3":
+            grouped[cid].sort(key=_l3_rank_key)
+        else:
+            grouped[cid].sort(key=_chrono_key)
     selected_claims: list[tuple[str, FactClaim]] = []
     per_chapter_cap = {
         "ch_hire": 3,
@@ -420,12 +853,28 @@ def build_video_script(
     if not selected_claims:
         selected_claims = [("ch_hire", c) for c in brief.claims[:effective_max]]
 
-    active_chapter_ids = {cid for cid, _ in selected_claims}
-    chapters = [
-        ChapterSpec(chapter_id=cid, label=label, title=title)
-        for cid, label, title in chapter_order
-        if cid in active_chapter_ids
-    ]
+    # Inverted-Pyramid Lead Promotion:
+    # When headline fact lives in L3_public_data and earlier chapters only contain generic policy slogans,
+    # promote the L3 core fact claims to lead BEFORE the generic significance/benefit slogans.
+    l3_entries = [pair for pair in selected_claims if pair[0] == "ch_l3"]
+    non_l3_entries = [pair for pair in selected_claims if pair[0] != "ch_l3"]
+    if l3_entries and non_l3_entries:
+        has_title_l3 = any(
+            _title_match_score(c.statement) >= 0.18 or _temporal_anchor_match_tier(c, brief.title) == 2
+            for _, c in l3_entries
+        )
+        all_non_l3_slogans = all(_is_generic_policy_slogan(c.statement) for _, c in non_l3_entries)
+        if has_title_l3 and all_non_l3_slogans:
+            selected_claims = l3_entries + non_l3_entries
+
+    chapter_meta = {cid: (label, title) for cid, label, title in chapter_order}
+    chapters: list[ChapterSpec] = []
+    seen_ch_spec: set[str] = set()
+    for cid, _ in selected_claims:
+        if cid not in seen_ch_spec:
+            seen_ch_spec.add(cid)
+            label, title = chapter_meta.get(cid, ("核心事实", "核心事实"))
+            chapters.append(ChapterSpec(chapter_id=cid, label=label, title=title))
 
     lines: list[ScriptLine] = []
     line_id = 0
@@ -466,7 +915,7 @@ def build_video_script(
         first_claim = selected_claims[0][1]
         first_cit = first_claim.citations[0]
         first_item = store.get(first_cit.item_id)
-        spoken_title = re.sub(r"(事实核查|核查)$", "", brief.title).strip() or brief.title
+        spoken_title = _clean_spoken_title(brief.title)
         if brief.opening_hook:
             opening_line = brief.opening_hook
             if not opening_line.startswith(("大家好", "欢迎")):
@@ -501,8 +950,8 @@ def build_video_script(
             "ch_hire": None,
             "ch_reject": None,
             "ch_resp": None,
-            "ch_l2": "从现行规则来看，",
-            "ch_l3": "从公开数据来看，",
+            "ch_l2": None,
+            "ch_l3": None,
         }
         if prof.profile_id != "deep_dive"
         else {
@@ -554,21 +1003,24 @@ def build_video_script(
         if bound_vcard and len(lines) > pre_len:
             for ln in lines[pre_len:]:
                 ln.visual_card_id = bound_vcard
-        # Re-bind each emitted clause to its highest-overlap citation when claim has multiple citations
-        if len(claim.citations) > 1:
-            for ln in reversed(lines):
+        # Re-bind each emitted clause to its exact matching citation/span (with tie-break continuity)
+        if len(lines) > pre_len and claim.citations:
+            prev_cit: Optional[CitationSpan] = None
+            for ln in lines[pre_len:]:
                 if ln.claim_id != claim.claim_id:
-                    break
-                best_cit = _pick_best_citation_for_clause(
+                    continue
+                matched_cit, exact_quote, resolved_src = _resolve_clause_evidence(
                     ln.display_text,
-                    claim.citations,
+                    claim,
                     store,
                     allow_ugc_sources=allow_ugc_sources,
+                    prev_citation=prev_cit,
                 )
-                best_item = store.get(best_cit.item_id)
-                ln.evidence_item_id = best_cit.item_id
-                ln.highlight_quote = best_cit.quote
-                ln.source_name = best_item.source_name if best_item else src_name
+                if matched_cit is not None:
+                    ln.evidence_item_id = matched_cit.item_id
+                    ln.highlight_quote = exact_quote or matched_cit.quote
+                    ln.source_name = resolved_src or src_name
+                    prev_cit = matched_cit
 
     if prof.include_stance_shifts and brief.stance_shifts:
         last_cid, last_claim = selected_claims[-1]
@@ -663,14 +1115,308 @@ def verify_no_hallucinated_facts(
     return True
 
 
+def _rank_story_candidates_for_llm(
+    brief: InvestigationBrief,
+    store: Optional[ArchiveStore],
+    *,
+    allow_ugc_sources: bool = False,
+    limit: int = 12,
+) -> list[FactClaim]:
+    """Select and prioritize up to `limit` non-empty, non-UGC FactClaims for story-level editorial composition."""
+    def _is_only_ugc(c: FactClaim) -> bool:
+        if allow_ugc_sources or store is None or not c.citations:
+            return False
+        for cit in c.citations:
+            it = store.get(cit.item_id)
+            if not is_low_credibility_ugc_source(
+                it.source_name if it else "",
+                it.url if it else "",
+                item=it,
+            ):
+                return False
+        return True
+
+    non_ugc = [c for c in brief.claims if not _is_only_ugc(c)]
+    non_meta = [c for c in non_ugc if not _is_empty_meta_claim(c.statement)]
+    pool = non_meta or non_ugc or list(brief.claims)
+
+    clean_title = _clean_spoken_title(brief.title)
+    title_bg = {clean_title[i : i + 2] for i in range(max(0, len(clean_title) - 1))}
+
+    def _tscore(st: str) -> float:
+        if not title_bg or not st:
+            return 0.0
+        sbg = {st[i : i + 2] for i in range(max(0, len(st) - 1))}
+        return len(title_bg & sbg) / max(1, len(title_bg))
+
+    def _sort_key(c: FactClaim) -> tuple[int, int, int, float, float, float, str]:
+        tier = _temporal_anchor_match_tier(c, brief.title)
+        slogan_pen = 1 if _is_generic_policy_slogan(c.statement) else 0
+        t_sc = _tscore(c.statement)
+        title_hit = 0 if t_sc >= 0.20 else 1
+        contrast = _numeric_contrast_bonus(c.statement)
+        ts_desc = -c.event_time.timestamp() if c.event_time is not None else 0.0
+        return (slogan_pen, -tier, title_hit, -t_sc, -contrast, ts_desc, c.claim_id)
+
+    ranked = sorted(pool, key=_sort_key)
+    return ranked[:limit]
+
+
+def _compose_story_with_llm(
+    brief: InvestigationBrief,
+    store: Optional[ArchiveStore],
+    llm: Any,
+    *,
+    chapter_id: str,
+    position: Literal["first", "subsequent", "last"],
+    profile: ShowProfile,
+    include_greeting: bool,
+    extra_allowed_text: str = "",
+    allow_ugc_sources: bool = False,
+) -> Optional[list[ScriptLine]]:
+    """Run 1 compact Story-Level Editorial Composer LLM call for a single topic."""
+    candidates = _rank_story_candidates_for_llm(
+        brief,
+        store,
+        allow_ugc_sources=allow_ugc_sources,
+        limit=12,
+    )
+    if not candidates:
+        return None
+
+    claims_by_id = {c.claim_id: c for c in brief.claims}
+    clean_title = _clean_spoken_title(brief.title)
+    cand_payload = [
+        {
+            "claim_id": c.claim_id,
+            "event_time": c.event_time.strftime("%Y-%m-%d") if c.event_time else "",
+            "depth_level": c.depth_level.value,
+            "statement": c.statement,
+        }
+        for c in candidates
+    ]
+
+    sys_prompt = (
+        "你是《参考信息》风格专业新闻读报节目的资深口播编导。"
+        "请基于给定选题的核查候选事实，为这一条新闻撰写紧凑、克制、信息密度高的 4 拍倒金字塔口播稿（共 4–6 句，总字数约 150–250 字，对应 35–55 秒）：\n"
+        "1. 第1拍（领域/时间锚点导语，≤30字）：3秒内让观众听出所属领域与核心新闻。"
+        "若 position=='first' 且需要问候，以“欢迎收看本期<show_name>，”自然带入首条新闻；"
+        "若 position=='subsequent' 或 'last'，用简洁的领域转场切入，严禁机械重复“再来看下一条消息，”，也不要照念带空格或专栏前缀的网页原标题。\n"
+        "2. 第2拍（核心头条事实）：倒金字塔先行，先交代最核心主体、时间节点与关键数字/结论，绝不把空泛政策意义放在核心事实前面。\n"
+        "3. 第3拍（1–2 组最锋利的具体细节或反差）：从候选池挑选最具对比感的数据分项、具体案例或首次/拐点变化；必删“予以保障”“一体推进”“专业化水平”“良性运营”等公文官话套话，必删“某某对数据进行解读”类无结论元叙述，不要机械使用“从公开数据来看，”。\n"
+        "4. 第4拍（官方回应/制度背景与冷静收束）：自然交代各方回应或实际影响，冷静克制收尾，不煽情、不上价值。\n"
+        "硬约束：\n"
+        "- 每条输出必须严格绑定候选池中真实存在的单一 claim_id，且单句气口自然，严禁在引语动词（“发帖称”“回应称”“表示”“指出”）后落句号截断；\n"
+        "- 零幻觉红线：严禁编造或篡改任何数字、百分比、金额、年份、日期、人名或机构名，严禁主观煽情词；\n"
+        '- 严格输出 JSON：{"lines": [{"claim_id": "C1", "text": "..."}]}。'
+    )
+    user_prompt = json.dumps(
+        {
+            "position": position,
+            "show_name": profile.show_name,
+            "title": clean_title,
+            "candidates": cand_payload,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        res = llm.complete_json(system_prompt=sys_prompt, user_prompt=user_prompt)
+    except Exception:
+        return None
+
+    if not isinstance(res, dict):
+        return None
+    raw_lines = res.get("lines")
+    if not isinstance(raw_lines, list) or len(raw_lines) < 2:
+        return None
+
+    allowed_extra = "\n".join(filter(None, [extra_allowed_text, brief.title, clean_title, profile.show_name]))
+    parsed_beats: list[tuple[FactClaim, str]] = []
+    for entry in raw_lines:
+        if not isinstance(entry, dict):
+            return None
+        cid = str(entry.get("claim_id") or "").strip()
+        txt = str(entry.get("text") or "").strip()
+        if not cid or cid not in claims_by_id or not txt:
+            return None
+        bound_claim = claims_by_id[cid]
+        # Zero-hallucination check against bound claim + topic corpus
+        if not verify_no_hallucinated_facts(
+            brief.claims,
+            txt,
+            extra_allowed_text=allowed_extra,
+        ):
+            return None
+        parsed_beats.append((bound_claim, txt))
+
+    if len(parsed_beats) < 2:
+        return None
+
+    claim_to_vcard: dict[str, str] = {}
+    for vc in brief.visual_cards:
+        for sup_cid in vc.supporting_claim_ids:
+            claim_to_vcard.setdefault(sup_cid, vc.card_id)
+
+    def _resolve_citation(
+        clause: str,
+        claim: FactClaim,
+        prev_cit: Optional[CitationSpan] = None,
+    ) -> tuple[Optional[CitationSpan], Optional[str], Optional[str], Optional[str]]:
+        matched_cit, exact_quote, s_name = _resolve_clause_evidence(
+            clause,
+            claim,
+            store,
+            allow_ugc_sources=allow_ugc_sources,
+            prev_citation=prev_cit,
+        )
+        if matched_cit is None:
+            return (None, None, None, None)
+        return (matched_cit, matched_cit.item_id, exact_quote or matched_cit.quote, s_name or "公开报道")
+
+    emitted: list[ScriptLine] = []
+    first_claim = parsed_beats[0][0]
+    if include_greeting and not parsed_beats[0][1].startswith(("欢迎收看", "大家好")):
+        greeting = f"欢迎收看本期{profile.show_name}。"
+        _, it_id, h_quote, s_name = _resolve_citation(greeting, first_claim)
+        emitted.append(
+            ScriptLine(
+                line_id=0,
+                chapter_id=chapter_id,
+                claim_id=first_claim.claim_id,
+                display_text=greeting.rstrip("。"),
+                spoken_text=_normalize_spoken_text(greeting.rstrip("。")),
+                evidence_item_id=it_id,
+                highlight_quote=h_quote,
+                depth_level=first_claim.depth_level.value,
+                actor=first_claim.actor,
+                event_time=first_claim.event_time.strftime("%Y-%m-%d") if first_claim.event_time else None,
+                source_name=s_name,
+                shot_type="host_center",
+                visual_card_id=claim_to_vcard.get(first_claim.claim_id),
+            )
+        )
+        greeting_already_emitted = True
+    else:
+        greeting_already_emitted = False
+
+    last_claim_id: Optional[str] = None
+    last_cit: Optional[CitationSpan] = None
+    for b_idx, (bound_claim, beat_text) in enumerate(parsed_beats):
+        clauses = _split_subtitle_clauses(beat_text)
+        vcard_id = claim_to_vcard.get(bound_claim.claim_id)
+        if bound_claim.claim_id != last_claim_id:
+            last_cit = None
+            last_claim_id = bound_claim.claim_id
+        for c_idx, clause in enumerate(clauses):
+            if b_idx == 0:
+                if include_greeting and not greeting_already_emitted and c_idx == 0:
+                    eff_shot: Literal["host_center", "news_photo", "editorial_clipping"] = "host_center"
+                else:
+                    eff_shot = "news_photo"
+            else:
+                eff_shot = "editorial_clipping"
+            matched_cit, it_id, h_quote, s_name = _resolve_citation(clause, bound_claim, prev_cit=last_cit)
+            if matched_cit is not None:
+                last_cit = matched_cit
+            emitted.append(
+                ScriptLine(
+                    line_id=0,
+                    chapter_id=chapter_id,
+                    claim_id=bound_claim.claim_id,
+                    display_text=clause,
+                    spoken_text=_normalize_spoken_text(clause),
+                    evidence_item_id=it_id,
+                    highlight_quote=h_quote,
+                    depth_level=bound_claim.depth_level.value,
+                    actor=bound_claim.actor,
+                    event_time=bound_claim.event_time.strftime("%Y-%m-%d") if bound_claim.event_time else None,
+                    source_name=s_name,
+                    shot_type=eff_shot,
+                    visual_card_id=vcard_id,
+                )
+            )
+    return emitted
+
+
 def polish_script_with_llm(
     script: VideoScript,
     claims: list[FactClaim],
     llm: Any,
     *,
     extra_allowed_text: str = "",
+    briefs: Optional[list[InvestigationBrief]] = None,
+    stores: Optional[list[ArchiveStore]] = None,
+    profile: Optional[ShowProfile] = None,
+    allow_ugc_sources: bool = False,
 ) -> VideoScript:
-    """Optionally polish deterministic narration with an LLM while enforcing zero hallucination."""
+    """Optionally polish deterministic narration with an LLM while enforcing zero hallucination.
+
+    When ``briefs`` is supplied, runs Story-Level Editorial Composition (1 compact LLM call per
+    story) with strict ``verify_no_hallucinated_facts`` gating, shot-grammar preservation, and
+    per-story deterministic fallback. Otherwise keeps backward-compatible group-level polishing.
+    """
+    if briefs:
+        prof = profile or REFERENCE_PROFILE
+        has_intro = bool(script.lines and script.lines[0].shot_type == "host_center")
+        closing_lines: list[ScriptLine] = []
+        body_lines = list(script.lines)
+        while body_lines and body_lines[-1].shot_type == "host_center" and len(body_lines) > 1:
+            closing_lines.insert(0, body_lines.pop())
+
+        composed_lines: list[ScriptLine] = []
+        if len(briefs) == 1:
+            b0 = briefs[0]
+            s0 = stores[0] if (stores and len(stores) > 0) else None
+            target_ch = script.chapters[0].chapter_id if script.chapters else "ch_hire"
+            story_lines = _compose_story_with_llm(
+                b0,
+                s0,
+                llm,
+                chapter_id=target_ch,
+                position="first",
+                profile=prof,
+                include_greeting=has_intro,
+                extra_allowed_text=extra_allowed_text,
+                allow_ugc_sources=allow_ugc_sources,
+            )
+            composed_lines.extend(story_lines if story_lines is not None else body_lines)
+        else:
+            lines_by_ch: dict[str, list[ScriptLine]] = {}
+            for ln in body_lines:
+                lines_by_ch.setdefault(ln.chapter_id, []).append(ln)
+            for t_idx, brief in enumerate(briefs):
+                ch_id = (
+                    script.chapters[t_idx].chapter_id
+                    if t_idx < len(script.chapters)
+                    else f"ep_t{t_idx + 1}"
+                )
+                fallback_lines = lines_by_ch.get(ch_id, [])
+                st = stores[t_idx] if (stores and t_idx < len(stores)) else None
+                pos: Literal["first", "subsequent", "last"] = (
+                    "first" if t_idx == 0 else ("last" if t_idx == len(briefs) - 1 and len(briefs) >= 3 else "subsequent")
+                )
+                story_lines = _compose_story_with_llm(
+                    brief,
+                    st,
+                    llm,
+                    chapter_id=ch_id,
+                    position=pos,
+                    profile=prof,
+                    include_greeting=(t_idx == 0 and has_intro),
+                    extra_allowed_text=extra_allowed_text,
+                    allow_ugc_sources=allow_ugc_sources,
+                )
+                composed_lines.extend(story_lines if story_lines is not None else fallback_lines)
+
+        composed_lines.extend(closing_lines)
+        renumbered = [ln.model_copy(update={"line_id": i}) for i, ln in enumerate(composed_lines)]
+        return VideoScript(
+            topic_id=script.topic_id,
+            title=script.title,
+            chapters=script.chapters,
+            lines=renumbered,
+        )
+
     claims_by_id = {c.claim_id: c for c in claims}
     # Group lines by (chapter_id, claim_id) so each claim keeps its evidence binding
     groups: list[tuple[str, Optional[str], list[ScriptLine]]] = []
@@ -680,22 +1426,35 @@ def polish_script_with_llm(
         else:
             groups.append((ln.chapter_id, ln.claim_id, [ln]))
 
-    payload_items = [
-        {
-            "idx": idx,
-            "claim_id": cid or "",
-            "source_statement": claims_by_id[cid].statement if (cid and cid in claims_by_id) else "",
-            "draft": "，".join(x.display_text for x in grp_lines),
-        }
-        for idx, (_, cid, grp_lines) in enumerate(groups)
-    ]
+    payload_items: list[dict[str, Any]] = []
+    skip_indices: set[int] = set()
+    for idx, (ch_id, cid, grp_lines) in enumerate(groups):
+        draft_txt = "，".join(x.display_text for x in grp_lines)
+        # Preserve fixed show intro/outro/topic-opener lines untouched
+        if grp_lines[0].shot_type == "host_center" or draft_txt.startswith(("欢迎收看本期", "好的，本期", "再来看下一条")):
+            skip_indices.add(idx)
+            continue
+        payload_items.append(
+            {
+                "idx": idx,
+                "chapter": ch_id,
+                "claim_id": cid or "",
+                "source_statement": claims_by_id[cid].statement if (cid and cid in claims_by_id) else "",
+                "draft": draft_txt,
+            }
+        )
+
+    if not payload_items:
+        return script
 
     sys_prompt = (
-        "你是《参考信息》风格新闻核查节目的口播编辑。"
-        "请把每条 draft 润色成更自然、平实、有连线感的中文口播短句。"
-        "硬性要求：1) 严禁新增任何原文没有的数字、日期、金额、人名或结论；"
-        "2) 严禁加入情绪化或主观评价词；"
-        "3) 输出 JSON: {\"items\": [{\"idx\": 0, \"text\": \"...\"}]}。"
+        "你是《参考信息》风格专业新闻读报节目的资深口播编导。"
+        "下面是一整期多条新闻的口播初稿，请你逐条润色，使其听起来像专业新闻主播在自然、流畅、克制地讲新闻：\n"
+        "1. 去公文腔：把“旨在”“予以保障”“延续总体平稳向新向优态势”等僵硬书面语改写成干脆利落的播报口语；\n"
+        "2. 补自然连线：在同章节相邻条目间适当加入轻量衔接词（如“具体来看”“其中”“对此”“值得留意的是”），消灭碎纸条拼接感；\n"
+        "3. 气口自然：单条控制在 15–46 字，绝不切出“发帖称。”这类半截断气句；\n"
+        "4. 零幻觉红线：严禁新增、修改或省略原文中的任何数字、百分比、金额、年份、日期、人名或机构名，严禁主观煽情；\n"
+        "5. 严格输出 JSON: {\"items\": [{\"idx\": 0, \"text\": \"...\"}]}。"
     )
     user_prompt = json.dumps({"items": payload_items}, ensure_ascii=False)
     try:
@@ -711,6 +1470,11 @@ def polish_script_with_llm(
     new_lines: list[ScriptLine] = []
     next_id = 0
     for idx, (ch_id, cid, grp_lines) in enumerate(groups):
+        if idx in skip_indices:
+            for orig in grp_lines:
+                new_lines.append(orig.model_copy(update={"line_id": next_id}))
+                next_id += 1
+            continue
         template = grp_lines[0]
         cand_text = rewritten_map.get(idx, "")
         scoped_claims = [claims_by_id[cid]] if (cid and cid in claims_by_id) else claims
@@ -723,7 +1487,10 @@ def polish_script_with_llm(
         else:
             clauses = [x.display_text for x in grp_lines]
 
-        for clause in clauses:
+        for c_i, clause in enumerate(clauses):
+            eff_shot = template.shot_type if c_i == 0 else (
+                grp_lines[min(c_i, len(grp_lines) - 1)].shot_type
+            )
             new_lines.append(
                 ScriptLine(
                     line_id=next_id,
@@ -737,6 +1504,8 @@ def polish_script_with_llm(
                     actor=template.actor,
                     event_time=template.event_time,
                     source_name=template.source_name,
+                    shot_type=eff_shot,
+                    visual_card_id=template.visual_card_id,
                 )
             )
             next_id += 1
@@ -841,7 +1610,7 @@ def build_episode_script(
         )
 
         first_ln = sub_script.lines[0]
-        spoken_title = re.sub(r"(事实核查|核查)$", "", brief.title).strip() or brief.title
+        spoken_title = _clean_spoken_title(brief.title)
         if t_idx == 0:
             _emit(
                 ch_id,
@@ -856,12 +1625,21 @@ def build_episode_script(
                 rest_shot_type="news_photo",
             )
         else:
-            _emit(
-                ch_id,
-                prof.topic_transition_template.format(
+            if prof.topic_transition_template == REFERENCE_PROFILE.topic_transition_template:
+                if t_idx == len(briefs_and_stores) - 1 and len(briefs_and_stores) >= 3:
+                    trans_sentence = f"最后来看，{spoken_title}。"
+                elif t_idx % 2 == 1:
+                    trans_sentence = f"接着来看，{spoken_title}。"
+                else:
+                    trans_sentence = f"再关注另一条消息，{spoken_title}。"
+            else:
+                trans_sentence = prof.topic_transition_template.format(
                     show_name=prof.show_name,
                     spoken_title=spoken_title,
-                ),
+                )
+            _emit(
+                ch_id,
+                trans_sentence,
                 item_id=first_ln.evidence_item_id,
                 quote=first_ln.highlight_quote,
                 source_name=first_ln.source_name,
@@ -937,6 +1715,23 @@ def write_vo_lines(
             same_scope = prev[0].chapter_id == ln.chapter_id and prev[0].claim_id == ln.claim_id
             cur_len = sum(len(x.display_text) for x in prev) + len(prev)
             if same_scope and (cur_len + len(ln.display_text) <= max_tts_chars):
+                prev.append(ln)
+                continue
+            # Never end a spoken TTS sentence with a hanging quote verb (e.g. "发帖称。") or dangling temporal clause ("结束后。")
+            prev_tail = prev[-1].display_text.rstrip("，。；！？：")
+            if same_scope and prev_tail.endswith(_HANGING_QUOTE_SUFFIXES):
+                if len(prev) >= 2:
+                    moved = prev.pop()
+                    groups.append([moved, ln])
+                else:
+                    prev.append(ln)
+                continue
+            if (
+                same_scope
+                and len(prev) == 1
+                and prev_tail.endswith(("结束后", "之后", "以后", "以来", "期间", "当天", "近日", "日前"))
+                and cur_len + len(ln.display_text) <= max_tts_chars + 18
+            ):
                 prev.append(ln)
                 continue
         groups.append([ln])

@@ -902,7 +902,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
             llm = build_llm_client(cfg)
             all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
-            script = polish_script_with_llm(script, all_claims, llm)
+            script = polish_script_with_llm(
+                script,
+                all_claims,
+                llm,
+                briefs=[b for b, _ in briefs_and_stores],
+                stores=[s for _, s in briefs_and_stores],
+                profile=profile,
+                allow_ugc_sources=args.allow_ugc_sources,
+            )
 
         out_mp4 = args.out_mp4 or (out_dir / f"{script.topic_id}.mp4")
         vo_lines_path = write_vo_lines(script, out_dir / "vo_lines.txt")
@@ -932,6 +940,7 @@ def main(argv: list[str] | None = None) -> int:
             prefer_snapshot=args.prefer_snapshot,
             force_recapture=args.force_recapture,
             profile=profile,
+            script=script,
         )
         print(f"[produce] (1/5) 证据卡就绪：共 {len(assets)} 项，正在生成审片板...", file=sys.stderr, flush=True)
         review_board_path, review_summary = generate_review_board_html(

@@ -164,20 +164,23 @@
           <div class="toolbar-card">
             <div class="toolbar-row">
               <label class="inline-field">节目模板 <select id="prod-profile"></select></label>
-              <label class="chk"><input type="checkbox" id="prod-host-avatar" checked /> 挂载本机主持人头像</label>
-              <button class="btn btn-dark" id="btn-produce-script">闸门 1：仅生成口播稿</button>
+              <button class="btn btn-dark" id="btn-produce-script">闸门 1：生成编导口播稿</button>
               <button class="btn btn-accent" id="btn-produce-review">闸门 2：抓取证据卡与审片板</button>
+              <a class="btn btn-outline btn-sm hidden" id="link-review-board" target="_blank" rel="noopener">新标签打开完整审片板</a>
             </div>
             <div class="toolbar-row secondary">
-              <label class="chk"><input type="checkbox" id="prod-prefer-snap" /> 优先用本地防删快照</label>
-              <label class="chk"><input type="checkbox" id="prod-polish" /> LLM 口语润色</label>
-              <label class="chk"><input type="checkbox" id="prod-allow-archive" /> 允许旧闻回顾</label>
-              <label class="chk"><input type="checkbox" id="prod-allow-ugc" /> 允许 UGC 信源</label>
-              <label class="inline-field">单题最大条数 <input type="number" id="prod-max-claims" placeholder="默认" min="1" max="30" /></label>
-              <a class="btn btn-outline btn-sm hidden" id="link-review-board" target="_blank" rel="noopener">新标签打开完整审片板</a>
+              <span class="badge ok" id="prod-defaults-badge">已固定质量底座：编导口语润色 · 品牌模板 · 主持人头像 · 女声播音 · 封面防截断</span>
               <details class="adv-details">
-                <summary>高级附加参数</summary>
-                <input type="text" id="prod-extra-args" placeholder="例如：--force-recapture" />
+                <summary>高级调试选项</summary>
+                <div class="toolbar-row" style="margin-top:8px;">
+                  <label class="chk"><input type="checkbox" id="prod-polish" checked /> 编导口语润色</label>
+                  <label class="chk"><input type="checkbox" id="prod-host-avatar" checked /> 挂载本机主持人头像</label>
+                  <label class="chk"><input type="checkbox" id="prod-prefer-snap" /> 优先用本地防删快照</label>
+                  <label class="chk"><input type="checkbox" id="prod-allow-archive" /> 允许旧闻回顾</label>
+                  <label class="chk"><input type="checkbox" id="prod-allow-ugc" /> 允许 UGC 信源</label>
+                  <label class="inline-field">单题最大条数 <input type="number" id="prod-max-claims" placeholder="默认" min="1" max="30" /></label>
+                  <input type="text" id="prod-extra-args" placeholder="附加参数，例如：--force-recapture" />
+                </div>
               </details>
             </div>
           </div>
@@ -192,6 +195,7 @@
                   <button class="btn btn-dark btn-sm" id="btn-save-vo">保存修改</button>
                 </div>
               </div>
+              <div id="script-eval-bar" class="script-eval-bar hidden"></div>
               <textarea id="vo-editor" class="vo-editor" spellcheck="false" placeholder="先点击「闸门 1：仅生成口播稿」生成 vo_lines.txt..."></textarea>
               <div id="vo-long-list" class="vo-long-list"></div>
             </div>
@@ -210,13 +214,11 @@
         <section class="step-panel" id="panel-publish">
           <div class="toolbar-card">
             <div class="toolbar-row">
-              <label class="chk"><input type="checkbox" id="pub-cover" checked /> 同步生成双安全区封面</label>
-              <button class="btn btn-accent" id="btn-produce-all">闸门 3：全量配音渲染 + 封面</button>
+              <button class="btn btn-accent" id="btn-produce-all">闸门 3：全量配音渲染 + 双安全区封面</button>
               <button class="btn btn-dark" id="btn-rerender">仅换图热重渲（跳过 TTS）</button>
-            </div>
-            <div class="toolbar-row secondary">
-              <label class="inline-field">封面第 1 行 <input type="text" id="pub-cover-l1" style="width:150px;" placeholder="留空自动提炼" /></label>
-              <label class="inline-field">封面第 2 行 <input type="text" id="pub-cover-l2" style="width:150px;" placeholder="留空自动提炼" /></label>
+              <label class="inline-field">封面第 1 行 <input type="text" id="pub-cover-l1" style="width:140px;" placeholder="留空自动提炼" /></label>
+              <label class="inline-field">封面第 2 行 <input type="text" id="pub-cover-l2" style="width:140px;" placeholder="留空自动提炼" /></label>
+              <input type="checkbox" id="pub-cover" checked class="hidden" />
             </div>
           </div>
 
