@@ -121,7 +121,8 @@ _ROUTINE_MEETING_RE = re.compile(
     r"(?:战略经济|宏观经济政策)对话(?:成功)?(?:召开|举行)|"
     r"开展.{0,10}调研考察|会见.{0,12}(?:一行|代表团)|出席.{0,12}(?:开幕式|闭幕式|峰会|论坛)|"
     r"致贺信|致慰问信|表彰大会|"
-    r"开展.{0,16}(?:逆回购|正回购)操作|人民币(?:对美元)?汇率中间价报)"
+    r"开展.{0,16}(?:逆回购|正回购)操作|人民币(?:对美元)?汇率中间价报|"
+    r"国内成品油价格不作调整|成品油调价搁浅)"
 )
 _SUBSTANTIVE_POLICY_RE = re.compile(
     r"(印发|施行|出台|修订|处罚|通报|调查组|典型案例|标准|补贴|增长\d|下降\d|遇难|事故|挂牌督办|并购|收购|采样|降息|降准|LPR|下调利率|上调利率)"
@@ -140,6 +141,17 @@ _REF_QUANT_SIGNAL_RE = re.compile(
 )
 _REF_MULTIPARTY_SIGNAL_RE = re.compile(
     r"(?:回应|答复|通报称|法院认为|判决|裁定|调查组|监管部门|原告|被告|记者核实|公开数据显示|对比|反差|同比|环比)"
+)
+# Multi-story roundup/digest articles that stuff several unrelated briefs into one post and distort scoring
+_ROUNDUP_DIGEST_RE = re.compile(
+    r"(?:^(?:地方新闻精选|每日新闻精选|一周新闻精选|国内新闻精选|国际新闻精选|要闻回顾|每日要闻|今日要闻|早报精选|晚报精选)$|"
+    r"^(?:商业头条|能源早报|界面晚报|界面早报|直通部委|财经早报|财经晚报|早间新闻|晚间新闻|新闻早班车|新闻晚班车|每日财讯|每日简讯)(?:No\.\d+|\s*[|｜]|$))"
+)
+# Concrete institutional friction, grassroots absurdity, judicial accountability & livelihood pain points
+_CONCRETE_FRICTION_RE = re.compile(
+    r"(?:拖欠|延误|停暖|停水|停电|摆拍|冒领|泄题|撞题|重考|违纪|被罚|判赔|索赔|清空|逃跑|遇难|"
+    r"挂牌督办|立案调查|整改|缩水|亏损|倒闭|关停|质疑|曝光|投诉|维权|违约|驳回|撤销|退费|"
+    r"乱收费|造假|虚假宣传|有偿参观|禁售|配额|不满|争议|收储|强拆|欠薪|退税|加班)"
 )
 _CLEAN_TOKEN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -297,7 +309,9 @@ def build_event_shortlist(
             continue
         if _SHORTLIST_NOISE_RE.search(txt[:300]):
             continue
-        if re.fullmatch(r"(?:地方新闻精选|每日新闻精选|一周新闻精选|早报精选|晚报精选|国内新闻精选|国际新闻精选|要闻回顾|每日要闻)", (it.title or "").strip()):
+        raw_hl = (it.title or "").strip() or (txt.splitlines()[0].strip() if txt else "")
+        hl = _headline_for_item(it)
+        if _ROUNDUP_DIGEST_RE.search(raw_hl) or _ROUNDUP_DIGEST_RE.search(hl):
             continue
         cleaned.append(it)
 
@@ -362,12 +376,12 @@ def build_event_shortlist(
         }
     else:
         tier_weight = {
-            ActorLevel.CENTRAL_GOV: 3.5,
-            ActorLevel.LOCAL_GOV: 3.0,
-            ActorLevel.CENTRAL_MEDIA: 2.5,
-            ActorLevel.LOCAL_MEDIA: 2.2,
-            ActorLevel.COMMERCIAL_MEDIA: 1.2,
-            ActorLevel.INDIVIDUAL: 0.3,
+            ActorLevel.CENTRAL_GOV: 3.1,
+            ActorLevel.LOCAL_GOV: 2.8,
+            ActorLevel.CENTRAL_MEDIA: 2.4,
+            ActorLevel.LOCAL_MEDIA: 2.3,
+            ActorLevel.COMMERCIAL_MEDIA: 2.1,
+            ActorLevel.INDIVIDUAL: 0.6,
         }
     tier_priority = {
         ActorLevel.CENTRAL_GOV: 5,
@@ -391,20 +405,11 @@ def build_event_shortlist(
 
         # Check whether cluster has at least one free authoritative/institutional source
         auth_levels = (
-            (
-                ActorLevel.CENTRAL_GOV,
-                ActorLevel.LOCAL_GOV,
-                ActorLevel.CENTRAL_MEDIA,
-                ActorLevel.LOCAL_MEDIA,
-                ActorLevel.COMMERCIAL_MEDIA,
-            )
-            if track == "deep_dive"
-            else (
-                ActorLevel.CENTRAL_GOV,
-                ActorLevel.LOCAL_GOV,
-                ActorLevel.CENTRAL_MEDIA,
-                ActorLevel.LOCAL_MEDIA,
-            )
+            ActorLevel.CENTRAL_GOV,
+            ActorLevel.LOCAL_GOV,
+            ActorLevel.CENTRAL_MEDIA,
+            ActorLevel.LOCAL_MEDIA,
+            ActorLevel.COMMERCIAL_MEDIA,
         )
         has_free_auth = False
         for it in g_items:
@@ -438,15 +443,27 @@ def build_event_shortlist(
                 _REF_MULTIPARTY_SIGNAL_RE.search((it.raw_text or "")[:800])
                 for it in g_items
             )
+            has_friction = any(
+                _CONCRETE_FRICTION_RE.search(f"{_headline_for_item(it)} {(it.raw_text or '')[:700]}")
+                for it in g_items
+            )
             max_body_len = max(len((it.raw_text or "").strip()) for it in g_items)
             if has_quant:
                 ref_detail_bonus += 0.6
             if has_multiparty:
                 ref_detail_bonus += 0.4
-            if max_body_len < 120 and not has_quant and not has_multiparty:
+            if has_friction:
+                ref_detail_bonus += 1.2
+            if max_body_len < 120 and not has_quant and not has_multiparty and not has_friction:
                 ref_detail_bonus -= 0.8
         free_bonus = 1.5 if has_free_auth else 0.0
-        pure_individual_penalty = -4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0
+        # Hot-List Fuse: let high-friction grassroots/public-interest hot-list leads surface for corroboration
+        is_hotlist_fuse = (
+            level_enums == {ActorLevel.INDIVIDUAL}
+            and any(_CONCRETE_FRICTION_RE.search(f"{_headline_for_item(it)} {(it.raw_text or '')[:500]}") for it in g_items)
+            and (pub_bonus > 0 or any(_REF_QUANT_SIGNAL_RE.search((it.raw_text or "")[:500]) for it in g_items))
+        )
+        pure_individual_penalty = -1.2 if is_hotlist_fuse else (-4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0)
         # Penalize routine ceremony/seminar/diplomatic-dialogue press releases lacking concrete policy/data deltas
         is_routine = any(_ROUTINE_MEETING_RE.search(it.raw_text[:240]) for it in g_items) and not any(
             _SUBSTANTIVE_POLICY_RE.search(it.raw_text[:320]) for it in g_items
@@ -457,13 +474,13 @@ def build_event_shortlist(
             latest_ts = max(it.published_at for it in g_items)
             age_hours = max(0.0, (anchor_ts - latest_ts).total_seconds() / 3600.0)
             if age_hours <= 24.0:
-                recency_adj = 1.2
+                recency_adj = 0.7
             elif age_hours <= 48.0:
-                recency_adj = 0.2
+                recency_adj = 0.3
             elif age_hours <= 72.0:
-                recency_adj = -0.8
+                recency_adj = 0.0
             else:
-                recency_adj = -1.8
+                recency_adj = -1.0
 
         comp_warnings = detect_platform_compliance_warnings(
             title,
@@ -517,6 +534,9 @@ def build_event_shortlist(
                 reverse=True,
             )[:4]
         ]
+        gaps = detect_silence_gaps(g_items)
+        if is_hotlist_fuse:
+            gaps = ["热榜引信：需补采权威一手报道核实", *gaps]
         candidates.append(
             ShortlistCandidate(
                 event_id=eid,
@@ -528,7 +548,7 @@ def build_event_shortlist(
                 distinct_channels=channels,
                 distinct_actor_levels=levels,
                 has_free_authoritative=has_free_auth,
-                silence_gaps=detect_silence_gaps(g_items),
+                silence_gaps=gaps,
                 sample_links=sample_links,
                 items=g_items,
                 track=track,

@@ -117,12 +117,18 @@ def compute_editorial_score(card: EditorialScorecard) -> float:
     )
     p1, p2 = core_vals[0], core_vals[1]
     base = 0.45 * p1 + 0.25 * p2 + 0.18 * card.fact_delta + 0.12 * card.verifiability
+    # Concrete institutional friction & verifiable grassroots/judicial contrast bonus (Reference-Info signature)
+    friction_bonus = 0.0
+    if card.institutional_friction >= 7.5:
+        friction_bonus += 0.35
+    elif card.accountability >= 7.5 and card.quantifiable_anomaly >= 7.0:
+        friction_bonus += 0.25
     penalty = 0.0
     if card.is_routine_fluff or card.fact_delta <= 2.0 or card.topic_bucket == "例行通稿/噪音":
         penalty += 4.0
     if card.verifiability <= 2.5:
         penalty += 1.5
-    return round(max(0.0, base - penalty), 2)
+    return round(min(10.0, max(0.0, base + friction_bonus - penalty)), 2)
 
 
 class DeepDiveScorecard(BaseModel):
@@ -172,8 +178,10 @@ def compute_deep_dive_score(card: DeepDiveScorecard) -> float:
 _JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考信息》的选品标准），负责从候选新闻中挑出真正“信息密度高、有现实反差或实质影响”的 5–7 条跨题材拼盘选题。
 
 核心选品偏好：
-- **优先加分**：具备具体数字与量化反差（金额/比例/人数/时间线反常）、真实政策落地摩擦（条文初衷 vs 基层执行错位）、司法问责与监管重罚（典型判例/调查通报/契约违约）、实质性产业/科技/国际与跨国供应链动作（关税、出口管制、重大技术或市场格局变化）。
-- **明确降权**：字数极短（仅 1–2 句、无具体数字也无多方回应）的浅薄快讯，以及例行研讨会、座谈会、学习贯彻会、领导调研考察、剪彩致辞、空泛表态，一律给 `fact_delta` 0–1 分、将 `is_routine_fluff` 设为 `true`，且 `topic_bucket` 设为 `"例行通稿/噪音"`。
+- **优先加分**：具备具体数字与量化反差（金额/比例/人数/天数反常）、**具体县市/机构/普通人的基层治理与制度荒诞反差**（如“8亿收储1.7亿卖出”“延误供暖20天”“盛两碗米饭被指违纪”“解雇当天远程清空自购手机”）、司法问责与监管重罚（典型判例/调查通报/契约违约）、实质性产业/科技/国际与跨国社会政策对照。
+- **明确降权**：
+  1. **多条拼盘聚合稿**（如《地方新闻精选》《商业头条》《能源早报》《界面晚报》《直通部委》等一篇塞多条无关快讯的合集）一律将 `is_routine_fluff` 设为 `true`、`topic_bucket` 设为 `"例行通稿/噪音"`；
+  2. **四平八稳的常规成就通稿**（仅罗列常规增长率、无反差/无冲突/无新政落点）及字数极短浅薄快讯、例行研讨会/座谈会/调研考察/致辞，一律给 `fact_delta` 0–2 分并降权。
 - 若输入附带 `golden_examples`，请仅将其作为《参考信息》的选品口味与颗粒度锚点，只对 `candidates` 逐条打分。
 
 请对每条候选事件按以下 8 个维度打 0–10 分（整数或一位小数）：

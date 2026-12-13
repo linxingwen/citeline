@@ -247,6 +247,18 @@ def main(argv: list[str] | None = None) -> int:
     p_jy.add_argument("--align-whisper", action="store_true", help="Refine subtitle timestamps via local Faster-Whisper before export")
     p_jy.add_argument("--whisper-model", default="base", help="Faster-Whisper model size (default: base)")
 
+    p_er = sub.add_parser(
+        "eval-recall",
+        help="Audit Reference-Info (参考信息) story recall against local archive, shortlist & dead sources",
+    )
+    p_er.add_argument("--episodes", type=int, default=3, help="Number of latest Reference-Info episodes to audit (default: 3)")
+    p_er.add_argument("--data-dir", type=Path, default=None, help="Archive data directory (default: data/brief_live)")
+    p_er.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to detect zero-output dead routes")
+    p_er.add_argument("--benchmark", type=Path, default=Path("data/benchmark/reference_golden_topics.json"), help="Optional offline benchmark fallback JSON")
+    p_er.add_argument("--top-k", type=int, default=18, help="Shortlist Top-K cutoff for recall evaluation (default: 18)")
+    p_er.add_argument("--max-age-days", type=int, default=7, help="Recency window in days for shortlist recall (default: 7)")
+    p_er.add_argument("--offline", action="store_true", help="Use local benchmark JSON only without fetching GitHub")
+
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
     cfg = CitelineConfig.from_env(env_file=env_file)
@@ -574,6 +586,35 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
+        return 0
+
+    if args.command == "eval-recall":
+        from citeline.investigate.funnel import build_event_shortlist
+        from citeline.investigate.recall_eval import (
+            evaluate_reference_recall,
+            fetch_latest_reference_stories,
+        )
+
+        stories = fetch_latest_reference_stories(
+            episodes=args.episodes,
+            benchmark_path=args.benchmark,
+            offline_only=args.offline,
+        )
+        all_items = store.list_all()
+        candidates = build_event_shortlist(
+            all_items,
+            store=store,
+            track="reference",
+            max_age_days=args.max_age_days,
+            top_k=args.top_k,
+        )
+        report = evaluate_reference_recall(
+            stories,
+            all_items,
+            candidates,
+            sources_yaml=args.sources,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "eval-shortlist":

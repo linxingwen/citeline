@@ -7,7 +7,7 @@ from typing import Optional
 
 from citeline.collect.adapters import CollectorAdapter
 from citeline.schema.models import UnifiedItem
-from citeline.storage.archive import ArchiveStore
+from citeline.storage.archive import ArchiveStore, ImmutableArchiveError
 from citeline.storage.snapshots import SnapshotStore
 
 
@@ -50,7 +50,13 @@ class CollectRunner:
                 continue
             stats.fetched += len(items)
             for item in items:
-                if self.store.save(item):
+                try:
+                    saved = self.store.save(item)
+                except ImmutableArchiveError:
+                    # Preserve append-only immutability when upstream edits an already-archived article
+                    stats.skipped_duplicates += 1
+                    continue
+                if saved:
                     stats.saved += 1
                     newly_saved.append(item)
                 else:
