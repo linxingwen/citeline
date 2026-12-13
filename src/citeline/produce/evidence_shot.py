@@ -41,6 +41,11 @@ def make_photo_asset_key(item_id: str) -> str:
     return f"photo_{item_id[:10]}"
 
 
+def make_clean_card_key(item_id: str) -> str:
+    """Stable key for an article's clean contextual card without red underline."""
+    return f"clean_{item_id[:10]}"
+
+
 _STOCK_AGENCY_MARKERS = (
     "视觉中国",
     "vcg",
@@ -58,6 +63,9 @@ _STOCK_AGENCY_MARKERS = (
 _CAPTION_NOISE_RE = re.compile(
     r"(?:(?:图\s*)?[：:]\s*(?:视觉中国|新华社|中新社|东方IC|IC\s*photo|Getty|[^\n。！？]{1,24}(?:视觉中国|新华社|财新网))|"
     r"图\s*[：:]\s*[^\n。！？]{2,32}|"
+    r"[\u4e00-\u9fff]{2,5}\s*/\s*图\s*|"
+    r"图\s*/\s*[\u4e00-\u9fff]{2,5}\s*|"
+    r"(?:记者|编辑|责编|责任编辑)[：:]\s*[\u4e00-\u9fff；;、\s]{2,20}|"
     r"【(?:财新网|新华社|央视新闻|澎湃新闻|联合早报|凤凰网)】)",
 )
 
@@ -312,6 +320,158 @@ def build_evidence_card_html(
 </html>"""
 
 
+def build_clean_card_html(
+    item: Optional[UnifiedItem],
+    *,
+    source_name: str = "",
+) -> str:
+    """Clean white-paper contextual fallback card (headline + lead excerpt, NO red underline)."""
+    meta_text = html.escape(_format_source_footer(item, source_name))
+    raw_title = (getattr(item, "title", None) or "").strip() if item else ""
+    raw_body = _clean_caption_noise(item.raw_text if item else "")
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", raw_body) if ln.strip()]
+
+    title_text = raw_title
+    body_lines = lines
+    if not title_text and len(lines) >= 2 and 6 <= len(lines[0]) <= 68:
+        title_text = lines[0]
+        body_lines = lines[1:]
+
+    lead_raw = " ".join(body_lines).strip()
+    if title_text and lead_raw.startswith(title_text):
+        lead_raw = lead_raw[len(title_text) :].lstrip("：: \t")
+    if len(lead_raw) > 190:
+        # Snap cleanly to sentence end within 190 chars
+        cut = lead_raw[:190]
+        best_sep = max(cut.rfind("。"), cut.rfind("！"), cut.rfind("？"))
+        if best_sep >= 60:
+            lead_raw = cut[: best_sep + 1]
+        else:
+            lead_raw = cut.rstrip("，、；： ") + "……"
+
+    if not title_text and not lead_raw:
+        lead_raw = (source_name or (item.source_name if item else "") or "公开报道").strip()
+
+    title_html = (
+        f'<div class="clean-title">{html.escape(title_text)}</div><div class="clean-divider"></div>'
+        if title_text
+        else ""
+    )
+    lead_font = 32 if (title_text and len(lead_raw) > 110) else (36 if len(lead_raw) > 120 else 40)
+    lead_html = (
+        f'<div class="clean-lead">{html.escape(lead_raw)}</div>' if lead_raw else ""
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1320px;
+    height: 660px;
+    background: #ffffff;
+    color: #24272e;
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    padding: 56px 72px 42px 72px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }}
+  .clean-body {{
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 24px;
+  }}
+  .clean-title {{
+    font-size: 40px;
+    font-weight: 700;
+    line-height: 1.42;
+    color: #111827;
+    letter-spacing: 0.4px;
+    padding-bottom: 6px;
+  }}
+  .clean-divider {{
+    width: 100%;
+    height: 1px;
+    background: #e5e7eb;
+  }}
+  .clean-lead {{
+    font-size: {lead_font}px;
+    line-height: 1.78;
+    letter-spacing: 0.5px;
+    color: #374151;
+    word-break: break-word;
+  }}
+  .clean-footer {{
+    margin-top: 20px;
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    font-size: 21px;
+    color: #8a8176;
+    letter-spacing: 0.4px;
+  }}
+</style>
+</head>
+<body>
+  <div class="clean-body">
+    {title_html}
+    {lead_html}
+  </div>
+  <div class="clean-footer">{meta_text}</div>
+</body>
+</html>"""
+
+
+def _render_clean_card_pillow(
+    item: Optional[UnifiedItem],
+    out_path: Path,
+    *,
+    source_name: str = "",
+    width: int = 1320,
+    height: int = 660,
+) -> Path:
+    """Fast Pillow fallback for clean contextual cards when Playwright is disabled."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from PIL import Image, ImageDraw
+
+        canvas = Image.new("RGB", (width, height), (255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        title_font = _load_footer_font(36)
+        body_font = _load_footer_font(28)
+        footer_font = _load_footer_font(21)
+
+        title_text = (getattr(item, "title", None) or "").strip() if item else ""
+        lead_text = _clean_caption_noise(item.raw_text if item else "")[:160].replace("\n", " ").strip()
+        y = 72
+        if title_text:
+            draw.text((72, y), title_text[:34], fill=(17, 24, 39), font=title_font)
+            y += 68
+        if lead_text:
+            for idx in range(0, min(len(lead_text), 120), 30):
+                draw.text((72, y), lead_text[idx : idx + 30], fill=(55, 65, 81), font=body_font)
+                y += 48
+        footer = _format_source_footer(item, source_name)
+        bbox = draw.textbbox((0, 0), footer, font=footer_font)
+        tw_txt = bbox[2] - bbox[0]
+        th_txt = bbox[3] - bbox[1]
+        draw.text(
+            (width - 48 - tw_txt, height - 24 - th_txt),
+            footer,
+            fill=(132, 124, 114),
+            font=footer_font,
+        )
+        canvas.save(out_path, format="PNG")
+    except Exception:
+        out_path.write_bytes(b"\x89PNG\r\n\x1a\n" + out_path.stem.encode("ascii", errors="ignore"))
+    return out_path
+
+
 def _format_source_footer(item: Optional[UnifiedItem], source_name: str = "") -> str:
     """Format a clean bottom-right attribution string like '信源：澎湃新闻 · 2026-12-05'."""
     raw_source = (item.source_name if item and item.source_name else source_name) or "公开信源"
@@ -541,7 +701,7 @@ def _locate_crop_boxes_script() -> str:
           let left = bb.x;
           let right = bb.x + bb.w;
           const prev = block.previousElementSibling;
-          if (prev && ['P', 'BLOCKQUOTE'].includes(prev.tagName)) {
+          if (prev && ['P', 'BLOCKQUOTE'].includes(prev.tagName) && !prev.querySelector('figure, img, canvas, svg, [class*="chart"], [class*="infographic"]')) {
             const pb = toDoc(prev);
             const pt = (prev.innerText || '').trim();
             if (pb && pt.length >= 12 && pt.length <= 150 && !noiseRe.test(pt) && (bb.y - (pb.y + pb.h)) < 48 && (bottom - pb.y) < 330) {
@@ -552,7 +712,7 @@ def _locate_crop_boxes_script() -> str:
             }
           }
           const next = block.nextElementSibling;
-          if (next && ['P', 'BLOCKQUOTE'].includes(next.tagName)) {
+          if (next && ['P', 'BLOCKQUOTE'].includes(next.tagName) && !next.querySelector('figure, img, canvas, svg, [class*="chart"], [class*="infographic"]')) {
             const nb = toDoc(next);
             const nt = (next.innerText || '').trim();
             if (nb && nt.length >= 12 && nt.length <= 150 && !noiseRe.test(nt) && (nb.y - bottom) < 48 && (nb.y + nb.h - top) < 360) {
@@ -574,11 +734,133 @@ def _locate_crop_boxes_script() -> str:
     }"""
 
 
+def _locate_clean_card_box_script() -> str:
+    """Clear any citeline <mark> highlights and locate clean article header + lead paragraph(s) without red underline."""
+    return """() => {
+      for (const old of document.querySelectorAll('mark[data-citeline="1"]')) {
+        const txt = document.createTextNode(old.textContent || '');
+        old.replaceWith(txt);
+      }
+      document.body.normalize();
+      for (const el of document.querySelectorAll('[data-citeline-keep]')) {
+        el.removeAttribute('data-citeline-keep');
+      }
+
+      const docY = window.scrollY || document.documentElement.scrollTop || 0;
+      const docX = window.scrollX || document.documentElement.scrollLeft || 0;
+      const noiseRe = /(订阅后继续阅读|本文共计\\s*\\d+\\s*字|开通.{0,8}会员|登录.{0,8}继续阅读|相关报道|相关推荐|延伸阅读|版权声明|责任编辑)/;
+      const skipAncestorSel = 'aside, footer, nav, .sidebar, .recommend, .related, .hot, [class*="recommend"], [class*="related"], [class*="sidebar"]';
+      const toDoc = (el) => {
+        if (!el) return null;
+        const cs = window.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width < 120 || r.height < 14) return null;
+        return { x: r.left + docX, y: r.top + docY, w: r.width, h: r.height };
+      };
+
+      // 1. Locate article headline + publisher/date bar
+      let headerBox = null;
+      const h1s = Array.from(document.querySelectorAll('h1, .article-title, .index_title, .title'));
+      let h1 = null;
+      for (const el of h1s) {
+        if (el.closest(skipAncestorSel)) continue;
+        const b = toDoc(el);
+        const txt = (el.innerText || '').trim();
+        if (b && txt.length >= 6 && txt.length <= 120 && b.y < 1400) {
+          h1 = el;
+          headerBox = b;
+          break;
+        }
+      }
+      if (h1 && headerBox) {
+        h1.setAttribute('data-citeline-keep', 'header');
+        let minX = headerBox.x;
+        let maxX = headerBox.x + headerBox.w;
+        let maxY = headerBox.y + headerBox.h;
+        const parent = h1.parentElement;
+        if (parent) {
+          for (const sib of Array.from(parent.children)) {
+            if (sib === h1) continue;
+            if (sib.querySelector('video, iframe')) continue;
+            const bigImg = Array.from(sib.querySelectorAll('img')).some((im) => (im.getBoundingClientRect().width || 0) > 220);
+            if (bigImg) continue;
+            const sb = toDoc(sib);
+            const stxt = (sib.innerText || '').trim();
+            if (!sb || !stxt || stxt.length > 160 || noiseRe.test(stxt)) continue;
+            if (sb.y >= headerBox.y && sb.y <= headerBox.y + headerBox.h + 110 && sb.h <= 95) {
+              sib.setAttribute('data-citeline-keep', 'header');
+              minX = Math.min(minX, sb.x);
+              maxX = Math.max(maxX, sb.x + sb.w);
+              maxY = Math.max(maxY, sb.y + sb.h);
+            }
+          }
+        }
+        headerBox = { x: minX, y: headerBox.y, w: Math.min(920, maxX - minX), h: Math.min(340, maxY - headerBox.y) };
+      }
+
+      // 2. Locate first 1-2 clean lead paragraphs below header (excluding embedded charts/figures)
+      let leadBox = null;
+      const bodySel = 'article p, main p, .article p, .article-content p, .left_zw p, .content_main p, #artibody p, .news_txt p, .rich_media_content p, .TRS_Editor p, .pages_content p, p';
+      const minY = headerBox ? (headerBox.y + headerBox.h - 4) : 0;
+      let leadTop = Infinity, leadBottom = 0, leadLeft = Infinity, leadRight = 0;
+      let picked = 0;
+      for (const p of Array.from(document.querySelectorAll(bodySel))) {
+        if (picked >= 2) break;
+        if (p.closest(skipAncestorSel)) continue;
+        if (p.getAttribute('data-citeline-keep')) continue;
+        if (p.querySelector('figure, video, iframe, canvas, svg, [class*="chart"], [class*="infographic"]')) continue;
+        const hasBigImg = Array.from(p.querySelectorAll('img')).some((im) => (im.getBoundingClientRect().width || 0) > 120);
+        if (hasBigImg) continue;
+        const pb = toDoc(p);
+        const txt = (p.innerText || '').trim();
+        if (!pb || txt.length < 22 || txt.length > 260 || noiseRe.test(txt)) continue;
+        if (pb.y < minY) continue;
+        if (picked > 0 && (pb.y - leadBottom > 60 || (pb.y + pb.h - leadTop) > 320)) break;
+        p.setAttribute('data-citeline-keep', 'clean');
+        leadTop = Math.min(leadTop, pb.y);
+        leadBottom = Math.max(leadBottom, pb.y + pb.h);
+        leadLeft = Math.min(leadLeft, pb.x);
+        leadRight = Math.max(leadRight, pb.x + pb.w);
+        picked += 1;
+      }
+      if (picked > 0 && leadBottom > leadTop) {
+        leadBox = { x: leadLeft, y: leadTop, w: Math.min(920, leadRight - leadLeft), h: Math.min(360, leadBottom - leadTop) };
+      }
+
+      return {
+        headerBox,
+        leadBox,
+        pageW: document.documentElement.scrollWidth || window.innerWidth,
+        pageH: document.documentElement.scrollHeight || window.innerHeight,
+      };
+    }"""
+
+
 def _isolate_crop_group_script(groups: list[str]) -> str:
-    """Temporarily hide everything outside the tagged DOM group(s) so cropped screenshots NEVER slice adjacent lines."""
+    """Temporarily hide everything outside the tagged DOM group(s) and strip embedded media charts/infographics from text blocks."""
     selectors = ", ".join(
         f'[data-citeline-keep="{g}"], [data-citeline-keep="{g}"] *' for g in groups
     )
+    media_suppress_groups = [g for g in groups if g in ("quote", "clean")]
+    media_suppress_css = ""
+    if media_suppress_groups:
+        media_sels = ", ".join(
+            f'[data-citeline-keep="{g}"] figure, '
+            f'[data-citeline-keep="{g}"] figure *, '
+            f'[data-citeline-keep="{g}"] img, '
+            f'[data-citeline-keep="{g}"] svg, '
+            f'[data-citeline-keep="{g}"] canvas, '
+            f'[data-citeline-keep="{g}"] [class*="chart"], '
+            f'[data-citeline-keep="{g}"] [class*="infographic"], '
+            f'[data-citeline-keep="{g}"] [class*="echarts"]'
+            for g in media_suppress_groups
+        )
+        media_suppress_css = f"""
+        {media_sels} {{
+          visibility: hidden !important;
+          display: none !important;
+        }}"""
     return f"""() => {{
       const prev = document.getElementById('citeline-isolate');
       if (prev) prev.remove();
@@ -587,7 +869,7 @@ def _isolate_crop_group_script(groups: list[str]) -> str:
       st.textContent = `
         html, body {{ background: #ffffff !important; background-image: none !important; }}
         body * {{ visibility: hidden !important; }}
-        {selectors} {{ visibility: visible !important; }}
+        {selectors} {{ visibility: visible !important; }}{media_suppress_css}
       `;
       document.head.appendChild(st);
     }}"""
@@ -779,28 +1061,32 @@ def capture_evidence_cards(
             if key not in targets:
                 targets[key] = (cit.item_id, cit.quote, claim.depth_level.value, claim.statement)
     # Also capture any exact verbatim highlight_quote re-anchored directly on script lines
+    extra_clean_items: dict[str, str] = {}
     if script is not None and getattr(script, "lines", None):
         for ln in script.lines:
             it_id = getattr(ln, "evidence_item_id", None)
-            hq = getattr(ln, "highlight_quote", None)
-            if not it_id or not hq:
+            if not it_id or store.get(it_id) is None:
                 continue
-            if store.get(it_id) is None:
+            depth_lv = getattr(ln, "depth_level", None) or "L1_timeline"
+            extra_clean_items.setdefault(it_id, depth_lv)
+            hq = getattr(ln, "highlight_quote", None)
+            if not hq:
                 continue
             key = make_asset_key(it_id, hq)
             if key not in targets:
                 targets[key] = (
                     it_id,
                     hq,
-                    getattr(ln, "depth_level", None) or "L1_timeline",
+                    depth_lv,
                     getattr(ln, "display_text", "") or hq,
                 )
 
     assets: dict[str, EvidenceCardAsset] = {}
-    if not targets:
+    if not targets and not extra_clean_items:
         return assets
 
     if not use_playwright:
+        seen_clean_items: dict[str, str] = {}
         for key, (item_id, quote, depth_level, statement) in targets.items():
             item = store.get(item_id)
             png_path = out_dir / f"{key}.png"
@@ -813,6 +1099,25 @@ def capture_evidence_cards(
                 depth_level=depth_level,
                 quote=quote,
                 image_path=str(png_path),
+                capture_mode="rendered_card",
+            )
+            seen_clean_items.setdefault(item_id, depth_level)
+        for it_id, d_lv in extra_clean_items.items():
+            seen_clean_items.setdefault(it_id, d_lv)
+        for item_id, depth_level in seen_clean_items.items():
+            item = store.get(item_id)
+            c_key = make_clean_card_key(item_id)
+            c_png = out_dir / f"{c_key}.png"
+            src_name = item.source_name if item else "公开信源"
+            _render_clean_card_pillow(item, c_png, source_name=src_name)
+            assets[c_key] = EvidenceCardAsset(
+                asset_key=c_key,
+                item_id=item_id,
+                source_name=src_name,
+                source_url=item.url if item else "",
+                depth_level=depth_level,
+                quote="",
+                image_path=str(c_png),
                 capture_mode="rendered_card",
             )
         if brief.visual_cards:
@@ -842,6 +1147,8 @@ def capture_evidence_cards(
     by_item: dict[str, list[str]] = {}
     for k in order_keys:
         by_item.setdefault(targets[k][0], []).append(k)
+    for it_id in extra_clean_items:
+        by_item.setdefault(it_id, [])
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True)
@@ -858,7 +1165,7 @@ def capture_evidence_cards(
             is_bili = _is_bilibili_video(url)
             is_web = prefer_live_webpage and _is_article_screenshot_candidate(url)
 
-            # Check if all cards + optional photo for this item are already cached
+            # Check if all cards + clean contextual card + optional photo for this item are already cached
             uncached_keys = [
                 k for k in keys_for_item
                 if force_recapture
@@ -866,6 +1173,9 @@ def capture_evidence_cards(
                 or not (out_dir / f"{k}.png").is_file()
                 or (out_dir / f"{k}.png").stat().st_size <= 1024
             ]
+            c_key = make_clean_card_key(item_id)
+            c_png = out_dir / f"{c_key}.png"
+            want_clean = force_recapture or not c_png.is_file() or c_png.stat().st_size <= 1024
             p_key = make_photo_asset_key(item_id)
             p_png = out_dir / f"{p_key}.png"
             want_photo = (
@@ -881,7 +1191,7 @@ def capture_evidence_cards(
             load_candidates = [u for u in ([snap_uri, url] if use_snap_first else [url, snap_uri]) if u]
 
             page_loaded = False
-            if (is_web or snap_uri) and (uncached_keys or want_photo):
+            if (is_web or snap_uri) and (uncached_keys or want_photo or want_clean):
                 for target_url in load_candidates:
                     try:
                         resp = live_page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -1031,17 +1341,107 @@ def capture_evidence_cards(
                     capture_mode=mode,
                 )
 
+            # Generate/cache one clean contextual card (no red underline) per unique item
+            first_depth = (
+                targets[keys_for_item[0]][2]
+                if keys_for_item
+                else extra_clean_items.get(item_id, "L1_timeline")
+            )
+            if not want_clean:
+                assets[c_key] = EvidenceCardAsset(
+                    asset_key=c_key,
+                    item_id=item_id,
+                    source_name=source_name,
+                    source_url=url,
+                    depth_level=first_depth,
+                    quote="",
+                    image_path=str(c_png),
+                    capture_mode="live_webpage" if (is_web and not is_bili) else "rendered_card",
+                )
+            else:
+                clean_mode: Literal["live_webpage", "rendered_card"] = "rendered_card"
+                footer_text = _format_source_footer(item, source_name)
+                if page_loaded and not is_bili:
+                    try:
+                        cboxes = live_page.evaluate(_locate_clean_card_box_script())
+                        chdr = cboxes.get("headerBox")
+                        clead = cboxes.get("leadBox")
+                        cpw = float(cboxes.get("pageW") or 1280)
+                        cph = float(cboxes.get("pageH") or 900)
+
+                        def _snap_clean(groups: list[str], box: dict[str, float]) -> bytes:
+                            live_page.evaluate(_isolate_crop_group_script(groups))
+                            try:
+                                return live_page.screenshot(
+                                    full_page=True,
+                                    clip=_clip_rect(box, cpw, cph, pad_x=16, pad_y=12),
+                                )
+                            finally:
+                                live_page.evaluate(_clear_isolation_script())
+
+                        clean_crops: list[bytes] = []
+                        if chdr and clead:
+                            gap_y = float(clead["y"]) - (float(chdr["y"]) + float(chdr["h"]))
+                            if 0 <= gap_y <= 180 and (float(clead["y"]) + float(clead["h"]) - float(chdr["y"])) <= 620:
+                                merged = {
+                                    "x": min(float(chdr["x"]), float(clead["x"])),
+                                    "y": float(chdr["y"]),
+                                    "w": max(float(chdr["x"]) + float(chdr["w"]), float(clead["x"]) + float(clead["w"]))
+                                    - min(float(chdr["x"]), float(clead["x"])),
+                                    "h": float(clead["y"]) + float(clead["h"]) - float(chdr["y"]),
+                                }
+                                clean_crops.append(_snap_clean(["header", "clean"], merged))
+                            else:
+                                clean_crops.append(_snap_clean(["header"], chdr))
+                                clean_crops.append(_snap_clean(["clean"], clead))
+                        elif chdr:
+                            clean_crops.append(_snap_clean(["header"], chdr))
+                        elif clead:
+                            clean_crops.append(_snap_clean(["clean"], clead))
+
+                        if clean_crops:
+                            compose_spliced_card(
+                                clean_crops,
+                                c_png,
+                                width=1320,
+                                height=660,
+                                source_footer=footer_text,
+                            )
+                            clean_mode = "live_webpage"
+                    except Exception:
+                        try:
+                            live_page.evaluate(_clear_isolation_script())
+                        except Exception:
+                            pass
+                        clean_mode = "rendered_card"
+
+                if clean_mode == "rendered_card":
+                    clean_html = build_clean_card_html(item, source_name=source_name)
+                    card_page.set_content(clean_html, wait_until="load")
+                    card_page.screenshot(path=str(c_png))
+
+                assets[c_key] = EvidenceCardAsset(
+                    asset_key=c_key,
+                    item_id=item_id,
+                    source_name=source_name,
+                    source_url=url,
+                    depth_level=first_depth,
+                    quote="",
+                    image_path=str(c_png),
+                    capture_mode=clean_mode,
+                )
+
             # Extract one clean non-stock lead photo per article (reusing the already-loaded live_page)
             if is_web and not is_bili and item is not None and not is_commercial_stock_photo(item.raw_text or "", url):
+                first_quote = targets[keys_for_item[0]][1] if keys_for_item else ""
                 if not force_recapture and p_png.is_file() and p_png.stat().st_size > 2048:
-                    first_k = keys_for_item[0]
                     assets[p_key] = EvidenceCardAsset(
                         asset_key=p_key,
                         item_id=item_id,
                         source_name=source_name,
                         source_url=url,
-                        depth_level=targets[first_k][2],
-                        quote=targets[first_k][1],
+                        depth_level=first_depth,
+                        quote=first_quote,
                         image_path=str(p_png),
                         capture_mode="live_webpage",
                     )
@@ -1062,14 +1462,13 @@ def capture_evidence_cards(
                                 photo_html = build_photo_card_html(data_uri, source_name, pub_str)
                                 card_page.set_content(photo_html, wait_until="load")
                                 card_page.screenshot(path=str(p_png))
-                                first_k = keys_for_item[0]
                                 assets[p_key] = EvidenceCardAsset(
                                     asset_key=p_key,
                                     item_id=item_id,
                                     source_name=source_name,
                                     source_url=url,
-                                    depth_level=targets[first_k][2],
-                                    quote=targets[first_k][1],
+                                    depth_level=first_depth,
+                                    quote=first_quote,
                                     image_path=str(p_png),
                                     capture_mode="live_webpage",
                                 )

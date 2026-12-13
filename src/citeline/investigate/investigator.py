@@ -377,6 +377,14 @@ class Investigator:
         self.max_retries = max_retries
 
     @staticmethod
+    def _is_cloud_llm(llm: Any) -> bool:
+        """Detect cloud OpenAI-compatible endpoints (128K-1M context) vs local 8GB VRAM engines."""
+        base = str(getattr(llm, "base_url", "") or "").lower().strip()
+        if not base:
+            return False
+        return not any(h in base for h in ("127.0.0.1", "localhost", "0.0.0.0", "::1"))
+
+    @staticmethod
     def _split_item_chunks(item: UnifiedItem, max_chars: int = 1800) -> list[str]:
         """Split a long raw_text into sentence-aligned chunks for focused 7B extraction."""
         text = item.raw_text
@@ -469,12 +477,23 @@ class Investigator:
             return (round(overlap + fresh_bonus, 3), auth_rank.get(x.actor_level, 0), x.published_at.timestamp())
 
         ranked = sorted(items, key=_item_relevance_key, reverse=True)
+        # Same-event isolation guard: keep the primary anchor item, drop unrelated items that only matched broad words
+        if len(ranked) > 1 and len(title_bg) >= 4:
+            filtered_ranked = [ranked[0]]
+            for cand in ranked[1:]:
+                head = f"{cand.title or ''}\n{cand.raw_text[:200]}"
+                hbg = {head[i : i + 2] for i in range(max(0, len(head) - 1))}
+                ov = len(title_bg & hbg) / max(1, len(title_bg))
+                if ov >= 0.16:
+                    filtered_ranked.append(cand)
+            ranked = filtered_ranked
         if max_items > 0 and len(ranked) > max_items:
             scoped_items = ranked[:max_items]
         else:
             scoped_items = ranked
         total_chars = sum(len(it.raw_text) for it in scoped_items)
-        if total_chars > 5000:
+        chunk_threshold = 18000 if self._is_cloud_llm(self.llm) else 5000
+        if total_chars > chunk_threshold:
             outcome = self._investigate_chunked(
                 topic_id=topic_id,
                 title=title,
@@ -625,10 +644,11 @@ class Investigator:
         seen_quotes: set[str] = set()
         total_attempts = 0
 
+        chunk_size = 12000 if self._is_cloud_llm(self.llm) else 2400
         for item in items:
             if len(merged_claims) >= max_claims_target:
                 break
-            for chunk in self._split_item_chunks(item, max_chars=2400):
+            for chunk in self._split_item_chunks(item, max_chars=chunk_size):
                 if len(merged_claims) >= max_claims_target:
                     break
                 try:

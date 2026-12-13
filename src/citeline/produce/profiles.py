@@ -34,6 +34,7 @@ class ShowProfile(BaseModel):
     show_chapter_bar: bool = Field(default=True)
     enable_intro_chime: bool = Field(default=True)
     enable_page_turn_sfx: bool = Field(default=True)
+    host_avatar_path: Optional[str] = Field(default=None)
 
     single_opening_template: str = Field(
         default="欢迎收看本期{show_name}。先来看{spoken_title}。",

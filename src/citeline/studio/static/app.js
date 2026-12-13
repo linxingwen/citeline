@@ -5,6 +5,7 @@ const state = {
   episodeDetail: null,
   shortlist: null,
   selectedTopics: [],
+  ingestedUrlMeta: {},
   activeJobId: null,
   lastJobId: null,
   eventSource: null,
@@ -48,40 +49,53 @@ async function refreshStatus() {
     if (st.llm.monitor_url) $("link-llm-monitor").href = st.llm.monitor_url;
 
     const sel = $("select-model");
-    const prev = sel.value || "smart";
+    const prev = sel.value || "";
     sel.innerHTML = "";
 
-    const grpAuto = document.createElement("optgroup");
-    grpAuto.label = "自动策略";
-    grpAuto.innerHTML =
-      `<option value="smart">智能分档（选品/简报 IQ2 · 深度 Q4）</option>` +
-      `<option value="">按 .env 默认（${escapeHtml(st.llm.configured_model || "auto")}）</option>`;
-    sel.appendChild(grpAuto);
-
+    let firstCloudVal = "";
     if (st.cloud_llm && st.cloud_llm.configured && (st.cloud_llm.models || []).length) {
       const grpCloud = document.createElement("optgroup");
-      grpCloud.label = `云端极速 (${st.cloud_llm.label || "Cloud"})`;
+      grpCloud.label = `云端主力 (${st.cloud_llm.label || "Cloud"})`;
       for (const cm of st.cloud_llm.models) {
         const opt = document.createElement("option");
         opt.value = `cloud:${cm}`;
         opt.textContent = `${st.cloud_llm.label || "Cloud"} · ${cm}`;
         grpCloud.appendChild(opt);
+        if (!firstCloudVal) firstCloudVal = opt.value;
       }
       sel.appendChild(grpCloud);
     }
 
-    if ((st.llm.models || []).length) {
-      const grpLocal = document.createElement("optgroup");
-      grpLocal.label = "本机免费 (Atomic Engine 8080)";
-      for (const m of st.llm.models) {
-        const opt = document.createElement("option");
-        opt.value = m;
-        opt.textContent = m;
-        grpLocal.appendChild(opt);
+    if (st.show_local_llm) {
+      const grpAuto = document.createElement("optgroup");
+      grpAuto.label = "本地策略";
+      grpAuto.innerHTML =
+        `<option value="smart">智能分档（选品/简报 IQ2 · 深度 Q4）</option>` +
+        `<option value="">按 .env 默认（${escapeHtml(st.llm.configured_model || "auto")}）</option>`;
+      sel.appendChild(grpAuto);
+      if ((st.llm.models || []).length) {
+        const grpLocal = document.createElement("optgroup");
+        grpLocal.label = "本机免费 (Atomic Engine 8080)";
+        for (const m of st.llm.models) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          grpLocal.appendChild(opt);
+        }
+        sel.appendChild(grpLocal);
       }
-      sel.appendChild(grpLocal);
+    } else if (!firstCloudVal) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = `按 .env 默认（${st.llm.configured_model || "auto"}）`;
+      sel.appendChild(opt);
     }
-    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+
+    if (prev && [...sel.options].some((o) => o.value === prev)) {
+      sel.value = prev;
+    } else if (firstCloudVal) {
+      sel.value = firstCloudVal;
+    }
 
     if (st.active_job && st.active_job.job_id !== state.activeJobId) {
       attachJobStream(st.active_job);
@@ -168,6 +182,7 @@ async function selectEpisode(episodeId) {
   $("btn-synth-import-open").classList.toggle("hidden", !isDeep);
 
   renderTopicQueue();
+  updateSelectedCount();
   renderBriefs(detail.briefs || []);
   renderQualityAndBranding(detail);
   renderScriptEval(detail.script_eval || null);
@@ -226,78 +241,226 @@ async function loadShortlist() {
   renderShortlistCards(sl);
 }
 
+function buildTopicCard(item, isProposal) {
+  const checked = state.selectedTopics.some((t) => t.title === item.title);
+  const isCovered = Boolean(item.history_match && item.history_match.relation === "duplicate_recent");
+  const isHighRisk = Boolean(item.compliance_warning && item.compliance_warning.includes("B站高危"));
+  const card = document.createElement("div");
+  card.className = `topic-card${checked ? " selected" : ""}${isCovered ? " is-covered" : ""}${isHighRisk ? " is-risk" : ""}`;
+
+  const scoreCls = item.score != null && item.score >= 7.5 ? "score-badge high" : "score-badge";
+  const tagParts = [];
+  if (item.topic_bucket) tagParts.push(`<span class="tag-chip fmt">${escapeHtml(item.topic_bucket)}</span>`);
+  else if (item.format) tagParts.push(`<span class="tag-chip fmt">${escapeHtml(item.format)}</span>`);
+  if (item.history_match && item.history_match.badge_text) {
+    const hmCls = isCovered ? "tag-chip dup" : "tag-chip followup";
+    tagParts.push(`<span class="${hmCls}">${escapeHtml(item.history_match.badge_text)}</span>`);
+  }
+  if (item.compliance_warning) {
+    tagParts.push(`<span class="tag-chip risk">${escapeHtml(item.compliance_warning)}</span>`);
+  }
+  if (item.source_status) tagParts.push(`<span class="tag-chip">${escapeHtml(item.source_status)}</span>`);
+  for (const s of (item.sources || []).slice(0, 4)) {
+    tagParts.push(`<span class="tag-chip src">${escapeHtml(s)}</span>`);
+  }
+
+  const angleText = item.editor_angle || item.editor_note || "";
+  const angleHtml = angleText ? `<div class="topic-angle">${escapeHtml(angleText)}</div>` : "";
+
+  const links = item.links || [];
+  const linksHtml = links.length
+    ? `<div class="topic-links">${links
+        .map(
+          (lk) =>
+            `<div class="topic-link-row"><span class="topic-link-src">${escapeHtml(lk.source)}${
+              lk.date ? " · " + escapeHtml(lk.date.slice(5)) : ""
+            }</span><a href="${escapeHtml(lk.url)}" target="_blank" rel="noopener">${escapeHtml(lk.title)}</a></div>`
+        )
+        .join("")}</div>`
+    : `<div class="topic-card-body">${escapeHtml(item.summary || "")}</div>`;
+
+  const gapHtml = item.silence_gap ? `<div class="topic-gap">提示：${escapeHtml(item.silence_gap)}</div>` : "";
+
+  card.innerHTML = `
+    <div class="topic-card-head">
+      <input type="checkbox" ${checked ? "checked" : ""} />
+      <div class="topic-card-title">${isProposal ? `<span class="badge bad">${escapeHtml(item.id)}</span> ` : ""}${escapeHtml(item.title)}</div>
+      ${item.score != null ? `<span class="${scoreCls}">${item.score}</span>` : ""}
+    </div>
+    ${tagParts.length ? `<div class="topic-tags">${tagParts.join("")}</div>` : ""}
+    ${angleHtml}
+    ${linksHtml}
+    ${gapHtml}
+  `;
+  const chk = card.querySelector("input");
+  chk.addEventListener("change", () => toggleTopicSelection(item, chk.checked, card));
+  card.addEventListener("click", (e) => {
+    if (e.target.closest("a") || e.target === chk) return;
+    chk.checked = !chk.checked;
+    toggleTopicSelection(item, chk.checked, card);
+  });
+  return card;
+}
+
+const rawTierState = { loaded: false, offset: 0, limit: 60, total: 0, hasMore: false, items: [] };
+
+function findCardDataByTitle(title) {
+  const sl = state.shortlist || {};
+  const pools = [
+    ...(sl.proposals || []),
+    ...(sl.candidates || []),
+    ...(sl.stage1_candidates || []),
+    ...(rawTierState.items || []),
+  ];
+  return pools.find((x) => x && x.title === title) || null;
+}
+
+function renderSelectedTier() {
+  const box = $("shortlist-selected");
+  const cntEl = $("tier-selected-count");
+  if (!box) return;
+  const list = state.selectedTopics || [];
+  if (cntEl) cntEl.textContent = `${list.length} 条`;
+  box.innerHTML = "";
+  if (!list.length) {
+    box.innerHTML = `<div class="muted" style="padding:10px;">尚未勾选选题，请在下方目录 1 / 目录 2 / 目录 3 中勾选（推荐 5–7 条）。</div>`;
+    return;
+  }
+  for (const t of list) {
+    const rich = findCardDataByTitle(t.title);
+    const cardData = rich || {
+      title: t.title,
+      keyword: t.keyword || "",
+      score: null,
+      format: "已选选题",
+      sources: [],
+      links: [],
+      summary: t.keyword ? `检索关键词：${t.keyword}` : "",
+    };
+    box.appendChild(buildTopicCard(cardData, false));
+  }
+}
+
+function syncCardCheckboxesByTitle(title, checked) {
+  for (const containerId of ["shortlist-proposals", "shortlist-candidates", "shortlist-stage1", "shortlist-raw-items"]) {
+    const cont = $(containerId);
+    if (!cont) continue;
+    for (const card of cont.querySelectorAll(".topic-card")) {
+      const titleEl = card.querySelector(".topic-card-title");
+      const rawTitle = titleEl ? titleEl.textContent.replace(/^P\d+\s+/, "").trim() : "";
+      if (rawTitle === title) {
+        const chk = card.querySelector("input[type='checkbox']");
+        if (chk) chk.checked = checked;
+        card.classList.toggle("selected", checked);
+      }
+    }
+  }
+}
+
+async function loadRawTierItems(reset = true) {
+  if (!state.currentEpisodeId) return;
+  const box = $("shortlist-raw-items");
+  const btnMore = $("btn-raw-more");
+  if (reset) {
+    rawTierState.offset = 0;
+    rawTierState.items = [];
+    box.innerHTML = `<div class="muted" style="padding:10px;">正在加载原始入库新闻...</div>`;
+  }
+  const q = ($("raw-filter-q")?.value || "").trim();
+  const src = ($("raw-filter-source")?.value || "").trim();
+  const days = parseInt($("raw-filter-days")?.value || "3", 10) || 3;
+  const qs = new URLSearchParams({
+    days: String(days),
+    q,
+    source: src,
+    limit: String(rawTierState.limit),
+    offset: String(rawTierState.offset),
+  });
+  const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/raw-items?${qs.toString()}`);
+  rawTierState.loaded = true;
+  rawTierState.total = res.total || 0;
+  rawTierState.hasMore = Boolean(res.has_more);
+  rawTierState.offset += (res.items || []).length;
+
+  const srcSel = $("raw-filter-source");
+  if (srcSel && srcSel.options.length <= 1 && (res.available_sources || []).length) {
+    const curVal = srcSel.value;
+    srcSel.innerHTML = `<option value="">全部来源媒体 (${res.available_sources.length})</option>` +
+      res.available_sources.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join("");
+    srcSel.value = curVal;
+  }
+
+  if (reset) box.innerHTML = "";
+  if (reset && !(res.items || []).length) {
+    box.innerHTML = `<div class="muted" style="padding:10px;">当前筛选条件下暂无原始入库新闻。</div>`;
+  } else {
+    for (const it of res.items || []) {
+      rawTierState.items.push(it);
+      box.appendChild(buildTopicCard(it, false));
+    }
+  }
+  renderSelectedTier();
+  $("tier-raw-count").textContent = `${rawTierState.total} 条`;
+  if (btnMore) {
+    btnMore.classList.toggle("hidden", !rawTierState.hasMore);
+    btnMore.textContent = `加载更多（已显示 ${rawTierState.offset} / ${rawTierState.total} 条）`;
+  }
+}
+
 function renderShortlistCards(sl) {
   const propBox = $("shortlist-proposals");
   const candBox = $("shortlist-candidates");
+  const s1Box = $("shortlist-stage1");
   propBox.innerHTML = "";
   candBox.innerHTML = "";
+  if (s1Box) s1Box.innerHTML = "";
 
-  const makeCard = (item, isProposal) => {
-    const checked = state.selectedTopics.some((t) => t.title === item.title);
-    const card = document.createElement("div");
-    card.className = `topic-card${checked ? " selected" : ""}`;
+  const cands = sl.candidates || [];
+  const s1Cands = sl.stage1_candidates || [];
 
-    const scoreCls = item.score != null && item.score >= 7.5 ? "score-badge high" : "score-badge";
-    const tagParts = [];
-    if (item.format) tagParts.push(`<span class="tag-chip fmt">${escapeHtml(item.format)}</span>`);
-    if (item.source_status) tagParts.push(`<span class="tag-chip">${escapeHtml(item.source_status)}</span>`);
-    for (const s of (item.sources || []).slice(0, 4)) {
-      tagParts.push(`<span class="tag-chip src">${escapeHtml(s)}</span>`);
+  for (const p of sl.proposals || []) propBox.appendChild(buildTopicCard(p, true));
+  for (const c of cands) candBox.appendChild(buildTopicCard(c, false));
+  if (s1Box) {
+    if (!s1Cands.length) {
+      s1Box.innerHTML = `<div class="muted" style="padding:10px;">当前没有未进目录 1 的其余聚类事件。</div>`;
+    } else {
+      for (const sc of s1Cands) s1Box.appendChild(buildTopicCard(sc, false));
     }
+  }
 
-    const angleText = item.editor_angle || item.editor_note || "";
-    const angleHtml = angleText ? `<div class="topic-angle">${escapeHtml(angleText)}</div>` : "";
+  const topCntEl = $("tier-top-count");
+  if (topCntEl) topCntEl.textContent = `${cands.length} 条`;
+  const s1CntEl = $("tier-stage1-count");
+  if (s1CntEl) s1CntEl.textContent = `${s1Cands.length} 条`;
+  const rawCntEl = $("tier-raw-count");
+  if (rawCntEl) rawCntEl.textContent = `${sl.raw_recent_count || 0} 条`;
 
-    const links = item.links || [];
-    const linksHtml = links.length
-      ? `<div class="topic-links">${links
-          .map(
-            (lk) =>
-              `<div class="topic-link-row"><span class="topic-link-src">${escapeHtml(lk.source)}${
-                lk.date ? " · " + escapeHtml(lk.date.slice(5)) : ""
-              }</span><a href="${escapeHtml(lk.url)}" target="_blank" rel="noopener">${escapeHtml(lk.title)}</a></div>`
-          )
-          .join("")}</div>`
-      : `<div class="topic-card-body">${escapeHtml(item.summary || "")}</div>`;
-
-    const gapHtml = item.silence_gap ? `<div class="topic-gap">提示：${escapeHtml(item.silence_gap)}</div>` : "";
-
-    card.innerHTML = `
-      <div class="topic-card-head">
-        <input type="checkbox" ${checked ? "checked" : ""} />
-        <div class="topic-card-title">${isProposal ? `<span class="badge bad">${escapeHtml(item.id)}</span> ` : ""}${escapeHtml(item.title)}</div>
-        ${item.score != null ? `<span class="${scoreCls}">${item.score}</span>` : ""}
-      </div>
-      ${tagParts.length ? `<div class="topic-tags">${tagParts.join("")}</div>` : ""}
-      ${angleHtml}
-      ${linksHtml}
-      ${gapHtml}
-    `;
-    const chk = card.querySelector("input");
-    chk.addEventListener("change", () => toggleTopicSelection(item, chk.checked, card));
-    card.addEventListener("click", (e) => {
-      if (e.target.closest("a") || e.target === chk) return;
-      chk.checked = !chk.checked;
-      toggleTopicSelection(item, chk.checked, card);
-    });
-    return card;
-  };
-
-  for (const p of sl.proposals || []) propBox.appendChild(makeCard(p, true));
-  for (const c of sl.candidates || []) candBox.appendChild(makeCard(c, false));
+  rawTierState.loaded = false;
+  const rawBoxEl = $("tier-raw-box");
+  if (rawBoxEl && rawBoxEl.open) {
+    loadRawTierItems(true).catch(() => {});
+  }
+  renderSelectedTier();
   updateSelectedCount();
 }
 
 async function toggleTopicSelection(item, checked, cardEl) {
   if (checked) {
     if (!state.selectedTopics.some((t) => t.title === item.title)) {
-      state.selectedTopics.push({ title: item.title, keyword: item.keyword || "" });
+      const urls = (item.links || []).map((l) => l && l.url).filter(Boolean);
+      state.selectedTopics.push({
+        title: item.title,
+        keyword: item.search_keyword || item.keyword || "",
+        urls,
+      });
     }
     cardEl.classList.add("selected");
   } else {
     state.selectedTopics = state.selectedTopics.filter((t) => t.title !== item.title);
     cardEl.classList.remove("selected");
   }
+  syncCardCheckboxesByTitle(item.title, checked);
+  renderSelectedTier();
   updateSelectedCount();
   renderTopicQueue();
   try {
@@ -310,36 +473,205 @@ async function toggleTopicSelection(item, checked, cardEl) {
 }
 
 function updateSelectedCount() {
-  $("selected-count").textContent = `已勾选 ${state.selectedTopics.length} 条`;
+  const el = $("selected-count");
+  if (!el) return;
+  const count = state.selectedTopics.length;
+  const track = state.episodeDetail?.meta?.track || "reference";
+  if (track === "reference") {
+    if (count >= 5 && count <= 7) {
+      el.className = "capacity-badge ok";
+      el.textContent = `已勾选 ${count} 条（推荐 5–7 条 · 达标）`;
+    } else if (count < 5) {
+      el.className = "capacity-badge warn";
+      el.textContent = `已勾选 ${count} 条（推荐 5–7 条 · 偏少）`;
+    } else {
+      el.className = "capacity-badge over";
+      el.textContent = `已勾选 ${count} 条（推荐 5–7 条 · 偏多）`;
+    }
+    return;
+  }
+  el.className = "muted";
+  el.textContent = `已勾选 ${count} 条`;
+}
+
+function resolveBoundUrlLabel(url, topic) {
+  const meta = state.ingestedUrlMeta[url];
+  if (meta) {
+    const src = meta.source_name ? `${meta.source_name} · ` : "";
+    const ttl = meta.title || url;
+    const chars = meta.char_count ? ` (${meta.char_count}字)` : "";
+    return `${src}${ttl}${chars}`;
+  }
+  const rich = findCardDataByTitle(topic?.title || "");
+  if (rich && Array.isArray(rich.links)) {
+    const hit = rich.links.find((l) => l && l.url === url);
+    if (hit) {
+      const src = hit.source ? `${hit.source} · ` : "";
+      return `${src}${hit.title || url}`;
+    }
+  }
+  try {
+    const u = new URL(url);
+    return `${u.hostname.replace(/^www\./, "")}${u.pathname.slice(0, 28)}`;
+  } catch {
+    return String(url).slice(0, 44);
+  }
+}
+
+function buildEnrichedTopics() {
+  return state.selectedTopics.map((t) => {
+    const baseUrls = Array.isArray(t.urls) ? t.urls.filter(Boolean) : [];
+    if (baseUrls.length) return { ...t, urls: baseUrls };
+    const rich = findCardDataByTitle(t.title);
+    const urls = rich ? (rich.links || []).map((l) => l && l.url).filter(Boolean) : [];
+    return { ...t, urls };
+  });
+}
+
+async function syncSelectedTopicsToServer() {
+  if (!state.currentEpisodeId) return;
+  try {
+    await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selected_topics: buildEnrichedTopics() }),
+    });
+  } catch {}
+}
+
+async function reinvestigateSingleTopic(idx) {
+  const topics = buildEnrichedTopics();
+  const target = topics[idx];
+  if (!target || !(target.title || "").trim()) {
+    return showToast("请先填写该条选题的标题");
+  }
+  try {
+    const job = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/investigate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        topics,
+        topic_indices: [idx],
+        web_supplement: $("inv-web-sup").checked,
+        max_items: Number($("inv-max-items").value) || 5,
+        model: getSelectedModel(),
+        extra_args: $("inv-extra-args").value,
+      }),
+    });
+    attachJobStream(job);
+  } catch (err) {
+    showToast(`重核本条失败：${err.message}`);
+  }
+}
+
+async function ingestUrlForTopic(idx, urlInput, submitBtn, statusEl) {
+  const url = (urlInput.value || "").trim();
+  if (!url) return showToast("请先粘贴完整链接");
+  submitBtn.disabled = true;
+  statusEl.textContent = "正在抓取并校验正文...";
+  statusEl.className = "q-ingest-status muted";
+  try {
+    await syncSelectedTopicsToServer();
+    const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/reach-ingest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url,
+        topic_index: idx,
+        auto_reinvestigate: true,
+        model: getSelectedModel(),
+        max_items: Number($("inv-max-items").value) || 5,
+      }),
+    });
+    if (res.item) {
+      state.ingestedUrlMeta[url] = res.item;
+      if (res.item.url) state.ingestedUrlMeta[res.item.url] = res.item;
+    }
+    if (Array.isArray(res.selected_topics)) {
+      state.selectedTopics = res.selected_topics;
+    }
+    const fetchedTitle = res.item?.title || res.item?.source_name || "外部链接";
+    const chars = res.item?.char_count || 0;
+    showToast(`已入库「${fetchedTitle.slice(0, 24)}」（${chars} 字），正在重核第 ${idx + 1} 条`);
+    renderTopicQueue();
+    updateSelectedCount();
+    if (res.job) attachJobStream(res.job);
+  } catch (err) {
+    statusEl.textContent = err.message;
+    statusEl.className = "q-ingest-status err";
+    showToast(err.message);
+  } finally {
+    submitBtn.disabled = false;
+  }
 }
 
 function renderTopicQueue() {
   const box = $("topic-queue");
   box.innerHTML = "";
   if (!state.selectedTopics.length) {
-    box.innerHTML = `<div class="muted">暂无待核查选题。可从「01 选品台」勾选，或点击「+ 手动加 1 条选题」。</div>`;
+    box.innerHTML = `<div class="muted">暂无待核查选题。可从「01 选品台」勾选，或点击「+ 手动加 1 条选题」/「+ 贴外部链接新增一条选题」。</div>`;
     return;
   }
   state.selectedTopics.forEach((t, idx) => {
+    const urls = Array.isArray(t.urls) ? t.urls.filter(Boolean) : [];
+    const urlsHtml = urls.length
+      ? `<span class="q-url-count">已绑 ${urls.length} 条链接</span>` +
+        urls
+          .map((u) => {
+            const label = resolveBoundUrlLabel(u, t);
+            return `<a class="q-url-chip" href="${escapeHtml(u)}" target="_blank" rel="noopener" title="${escapeHtml(u)}">${escapeHtml(label)}</a>`;
+          })
+          .join("")
+      : `<span class="q-url-count empty">尚未绑定实证链接（可点右侧「+ 补证链接」一键补入）</span>`;
+
     const row = document.createElement("div");
     row.className = "queue-row";
     row.innerHTML = `
-      <input type="text" class="q-title" value="${escapeHtml(t.title)}" placeholder="选题标题" />
-      <input type="text" class="q-kw" value="${escapeHtml(t.keyword || "")}" placeholder="检索关键词（可选）" />
-      <div class="inline-actions">
-        <button class="btn btn-outline btn-sm btn-local-search" title="0 成本秒搜本地归档里的财媒/一线报道">查本地财媒</button>
-        <button class="btn btn-outline btn-sm btn-ai-search" title="复制联网补搜提示词给网页版 AI">网页 AI 补搜</button>
-        <button class="btn btn-outline btn-sm btn-remove">移除</button>
+      <div class="queue-main">
+        <span class="queue-idx mono">${idx + 1}</span>
+        <input type="text" class="q-title" value="${escapeHtml(t.title)}" placeholder="选题标题" />
+        <input type="text" class="q-kw" value="${escapeHtml(t.keyword || "")}" placeholder="检索关键词（可选）" />
+        <div class="inline-actions queue-actions">
+          <button class="btn btn-dark btn-sm btn-add-url" title="为本条选题贴入外部报道/公告链接，自动抓取入库并仅重核本条">+ 补证链接</button>
+          <button class="btn btn-outline btn-sm btn-reinvestigate" title="仅重核本条选题（不重跑其余选题）">重核本条</button>
+          <button class="btn btn-outline btn-sm btn-local-search" title="0 成本秒搜本地归档里的财媒/一线报道">查本地财媒</button>
+          <button class="btn btn-outline btn-sm btn-ai-search" title="复制联网补搜提示词给网页版 AI">网页 AI 补搜</button>
+          <button class="btn btn-outline btn-sm btn-remove">移除</button>
+        </div>
+      </div>
+      <div class="queue-url-meta">${urlsHtml}</div>
+      <div class="queue-ingest-drawer hidden">
+        <input type="text" class="q-ingest-url grow-input" placeholder="粘贴该条新闻的补充报道/公告直达链接（http/https）..." />
+        <button class="btn btn-accent btn-sm btn-ingest-submit">一键入库并重核本条</button>
+        <span class="q-ingest-status muted"></span>
       </div>
     `;
     row.querySelector(".q-title").addEventListener("input", (e) => { state.selectedTopics[idx].title = e.target.value; });
     row.querySelector(".q-kw").addEventListener("input", (e) => { state.selectedTopics[idx].keyword = e.target.value; });
     row.querySelector(".btn-local-search").addEventListener("click", () => searchLocalMediaForTopic(state.selectedTopics[idx]));
     row.querySelector(".btn-ai-search").addEventListener("click", () => copyWebAiSearchPrompt(state.selectedTopics[idx]));
+    row.querySelector(".btn-reinvestigate").addEventListener("click", () => reinvestigateSingleTopic(idx));
+
+    const drawer = row.querySelector(".queue-ingest-drawer");
+    const urlInput = row.querySelector(".q-ingest-url");
+    const submitBtn = row.querySelector(".btn-ingest-submit");
+    const statusEl = row.querySelector(".q-ingest-status");
+
+    row.querySelector(".btn-add-url").addEventListener("click", () => {
+      const opening = drawer.classList.contains("hidden");
+      drawer.classList.toggle("hidden", !opening);
+      if (opening) urlInput.focus();
+    });
+    submitBtn.addEventListener("click", () => ingestUrlForTopic(idx, urlInput, submitBtn, statusEl));
+    urlInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") ingestUrlForTopic(idx, urlInput, submitBtn, statusEl);
+    });
+
     row.querySelector(".btn-remove").addEventListener("click", () => {
       state.selectedTopics.splice(idx, 1);
       renderTopicQueue();
       updateSelectedCount();
+      syncSelectedTopicsToServer();
     });
     box.appendChild(row);
   });
@@ -582,6 +914,13 @@ function renderPublish(detail) {
   rerenderBtn.title = canRerender
     ? "仅替换了证据卡 PNG 后，跳过 TTS 配音快速重压视频"
     : "请先点击左侧「闸门 3：全量配音渲染 + 封面」完成首次出片";
+  const jyBtn = $("btn-export-jianying");
+  if (jyBtn) {
+    jyBtn.disabled = !canRerender;
+    jyBtn.title = canRerender
+      ? "一键导出多轨解耦剪映草稿（每张证据卡/字幕/头像/音效独立可拖）"
+      : "请先完成闸门 3 渲染后再导出剪映草稿";
+  }
 
   const vBox = $("video-preview-wrap");
   if (detail.mp4s && detail.mp4s.length) {
@@ -641,7 +980,9 @@ function attachJobStream(job) {
     $("job-title").textContent = `${ok ? "已完成" : "执行结束（" + finalJob.status + "）"}：${finalJob.title}`;
     showToast(ok ? `任务完成：${finalJob.title}` : `任务未成功（${finalJob.status}），可点右下角复制报错`);
     await refreshStatus();
-    if (state.currentEpisodeId) await selectEpisode(state.currentEpisodeId);
+    if (state.currentEpisodeId) {
+      await loadEpisodes(state.currentEpisodeId);
+    }
   });
   es.onerror = () => {
     // Allow browser auto-reconnect while running
@@ -742,17 +1083,19 @@ function wireEvents() {
   $("btn-ref-ai-pick").addEventListener("click", () => {
     const md = state.shortlist?.markdown || "";
     if (!md) return showToast("请先运行采集与选品生成 shortlist.md");
-    const prompt =
-      "这是本期《引线简报》（对标《参考信息》风格）生成的 shortlist.md。\n" +
-      "请帮我从中挑出 **4 条** 最值得做成一期 5–7 分钟快节奏新闻拼盘的组合：\n" +
-      "1. 优先选有明确制度/规则变化、宏观数据反差或公共公平争议的新闻，剔除例行会议与日常央行逆回购；\n" +
-      "2. 4 条之间尽量覆盖不同领域（如法治/宏观数据/民生监管/产业规则）或不同地域；\n" +
-      "3. 严禁合并成深度大议题，保持 4 条独立短评结构；\n" +
-      "4. 输出：4 条编号 + 建议口播标题 + 一句话入选理由 + 每条核查建议关键词。\n\n" +
-      md;
+    const basePrompt =
+      state.shortlist?.reference_pick_prompt ||
+      state.status?.reference_pick_prompt ||
+      "这是本期《引线简报》（对标《参考信息》风格，5–7 条跨题材新闻拼盘，默认推荐 6 条）生成的 shortlist.md。\n" +
+        "请帮我从中挑出 **5–7 条（默认推荐 6 条）** 最值得做成一期 7–10 分钟快节奏新闻拼盘的组合：\n" +
+        "1. 优先选有明确制度/规则变化、宏观数据反差、跨国科技博弈或公共公平争议的新闻，剔除例行会议与日常央行逆回购；\n" +
+        "2. 5–7 条之间尽量覆盖多元《参考信息》题材桶（国际与跨国科技 / 民生政策 / 宏观产业 / 制度张力 / 司法问责 / 社会切面）；\n" +
+        "3. 严禁合并成深度大议题，保持 5–7 条独立短评拼盘结构；\n" +
+        "4. 输出：5–7 条编号（默认 6 条）+ 建议口播标题 + 所属题材桶 + 一句话入选理由 + 每条核查建议关键词。";
+    const prompt = `${basePrompt}\n\n${md}`;
     openBridgeModal({
-      title: "借力网页版 AI：《参考信息》4 条拼盘选品参谋",
-      desc: "点击「一键复制全部」发给网页版 AI；看完它的 4 条推荐后，回到本页直接勾选那 4 张卡片即可进入核查。",
+      title: "借力网页版 AI：《参考信息》5–7 条跨题材拼盘选品参谋",
+      desc: "点击「一键复制全部」发给网页版 AI；看完它的 5–7 条推荐（默认推荐 6 条）后，回到本页直接勾选对应卡片即可进入核查。",
       text: prompt,
       readonly: true,
       showCopy: true,
@@ -814,10 +1157,18 @@ function wireEvents() {
   $("btn-add-manual-topic").addEventListener("click", () => {
     state.selectedTopics.push({ title: "", keyword: "" });
     renderTopicQueue();
+    updateSelectedCount();
   });
 
   $("btn-run-investigate").addEventListener("click", async () => {
-    const valid = state.selectedTopics.filter((t) => (t.title || "").trim());
+    const valid = state.selectedTopics
+      .filter((t) => (t.title || "").trim())
+      .map((t) => {
+        if (t.urls && t.urls.length) return t;
+        const rich = findCardDataByTitle(t.title);
+        const urls = rich ? (rich.links || []).map((l) => l && l.url).filter(Boolean) : [];
+        return { ...t, urls };
+      });
     if (!valid.length) return showToast("请先至少勾选或填写 1 条选题");
     try {
       const job = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/investigate`, {
@@ -835,18 +1186,57 @@ function wireEvents() {
     } catch (err) { showToast(err.message); }
   });
 
-  $("btn-reach-ingest").addEventListener("click", async () => {
-    const url = $("reach-url-input").value.trim();
+  $("btn-toggle-new-topic-reach")?.addEventListener("click", () => {
+    const bar = $("new-topic-reach-bar");
+    if (!bar) return;
+    const opening = bar.classList.contains("hidden");
+    bar.classList.toggle("hidden", !opening);
+    if (opening) $("reach-new-topic-url")?.focus();
+  });
+
+  const submitNewTopicFromUrl = async () => {
+    const input = $("reach-new-topic-url");
+    const btn = $("btn-reach-new-topic");
+    const url = (input?.value || "").trim();
     if (!url) return showToast("请先粘贴完整链接");
+    if (btn) btn.disabled = true;
     try {
-      const job = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/reach-ingest`, {
+      await syncSelectedTopicsToServer();
+      const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/reach-ingest`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({
+          url,
+          create_new_topic: true,
+          auto_reinvestigate: true,
+          model: getSelectedModel(),
+          max_items: Number($("inv-max-items").value) || 5,
+        }),
       });
-      $("reach-url-input").value = "";
-      attachJobStream(job);
-    } catch (err) { showToast(err.message); }
+      if (res.item) {
+        state.ingestedUrlMeta[url] = res.item;
+        if (res.item.url) state.ingestedUrlMeta[res.item.url] = res.item;
+      }
+      if (Array.isArray(res.selected_topics)) {
+        state.selectedTopics = res.selected_topics;
+      }
+      if (input) input.value = "";
+      $("new-topic-reach-bar")?.classList.add("hidden");
+      renderTopicQueue();
+      updateSelectedCount();
+      const fetchedTitle = res.item?.title || res.item?.source_name || "外部链接";
+      const chars = res.item?.char_count || 0;
+      showToast(`已抓取「${fetchedTitle.slice(0, 24)}」（${chars} 字）并新增选题开始核查`);
+      if (res.job) attachJobStream(res.job);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+  $("btn-reach-new-topic")?.addEventListener("click", submitNewTopicFromUrl);
+  $("reach-new-topic-url")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") submitNewTopicFromUrl();
   });
 
   const triggerProduce = async (stage) => {
@@ -896,12 +1286,13 @@ function wireEvents() {
   });
 
   $("btn-copy-vo-ai").addEventListener("click", async () => {
-    const prompt =
-      "这是 Citeline 生成的 vo_lines.txt，请帮我做口语化润色，去掉书面味。\n" +
-      "硬约束：1) 严禁增删任何事实、数字、年份、人名或机构名；2) 保持原行结构，单行不超过 56 字；3) 保持新闻客观中立语气。\n\n" +
-      $("vo-editor").value;
-    await navigator.clipboard.writeText(prompt);
-    showToast("已复制口播稿与零幻觉润色提示词");
+    try {
+      const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/polish-bundle`);
+      await navigator.clipboard.writeText(res.bundle);
+      showToast(`已一键复制完整润色包（含 ${res.issues_count} 项待优化问题 + ${res.briefs_count} 份核查事实 + 原稿），可直接发给网页 AI`);
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   $("btn-rerender").addEventListener("click", async () => {
@@ -914,6 +1305,27 @@ function wireEvents() {
       attachJobStream(job);
     } catch (err) { showToast(err.message); }
   });
+
+  const exportJyBtn = $("btn-export-jianying");
+  if (exportJyBtn) {
+    exportJyBtn.addEventListener("click", async () => {
+      exportJyBtn.disabled = true;
+      const oldText = exportJyBtn.textContent;
+      exportJyBtn.textContent = "导出草稿中...";
+      try {
+        const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/export-jianying`, {
+          method: "POST",
+        });
+        const t = res.tracks || {};
+        showToast(`已导出剪映草稿「${res.draft_name}」（${t.evidence_card_clips || 0}张卡 / ${t.subtitle_clips || 0}条字幕），打开剪映即可编辑`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        exportJyBtn.disabled = false;
+        exportJyBtn.textContent = oldText;
+      }
+    });
+  }
 
   $("btn-copy-desc").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("pub-desc-text").value);
@@ -937,6 +1349,26 @@ function wireEvents() {
     const res = await api(`/api/jobs/${encodeURIComponent(jid)}/error-bundle`);
     await navigator.clipboard.writeText(res.bundle);
     showToast("已复制报错诊断包，可直接粘贴给网页版 AI");
+  });
+
+  // 3-tier shortlist collapsible raw-items lazy loader & filter
+  const tierRawBox = $("tier-raw-box");
+  if (tierRawBox) {
+    tierRawBox.addEventListener("toggle", () => {
+      if (tierRawBox.open && !rawTierState.loaded) {
+        loadRawTierItems(true).catch((err) => showToast(err.message));
+      }
+    });
+  }
+  const triggerRawSearch = () => loadRawTierItems(true).catch((err) => showToast(err.message));
+  $("btn-raw-search")?.addEventListener("click", triggerRawSearch);
+  $("raw-filter-source")?.addEventListener("change", triggerRawSearch);
+  $("raw-filter-days")?.addEventListener("change", triggerRawSearch);
+  $("raw-filter-q")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") triggerRawSearch();
+  });
+  $("btn-raw-more")?.addEventListener("click", () => {
+    loadRawTierItems(false).catch((err) => showToast(err.message));
   });
 }
 

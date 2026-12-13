@@ -153,7 +153,10 @@ def test_evidence_card_html_and_fallback_capture(tmp_path: Path) -> None:
     assert "澎湃新闻" in html_doc
 
     assets = capture_evidence_cards(brief, store, tmp_path / "cards", use_playwright=False)
-    assert len(assets) == 3
+    highlight_assets = {k: v for k, v in assets.items() if not k.startswith("clean_")}
+    clean_assets = {k: v for k, v in assets.items() if k.startswith("clean_")}
+    assert len(highlight_assets) == 3
+    assert len(clean_assets) == 3
     for asset in assets.values():
         assert Path(asset.image_path).exists()
         assert asset.capture_mode == "rendered_card"
@@ -1025,4 +1028,487 @@ def test_exact_span_reanchoring_and_tie_continuity_prevents_underline_mismatch(t
     gas_key = make_asset_key(gas_lines[0].evidence_item_id or "", gas_lines[0].highlight_quote or "")
     assert impact_key in assets
     assert gas_key in assets
+
+
+def test_six_and_seven_story_episode_chapter_ordinals_compact_labels_and_adaptive_bar(tmp_path: Path) -> None:
+    base_brief, store = _make_sample_brief_and_store(tmp_path / "cap_arch")
+    long_titles = [
+        "国家统计局：2026年11月份全国居民消费价格同比上涨0.6%",
+        "关于推进县域医疗卫生服务体系高质量发展的实施意见",
+        "跨境芯片出口管制新规引发全球产业链重构争议",
+        "多地新能源车险定价规则调整与车主保费变化调查",
+        "最高检发布金融领域新型隐性腐败职务犯罪典型案例",
+        "地方国企债务置换进度与财政预算约束机制核查",
+        "城市老旧小区加装电梯补贴标准与业主分摊机制纠纷",
+    ]
+    pairs = [
+        (
+            base_brief.model_copy(
+                update={
+                    "topic_id": f"cap_t{idx + 1}",
+                    "title": title,
+                    "short_label": None,
+                }
+            ),
+            store,
+        )
+        for idx, title in enumerate(long_titles)
+    ]
+
+    ep6 = build_episode_script(pairs[:6], max_claims_per_topic=1)
+    assert len(ep6.chapters) == 6
+    assert [ch.label.split("·", 1)[0] for ch in ep6.chapters] == ["一", "二", "三", "四", "五", "六"]
+    for ch in ep6.chapters:
+        short_part = ch.label.split("·", 1)[1]
+        assert 2 <= len(short_part) <= 7
+
+    ep7 = build_episode_script(pairs, max_claims_per_topic=1)
+    assert len(ep7.chapters) == 7
+    assert [ch.label.split("·", 1)[0] for ch in ep7.chapters] == ["一", "二", "三", "四", "五", "六", "七"]
+    for ch in ep7.chapters:
+        short_part = ch.label.split("·", 1)[1]
+        assert 2 <= len(short_part) <= 7
+
+    assets = capture_evidence_cards(base_brief, store, tmp_path / "cap_cards", use_playwright=False)
+    timeline = {
+        "duration": float(len(ep7.lines)),
+        "sentences": [
+            {"i": ln.line_id, "text": ln.display_text, "a": float(ln.line_id), "b": float(ln.line_id + 1)}
+            for ln in ep7.lines
+        ],
+    }
+    manifest = build_render_manifest(ep7, timeline, assets)
+    player_html = build_player_html(manifest)
+    assert "spans.length >= 8 ? 16 : (spans.length >= 7 ? 18 : (spans.length >= 5 ? 21 : 24))" in player_html
+    assert "segW < 180 ? Math.min(baseFontPx, 17) : baseFontPx" in player_html
+
+
+def test_sync_script_from_vo_lines_supports_line_additions_and_deletions(tmp_path: Path) -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, sync_script_from_vo_lines
+
+    orig = VideoScript(
+        topic_id="sync_ep",
+        title="同步测试",
+        chapters=[
+            {"chapter_id": "ep_t1", "label": "一·医保结算", "title": "医保跨省结算"},
+            {"chapter_id": "ep_t2", "label": "二·汽车出口", "title": "汽车出口破千万"},
+        ],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1",
+                display_text="欢迎收看本期引线简报", spoken_text="欢迎收看本期引线简报",
+                shot_type="host_center", tts_group=0,
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1",
+                display_text="全国跨省异地就医直接结算3.4亿人次", spoken_text="全国跨省异地就医直接结算3.4亿人次",
+                evidence_item_id="item_med", highlight_quote="直接结算3.4亿人次",
+                shot_type="editorial_clipping", tts_group=1,
+            ),
+            ScriptLine(
+                line_id=2, chapter_id="ep_t2", claim_id="C2",
+                display_text="我国汽车出口1030.3万辆", spoken_text="我国汽车出口1030.3万辆",
+                evidence_item_id="item_auto", highlight_quote="汽车出口1030.3万辆",
+                shot_type="editorial_clipping", tts_group=2,
+            ),
+            ScriptLine(
+                line_id=3, chapter_id="ep_t2", claim_id="C2",
+                display_text="好的，本期引线简报就是这些，我们下期再见", spoken_text="好的，本期引线简报就是这些，我们下期再见",
+                shot_type="host_center", tts_group=3,
+            ),
+        ],
+    )
+    # Web AI adds 2 extra lines (4 -> 6 lines total) across chapters
+    vo_path = tmp_path / "vo_lines.txt"
+    vo_path.write_text(
+        "# topic: sync_ep\n"
+        "# title: 同步测试\n"
+        "# chapter: ep_t1\n"
+        "欢迎收看本期引线简报，先看医保。 || 欢迎收看本期引线简报，先看医保。\n"
+        "全国跨省异地就医直接结算3.4亿人次。 || 全国跨省异地就医直接结算3.4亿人次。\n"
+        "医保钱包2.0上线后，跨省共济持续减轻群众垫付压力。 || 医保钱包2.0上线后，跨省共济持续减轻群众垫付压力。\n"
+        "# chapter: ep_t2\n"
+        "我国汽车出口1030.3万辆。 || 我国汽车出口1030.3万辆。\n"
+        "出口结构正加速向新能源转型。 || 出口结构正加速向新能源转型。\n"
+        "好的，本期引线简报就是这些，我们下期再见。 || 好的，本期引线简报就是这些，我们下期再见。\n",
+        encoding="utf-8",
+    )
+
+    synced = sync_script_from_vo_lines(orig, vo_path)
+    gids = sorted({ln.tts_group for ln in synced.lines})
+    # Must map 1-to-1 to all 6 vo_lines entries (0..5), never silently skipping sync!
+    assert gids == [0, 1, 2, 3, 4, 5]
+    # Added line in ep_t1 (gid=2) inherits ep_t1 evidence card; added line in ep_t2 (gid=4) inherits ep_t2 card
+    assert all(ln.chapter_id == "ep_t1" and ln.evidence_item_id == "item_med" for ln in synced.lines if ln.tts_group == 2)
+    assert all(ln.chapter_id == "ep_t2" and ln.evidence_item_id == "item_auto" for ln in synced.lines if ln.tts_group == 4)
+    assert synced.lines[0].shot_type == "host_center"
+    assert synced.lines[-1].shot_type == "host_center"
+
+
+def test_sync_vo_lines_reanchors_from_brief_claims(tmp_path: Path) -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, sync_script_from_vo_lines
+
+    store = ArchiveStore(tmp_path / "reanchor_brief_arch")
+    ts = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    raw1 = "检察机关通报称，某国企原负责人通过影子公司非法获利520万元。"
+    raw9 = "在另一起典型案例中，某地电气公司通过虚构业务合同套现1280万元，法院判处主犯有期徒刑十年。"
+    item1 = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="最高检发布",
+        published_at=ts,
+        collected_at=ts,
+        url="https://example.com/case1",
+        raw_text=raw1,
+    )
+    item9 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="新华社",
+        published_at=ts,
+        collected_at=ts,
+        url="https://example.com/case9",
+        raw_text=raw9,
+    )
+    store.save(item1)
+    store.save(item9)
+
+    q1 = "某国企原负责人通过影子公司非法获利520万元"
+    q9 = "某地电气公司通过虚构业务合同套现1280万元，法院判处主犯有期徒刑十年"
+    brief = InvestigationBrief(
+        topic_id="topic_cases",
+        title="最高检发布新型隐性腐败典型案例",
+        claims=[
+            FactClaim(
+                claim_id="C1",
+                statement=raw1,
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[CitationSpan(item_id=item1.item_id, quote=q1, char_start=raw1.index(q1), char_end=raw1.index(q1) + len(q1))],
+                event_time=datetime(2026, 12, 8, tzinfo=timezone.utc),
+                actor="最高检",
+            ),
+            FactClaim(
+                claim_id="C9",
+                statement=raw9,
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[CitationSpan(item_id=item9.item_id, quote=q9, char_start=raw9.index(q9), char_end=raw9.index(q9) + len(q9))],
+                event_time=datetime(2026, 12, 9, tzinfo=timezone.utc),
+                actor="人民法院",
+            ),
+        ],
+        stop_reason="done",
+    )
+
+    # Initial script only picked C1 (item1); C9 was in brief.claims but not in script.lines
+    orig = VideoScript(
+        topic_id="ep_cases",
+        title="典型案例播报",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·典型案例", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1",
+                display_text="欢迎收看本期引线简报", spoken_text="欢迎收看本期引线简报",
+                evidence_item_id=item1.item_id, highlight_quote=q1, source_name="最高检发布",
+                shot_type="host_center", tts_group=0,
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1",
+                display_text="某国企原负责人通过影子公司非法获利520万元",
+                spoken_text="某国企原负责人通过影子公司非法获利520万元",
+                evidence_item_id=item1.item_id, highlight_quote=q1, source_name="最高检发布",
+                shot_type="editorial_clipping", tts_group=1,
+            ),
+            ScriptLine(
+                line_id=2, chapter_id="ep_t1", claim_id="C1",
+                display_text="好的，本期引线简报就是这些，我们下期再见",
+                spoken_text="好的，本期引线简报就是这些，我们下期再见",
+                evidence_item_id=item1.item_id, source_name="最高检发布",
+                shot_type="host_center", tts_group=2,
+            ),
+        ],
+    )
+
+    vo_path = tmp_path / "vo_lines.txt"
+    vo_path.write_text(
+        "# chapter: ep_t1\n"
+        "欢迎收看本期引线简报。 || 欢迎收看本期引线简报。\n"
+        "某国企原负责人通过影子公司非法获利520万元。 || 某国企原负责人通过影子公司非法获利520万元。\n"
+        "某地电气公司通过虚构业务合同套现1280万元，法院判处主犯有期徒刑十年。 || 某地电气公司通过虚构业务合同套现1280万元，法院判处主犯有期徒刑十年。\n"
+        "好的，本期引线简报就是这些，我们下期再见。 || 好的，本期引线简报就是这些，我们下期再见。\n",
+        encoding="utf-8",
+    )
+
+    synced = sync_script_from_vo_lines(orig, vo_path, briefs_and_stores=[(brief, store)])
+    c9_lines = [ln for ln in synced.lines if ln.tts_group == 2]
+    assert c9_lines
+    assert all(ln.claim_id == "C9" for ln in c9_lines)
+    assert all(ln.evidence_item_id == item9.item_id for ln in c9_lines)
+    assert all(ln.source_name == "新华社" for ln in c9_lines)
+    assert all(ln.shot_type == "editorial_clipping" for ln in c9_lines)
+    assert any("1280万元" in (ln.highlight_quote or "") for ln in c9_lines)
+    assert all("520万元" not in (ln.highlight_quote or "") for ln in c9_lines)
+
+
+def test_sync_vo_lines_unmatched_falls_back_to_context_clean(tmp_path: Path) -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, sync_script_from_vo_lines
+
+    brief, store = _make_sample_brief_and_store(tmp_path / "unmatched_arch")
+    first_item_id = brief.claims[0].citations[0].item_id
+    first_quote = brief.claims[0].citations[0].quote
+
+    orig = VideoScript(
+        topic_id="ep_clean",
+        title="洁净兜底测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·招录争议", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1",
+                display_text="欢迎收看本期引线简报", spoken_text="欢迎收看本期引线简报",
+                evidence_item_id=first_item_id, highlight_quote=first_quote, source_name="澎湃新闻",
+                shot_type="host_center", tts_group=0,
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1",
+                display_text="21名师范生完成招聘流程后到岗，12人被口头通知不能聘用",
+                spoken_text="21名师范生完成招聘流程后到岗，12人被口头通知不能聘用",
+                evidence_item_id=first_item_id, highlight_quote=first_quote, source_name="澎湃新闻",
+                shot_type="editorial_clipping", tts_group=1,
+            ),
+            ScriptLine(
+                line_id=2, chapter_id="ep_t1", claim_id="C1",
+                display_text="好的，本期引线简报就是这些，我们下期再见",
+                spoken_text="好的，本期引线简报就是这些，我们下期再见",
+                evidence_item_id=first_item_id, source_name="澎湃新闻",
+                shot_type="host_center", tts_group=2,
+            ),
+        ],
+    )
+
+    vo_path = tmp_path / "vo_lines.txt"
+    vo_path.write_text(
+        "# chapter: ep_t1\n"
+        "欢迎收看本期引线简报。 || 欢迎收看本期引线简报。\n"
+        "21名师范生完成招聘流程后到岗，12人被口头通知不能聘用。 || 21名师范生完成招聘流程后到岗，12人被口头通知不能聘用。\n"
+        "从长远来看，基层治理仍需进一步明确权责边界。 || 从长远来看，基层治理仍需进一步明确权责边界。\n"
+        "好的，本期引线简报就是这些，我们下期再见。 || 好的，本期引线简报就是这些，我们下期再见。\n",
+        encoding="utf-8",
+    )
+
+    synced = sync_script_from_vo_lines(orig, vo_path, briefs_and_stores=[(brief, store)])
+    summary_lines = [ln for ln in synced.lines if ln.tts_group == 2]
+    assert summary_lines
+    for ln in summary_lines:
+        assert ln.shot_type == "context_clean"
+        assert ln.highlight_quote is None
+        assert ln.evidence_item_id == first_item_id
+        assert ln.shot_type != "host_center"
+    assert synced.lines[0].shot_type == "host_center"
+    assert synced.lines[-1].shot_type == "host_center"
+
+
+def test_sparse_highlight_policy_caps_red_underlines() -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, _apply_sparse_highlight_policy
+
+    script = VideoScript(
+        topic_id="sparse_test",
+        title="稀疏红线测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·测试", "title": "测试章节"}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", display_text="欢迎收看本期引线简报",
+                spoken_text="欢迎收看本期引线简报", evidence_item_id="it0",
+                shot_type="host_center",
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", display_text="先看定锚实景画面",
+                spoken_text="先看定锚实景画面", evidence_item_id="it0",
+                highlight_quote="导语实景图", shot_type="news_photo",
+            ),
+            # High-score anchor 1: numeric + ruling + contrast (2.5 + 2.0 + 1.5 = 6.0)
+            ScriptLine(
+                line_id=2, chapter_id="ep_t1", display_text="法院判决罚款3000万元，首次创历史新高",
+                spoken_text="法院判决罚款3000万元，首次创历史新高", evidence_item_id="it1",
+                highlight_quote="法院判决罚款3000万元，首次创历史新高", shot_type="editorial_clipping",
+            ),
+            # High-score anchor 2: numeric + contrast (2.5 + 1.5 = 4.0)
+            ScriptLine(
+                line_id=3, chapter_id="ep_t1", display_text="出口同比激增42.5%",
+                spoken_text="出口同比激增42.5%", evidence_item_id="it2",
+                highlight_quote="出口同比激增42.5%", shot_type="editorial_clipping",
+            ),
+            # High-score anchor 3: numeric + ruling (2.5 + 2.0 = 4.5)
+            ScriptLine(
+                line_id=4, chapter_id="ep_t1", display_text="监管部门通报责令整改15家企业",
+                spoken_text="监管部门通报责令整改15家企业", evidence_item_id="it3",
+                highlight_quote="监管部门通报责令整改15家企业", shot_type="editorial_clipping",
+            ),
+            # Low-score anchor 4: plain background (0.0) -> must be demoted to context_clean
+            ScriptLine(
+                line_id=5, chapter_id="ep_t1", display_text="多家行业协会参与了本次座谈交流",
+                spoken_text="多家行业协会参与了本次座谈交流", evidence_item_id="it4",
+                highlight_quote="多家行业协会参与了本次座谈交流", shot_type="editorial_clipping",
+            ),
+            # Low-score anchor 5: plain background (0.0) -> must be demoted to context_clean
+            ScriptLine(
+                line_id=6, chapter_id="ep_t1", display_text="相关工作流程正在有序推进中",
+                spoken_text="相关工作流程正在有序推进中", evidence_item_id="it5",
+                highlight_quote="相关工作流程正在有序推进中", shot_type="editorial_clipping",
+            ),
+            # Mid-story host_center -> must be demoted to context_clean
+            ScriptLine(
+                line_id=7, chapter_id="ep_t1", display_text="中途误标的主持人镜头",
+                spoken_text="中途误标的主持人镜头", evidence_item_id="it1",
+                shot_type="host_center",
+            ),
+            # Visual data card line -> must be preserved untouched
+            ScriptLine(
+                line_id=8, chapter_id="ep_t1", display_text="柱状图展示分项变化",
+                spoken_text="柱状图展示分项变化", evidence_item_id="it2",
+                highlight_quote="分项数据图", shot_type="editorial_clipping",
+                visual_card_id="VC_1",
+            ),
+            ScriptLine(
+                line_id=9, chapter_id="ep_t1", display_text="好的，本期引线简报就是这些，我们下期再见",
+                spoken_text="好的，本期引线简报就是这些，我们下期再见", evidence_item_id="it0",
+                shot_type="host_center",
+            ),
+        ],
+    )
+
+    capped = _apply_sparse_highlight_policy(script, max_highlights_per_chapter=3)
+    kept_anchors = {
+        (ln.evidence_item_id, ln.highlight_quote)
+        for ln in capped.lines
+        if ln.shot_type == "editorial_clipping" and not ln.visual_card_id and ln.highlight_quote
+    }
+    assert len(kept_anchors) == 3
+    assert ("it1", "法院判决罚款3000万元，首次创历史新高") in kept_anchors
+    assert ("it2", "出口同比激增42.5%") in kept_anchors
+    assert ("it3", "监管部门通报责令整改15家企业") in kept_anchors
+
+    # Non-top editorial_clipping lines demoted to context_clean with highlight_quote=None
+    assert capped.lines[5].shot_type == "context_clean" and capped.lines[5].highlight_quote is None
+    assert capped.lines[6].shot_type == "context_clean" and capped.lines[6].highlight_quote is None
+    # Mid-story host_center demoted; opening & closing host_center preserved
+    assert capped.lines[0].shot_type == "host_center"
+    assert capped.lines[7].shot_type == "context_clean" and capped.lines[7].highlight_quote is None
+    assert capped.lines[9].shot_type == "host_center"
+    # news_photo & visual_card_id preserved
+    assert capped.lines[1].shot_type == "news_photo"
+    assert capped.lines[8].visual_card_id == "VC_1" and capped.lines[8].shot_type == "editorial_clipping"
+
+
+def test_sync_vo_lines_heals_poisoned_existing_bindings(tmp_path: Path) -> None:
+    """Even when vo_lines.txt matches existing script.json 1-to-1, poisoned stale bindings
+    from an earlier run must be re-anchored against brief.claims or demoted to context_clean.
+    """
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, sync_script_from_vo_lines
+
+    store = ArchiveStore(tmp_path / "heal_arch")
+    ts = datetime(2026, 12, 9, tzinfo=timezone.utc)
+    raw_c8 = "当地三级残联每年开展督查，确保助残政策落实到位。"
+    raw_c9 = "某地电气公司因虚报安置比例被税务部门追缴税款及滞纳金480万元。"
+    it8 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="央视新闻",
+        published_at=ts,
+        collected_at=ts,
+        url="https://example.com/c8",
+        raw_text=raw_c8,
+    )
+    it9 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="人民日报",
+        published_at=ts,
+        collected_at=ts,
+        url="https://example.com/c9",
+        raw_text=raw_c9,
+    )
+    store.save(it8)
+    store.save(it9)
+
+    brief = InvestigationBrief(
+        topic_id="heal_topic",
+        title="助残就业与税务核查",
+        claims=[
+            FactClaim(
+                claim_id="C8",
+                statement=raw_c8,
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[CitationSpan(item_id=it8.item_id, quote=raw_c8, char_start=0, char_end=len(raw_c8))],
+                actor="残联",
+            ),
+            FactClaim(
+                claim_id="C9",
+                statement=raw_c9,
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[CitationSpan(item_id=it9.item_id, quote=raw_c9, char_start=0, char_end=len(raw_c9))],
+                actor="税务部门",
+            ),
+        ],
+        stop_reason="done",
+    )
+
+    # Poisoned script.json: line 1 (C9 fact) and line 2 (pure transition) both wrongly carry C8's quote!
+    poisoned = VideoScript(
+        topic_id="ep_heal",
+        title="修复旧绑定测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·税务核查", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C8",
+                display_text="欢迎收看本期引线简报", spoken_text="欢迎收看本期引线简报",
+                evidence_item_id=it8.item_id, highlight_quote=raw_c8, source_name="央视新闻",
+                shot_type="host_center", tts_group=0,
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C8",
+                display_text="某地电气公司因虚报安置比例被税务部门追缴税款及滞纳金480万元",
+                spoken_text="某地电气公司因虚报安置比例被税务部门追缴税款及滞纳金480万元",
+                evidence_item_id=it8.item_id, highlight_quote=raw_c8, source_name="央视新闻",
+                shot_type="editorial_clipping", tts_group=1,
+            ),
+            ScriptLine(
+                line_id=2, chapter_id="ep_t1", claim_id="C8",
+                display_text="类似的合规风险在行业内值得高度警惕",
+                spoken_text="类似的合规风险在行业内值得高度警惕",
+                evidence_item_id=it8.item_id, highlight_quote=raw_c8, source_name="央视新闻",
+                shot_type="editorial_clipping", tts_group=2,
+            ),
+            ScriptLine(
+                line_id=3, chapter_id="ep_t1", claim_id="C8",
+                display_text="好的，本期引线简报就是这些，我们下期再见",
+                spoken_text="好的，本期引线简报就是这些，我们下期再见",
+                evidence_item_id=it8.item_id, source_name="央视新闻",
+                shot_type="host_center", tts_group=3,
+            ),
+        ],
+    )
+
+    vo_path = tmp_path / "vo_lines.txt"
+    vo_path.write_text(
+        "# chapter: ep_t1\n"
+        "欢迎收看本期引线简报。 || 欢迎收看本期引线简报。\n"
+        "某地电气公司因虚报安置比例被税务部门追缴税款及滞纳金480万元。 || 某地电气公司因虚报安置比例被税务部门追缴税款及滞纳金480万元。\n"
+        "类似的合规风险在行业内值得高度警惕。 || 类似的合规风险在行业内值得高度警惕。\n"
+        "好的，本期引线简报就是这些，我们下期再见。 || 好的，本期引线简报就是这些，我们下期再见。\n",
+        encoding="utf-8",
+    )
+
+    healed = sync_script_from_vo_lines(poisoned, vo_path, briefs_and_stores=[(brief, store)])
+    # Line 1 healed from C8 -> C9 / it9
+    ln1 = [ln for ln in healed.lines if ln.tts_group == 1][0]
+    assert ln1.claim_id == "C9"
+    assert ln1.evidence_item_id == it9.item_id
+    assert "480万元" in (ln1.highlight_quote or "")
+    assert ln1.shot_type == "editorial_clipping"
+    # Line 2 (pure transition) demoted from poisoned C8 -> context_clean with highlight_quote=None
+    ln2 = [ln for ln in healed.lines if ln.tts_group == 2][0]
+    assert ln2.shot_type == "context_clean"
+    assert ln2.highlight_quote is None
+    assert ln2.evidence_item_id == it8.item_id
+
+
 

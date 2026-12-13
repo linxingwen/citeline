@@ -25,15 +25,25 @@ def strip_html(raw: str) -> str:
 
 
 def parse_timestamp(value: Any, fallback: datetime) -> datetime:
-    """Parse ISO8601, RFC2822, or epoch (s/ms) timestamps safely."""
-    if isinstance(value, (int, float)):
+    """Parse ISO8601, RFC2822, or epoch (s/ms) timestamps safely within 2001..2100."""
+    def _from_epoch(num: float) -> datetime | None:
         try:
-            ts = value / 1000.0 if value > 1e12 else float(value)
-            return datetime.fromtimestamp(ts, tz=timezone.utc)
+            ts = num / 1000.0 if num > 1e11 else float(num)
+            if 1_000_000_000.0 <= ts <= 4_102_444_800.0:
+                return datetime.fromtimestamp(ts, tz=timezone.utc)
         except (OSError, OverflowError, ValueError):
-            return fallback
+            pass
+        return None
+
+    if isinstance(value, (int, float)):
+        dt = _from_epoch(float(value))
+        return dt if dt is not None else fallback
     if isinstance(value, str) and value.strip():
         s = value.strip()
+        if s.isdigit():
+            dt = _from_epoch(float(s))
+            if dt is not None:
+                return dt
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
@@ -136,6 +146,8 @@ class DailyHotApiAdapter(_BaseHttpAdapter):
             if not title or not url:
                 continue
             pub = parse_timestamp(entry.get("timestamp"), now)
+            desc = str(entry.get("desc") or "").strip()
+            raw_text = f"{title}\n{desc}" if (desc and desc != title) else title
             items.append(
                 UnifiedItem.create(
                     channel=self.channel,
@@ -145,7 +157,7 @@ class DailyHotApiAdapter(_BaseHttpAdapter):
                     collected_at=now,
                     url=url,
                     location_hint=self.location_hint,
-                    raw_text=title,
+                    raw_text=raw_text,
                 )
             )
         return items

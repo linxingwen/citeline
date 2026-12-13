@@ -134,17 +134,50 @@ _DEEP_DIVE_SIGNAL_RE = re.compile(
     r"产业链|供应链|产能|基建|铁路|隧道|电网|能源|核电|光伏|芯片|半导体|航天|气候|降水|粮食|"
     r"白皮书|统计公报|研报|研究报告|年报|裁判文书|工业利润|外资|关税|跨国|海外|越南|日本|韩国|美国|欧洲|新加坡|对比|十年|并购)"
 )
+_REF_QUANT_SIGNAL_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:%|％|亿元|万元|元|美元|万人|人|名|例|起|倍|个百分点|天|小时|秒|米|公里|吨|套|家|条|项)|"
+    r"第[一二三四五六七八九十百\d]+条)"
+)
+_REF_MULTIPARTY_SIGNAL_RE = re.compile(
+    r"(?:回应|答复|通报称|法院认为|判决|裁定|调查组|监管部门|原告|被告|记者核实|公开数据显示|对比|反差|同比|环比)"
+)
 _CLEAN_TOKEN_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+_COLUMN_PREFIX_RE = re.compile(
+    r"^(?:【[^】]{1,12}】|\[[^\]]{1,12}\]|[\u4e00-\u9fffA-Za-z0-9]{2,10}[|｜]\s*)+"
+)
+_HIGH_RISK_OFFICIAL_ROLE_RE = re.compile(
+    r"(?:原副部长|原党组成员|原副省长|原省长|原省委书记|原市委书记|原副书记|原副主席|原副市长|原市长|原厅长|原副厅长|原局长|原副局长|原主任|原副主任|原主席|原董事长|原行长|原总经理|中管干部|副部级|正部级)"
+)
+_HIGH_RISK_OFFICIAL_ACT_RE = re.compile(
+    r"(?:受贿|被提起公诉|被公诉|开除党籍|开除公职|双开|落马|被查|审查调查|贪污|违纪违法|职务犯罪|判处死刑|死缓|无期徒刑)"
+)
+_FOREIGN_LEADER_TITLE_RE = re.compile(
+    r"(?:特朗普|拜登|普京|泽连斯基|内塔尼亚胡|马克龙|莫迪|石破茂|高市早苗|岸田文雄|金正恩)"
+)
+
+
+def detect_platform_compliance_warnings(title: str, body: str = "") -> list[str]:
+    """Generic Bilibili personal-account compliance advisories (no case hardcoding)."""
+    warnings: list[str] = []
+    combined = f"{title or ''}\n{(body or '')[:500]}"
+    if _HIGH_RISK_OFFICIAL_ROLE_RE.search(combined) and _HIGH_RISK_OFFICIAL_ACT_RE.search(combined):
+        warnings.append("B站高危 · 涉落马官员实名（个人号慎选）")
+    if _FOREIGN_LEADER_TITLE_RE.search(title or ""):
+        warnings.append("合规提示 · 标题与底栏建议改用机构/国家名")
+    return warnings
 
 
 def _clean_headline_text(raw: str) -> str:
     txt = _HTML_TAG_RE.sub("", raw or "").strip()
     txt = re.sub(r"\s+", " ", txt)
-    # Strip trailing wire-service body after "|" (e.g. "Headline | Body snippet...")
+    # Strip trailing wire-service body after "|", unless left side is a short column name (e.g. "商业头条No.155 | ...")
     if " | " in txt:
-        head = txt.split(" | ", 1)[0].strip()
-        if len(head) >= 6:
+        head, tail = txt.split(" | ", 1)
+        head, tail = head.strip(), tail.strip()
+        if re.search(r"(?:早报|晚报|头条|No\.\d+|精选|直通|大局观|深度|观察|快评)$", head, re.IGNORECASE) and len(tail) >= 6:
+            txt = tail
+        elif len(head) >= 6:
             txt = head
     elif "|" in txt and txt.find("|") >= 8 and len(txt) > 36:
         head = txt.split("|", 1)[0].strip()
@@ -165,7 +198,8 @@ def _headline_for_item(item: UnifiedItem) -> str:
 
 
 def _title_bigrams(text: str) -> set[str]:
-    clean = _CLEAN_TOKEN_RE.sub("", text or "")
+    stripped = _COLUMN_PREFIX_RE.sub("", (text or "").strip())
+    clean = _CLEAN_TOKEN_RE.sub("", stripped or (text or ""))
     if len(clean) < 2:
         return {clean} if clean else set()
     return {clean[i : i + 2] for i in range(len(clean) - 1)}
@@ -199,6 +233,9 @@ class ShortlistCandidate:
     editor_note: str = ""
     track: Literal["reference", "deep_dive"] = "reference"
     editor_angle: str = ""
+    search_keyword: str = ""
+    compliance_warnings: list[str] = field(default_factory=list)
+    history_match: Optional[dict[str, Any]] = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -215,6 +252,10 @@ class ShortlistCandidate:
             "silence_gaps": self.silence_gaps,
             "sample_links": self.sample_links,
         }
+        if self.compliance_warnings:
+            out["compliance_warnings"] = self.compliance_warnings
+        if self.history_match:
+            out["history_match"] = self.history_match
         if self.editorial_score is not None:
             out["editorial_score"] = self.editorial_score
         if self.topic_bucket:
@@ -223,6 +264,8 @@ class ShortlistCandidate:
             out["editor_note"] = self.editor_note
         if self.editor_angle:
             out["editor_angle"] = self.editor_angle
+        if self.search_keyword:
+            out["search_keyword"] = self.search_keyword
         if self.dimension_scores:
             out["dimension_scores"] = self.dimension_scores
         return out
@@ -236,14 +279,16 @@ def build_event_shortlist(
     window_hours: Optional[int] = None,
     max_age_days: Optional[int] = None,
     title_jaccard: float = 0.28,
-    top_k: int = 8,
+    top_k: Optional[int] = None,
+    history_index: Optional[Any] = None,
 ) -> list[ShortlistCandidate]:
     """Cluster recent items into real-world events (without fixed keyword blind spots) and rank by editorial value."""
     from citeline.investigate.events import detect_silence_gaps, extract_event_tokens
     from citeline.storage.snapshots import SnapshotStore, detect_paywall_text
 
+    eff_top_k = top_k if top_k is not None else (18 if track == "reference" else 8)
     eff_window_hours = window_hours if window_hours is not None else (168 if track == "deep_dive" else 72)
-    eff_max_age_days = max_age_days if max_age_days is not None else (45 if track == "deep_dive" else 14)
+    eff_max_age_days = max_age_days if max_age_days is not None else (45 if track == "deep_dive" else 3)
 
     cleaned: list[UnifiedItem] = []
     for it in items:
@@ -252,13 +297,15 @@ def build_event_shortlist(
             continue
         if _SHORTLIST_NOISE_RE.search(txt[:300]):
             continue
+        if re.fullmatch(r"(?:地方新闻精选|每日新闻精选|一周新闻精选|早报精选|晚报精选|国内新闻精选|国际新闻精选|要闻回顾|每日要闻)", (it.title or "").strip()):
+            continue
         cleaned.append(it)
 
     if not cleaned:
         return []
 
+    anchor_ts = max(it.published_at for it in cleaned)
     if eff_max_age_days > 0:
-        anchor_ts = max(it.published_at for it in cleaned)
         cutoff = anchor_ts - timedelta(days=eff_max_age_days)
         cleaned = [it for it in cleaned if it.published_at >= cutoff]
         if not cleaned:
@@ -372,6 +419,7 @@ def build_event_shortlist(
         convergence = min(len(sources) - 1, 4) * 1.4 + min(len(channels) - 1, 3) * 1.5
         pub_bonus = 1.5 if any(_PUBLIC_INTEREST_RE.search(it.raw_text[:400]) for it in g_items) else 0.0
         deep_bonus = 0.0
+        ref_detail_bonus = 0.0
         if track == "deep_dive":
             if any(_DEEP_DIVE_SIGNAL_RE.search(it.raw_text[:600]) for it in g_items):
                 deep_bonus += 2.0
@@ -381,6 +429,22 @@ def build_event_shortlist(
             span_hours = (max(it.published_at for it in g_items) - min(it.published_at for it in g_items)).total_seconds() / 3600.0
             if span_hours >= 24.0 or len(sources) >= 2:
                 deep_bonus += 0.8
+        else:
+            has_quant = any(
+                _REF_QUANT_SIGNAL_RE.search(f"{it.title or ''} {(it.raw_text or '')[:800]}")
+                for it in g_items
+            )
+            has_multiparty = any(
+                _REF_MULTIPARTY_SIGNAL_RE.search((it.raw_text or "")[:800])
+                for it in g_items
+            )
+            max_body_len = max(len((it.raw_text or "").strip()) for it in g_items)
+            if has_quant:
+                ref_detail_bonus += 0.6
+            if has_multiparty:
+                ref_detail_bonus += 0.4
+            if max_body_len < 120 and not has_quant and not has_multiparty:
+                ref_detail_bonus -= 0.8
         free_bonus = 1.5 if has_free_auth else 0.0
         pure_individual_penalty = -4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0
         # Penalize routine ceremony/seminar/diplomatic-dialogue press releases lacking concrete policy/data deltas
@@ -388,6 +452,35 @@ def build_event_shortlist(
             _SUBSTANTIVE_POLICY_RE.search(it.raw_text[:320]) for it in g_items
         )
         routine_penalty = -5.0 if (is_routine and track == "deep_dive") else (-3.8 if is_routine else 0.0)
+        recency_adj = 0.0
+        if track == "reference":
+            latest_ts = max(it.published_at for it in g_items)
+            age_hours = max(0.0, (anchor_ts - latest_ts).total_seconds() / 3600.0)
+            if age_hours <= 24.0:
+                recency_adj = 1.2
+            elif age_hours <= 48.0:
+                recency_adj = 0.2
+            elif age_hours <= 72.0:
+                recency_adj = -0.8
+            else:
+                recency_adj = -1.8
+
+        comp_warnings = detect_platform_compliance_warnings(
+            title,
+            " ".join((it.raw_text or "")[:300] for it in g_items[:2]),
+        )
+        hist_match_dict: Optional[dict[str, Any]] = None
+        dup_penalty = 0.0
+        if history_index is not None:
+            try:
+                hm = history_index.match_topic(title)
+                if hm is not None:
+                    hist_match_dict = hm.to_dict()
+                    if hm.relation == "duplicate_recent":
+                        dup_penalty = -3.8
+            except Exception:
+                pass
+
         score = round(
             max(
                 0.0,
@@ -395,9 +488,12 @@ def build_event_shortlist(
                 + convergence
                 + pub_bonus
                 + deep_bonus
+                + ref_detail_bonus
                 + free_bonus
                 + pure_individual_penalty
-                + routine_penalty,
+                + routine_penalty
+                + recency_adj
+                + dup_penalty,
             ),
             2,
         )
@@ -436,11 +532,20 @@ def build_event_shortlist(
                 sample_links=sample_links,
                 items=g_items,
                 track=track,
+                compliance_warnings=comp_warnings,
+                history_match=hist_match_dict,
             )
         )
 
-    candidates.sort(key=lambda c: (c.score, c.item_count), reverse=True)
-    return candidates[: max(1, top_k)]
+    candidates.sort(
+        key=lambda c: (
+            0 if (c.history_match and c.history_match.get("relation") == "duplicate_recent") else 1,
+            c.score,
+            c.item_count,
+        ),
+        reverse=True,
+    )
+    return candidates[: max(1, eff_top_k)]
 
 
 def render_shortlist_markdown(
@@ -460,7 +565,7 @@ def render_shortlist_markdown(
     else:
         header = f"# Citeline 备选选题推荐单（引线简报 · {ts}）"
         subtitle = f"共筛出 **{len(candidates)}** 个候选事件（按 8 维编辑部量表与权威印证排序）："
-        pack_title = "## 本期推荐跨题材拼盘（直接可用）"
+        pack_title = "## 本期推荐跨题材拼盘（默认 6 条 · 5–7 条跨题材拼盘）"
 
     lines = [
         header,
@@ -514,11 +619,15 @@ def render_shortlist_markdown(
             lines.append(f"- **建议切入论点**：{c.editor_angle}")
         if c.editor_note:
             lines.append(f"- **总编点评**：{c.editor_note}")
+        if c.search_keyword:
+            lines.append(f"- **检索关键词**：`{c.search_keyword}`")
         if c.dimension_scores:
             top_dims = sorted(c.dimension_scores.items(), key=lambda kv: kv[1], reverse=True)[:3]
             dim_str = " / ".join(f"{k}:{v:g}" for k, v in top_dims)
             lines.append(f"- **核心长板维**：{dim_str}")
         lines.append(f"- **覆盖来源**：{', '.join(c.distinct_sources[:6])}")
+        if c.compliance_warnings:
+            lines.append(f"- **合规提示**：{'；'.join(c.compliance_warnings)}")
         if c.silence_gaps:
             lines.append(f"- **核查提示**：{'；'.join(c.silence_gaps)}")
         lines.append("- **代表性原文**：")

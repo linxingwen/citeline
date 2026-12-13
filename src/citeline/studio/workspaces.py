@@ -88,10 +88,13 @@ def _extract_structured_fields(body: str) -> dict[str, Any]:
     elif "reference" in body or "简报快讯" in body:
         fmt = "简报快讯"
 
-    status_m = re.search(r"\*\*信源状态\*\*[:：]\s*([^\n]+)", body)
+    status_m = re.search(r"\*\*信源状态\*\*[:：]\s*([^\n｜|]+)", body)
+    bucket_m = re.search(r"\*\*题材桶\*\*[:：]\s*([^\n｜|]+)", body)
     sources_m = re.search(r"\*\*覆盖来源\*\*[:：]\s*([^\n]+)", body)
     angle_m = re.search(r"\*\*(?:建议切入论点|核心论点)\*\*[:：]\s*([^\n]+)", body)
     note_m = re.search(r"\*\*(?:总编点评|为什么值得深挖)\*\*[:：]\s*([^\n]+)", body)
+    kw_m = re.search(r"\*\*检索关键词\*\*[:：]\s*([^\n]+)", body)
+    comp_m = re.search(r"\*\*合规提示\*\*[:：]\s*([^\n]+)", body)
     gap_m = re.search(r"\*\*核查提示\*\*[:：]\s*([^\n]+)", body)
 
     sources: list[str] = []
@@ -119,10 +122,13 @@ def _extract_structured_fields(body: str) -> dict[str, Any]:
     clean_summary = _strip_md(re.sub(r"^\s*-\s*", "", body, flags=re.MULTILINE))[:300]
     return {
         "format": fmt,
+        "topic_bucket": _strip_md(bucket_m.group(1)) if bucket_m else "",
         "source_status": _strip_md(status_m.group(1)) if status_m else "",
         "sources": sources,
         "editor_angle": _strip_md(angle_m.group(1)) if angle_m else "",
         "editor_note": _strip_md(note_m.group(1)) if note_m else "",
+        "search_keyword": _strip_md(kw_m.group(1)) if kw_m else "",
+        "compliance_warning": _strip_md(comp_m.group(1)) if comp_m else "",
         "silence_gap": _strip_md(gap_m.group(1)) if gap_m else "",
         "links": links,
         "summary": clean_summary,
@@ -162,7 +168,7 @@ def parse_shortlist_markdown(md_text: str) -> dict[str, Any]:
                     "id": pid,
                     "title": title,
                     "score": float(score_m.group(1)) if score_m else None,
-                    "keyword": _guess_keyword(title),
+                    "keyword": fields.get("search_keyword") or _guess_keyword(title),
                     **fields,
                 }
             )
@@ -187,7 +193,7 @@ def parse_shortlist_markdown(md_text: str) -> dict[str, Any]:
                     "title": title,
                     "score": float(score_m.group(1)) if score_m else None,
                     "url": url_m.group(0) if url_m else "",
-                    "keyword": _guess_keyword(title),
+                    "keyword": fields.get("search_keyword") or _guess_keyword(title),
                     **fields,
                 }
             )
@@ -196,28 +202,106 @@ def parse_shortlist_markdown(md_text: str) -> dict[str, Any]:
 
 
 _TITLE_PREFIX_NOISE_RE = re.compile(
-    r"^(?:[\u4e00-\u9fa5]{2,8}(?:早报|晚报|快讯|午报|观察|电报|聚焦)\s*[｜|：:]\s*|"
-    r"(?:国家统计局|国家发改委|国家医保局|国家能源局|中国政府网|新华社|人民网|最高法|最高检|国务院|外交部|商务部|工信部|财政部|央行)\s*[：:]\s*|"
-    r"20\d{2}年(?:前?\d+个?月|\d+月份?)?)"
+    r"^(?:【[^】]{1,10}】\s*|\[[^\]]{1,10}\]\s*|"
+    r"[\u4e00-\u9fa5A-Za-z0-9.]{2,14}(?:早报|晚报|快讯|午报|观察|电报|聚焦|头条|直通|精选|评|No\.\d+)\s*[｜|：:]\s*|"
+    r"(?:国家统计局|国家发改委|国家医保局|国家能源局|中国政府网|新华社|人民网|最高法|最高检|国务院|外交部|商务部|工信部|财政部|央行|机构)\s*[：:]\s*|"
+    r"(?:今年|去年|明年|本年)?(?:20\d{2}年)?(?:前?\d{1,2}(?:至|—|-|到)\d{1,2}月|前\d{1,2}个月|\d{1,2}月份?|前三季度|上半年|一季度|二季度|三季度|四季度))"
 )
+_KEYWORD_LEAD_NOISE_RE = re.compile(
+    r"^(?:受贿数额特别巨大|公安机关成功摧毁|公安机关摧毁|公安机关|有关部门|相关负责人|最新消息|官方回应|紧急通报|重磅消息|"
+    r"我国|全国|中国|多家媒体|三部门|多部门|两部门|一家专注|一家|一名|一位|一群|号称|自称|网传|据报|突发|刚刚|最新|关注|重磅)[，,、：:\s]*"
+)
+_BOOK_TITLE_RE = re.compile(r"《([^》]{2,16})》")
+_KEYWORD_STOP_SEGS = {
+    "号称", "自称", "网传", "回应", "通报", "曝光", "关注", "最新", "重磅", "突发", "刚刚",
+    "数据", "显示", "机构", "部门", "报道", "消息", "独家", "深度", "商业头条", "地方新闻",
+    "直通部委", "能源早报", "界面晚报", "财新早报",
+}
+_KEYWORD_TAIL_TRIM_RE = re.compile(
+    r"(?:被指.*|被曝.*|被罚.*|被查.*|被公诉.*|被提起公诉.*|发布情况通报.*|发布.*|回应.*|同比.*|环比.*|首次突破.*|再度跌破.*|降至.*|达\d.*|超\d.*|近\d.*|破\d.*|增长\d.*|上涨\d.*|下降\d.*|下跌\d.*|亏损.*|致\d+死.*|引发.*|背后.*|迷局.*|漏洞.*|不止一处.*)$"
+)
+_MID_TIME_PREFIX_RE = re.compile(
+    r"^(?:今年|去年|20\d{2}年)?(?:前?\d{1,2}(?:至|—|-|到)\d{1,2}月|前\d{1,2}个月|\d{1,2}月份?|全国|我国|中国|一家专注|一家|一|某)"
+)
+
+
+def _strip_keyword_segment(seg: str) -> str:
+    cur = seg.strip()
+    for _ in range(3):
+        nxt = _MID_TIME_PREFIX_RE.sub("", cur).strip()
+        nxt = _KEYWORD_LEAD_NOISE_RE.sub("", nxt).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    trimmed = _KEYWORD_TAIL_TRIM_RE.sub("", cur).strip()
+    if len(trimmed) >= 3:
+        cur = trimmed
+    # Avoid cutting mid-number or ending on "的/与/和/及/在/向/为/将/对"
+    cur = re.sub(r"[的与和及在向为将对被把从由至到]+$", "", cur).strip()
+    return cur
 
 
 def _guess_keyword(title: str) -> str:
     s = (title or "").strip()
-    for _ in range(3):
+    if not s:
+        return ""
+    # 1. Book/policy titles like 《售电公司管理办法》 are the highest-precision archive query keys
+    bm = _BOOK_TITLE_RE.search(s)
+    if bm:
+        inner = re.sub(r"[（(][^）)]*[）)]", "", bm.group(1)).strip()
+        inner = re.sub(r"^(?:中国|国家|全国)", "", inner).strip() or inner
+        if 2 <= len(inner) <= 10:
+            return inner[:8]
+
+    for _ in range(5):
         nxt = _TITLE_PREFIX_NOISE_RE.sub("", s).strip()
+        nxt = _KEYWORD_LEAD_NOISE_RE.sub("", nxt).strip()
         if nxt == s:
             break
         s = nxt
+
     cleaned = re.sub(r"[【】\[\]《》「」“”\"'：:，,。！？!?｜|\s]+", " ", s).strip()
-    parts = [p for p in cleaned.split(" ") if len(p) >= 2]
-    if parts:
-        # Pick the most informative 4-8 char core segment
-        best = parts[0]
-        if len(best) > 8:
-            best = best[:6]
-        return best
-    return cleaned[:6]
+    raw_parts = [p for p in cleaned.split(" ") if len(p) >= 2]
+
+    scored: list[tuple[float, str]] = []
+    for idx, raw_p in enumerate(raw_parts):
+        if raw_p in _KEYWORD_STOP_SEGS:
+            continue
+        if re.fullmatch(r"[A-Za-z]*No\.\d+|\d+(?:\.\d+)?%?", raw_p, re.IGNORECASE):
+            continue
+        cand = _strip_keyword_segment(raw_p)
+        if not cand or len(cand) < 2 or cand in _KEYWORD_STOP_SEGS:
+            continue
+        # Remove embedded date ranges like "汽车1至11月出口" -> prefer clean phrase before or after digits
+        if re.search(r"\d+(?:至|—|-|到)\d+月", cand):
+            sub_chunks = [c for c in re.split(r"\d+(?:至|—|-|到)\d+月", cand) if len(c) >= 2]
+            if sub_chunks:
+                cand = max(sub_chunks, key=len)
+        if len(cand) > 7:
+            # Prefer a 4-6 char clean prefix not ending in digits or particle
+            cut = cand[:6]
+            cut = re.sub(r"[\d.的与和及在向为将对一]+$", "", cut).strip()
+            if len(cut) >= 3:
+                cand = cut
+        # Score: prefer 3-6 char pure-entity segments without digits, currency amounts, or quote-slang
+        score = 5.0
+        if 3 <= len(cand) <= 6:
+            score += 2.5
+        elif len(cand) == 2:
+            score -= 0.8
+        if re.search(r"\d", cand):
+            score -= 2.2
+        if re.fullmatch(r"(?:百万元|千万元|亿元|万元|多万元|余万元|数亿元|几十万|上百万)", cand):
+            score -= 4.0
+        if idx == 0:
+            score += 0.6
+        scored.append((score, cand))
+
+    if scored:
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return scored[0][1]
+    fallback = re.sub(r"[\d.的与和及]+$", "", cleaned.replace(" ", "")[:6]).strip()
+    return fallback or s[:6]
 
 
 def discover_local_profiles(profiles_dir: Path) -> dict[str, Any]:
@@ -331,8 +415,12 @@ def inspect_vo_lines(vo_path: Path) -> dict[str, Any]:
     long_count = 0
     for idx, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
-        # Support "id|spoken" or plain line
-        spoken = stripped.split("|", 1)[1].strip() if "|" in stripped else stripped
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Support "display || spoken" or "id|spoken" or plain line
+        spoken = stripped.split("||", 1)[0].strip() if "||" in stripped else (
+            stripped.split("|", 1)[1].strip() if "|" in stripped else stripped
+        )
         char_len = len(re.sub(r"\s+", "", spoken))
         is_long = char_len > 56
         if is_long:

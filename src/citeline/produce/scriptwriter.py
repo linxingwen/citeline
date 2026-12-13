@@ -266,7 +266,7 @@ def _resolve_clause_evidence(
 
 
 _SHORT_LABEL_PREFIX_RE = re.compile(
-    r"^(?:真实信源|事实核查|关于|[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦)\s*[｜|：:]\s*|"
+    r"^(?:【[^】]{1,10}】\s*|\[[^\]]{1,10}\]\s*|真实信源|事实核查|关于|[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦)\s*[｜|：:]\s*|"
     r"(?:国家统计局|国家发改委|国家医保局|国家能源局|中国政府网|新华社|人民网|国务院|外交部|商务部|工信部|财政部)\s*[：:]\s*|"
     r"20\d{2}年(?:前?\d+个?月|\d+月份|\d+月)?)"
 )
@@ -305,7 +305,7 @@ def make_clean_short_label(brief: InvestigationBrief, *, max_len: int = 7) -> st
             break
         s = nxt
     s = re.sub(r"^(贵州|中国)", "", s)
-    s = re.sub(r"[《》“”\"'：:｜|]", "", s)
+    s = re.sub(r"[《》“”\"'：:｜|【】\[\]]", "", s)
     s = re.sub(r"(事实核查|争议报道|引才争议|核查|致\d+人遇难|致\d+死|事故|同比上涨[\d.]+%|同比下降[\d.]+%)$", "", s).strip()
     if len(s) <= max_len:
         return s or brief.title[:max_len]
@@ -353,6 +353,9 @@ class ChapterSpec(BaseModel):
     title: str
 
 
+ShotType = Literal["host_center", "news_photo", "editorial_clipping", "context_clean"]
+
+
 class ScriptLine(BaseModel):
     """Single spoken + subtitled line synchronized with TTS timeline."""
 
@@ -367,9 +370,9 @@ class ScriptLine(BaseModel):
     actor: Optional[str] = None
     event_time: Optional[str] = None
     source_name: Optional[str] = None
-    shot_type: Literal["host_center", "news_photo", "editorial_clipping"] = Field(
+    shot_type: ShotType = Field(
         default="editorial_clipping",
-        description="Broadcast visual shot grammar: host_center (intro/outro), news_photo (lead photo), or editorial_clipping.",
+        description="Broadcast visual shot grammar: host_center (intro/outro), news_photo (lead photo), editorial_clipping, or context_clean.",
     )
     tts_group: Optional[int] = Field(
         default=None,
@@ -411,6 +414,8 @@ def _normalize_spoken_text(text: str) -> str:
     s = re.sub(r"(\d+)\s*[—–\-]\s*(\d+)", r"\1至\2", s)
     # Convert 5-8 digit integers before units (e.g. 416464亿元 -> 41万6464亿元) so TTS reads them cleanly
     s = re.sub(r"(?<!\d)(\d{5,8})(?=(?:亿元|万元|元|吨|千瓦|辆|套|家|人|名|条|件))", lambda m: _int_to_cn_wan(int(m.group(1))), s)
+    # Prevent TTS swallowing adjacent digit after counter unit (e.g. "362只7日年化" -> "362只，7日年化")
+    s = re.sub(r"(\d+[只家名辆套起件人个])(?=\d)", r"\1，", s)
     s = re.sub(r"(\d+(?:\.\d+)?)%", r"百分之\1", s)
     s = s.replace("《", "").replace("》", "")
     s = s.replace("“", "").replace("”", "")
@@ -421,7 +426,7 @@ def _normalize_spoken_text(text: str) -> str:
 
 
 _SPOKEN_TITLE_PREFIX_RE = re.compile(
-    r"^(?:真实信源|事实核查|[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦|简报|日报|周报))\s*[｜|：:]\s*"
+    r"^(?:【[^】]{1,10}】\s*|\[[^\]]{1,10}\]\s*|真实信源|事实核查|[\u4e00-\u9fff]{2,8}(?:早报|晚报|快讯|午报|电报|聚焦|简报|日报|周报))\s*[｜|：:]?\s*"
 )
 
 
@@ -600,9 +605,46 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     raw_parts = [p.strip() for p in re.split(r"[，。；！？：]+", text) if p.strip()]
     clauses: list[str] = []
 
-    # Natural syntactic break tokens in Chinese (never pause right after "的" or split words like "中级"/"中国")
+    # Natural syntactic break tokens in Chinese (never pause right after "的" or split common 2-char words like "存在"/"针对")
     break_after = ("了", "之后", "以后", "过程中", "要求", "规定", "实施", "宣布")
     break_before = ("但", "而", "并", "与", "对", "在", "从", "被", "以及", "或者", "如果", "同时", "此外")
+    no_split_pairs = frozenset(
+        {
+            "存在",
+            "正在",
+            "所在",
+            "内在",
+            "外在",
+            "实在",
+            "面对",
+            "针对",
+            "反对",
+            "核对",
+            "绝对",
+            "相对",
+            "对比",
+            "对话",
+            "对象",
+            "从事",
+            "服从",
+            "遵从",
+            "盲从",
+            "参与",
+            "给予",
+            "赋予",
+            "并购",
+            "合并",
+            "兼并",
+            "并且",
+            "进而",
+            "反而",
+            "从而",
+            "然而",
+            "而且",
+            "不但",
+            "但是",
+        }
+    )
 
     def _split_long_clause(part: str) -> list[str]:
         if len(part) <= max_chars:
@@ -610,6 +652,8 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
         candidates: list[int] = []
         for i in range(6, len(part) - 5):
             if part[i - 1].isascii() and part[i].isascii():
+                continue
+            if part[i - 1 : i + 1] in no_split_pairs:
                 continue
             if any(part[i:].startswith(tok) for tok in break_before):
                 candidates.append(i)
@@ -647,7 +691,14 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
         else:
             clauses.append(cur)
         i += 1
-    return clauses or [text]
+    cleaned: list[str] = []
+    for cl in (clauses or [text]):
+        # Strip dangling comma/pause before closing quotes (e.g. "都认，”" -> "都认”")
+        cl_norm = re.sub(r"[，、；]+([”’」』\"'])$", r"\1", cl.strip())
+        cl_norm = cl_norm.rstrip("，、；")
+        if cl_norm:
+            cleaned.append(cl_norm)
+    return cleaned or [text]
 
 
 _AUTONOMOUS_ETHNIC_RE = re.compile(
@@ -887,8 +938,8 @@ def build_video_script(
         item_id: Optional[str] = None,
         quote: Optional[str] = None,
         source_name: Optional[str] = None,
-        shot_type: Literal["host_center", "news_photo", "editorial_clipping"] = "editorial_clipping",
-        rest_shot_type: Optional[Literal["host_center", "news_photo", "editorial_clipping"]] = None,
+        shot_type: ShotType = "editorial_clipping",
+        rest_shot_type: Optional[ShotType] = None,
     ) -> None:
         nonlocal line_id
         for c_idx, clause in enumerate(_split_subtitle_clauses(sentence)):
@@ -1162,6 +1213,14 @@ def _rank_story_candidates_for_llm(
     return ranked[:limit]
 
 
+def _is_cloud_llm_client(llm: Any) -> bool:
+    """Return True when llm targets a remote cloud API (safe for parallel story composition)."""
+    base = str(getattr(llm, "base_url", "") or "").lower().strip()
+    if not base:
+        return False
+    return not any(h in base for h in ("127.0.0.1", "localhost", "0.0.0.0", "::1"))
+
+
 def _compose_story_with_llm(
     brief: InvestigationBrief,
     store: Optional[ArchiveStore],
@@ -1173,6 +1232,7 @@ def _compose_story_with_llm(
     include_greeting: bool,
     extra_allowed_text: str = "",
     allow_ugc_sources: bool = False,
+    prior_coverage: Optional[str] = None,
 ) -> Optional[list[ScriptLine]]:
     """Run 1 compact Story-Level Editorial Composer LLM call for a single topic."""
     candidates = _rank_story_candidates_for_llm(
@@ -1201,24 +1261,27 @@ def _compose_story_with_llm(
         "请基于给定选题的核查候选事实，为这一条新闻撰写紧凑、克制、信息密度高的 4 拍倒金字塔口播稿（共 4–6 句，总字数约 150–250 字，对应 35–55 秒）：\n"
         "1. 第1拍（领域/时间锚点导语，≤30字）：3秒内让观众听出所属领域与核心新闻。"
         "若 position=='first' 且需要问候，以“欢迎收看本期<show_name>，”自然带入首条新闻；"
-        "若 position=='subsequent' 或 'last'，用简洁的领域转场切入，严禁机械重复“再来看下一条消息，”，也不要照念带空格或专栏前缀的网页原标题。\n"
+        "若 position=='subsequent' 或 'last'，用简洁的领域转场切入，严禁机械重复“再来看下一条消息，”，也不要照念带空格或专栏前缀的网页原标题。"
+        "特别注意：如果新闻属于司法/公安/监管部门当日首次集中披露数月前侦破或办结的案件，第1拍必须点明披露日期与披露主体（如“X月X日，XX部门首次披露……”），再按时间顺叙交代经过，避免观众产生时间错位感。\n"
         "2. 第2拍（核心头条事实）：倒金字塔先行，先交代最核心主体、时间节点与关键数字/结论，绝不把空泛政策意义放在核心事实前面。\n"
         "3. 第3拍（1–2 组最锋利的具体细节或反差）：从候选池挑选最具对比感的数据分项、具体案例或首次/拐点变化；必删“予以保障”“一体推进”“专业化水平”“良性运营”等公文官话套话，必删“某某对数据进行解读”类无结论元叙述，不要机械使用“从公开数据来看，”。\n"
         "4. 第4拍（官方回应/制度背景与冷静收束）：自然交代各方回应或实际影响，冷静克制收尾，不煽情、不上价值。\n"
+        "5. 往期延续原则：仅当输入中提供了 prior_coverage 且与本条确有前后进展对照价值时，允许用不超过 10 字极克制地带过一句（如“我们此前也关注过这一动向”），严禁生硬推销旧视频；未提供或无强关联则完全不提。\n"
         "硬约束：\n"
+        "- 严格闭卷红线（最高优先级）：严禁联网搜索或凭记忆引入、编造任何给定 candidates 列表之外的新闻事件、历史旧案、数字、机构或引语；一切事实、细节与背景对照必须严格来自本次输入的 candidates（及可选的 prior_coverage），禁止自行扩展库外信息；\n"
         "- 每条输出必须严格绑定候选池中真实存在的单一 claim_id，且单句气口自然，严禁在引语动词（“发帖称”“回应称”“表示”“指出”）后落句号截断；\n"
         "- 零幻觉红线：严禁编造或篡改任何数字、百分比、金额、年份、日期、人名或机构名，严禁主观煽情词；\n"
         '- 严格输出 JSON：{"lines": [{"claim_id": "C1", "text": "..."}]}。'
     )
-    user_prompt = json.dumps(
-        {
-            "position": position,
-            "show_name": profile.show_name,
-            "title": clean_title,
-            "candidates": cand_payload,
-        },
-        ensure_ascii=False,
-    )
+    user_payload_obj: dict[str, Any] = {
+        "position": position,
+        "show_name": profile.show_name,
+        "title": clean_title,
+        "candidates": cand_payload,
+    }
+    if prior_coverage:
+        user_payload_obj["prior_coverage"] = prior_coverage
+    user_prompt = json.dumps(user_payload_obj, ensure_ascii=False)
     try:
         res = llm.complete_json(system_prompt=sys_prompt, user_prompt=user_prompt)
     except Exception:
@@ -1310,7 +1373,7 @@ def _compose_story_with_llm(
         for c_idx, clause in enumerate(clauses):
             if b_idx == 0:
                 if include_greeting and not greeting_already_emitted and c_idx == 0:
-                    eff_shot: Literal["host_center", "news_photo", "editorial_clipping"] = "host_center"
+                    eff_shot: ShotType = "host_center"
                 else:
                     eff_shot = "news_photo"
             else:
@@ -1348,14 +1411,19 @@ def polish_script_with_llm(
     stores: Optional[list[ArchiveStore]] = None,
     profile: Optional[ShowProfile] = None,
     allow_ugc_sources: bool = False,
+    prior_coverage_map: Optional[dict[str, str]] = None,
+    max_workers: Optional[int] = None,
 ) -> VideoScript:
     """Optionally polish deterministic narration with an LLM while enforcing zero hallucination.
 
     When ``briefs`` is supplied, runs Story-Level Editorial Composition (1 compact LLM call per
-    story) with strict ``verify_no_hallucinated_facts`` gating, shot-grammar preservation, and
-    per-story deterministic fallback. Otherwise keeps backward-compatible group-level polishing.
+    story, parallelized up to 4 workers on cloud APIs while staying strictly serial on local
+    8GB VRAM endpoints) with strict ``verify_no_hallucinated_facts`` gating, shot-grammar
+    preservation, and per-story deterministic fallback.
     """
     if briefs:
+        from concurrent.futures import ThreadPoolExecutor
+
         prof = profile or REFERENCE_PROFILE
         has_intro = bool(script.lines and script.lines[0].shot_type == "host_center")
         closing_lines: list[ScriptLine] = []
@@ -1378,13 +1446,19 @@ def polish_script_with_llm(
                 include_greeting=has_intro,
                 extra_allowed_text=extra_allowed_text,
                 allow_ugc_sources=allow_ugc_sources,
+                prior_coverage=(prior_coverage_map or {}).get(b0.topic_id),
             )
             composed_lines.extend(story_lines if story_lines is not None else body_lines)
         else:
             lines_by_ch: dict[str, list[ScriptLine]] = {}
             for ln in body_lines:
                 lines_by_ch.setdefault(ln.chapter_id, []).append(ln)
-            for t_idx, brief in enumerate(briefs):
+
+            eff_workers = max_workers if max_workers is not None else (4 if _is_cloud_llm_client(llm) else 1)
+            eff_workers = max(1, min(eff_workers, len(briefs)))
+
+            def _compose_one(t_idx: int) -> list[ScriptLine]:
+                brief = briefs[t_idx]
                 ch_id = (
                     script.chapters[t_idx].chapter_id
                     if t_idx < len(script.chapters)
@@ -1405,16 +1479,27 @@ def polish_script_with_llm(
                     include_greeting=(t_idx == 0 and has_intro),
                     extra_allowed_text=extra_allowed_text,
                     allow_ugc_sources=allow_ugc_sources,
+                    prior_coverage=(prior_coverage_map or {}).get(brief.topic_id),
                 )
-                composed_lines.extend(story_lines if story_lines is not None else fallback_lines)
+                return story_lines if story_lines is not None else fallback_lines
+
+            if eff_workers > 1:
+                with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    results = list(pool.map(_compose_one, range(len(briefs))))
+            else:
+                results = [_compose_one(i) for i in range(len(briefs))]
+            for seg in results:
+                composed_lines.extend(seg)
 
         composed_lines.extend(closing_lines)
         renumbered = [ln.model_copy(update={"line_id": i}) for i, ln in enumerate(composed_lines)]
-        return VideoScript(
-            topic_id=script.topic_id,
-            title=script.title,
-            chapters=script.chapters,
-            lines=renumbered,
+        return _apply_sparse_highlight_policy(
+            VideoScript(
+                topic_id=script.topic_id,
+                title=script.title,
+                chapters=script.chapters,
+                lines=renumbered,
+            )
         )
 
     claims_by_id = {c.claim_id: c for c in claims}
@@ -1541,10 +1626,10 @@ def build_episode_script(
             allow_ugc_sources=allow_ugc_sources,
         )
 
-    cn_ordinals = ["一", "二", "三", "四", "五"]
+    cn_ordinals = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
     titles = [b.title for b, _ in briefs_and_stores]
     ep_id = episode_id or ("ep_" + "_".join(b.topic_id[:10] for b, _ in briefs_and_stores[:3]))
-    ep_title = episode_title or "；".join(t[:18] for t in titles)
+    ep_title = episode_title or "；".join(make_clean_short_label(b, max_len=10) for b, _ in briefs_and_stores)
 
     chapters: list[ChapterSpec] = []
     lines: list[ScriptLine] = []
@@ -1558,8 +1643,8 @@ def build_episode_script(
         item_id: Optional[str] = None,
         quote: Optional[str] = None,
         source_name: Optional[str] = None,
-        shot_type: Literal["host_center", "news_photo", "editorial_clipping"] = "editorial_clipping",
-        rest_shot_type: Optional[Literal["host_center", "news_photo", "editorial_clipping"]] = None,
+        shot_type: ShotType = "editorial_clipping",
+        rest_shot_type: Optional[ShotType] = None,
     ) -> None:
         nonlocal line_id
         for c_idx, clause in enumerate(_split_subtitle_clauses(sentence)):
@@ -1600,7 +1685,11 @@ def build_episode_script(
         )
         ch_id = f"ep_t{t_idx + 1}"
         ord_label = cn_ordinals[t_idx] if t_idx < len(cn_ordinals) else str(t_idx + 1)
-        short_name = make_clean_short_label(brief)
+        short_name = (
+            make_clean_short_label(brief, max_len=6)
+            if len(briefs_and_stores) >= 5
+            else make_clean_short_label(brief)
+        )
         chapters.append(
             ChapterSpec(
                 chapter_id=ch_id,
@@ -1672,11 +1761,589 @@ def build_episode_script(
         shot_type="host_center",
     )
 
-    return VideoScript(
-        topic_id=ep_id,
-        title=ep_title,
-        chapters=chapters,
-        lines=lines,
+    return _apply_sparse_highlight_policy(
+        VideoScript(
+            topic_id=ep_id,
+            title=ep_title,
+            chapters=chapters,
+            lines=lines,
+        )
+    )
+
+
+_HIGHLIGHT_NUM_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:%|亿元|万元|元|万|亿|人|名|家|起|件|辆|套|吨|千瓦|个百分点|倍|年|月|日)|20\d{2}年|\d{1,2}月\d{1,2}日)"
+)
+_HIGHLIGHT_RULING_MARKERS = (
+    "“",
+    "”",
+    "「",
+    "」",
+    '"',
+    "判决",
+    "裁定",
+    "通报",
+    "处罚",
+    "罚款",
+    "立案",
+    "挂牌督办",
+    "起诉",
+    "公诉",
+    "宣判",
+    "驳回",
+    "认定",
+    "责令",
+    "约谈",
+    "回应称",
+    "表示",
+    "强调",
+    "指出",
+    "声明",
+    "公告",
+    "决定",
+    "批复",
+    "禁令",
+    "制裁",
+    "否决",
+    "批准",
+    "印发",
+    "施行",
+)
+_HIGHLIGHT_CONTRAST_MARKERS = (
+    "同比",
+    "环比",
+    "首次",
+    "首例",
+    "创历史",
+    "创新高",
+    "创新低",
+    "历史新高",
+    "历史新低",
+    "翻倍",
+    "腰斩",
+    "激增",
+    "暴跌",
+    "由降转涨",
+    "由涨转降",
+    "转为",
+    "突破",
+    "跃升",
+    "反超",
+    "差距",
+    "对比",
+    "相比",
+    "远超",
+    "不足",
+)
+
+
+def _score_highlight_anchor(quote: str, display_texts: list[str]) -> float:
+    """Score a unique (evidence_item_id, highlight_quote) anchor for sparse red-underline retention."""
+    q = (quote or "").strip()
+    combined = f"{q} {' '.join(display_texts)}"
+    score = 0.0
+    if _HIGHLIGHT_NUM_RE.search(q) or re.search(r"\d", q):
+        score += 2.5
+    if any(m in q or m in combined for m in _HIGHLIGHT_RULING_MARKERS):
+        score += 2.0
+    if any(m in q or m in combined for m in _HIGHLIGHT_CONTRAST_MARKERS):
+        score += 1.5
+    # Mild tie-breaker favoring richer numeric density
+    score += min(len(_CLAUSE_NUM_RE.findall(q)), 4) * 0.1
+    return score
+
+
+def _apply_sparse_highlight_policy(
+    script: VideoScript,
+    *,
+    max_highlights_per_chapter: int = 3,
+) -> VideoScript:
+    """Cap red-underline anchors per chapter to Top-K highest-value facts; demote rest to context_clean."""
+    if not script.lines:
+        return script
+
+    total = len(script.lines)
+    # Group line indices by chapter_id while preserving order
+    ch_line_indices: dict[str, list[int]] = {}
+    for idx, ln in enumerate(script.lines):
+        ch_line_indices.setdefault(ln.chapter_id, []).append(idx)
+
+    # Determine kept (evidence_item_id, highlight_quote) anchors per chapter
+    keep_by_chapter: dict[str, set[tuple[Optional[str], str]]] = {}
+    cap = max(0, int(max_highlights_per_chapter))
+    for ch_id, idxs in ch_line_indices.items():
+        anchor_texts: dict[tuple[Optional[str], str], list[str]] = {}
+        anchor_first_pos: dict[tuple[Optional[str], str], int] = {}
+        for idx in idxs:
+            ln = script.lines[idx]
+            if ln.shot_type != "editorial_clipping" or ln.visual_card_id:
+                continue
+            q = (ln.highlight_quote or "").strip()
+            if not q:
+                continue
+            key = (ln.evidence_item_id, q)
+            anchor_texts.setdefault(key, []).append(ln.display_text)
+            anchor_first_pos.setdefault(key, idx)
+
+        ranked = sorted(
+            anchor_texts.keys(),
+            key=lambda k: (-_score_highlight_anchor(k[1], anchor_texts[k]), anchor_first_pos[k]),
+        )
+        keep_by_chapter[ch_id] = set(ranked[:cap])
+
+    new_lines: list[ScriptLine] = []
+    for idx, ln in enumerate(script.lines):
+        is_edge = idx == 0 or idx == total - 1
+        if ln.shot_type == "host_center":
+            if is_edge:
+                new_lines.append(ln)
+            else:
+                new_lines.append(ln.model_copy(update={"shot_type": "context_clean", "highlight_quote": None}))
+            continue
+        if ln.shot_type == "news_photo" or ln.visual_card_id:
+            new_lines.append(ln)
+            continue
+        if ln.shot_type == "context_clean":
+            if ln.highlight_quote is not None:
+                new_lines.append(ln.model_copy(update={"highlight_quote": None}))
+            else:
+                new_lines.append(ln)
+            continue
+        # editorial_clipping
+        q = (ln.highlight_quote or "").strip()
+        key = (ln.evidence_item_id, q)
+        if q and key in keep_by_chapter.get(ln.chapter_id, set()):
+            new_lines.append(ln)
+        else:
+            new_lines.append(ln.model_copy(update={"shot_type": "context_clean", "highlight_quote": None}))
+
+    # Enforce sentence-unit (tts_group) visual atomicity: non-edge lines sharing a tts_group must never mid-sentence cut
+    has_groups = any(ln.tts_group is not None for ln in new_lines)
+    if has_groups:
+        by_grp: dict[int, list[int]] = {}
+        for idx, ln in enumerate(new_lines):
+            if ln.tts_group is not None:
+                by_grp.setdefault(ln.tts_group, []).append(idx)
+        for g_idxs in by_grp.values():
+            non_edge = [i for i in g_idxs if new_lines[i].shot_type != "host_center"]
+            if len(non_edge) <= 1:
+                continue
+            rep_idx = next(
+                (i for i in non_edge if new_lines[i].shot_type == "editorial_clipping" and new_lines[i].highlight_quote),
+                None,
+            )
+            if rep_idx is None:
+                rep_idx = next((i for i in non_edge if new_lines[i].visual_card_id), None)
+            if rep_idx is None:
+                rep_idx = non_edge[0]
+            rep = new_lines[rep_idx]
+            for i in non_edge:
+                if i == rep_idx:
+                    continue
+                new_lines[i] = new_lines[i].model_copy(
+                    update={
+                        "claim_id": rep.claim_id,
+                        "evidence_item_id": rep.evidence_item_id,
+                        "highlight_quote": rep.highlight_quote,
+                        "source_name": rep.source_name,
+                        "shot_type": rep.shot_type,
+                        "visual_card_id": rep.visual_card_id,
+                    }
+                )
+
+    return script.model_copy(update={"lines": new_lines})
+
+
+def sync_script_from_vo_lines(
+    script: VideoScript,
+    vo_lines_path: Path,
+    *,
+    briefs_and_stores: Optional[list[tuple[InvestigationBrief, ArchiveStore]]] = None,
+    allow_ugc_sources: bool = False,
+    max_highlights_per_chapter: int = 3,
+) -> VideoScript:
+    """Sync manual/Web-AI edits from vo_lines.txt back onto script.lines with full brief-backed re-anchoring."""
+    if not vo_lines_path.is_file():
+        return script
+
+    default_ch = script.chapters[0].chapter_id if script.chapters else "ep_t1"
+    valid_ch_ids = {ch.chapter_id for ch in script.chapters}
+    cur_ch = default_ch
+    raw_entries: list[tuple[str, str, str]] = []
+    for raw in vo_lines_path.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            m_ch = re.match(r"^#\s*chapter\s*:\s*(\S+)", s, re.IGNORECASE)
+            if m_ch:
+                cand_ch = m_ch.group(1).strip()
+                if not valid_ch_ids or cand_ch in valid_ch_ids:
+                    cur_ch = cand_ch
+            continue
+        if " || " in s:
+            disp, spk = s.split(" || ", 1)
+        else:
+            disp, spk = s, _normalize_spoken_text(s)
+        disp, spk = disp.strip(), spk.strip()
+        if disp:
+            raw_entries.append((cur_ch, disp, spk or _normalize_spoken_text(disp)))
+    if not raw_entries:
+        return script
+
+    # Map chapter_id -> (brief, store) for full brief-backed evidence re-anchoring
+    chapter_brief_map: dict[str, tuple[InvestigationBrief, ArchiveStore]] = {}
+    if briefs_and_stores:
+        if len(briefs_and_stores) == 1:
+            b0, s0 = briefs_and_stores[0]
+            chapter_brief_map[default_ch] = (b0, s0)
+            chapter_brief_map["ep_t1"] = (b0, s0)
+            chapter_brief_map[b0.topic_id] = (b0, s0)
+            for ch in script.chapters:
+                chapter_brief_map[ch.chapter_id] = (b0, s0)
+        else:
+            for idx, (b_obj, b_store) in enumerate(briefs_and_stores):
+                chapter_brief_map[f"ep_t{idx + 1}"] = (b_obj, b_store)
+                chapter_brief_map[b_obj.topic_id] = (b_obj, b_store)
+                if idx < len(script.chapters):
+                    chapter_brief_map[script.chapters[idx].chapter_id] = (b_obj, b_store)
+            title_to_pair = {b_obj.title: (b_obj, b_store) for b_obj, b_store in briefs_and_stores}
+            for ch in script.chapters:
+                if ch.chapter_id not in chapter_brief_map and ch.title in title_to_pair:
+                    chapter_brief_map[ch.chapter_id] = title_to_pair[ch.title]
+
+    # Index existing script lines by chapter and by original tts_group for exact & fuzzy evidence reuse
+    groups: dict[int, list[ScriptLine]] = {}
+    by_chapter: dict[str, list[ScriptLine]] = {}
+    by_ch_text: dict[tuple[str, str], list[ScriptLine]] = {}
+    for ln in script.lines:
+        gid = ln.tts_group if ln.tts_group is not None else ln.line_id
+        groups.setdefault(gid, []).append(ln)
+        by_chapter.setdefault(ln.chapter_id, []).append(ln)
+    for gid in sorted(groups.keys()):
+        grp = groups[gid]
+        ch_id = grp[0].chapter_id
+        joined = "，".join(x.display_text for x in grp).rstrip("。")
+        by_ch_text.setdefault((ch_id, joined), grp)
+
+    def _chapter_main_evidence(ch_id: str) -> tuple[Optional[str], Optional[str]]:
+        """Return (evidence_item_id, source_name) of the chapter's main article for context_clean fallback."""
+        pool = by_chapter.get(ch_id) or []
+        for cand in pool:
+            if cand.shot_type != "host_center" and cand.evidence_item_id:
+                return (cand.evidence_item_id, cand.source_name)
+        for cand in pool:
+            if cand.evidence_item_id:
+                return (cand.evidence_item_id, cand.source_name)
+        pair = chapter_brief_map.get(ch_id)
+        if pair is not None:
+            b_obj, b_store = pair
+            for c in b_obj.claims:
+                if c.citations:
+                    it_id = c.citations[0].item_id
+                    it = b_store.get(it_id) if b_store is not None else None
+                    return (it_id, it.source_name if it else None)
+        return (None, None)
+
+    def _score_against_text(clause: str, ref_text: str) -> float:
+        """Compute normalized numeric + bigram match score between clause and reference text."""
+        if not clause or not ref_text:
+            return 0.0
+        base = clause_quote_overlap(clause, ref_text)
+        nums = _extract_clause_numbers(clause)
+        if not nums:
+            return base
+        hits = sum(1 for tok in nums if tok in ref_text or tok.rstrip("%") in ref_text)
+        if hits == 0:
+            # Guard against binding a clause with concrete numbers to a quote with completely different numbers
+            return base * 0.5
+        return base + 0.45 * (hits / len(nums))
+
+    def _reanchor_from_brief(ch_id: str, clause: str) -> Optional[ScriptLine]:
+        """Search all brief.claims for ch_id and bind exact evidence via _resolve_clause_evidence."""
+        pair = chapter_brief_map.get(ch_id)
+        if pair is None:
+            return None
+        b_obj, b_store = pair
+        if not b_obj.claims:
+            return None
+
+        best_claim: Optional[FactClaim] = None
+        best_score = 0.0
+        for claim in b_obj.claims:
+            if not claim.citations:
+                continue
+            if not allow_ugc_sources and b_store is not None:
+                all_ugc = all(
+                    is_low_credibility_ugc_source(
+                        (b_store.get(c.item_id).source_name if b_store.get(c.item_id) else ""),
+                        (b_store.get(c.item_id).url if b_store.get(c.item_id) else ""),
+                        item=b_store.get(c.item_id),
+                    )
+                    for c in claim.citations
+                )
+                if all_ugc:
+                    continue
+            cand_scores = [_score_against_text(clause, claim.statement)]
+            for cit in claim.citations:
+                cand_scores.append(_score_against_text(clause, cit.quote))
+            sc = max(cand_scores)
+            if sc > best_score:
+                best_score = sc
+                best_claim = claim
+
+        if best_claim is None or best_score < 0.35:
+            return None
+
+        matched_cit, exact_quote, resolved_src = _resolve_clause_evidence(
+            clause,
+            best_claim,
+            b_store,
+            allow_ugc_sources=allow_ugc_sources,
+        )
+        if matched_cit is None:
+            return None
+
+        claim_to_vcard: dict[str, str] = {}
+        for vc in b_obj.visual_cards:
+            for sup_cid in vc.supporting_claim_ids:
+                claim_to_vcard.setdefault(sup_cid, vc.card_id)
+
+        return ScriptLine(
+            line_id=0,
+            chapter_id=ch_id,
+            claim_id=best_claim.claim_id,
+            display_text=clause,
+            spoken_text=_normalize_spoken_text(clause),
+            evidence_item_id=matched_cit.item_id,
+            highlight_quote=exact_quote or matched_cit.quote,
+            depth_level=best_claim.depth_level.value,
+            actor=best_claim.actor,
+            event_time=best_claim.event_time.strftime("%Y-%m-%d") if best_claim.event_time else None,
+            source_name=resolved_src or "公开报道",
+            shot_type="editorial_clipping",
+            visual_card_id=claim_to_vcard.get(best_claim.claim_id),
+        )
+
+    def _pick_template(
+        ch_id: str,
+        clause: str,
+        is_first_ep_line: bool,
+        is_last_ep_line: bool,
+    ) -> ScriptLine:
+        pool = by_chapter.get(ch_id) or list(script.lines)
+        if is_first_ep_line and ("欢迎收看" in clause or "引线简报" in clause or "参考信息" in clause):
+            for cand in pool:
+                if cand.shot_type == "host_center":
+                    return cand
+            main_item, main_src = _chapter_main_evidence(ch_id)
+            return ScriptLine(
+                line_id=0,
+                chapter_id=ch_id,
+                display_text=clause,
+                spoken_text=_normalize_spoken_text(clause),
+                evidence_item_id=main_item,
+                source_name=main_src,
+                shot_type="host_center",
+            )
+        if is_last_ep_line and ("下期再见" in clause or "就是这些" in clause):
+            for cand in reversed(script.lines):
+                if cand.shot_type == "host_center":
+                    return cand
+            main_item, main_src = _chapter_main_evidence(ch_id)
+            return ScriptLine(
+                line_id=0,
+                chapter_id=ch_id,
+                display_text=clause,
+                spoken_text=_normalize_spoken_text(clause),
+                evidence_item_id=main_item,
+                source_name=main_src,
+                shot_type="host_center",
+            )
+
+        best_ln: Optional[ScriptLine] = None
+        best_score = 0.0
+        for cand in pool:
+            if cand.shot_type == "host_center":
+                continue
+            sc = max(
+                _score_against_text(clause, cand.display_text),
+                _score_against_text(clause, cand.highlight_quote or ""),
+            )
+            if sc > best_score:
+                best_score = sc
+                best_ln = cand
+
+        if best_ln is not None and best_score >= 0.55:
+            # Guard against reusing a previously poisoned editorial_clipping whose quote does not match clause
+            if (
+                ch_id in chapter_brief_map
+                and best_ln.shot_type == "editorial_clipping"
+                and not best_ln.visual_card_id
+                and _score_against_text(clause, best_ln.highlight_quote or "") < 0.35
+            ):
+                pass
+            else:
+                return best_ln
+
+        # Score < 0.55 against existing script.lines: search full brief.claims for this chapter
+        reanchored = _reanchor_from_brief(ch_id, clause)
+        if reanchored is not None:
+            return reanchored
+
+        # Unmatched pure transition/summary/background line: NEVER inherit prev_tmpl's red-underline card
+        main_item, main_src = _chapter_main_evidence(ch_id)
+        return ScriptLine(
+            line_id=0,
+            chapter_id=ch_id,
+            claim_id=None,
+            display_text=clause,
+            spoken_text=_normalize_spoken_text(clause),
+            evidence_item_id=main_item,
+            highlight_quote=None,
+            source_name=main_src,
+            shot_type="context_clean",
+        )
+
+    ordered_gids = sorted(groups.keys())
+    exact_1to1 = len(ordered_gids) == len(raw_entries)
+
+    updated_lines: list[ScriptLine] = []
+    next_id = 0
+    total_entries = len(raw_entries)
+
+    def _resolve_sentence_template(
+        ch_id: str,
+        full_sentence: str,
+        orig_grp: Optional[list[ScriptLine]] = None,
+    ) -> ScriptLine:
+        """Resolve ONE unified visual template for an entire spoken sentence (tts_group) to prevent mid-sentence cuts."""
+        if ch_id in chapter_brief_map:
+            if orig_grp:
+                for cand in orig_grp:
+                    if cand.visual_card_id:
+                        return cand
+            if orig_grp:
+                best_orig: Optional[ScriptLine] = None
+                best_orig_sc = 0.0
+                for cand in orig_grp:
+                    if cand.shot_type == "host_center":
+                        continue
+                    q = (cand.highlight_quote or "").strip()
+                    if not q:
+                        continue
+                    sc = _score_against_text(full_sentence, q)
+                    if sc > best_orig_sc:
+                        best_orig_sc = sc
+                        best_orig = cand
+                if best_orig is not None and best_orig_sc >= 0.35:
+                    eff_st: ShotType = "editorial_clipping" if best_orig.shot_type == "news_photo" else best_orig.shot_type
+                    return best_orig.model_copy(update={"shot_type": eff_st})
+
+            reanchored = _reanchor_from_brief(ch_id, full_sentence)
+            if reanchored is not None and _score_against_text(full_sentence, reanchored.highlight_quote or "") >= 0.35:
+                return reanchored
+
+            main_item, main_src = _chapter_main_evidence(ch_id)
+            fallback_item = main_item
+            fallback_src = main_src
+            if orig_grp:
+                for cand in orig_grp:
+                    if cand.evidence_item_id:
+                        fallback_item = fallback_item or cand.evidence_item_id
+                        fallback_src = fallback_src or cand.source_name
+                        break
+            return ScriptLine(
+                line_id=0,
+                chapter_id=ch_id,
+                claim_id=None,
+                display_text=full_sentence,
+                spoken_text=_normalize_spoken_text(full_sentence),
+                evidence_item_id=fallback_item,
+                highlight_quote=None,
+                source_name=fallback_src,
+                shot_type="context_clean",
+            )
+
+        return _pick_template(
+            ch_id,
+            full_sentence,
+            is_first_ep_line=False,
+            is_last_ep_line=False,
+        )
+
+    def _has_awkward_split(grp: list[ScriptLine]) -> bool:
+        for i in range(len(grp) - 1):
+            ta = grp[i].display_text
+            if re.search(r"(存|的|了|将|被|把|向|对|于|至|达|超|约|为|是|有|并|且|与|及|和|或)$", ta):
+                return True
+        for ln in grp:
+            if re.search(r"[，、；]+[”’」』\"']$", ln.display_text):
+                return True
+        return False
+
+    for entry_idx, (ch_id, disp, spk) in enumerate(raw_entries):
+        is_first = entry_idx == 0
+        is_last = entry_idx == total_entries - 1
+
+        matched_grp = by_ch_text.get((ch_id, disp.rstrip("。")))
+        if matched_grp is None and exact_1to1:
+            orig_grp = groups[ordered_gids[entry_idx]]
+            orig_disp = "，".join(x.display_text for x in orig_grp).rstrip("。")
+            if disp.rstrip("。") == orig_disp and orig_grp[0].chapter_id == ch_id:
+                matched_grp = orig_grp
+
+        if matched_grp is not None and not _has_awkward_split(matched_grp):
+            clauses = [ln.display_text for ln in matched_grp]
+            spokens = [ln.spoken_text for ln in matched_grp]
+        else:
+            clauses = _split_subtitle_clauses(disp)
+            spokens = [_normalize_spoken_text(c) for c in clauses]
+
+        sentence_tmpl = _resolve_sentence_template(ch_id, disp, orig_grp=matched_grp)
+        is_chapter_first = not updated_lines or updated_lines[-1].chapter_id != ch_id
+        orig_was_opener_photo = bool(
+            is_chapter_first
+            and matched_grp
+            and any(x.shot_type == "news_photo" for x in matched_grp)
+        )
+
+        for c_i, (clause, spk_clause) in enumerate(zip(clauses, spokens)):
+            is_edge_first = is_first and c_i == 0
+            is_edge_last = is_last and c_i == len(clauses) - 1
+            if is_edge_first and ("欢迎收看" in clause or "引线简报" in clause or "参考信息" in clause):
+                eff_shot: ShotType = "host_center"
+                eff_quote = sentence_tmpl.highlight_quote
+            elif is_edge_last and ("下期再见" in clause or "就是这些" in clause):
+                eff_shot = "host_center"
+                eff_quote = sentence_tmpl.highlight_quote
+            elif orig_was_opener_photo and sentence_tmpl.shot_type == "context_clean":
+                eff_shot = "news_photo"
+                eff_quote = None
+            elif sentence_tmpl.shot_type == "host_center":
+                eff_shot = "context_clean"
+                eff_quote = None
+            else:
+                eff_shot = sentence_tmpl.shot_type
+                eff_quote = None if eff_shot == "context_clean" else sentence_tmpl.highlight_quote
+
+            new_ln = sentence_tmpl.model_copy(
+                update={
+                    "line_id": next_id,
+                    "chapter_id": ch_id,
+                    "display_text": clause,
+                    "spoken_text": spk_clause,
+                    "highlight_quote": eff_quote,
+                    "shot_type": eff_shot,
+                    "tts_group": entry_idx,
+                }
+            )
+            updated_lines.append(new_ln)
+            next_id += 1
+
+    return _apply_sparse_highlight_policy(
+        script.model_copy(update={"lines": updated_lines}),
+        max_highlights_per_chapter=max_highlights_per_chapter,
     )
 
 

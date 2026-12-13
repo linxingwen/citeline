@@ -35,7 +35,42 @@ TOPIC_BUCKETS = (
     "社会切面",
     "宏观产业",
     "公共安全",
+    "国际与跨国科技",
     "例行通稿/噪音",
+)
+
+_INTL_CROSSBORDER_KEYWORDS = (
+    "美国",
+    "白宫",
+    "欧盟",
+    "欧洲",
+    "日本",
+    "韩国",
+    "越南",
+    "新加坡",
+    "印度",
+    "俄罗斯",
+    "中东",
+    "以色列",
+    "伊朗",
+    "乌克兰",
+    "联合国",
+    "世贸",
+    "美联储",
+    "关税",
+    "贸易",
+    "制裁",
+    "出口管制",
+    "跨境",
+    "跨国",
+    "海外",
+    "外资",
+    "地缘",
+    "国际",
+    "供应链",
+    "反倾销",
+    "芯片管制",
+    "算力出口",
 )
 
 DEEP_DIVE_BUCKETS = (
@@ -64,6 +99,7 @@ class EditorialScorecard(BaseModel):
     topic_bucket: str = Field(default="民生政策")
     is_routine_fluff: bool = Field(default=False)
     editor_note: str = Field(default="")
+    search_keyword: str = Field(default="")
 
 
 def compute_editorial_score(card: EditorialScorecard) -> float:
@@ -104,6 +140,7 @@ class DeepDiveScorecard(BaseModel):
     is_routine_fluff: bool = Field(default=False)
     editor_note: str = Field(default="")
     editor_angle: str = Field(default="")
+    search_keyword: str = Field(default="")
 
 
 def compute_deep_dive_score(card: DeepDiveScorecard) -> float:
@@ -132,21 +169,26 @@ def compute_deep_dive_score(card: DeepDiveScorecard) -> float:
     return round(max(0.0, base - penalty), 2)
 
 
-_JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考信息》《睡前消息》的选品标准），负责从候选新闻中挑出真正“重要”或“极具讨论价值”的选题。
+_JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考信息》的选品标准），负责从候选新闻中挑出真正“信息密度高、有现实反差或实质影响”的 5–7 条跨题材拼盘选题。
+
+核心选品偏好：
+- **优先加分**：具备具体数字与量化反差（金额/比例/人数/时间线反常）、真实政策落地摩擦（条文初衷 vs 基层执行错位）、司法问责与监管重罚（典型判例/调查通报/契约违约）、实质性产业/科技/国际与跨国供应链动作（关税、出口管制、重大技术或市场格局变化）。
+- **明确降权**：字数极短（仅 1–2 句、无具体数字也无多方回应）的浅薄快讯，以及例行研讨会、座谈会、学习贯彻会、领导调研考察、剪彩致辞、空泛表态，一律给 `fact_delta` 0–1 分、将 `is_routine_fluff` 设为 `true`，且 `topic_bucket` 设为 `"例行通稿/噪音"`。
+- 若输入附带 `golden_examples`，请仅将其作为《参考信息》的选品口味与颗粒度锚点，只对 `candidates` 逐条打分。
 
 请对每条候选事件按以下 8 个维度打 0–10 分（整数或一位小数）：
 1. livelihood_scale（公共影响与民生切身度）：是否直接影响大范围普通人的钱包、就业、教育、医疗、医保、养老、交通、消费或安全。
-2. institutional_friction（制度张力与执行错位）：政策初衷 vs 基层执行、规则条文 vs 现实处境的反差（如“34米人行道绿灯12秒”“取消科长否决权”“入职3个月口头拒聘”）。
-3. quantifiable_anomaly（量化反常与数字冲击）：是否有令人警醒或反直觉的具体数字/数据（如“80岁津贴5元”“26死隧道火灾”“百亿捐赠”“84亿并购”）。
+2. institutional_friction（制度张力与执行错位）：政策初衷 vs 基层执行、规则条文 vs 现实处境的真实反差（如“34米人行道绿灯12秒”“取消科长否决权”“入职3个月口头拒聘”）。
+3. quantifiable_anomaly（量化反常与数字冲击）：是否有令人警醒或反直觉的具体数字/对比数据（如“80岁津贴5元”“26死隧道火灾”“百亿捐赠”“84亿并购”）。
 4. accountability（公权力边界与契约问责）：涉及政府履约、司法典型判例、监管重罚、利益冲突、考纪或学术造假。
 5. structural_signal（社会结构与代际切面）：小切口折射老龄化、教育内卷、基层财政、县域生态或商业模式演变（如“零元面馆关停”“纸质短剧进小学”）。
-6. macro_industry（宏观与产业硬核增量）：改变行业格局或国家发展坐标的实质里程碑（如“天问二号采样”“人类发展指数迈入极高水平”）。
-7. fact_delta（实质事实增量，底线维）：必须有新事件、新通报、新数据或新判例；**例行研讨会、座谈会、学习贯彻会、领导调研考察、空泛表态一律给 0–1 分并将 is_routine_fluff 设为 true**。
-8. verifiability（可核查与可视化度，底线维）：是否有权威一手信源（部委/地方报/央媒）支撑且适合真实网页/图表呈现。
+6. macro_industry（宏观产业与跨国科技增量）：改变行业格局、国家发展坐标或国际贸易/关税/供应链/跨国科技博弈的实质里程碑。
+7. fact_delta（实质事实增量，底线维）：必须有新事件、新通报、新数据、新判例或具体多方回应；**浅薄的一两句无数据快讯、例行研讨会/座谈会/学习贯彻会/领导调研考察/空泛表态一律给 0–1 分并将 is_routine_fluff 设为 true**。
+8. verifiability（可核查与可视化度，底线维）：是否有权威一手信源（部委/地方报/央媒/国际权威媒体）支撑且适合真实网页/图表呈现。
 
 标杆参照：
-- 高分正样本：《最高法发布物业纠纷典型案例：物业费不能说涨就涨》（livelihood_scale=9, accountability=8, fact_delta=9, verifiability=9）
-- 高分正样本：《34米宽人行道绿灯仅12秒，残疾男子被撞身亡各担半责》（institutional_friction=9.5, quantifiable_anomaly=8.5, accountability=8, fact_delta=8.5, verifiability=8）
+- 高分正样本：《最高法发布物业纠纷典型案例：物业费不能说涨就涨》（livelihood_scale=9, accountability=8, fact_delta=9, verifiability=9, topic_bucket="司法问责"）
+- 高分正样本：《34米宽人行道绿灯仅12秒，残疾男子被撞身亡各担半责》（institutional_friction=9.5, quantifiable_anomaly=8.5, accountability=8, fact_delta=8.5, verifiability=8, topic_bucket="制度张力"）
 - 低分负样本：《某部委举办第十六届中青年干部经济研讨会》（fact_delta=1, is_routine_fluff=true, topic_bucket="例行通稿/噪音"）
 
 请严格输出 JSON 对象：
@@ -162,9 +204,10 @@ _JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考
       "macro_industry": 0,
       "fact_delta": 0,
       "verifiability": 0,
-      "topic_bucket": "民生政策|制度张力|司法问责|社会切面|宏观产业|公共安全|例行通稿/噪音",
+      "topic_bucket": "民生政策|制度张力|司法问责|社会切面|宏观产业|公共安全|国际与跨国科技|例行通稿/噪音",
       "is_routine_fluff": false,
-      "editor_note": "不超过28字的一句话总编点评"
+      "editor_note": "不超过28字的一句话总编点评",
+      "search_keyword": "3到6字最核心专有实体检索词（如：跨省异地就医、抗癌针、售电公司），严禁泛词或截断数字"
     }
   ]
 }"""
@@ -202,7 +245,8 @@ _DEEP_DIVE_SYSTEM_PROMPT = """你是一位资深深度时政与产经专栏主�
       "topic_bucket": "产业与科技|财政与治理|国际与跨国对比|社会结构与人口|能源基建与环境|商业与制度剖析|例行通稿/噪音",
       "is_routine_fluff": false,
       "editor_note": "不超过28字的深度价值点评",
-      "editor_angle": "不超过36字的一句话建议切入论点或核心追问"
+      "editor_angle": "不超过36字的一句话建议切入论点或核心追问",
+      "search_keyword": "3到6字最核心专有实体检索词"
     }
   ]
 }"""
@@ -229,6 +273,7 @@ def _coerce_scorecard(raw: dict[str, Any], fallback_eid: str) -> Optional[Editor
         clean["topic_bucket"] = bucket if bucket in TOPIC_BUCKETS else "民生政策"
         clean["is_routine_fluff"] = bool(raw.get("is_routine_fluff", False))
         clean["editor_note"] = str(raw.get("editor_note") or "").strip()[:60]
+        clean["search_keyword"] = str(raw.get("search_keyword") or "").strip()[:16]
         return EditorialScorecard(**clean)
     except Exception:
         return None
@@ -239,6 +284,8 @@ def _infer_bucket_from_card(card: EditorialScorecard, title: str = "") -> str:
         return "例行通稿/噪音"
     if any(k in title for k in ("火灾", "事故", "遇难", "地震", "坍塌", "爆炸", "逃生")):
         return "公共安全"
+    if card.topic_bucket == "国际与跨国科技" or any(k in title for k in _INTL_CROSSBORDER_KEYWORDS):
+        return "国际与跨国科技"
     dim_to_bucket = {
         "livelihood_scale": "民生政策",
         "institutional_friction": "制度张力",
@@ -271,6 +318,7 @@ def _coerce_deep_dive_scorecard(raw: dict[str, Any], fallback_eid: str) -> Optio
         clean["is_routine_fluff"] = bool(raw.get("is_routine_fluff", False))
         clean["editor_note"] = str(raw.get("editor_note") or "").strip()[:60]
         clean["editor_angle"] = str(raw.get("editor_angle") or "").strip()[:80]
+        clean["search_keyword"] = str(raw.get("search_keyword") or "").strip()[:16]
         return DeepDiveScorecard(**clean)
     except Exception:
         return None
@@ -310,6 +358,7 @@ def rerank_shortlist_with_llm(
     track: Literal["reference", "deep_dive"] = "reference",
     batch_size: int = 5,
     top_k: int = 8,
+    golden_examples: Optional[list[str]] = None,
 ) -> list[ShortlistCandidate]:
     """Run Stage 2 LLM editorial scoring (8-dim reference or 7-dim deep_dive) with graceful fallback."""
     if not candidates or llm is None:
@@ -317,6 +366,11 @@ def rerank_shortlist_with_llm(
 
     is_deep = track == "deep_dive"
     sys_prompt = _DEEP_DIVE_SYSTEM_PROMPT if is_deep else _JUDGE_SYSTEM_PROMPT
+    clean_golden = (
+        [str(g).strip()[:110] for g in golden_examples if str(g).strip()][:8]
+        if (not is_deep and golden_examples)
+        else []
+    )
     scored_map: dict[str, Any] = {}
     for start in range(0, len(candidates), max(1, batch_size)):
         batch = candidates[start : start + max(1, batch_size)]
@@ -331,7 +385,10 @@ def rerank_shortlist_with_llm(
             }
             for c in batch
         ]
-        user_prompt = json.dumps({"candidates": payload}, ensure_ascii=False)
+        user_obj: dict[str, Any] = {"candidates": payload}
+        if clean_golden:
+            user_obj["golden_examples"] = clean_golden
+        user_prompt = json.dumps(user_obj, ensure_ascii=False)
         try:
             resp = llm.complete_json(system_prompt=sys_prompt, user_prompt=user_prompt)
             rows = resp.get("scores") if isinstance(resp, dict) else None
@@ -369,6 +426,8 @@ def rerank_shortlist_with_llm(
                 c.topic_bucket = _infer_deep_dive_bucket(card, c.title)
                 c.editor_note = card.editor_note
                 c.editor_angle = card.editor_angle
+                if getattr(card, "search_keyword", ""):
+                    c.search_keyword = card.search_keyword
                 c.recommended_format = "deep_dive"
                 rule_norm = min(10.0, max(0.0, c.score))
                 c.score = round(0.82 * ed_score + 0.18 * rule_norm, 2)
@@ -387,11 +446,20 @@ def rerank_shortlist_with_llm(
                 }
                 c.topic_bucket = _infer_bucket_from_card(card, c.title)
                 c.editor_note = card.editor_note
+                if card.search_keyword:
+                    c.search_keyword = card.search_keyword
                 # Blend 75% LLM editorial score + 25% Stage-1 rule authority/convergence score (normalized to 0-10)
                 rule_norm = min(10.0, max(0.0, c.score))
                 c.score = round(0.75 * ed_score + 0.25 * rule_norm, 2)
 
-    candidates.sort(key=lambda c: (c.score, c.item_count), reverse=True)
+    candidates.sort(
+        key=lambda c: (
+            0 if (c.history_match and c.history_match.get("relation") == "duplicate_recent") else 1,
+            c.score,
+            c.item_count,
+        ),
+        reverse=True,
+    )
     return candidates[: max(1, top_k)]
 
 
@@ -399,43 +467,154 @@ def pick_diverse_episode_pack(
     candidates: list[ShortlistCandidate],
     *,
     count: Optional[int] = None,
+    target_count: Optional[int] = None,
+    min_count: int = 5,
+    max_count: int = 7,
+    max_topics: Optional[int] = None,
+    max_per_bucket: int = 2,
     track: Literal["reference", "deep_dive"] = "reference",
 ) -> list[ShortlistCandidate]:
     """Greedily pick a top-scoring episode portfolio covering distinct topic buckets without duplicate stories."""
     from citeline.investigate.funnel import _jaccard, _title_bigrams
 
-    eff_count = count if count is not None else (2 if track == "deep_dive" else 4)
-    eligible = [c for c in candidates if c.topic_bucket != "例行通稿/噪音"]
+    def _is_recent_dup(cand: ShortlistCandidate) -> bool:
+        hm = cand.history_match
+        return bool(isinstance(hm, dict) and hm.get("relation") == "duplicate_recent")
+
+    def _is_high_risk(cand: ShortlistCandidate) -> bool:
+        return any("B站高危" in w for w in (cand.compliance_warnings or []))
+
+    eligible = [
+        c
+        for c in candidates
+        if c.topic_bucket != "例行通稿/噪音" and not _is_recent_dup(c) and not _is_high_risk(c)
+    ]
+    if len(eligible) < (min_count if track == "reference" else 1):
+        fallback_pool = [
+            c
+            for c in candidates
+            if c.topic_bucket != "例行通稿/噪音" and not _is_high_risk(c) and c not in eligible
+        ]
+        eligible.extend(fallback_pool)
     if not eligible:
         eligible = list(candidates)
-    picked: list[ShortlistCandidate] = []
-    picked_bgs: list[set[str]] = []
-    used_buckets: set[str] = set()
+    eligible = sorted(
+        eligible,
+        key=lambda c: (0 if _is_recent_dup(c) else 1, c.score, c.item_count),
+        reverse=True,
+    )
+
+    if track == "deep_dive":
+        eff_count = (
+            count
+            if count is not None
+            else (target_count if target_count is not None else (max_topics if max_topics is not None else 2))
+        )
+        eff_count = max(1, eff_count)
+        picked: list[ShortlistCandidate] = []
+        picked_bgs: list[set[str]] = []
+        used_buckets: set[str] = set()
+
+        def _is_near_dup_dd(cand: ShortlistCandidate) -> bool:
+            bg = _title_bigrams(cand.title)
+            return any(_jaccard(bg, prev) >= 0.22 for prev in picked_bgs)
+
+        for c in eligible:
+            if len(picked) >= eff_count:
+                break
+            bucket = c.topic_bucket or "综合"
+            if bucket not in used_buckets and not _is_near_dup_dd(c):
+                picked.append(c)
+                picked_bgs.append(_title_bigrams(c.title))
+                used_buckets.add(bucket)
+
+        picked_ids = {c.event_id for c in picked}
+        for c in eligible:
+            if len(picked) >= eff_count:
+                break
+            if c.event_id not in picked_ids and not _is_near_dup_dd(c):
+                picked.append(c)
+                picked_bgs.append(_title_bigrams(c.title))
+                picked_ids.add(c.event_id)
+        return picked
+
+    # Reference track: default 6 stories, bounded to [min_count, max_count] (5-7) unless explicit count/max_topics passed
+    lo = max(1, min_count)
+    hi = max(lo, max_count)
+    if count is not None:
+        eff_count = max(1, count)
+    elif target_count is not None:
+        eff_count = max(lo, min(hi, target_count))
+    elif max_topics is not None:
+        eff_count = max(1, max_topics)
+    else:
+        eff_count = max(lo, min(hi, 6))
+
+    bucket_cap = max(1, max_per_bucket)
+    picked = []
+    picked_ids = set()
+    picked_bgs = []
+    bucket_counts: dict[str, int] = {}
 
     def _is_near_dup(cand: ShortlistCandidate) -> bool:
         bg = _title_bigrams(cand.title)
         return any(_jaccard(bg, prev) >= 0.22 for prev in picked_bgs)
 
-    # Pass 1: highest-scoring non-duplicate candidate from each distinct topic bucket
-    for c in eligible:
-        if len(picked) >= eff_count:
-            break
-        bucket = c.topic_bucket or "综合"
-        if bucket not in used_buckets and not _is_near_dup(c):
-            picked.append(c)
-            picked_bgs.append(_title_bigrams(c.title))
-            used_buckets.add(bucket)
+    from citeline.investigate.benchmark import _infer_reference_bucket
 
-    # Pass 2: fill remaining slots with highest remaining non-duplicate scores
-    picked_ids = {c.event_id for c in picked}
+    def _effective_bucket(cand: ShortlistCandidate) -> str:
+        if cand.topic_bucket and cand.topic_bucket != "综合":
+            return cand.topic_bucket
+        snippet = cand.items[0].raw_text[:200] if cand.items else ""
+        inferred = _infer_reference_bucket(f"{cand.title} {snippet}")
+        if not cand.topic_bucket:
+            cand.topic_bucket = inferred
+        return inferred
+
+    # Pass 1: top-scoring non-duplicate item from each distinct non-noise bucket (aiming for >=4 distinct buckets)
     for c in eligible:
         if len(picked) >= eff_count:
             break
-        if c.event_id not in picked_ids and not _is_near_dup(c):
+        bucket = _effective_bucket(c)
+        if bucket_counts.get(bucket, 0) == 0 and not _is_near_dup(c):
             picked.append(c)
-            picked_bgs.append(_title_bigrams(c.title))
             picked_ids.add(c.event_id)
+            picked_bgs.append(_title_bigrams(c.title))
+            bucket_counts[bucket] = 1
+
+    # Pass 2: fill remaining slots up to eff_count allowing at most max_per_bucket (default 2) per bucket
+    for c in eligible:
+        if len(picked) >= eff_count:
+            break
+        if c.event_id in picked_ids:
+            continue
+        bucket = _effective_bucket(c)
+        if bucket_counts.get(bucket, 0) < bucket_cap and not _is_near_dup(c):
+            picked.append(c)
+            picked_ids.add(c.event_id)
+            picked_bgs.append(_title_bigrams(c.title))
+            bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
+
+    # Pass 3: floor safeguard — if distinct buckets are scarce on a quiet day, relax bucket_cap
+    # (still blocking near-duplicates) so reference episodes meet min_count when non-dup candidates exist.
+    floor_target = min(eff_count, lo)
+    if len(picked) < floor_target:
+        for c in eligible:
+            if len(picked) >= floor_target:
+                break
+            if c.event_id in picked_ids:
+                continue
+            if not _is_near_dup(c):
+                picked.append(c)
+                picked_ids.add(c.event_id)
+                picked_bgs.append(_title_bigrams(c.title))
+                b = _effective_bucket(c)
+                bucket_counts[b] = bucket_counts.get(b, 0) + 1
+
     return picked
+
+
+select_diverse_episode = pick_diverse_episode_pack
 
 
 class SynthesizedProposal(BaseModel):

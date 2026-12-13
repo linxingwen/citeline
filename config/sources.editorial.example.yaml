@@ -261,3 +261,10 @@ sources:
     adapter: "dailyhot"
     endpoint: "/bilibili"
     enabled: true
+
+  - name: "DailyHot-今日头条热榜"
+    channel: "news_app"
+    actor_level: "individual"
+    adapter: "dailyhot"
+    endpoint: "/toutiao"
+    enabled: true

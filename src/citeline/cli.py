@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -105,21 +106,26 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
     p_short.add_argument("--sources", type=Path, default=None, help="Optional sources YAML to collect before building shortlist")
     p_short.add_argument("--track", choices=("reference", "deep_dive"), default="reference", help="Editorial track: 'reference' (briefs) or 'deep_dive' (weekend deep-dive)")
-    p_short.add_argument("--top-k", type=int, default=8, help="Maximum candidate topics to output (default: 8)")
+    p_short.add_argument("--top-k", type=int, default=None, help="Maximum candidate topics to output (default: 18 for reference, 8 for deep_dive)")
+    p_short.add_argument("--pack-size", type=int, default=None, help="Target episode pack size (for reference: default 6, clamped to 5..7)")
     p_short.add_argument("--window-hours", type=int, default=None, help="Event clustering time window in hours (default: 72 for reference, 168 for deep_dive)")
-    p_short.add_argument("--max-age-days", type=int, default=None, help="Freshness cutoff in days (default: 14 for reference, 45 for deep_dive)")
+    p_short.add_argument("--max-age-days", type=int, default=None, help="Freshness cutoff in days (default: 3 for reference, 45 for deep_dive)")
+    p_short.add_argument("--history-root", type=Path, default=None, help="Optional studio_episodes directory for anti-duplicate demotion (auto-detects data/studio_episodes)")
+    p_short.add_argument("--exclude-episode", default=None, help="Optional current episode_id to exclude from history anti-duplicate matching")
     p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md or shortlist_deep_dive.md)")
     p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama editorial judge on Stage 1 Top 20")
     p_short.add_argument("--synthesize", action="store_true", help="Run Stage 3 cross-story deep-dive proposal synthesis (uses CITELINE_SYNTH_LLM_* if configured, else primary LLM)")
     p_short.add_argument("--export-synth-pack", type=Path, default=None, help="Export compact Stage-3 candidate JSON pack for external strong models (e.g. subq-savant-1.4)")
     p_short.add_argument("--import-proposals", type=Path, default=None, help="Import externally synthesized Stage-3 proposals JSON and render into shortlist Markdown")
-    p_short.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Optional golden benchmark JSON for Stage 3 style reference")
+    p_short.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Optional golden benchmark JSON for Stage 2/3 style reference")
     p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")
 
     p_sync_bm = sub.add_parser("sync-benchmark", help="Sync golden Reference-Info & Bedtime News topics from GitHub archive")
-    p_sync_bm.add_argument("--ref-count", type=int, default=40, help="Number of latest Reference-Info episodes to sync (default: 40)")
+    p_sync_bm.add_argument("--show", choices=("all", "reference", "main"), default="all", help="Which show benchmark to sync: 'all' (default), 'reference', or 'main'")
+    p_sync_bm.add_argument("--ref-count", type=int, default=None, help="Number of latest Reference-Info episodes to sync (default: 40 for all, 50 for --show reference)")
+    p_sync_bm.add_argument("--reference-episodes", type=int, default=None, help="Alias for --ref-count when syncing Reference-Info episodes")
     p_sync_bm.add_argument("--main-count", type=int, default=20, help="Number of latest Bedtime News episodes to sync (default: 20)")
-    p_sync_bm.add_argument("--out", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Output benchmark JSON path")
+    p_sync_bm.add_argument("--out", type=Path, default=None, help="Output benchmark JSON path (defaults to data/benchmark/reference_golden_topics.json for --show reference, else data/benchmark/golden_topics.json)")
     p_sync_bm.add_argument("--proxy", default=None, help="Optional HTTP proxy URL (e.g. http://127.0.0.1:7896)")
 
     p_eval = sub.add_parser("eval-shortlist", help="Evaluate shortlist ranking precision and noise leakage against golden benchmark")
@@ -140,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inv.add_argument("--topic-id", required=True, help="Unique topic identifier")
     p_inv.add_argument("--title", required=True, help="Human-readable investigation title")
     p_inv.add_argument("--keyword", default=None, help="Optional keyword filter on archived raw_text")
+    p_inv.add_argument("--source-url", action="append", default=[], help="Exact archived source URL(s) to pin as primary evidence (repeatable)")
     p_inv.add_argument("--max-items", type=int, default=5, help="Maximum archived items passed to LLM (default: 5)")
     p_inv.add_argument("--mode", choices=("reference", "deep_dive"), default="reference", help="Investigation mode: 'reference' or 'deep_dive' (3-question inquiry + data cards)")
     p_inv.add_argument("--web-supplement", action="store_true", help="Enable proactive public .gov.cn web retrieval for L2/L3 gaps")
@@ -201,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
     p_prod.add_argument("--max-claims", type=int, default=None, help="Override max claims per topic (default: from ShowProfile feature/brief caps)")
     p_prod.add_argument("--polish-llm", action="store_true", help="Polish spoken narration with configured LLM (zero-hallucination guarded)")
+    p_prod.add_argument("--reuse-script", action="store_true", help="Reuse existing script.json & manual vo_lines.txt edits instead of regenerating via LLM")
     p_prod.add_argument("--max-news-age-days", type=int, default=90, help="Reject stale non-news briefs older than N days (default: 90)")
     p_prod.add_argument("--allow-archive-topic", action="store_true", help="Bypass recency/news-worthiness gate for historical retrospectives")
     p_prod.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav and timeline.json in out-dir")
@@ -214,6 +222,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--allow-ugc-sources", action="store_true", help="Allow unverified personal UGC/repost sources")
     p_prod.add_argument("--force-recapture", action="store_true", help="Ignore cached evidence card PNGs and recapture live pages")
     p_prod.add_argument("--prefer-snapshot", action="store_true", help="Prefer local archived MHTML/HTML snapshots over live URLs when cropping cards")
+    p_prod.add_argument("--no-align-whisper", action="store_true", help="Disable automatic Faster-Whisper subtitle timestamp alignment")
+    p_prod.add_argument("--whisper-model", default="base", help="Faster-Whisper model size for subtitle alignment (default: base)")
 
     p_pub = sub.add_parser("publish-pack", help="Export Bilibili description (timestamps + per-story URLs) and source audit pack")
     p_pub.add_argument("--out-dir", type=Path, required=True, help="Episode output directory containing script.json and manifest.json")
@@ -225,6 +235,17 @@ def main(argv: list[str] | None = None) -> int:
     p_rerender.add_argument("--out-dir", type=Path, required=True, help="Episode output directory containing manifest.json and evidence_cards/")
     p_rerender.add_argument("--out-mp4", type=Path, default=None, help="Optional output MP4 path (defaults to existing *.mp4 or <topic_id>.mp4)")
     p_rerender.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
+
+    p_jy = sub.add_parser(
+        "export-jianying",
+        help="Export a rendered video directory into a decoupled multi-track JianYing Pro draft",
+    )
+    p_jy.add_argument("--out-dir", type=Path, required=True, help="Video output directory containing manifest.json & WAV")
+    p_jy.add_argument("--draft-name", default=None, help="Target JianYing draft folder name")
+    p_jy.add_argument("--drafts-dir", type=Path, default=None, help="JianYing drafts root directory (or CITELINE_JIANYING_DRAFTS_DIR)")
+    p_jy.add_argument("--host-avatar", type=Path, default=None, help="Optional host avatar image path")
+    p_jy.add_argument("--align-whisper", action="store_true", help="Refine subtitle timestamps via local Faster-Whisper before export")
+    p_jy.add_argument("--whisper-model", default="base", help="Faster-Whisper model size (default: base)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
@@ -399,6 +420,40 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "export-jianying":
+        from citeline.produce.jianying_export import export_jianying_draft
+
+        out_dir = args.out_dir
+        align_stats: dict[str, Any] | None = None
+        if args.align_whisper:
+            from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
+
+            m_path = out_dir / "manifest.json"
+            manifest_obj = json.loads(m_path.read_text(encoding="utf-8"))
+            vo_cand = next(
+                (out_dir / n for n in ("voiceover_raw.wav", "vo.wav", "voiceover_mixed.wav", "vo_mixed.wav") if (out_dir / n).is_file()),
+                None,
+            )
+            if vo_cand is not None:
+                manifest_obj, align_stats = align_manifest_subtitles_with_whisper(
+                    manifest_obj,
+                    vo_cand,
+                    model_size=args.whisper_model,
+                )
+                if align_stats.get("aligned"):
+                    m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        res = export_jianying_draft(
+            out_dir,
+            draft_name=args.draft_name,
+            drafts_dir=args.drafts_dir,
+            host_avatar_path=args.host_avatar,
+        )
+        if align_stats is not None:
+            res["whisper_align"] = align_stats
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "probe-sources":
         from citeline.collect.source_probe import probe_sources_config
 
@@ -478,16 +533,39 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync-benchmark":
         from citeline.investigate.benchmark import sync_benchmark_topics
 
+        show = args.show
+        if show == "reference":
+            out_path = args.out or Path("data/benchmark/reference_golden_topics.json")
+            eff_ref = (
+                args.reference_episodes
+                if args.reference_episodes is not None
+                else (args.ref_count if args.ref_count is not None else 50)
+            )
+            eff_main = 0
+        elif show == "main":
+            out_path = args.out or Path("data/benchmark/golden_topics.json")
+            eff_ref = 0
+            eff_main = args.main_count
+        else:
+            out_path = args.out or Path("data/benchmark/golden_topics.json")
+            eff_ref = (
+                args.reference_episodes
+                if args.reference_episodes is not None
+                else (args.ref_count if args.ref_count is not None else 40)
+            )
+            eff_main = args.main_count
+
         ds = sync_benchmark_topics(
-            args.out,
-            reference_count=args.ref_count,
-            main_count=args.main_count,
+            out_path,
+            reference_count=eff_ref,
+            main_count=eff_main,
             proxy=args.proxy,
         )
         print(
             json.dumps(
                 {
-                    "out": str(args.out),
+                    "out": str(out_path),
+                    "show": show,
                     "reference_episodes": ds.reference_episodes,
                     "main_episodes": ds.main_episodes,
                     "total_topics": len(ds.topics),
@@ -588,8 +666,28 @@ def main(argv: list[str] | None = None) -> int:
             CollectRunner(store, save_snapshots=False).run(adapters)
 
         track = args.track
+        eff_top_k = args.top_k if args.top_k is not None else (18 if track == "reference" else 8)
+        if track == "reference":
+            eff_top_k = max(18, eff_top_k) if args.top_k is None else max(1, eff_top_k)
         stage1_floor = 28 if track == "deep_dive" else 20
-        stage1_k = max(stage1_floor, args.top_k * 2) if (args.llm_judge or args.synthesize) else args.top_k
+        stage1_k = max(stage1_floor, eff_top_k * 2) if (args.llm_judge or args.synthesize) else max(18 if track == "reference" else 1, eff_top_k)
+        hist_idx = None
+        hist_root = args.history_root
+        if hist_root is None:
+            default_hist = Path("data/studio_episodes")
+            if default_hist.is_dir():
+                hist_root = default_hist
+        if hist_root is not None and hist_root.is_dir():
+            try:
+                from citeline.investigate.continuity import ChannelHistoryIndex
+
+                hist_idx = ChannelHistoryIndex.from_episodes_root(
+                    hist_root,
+                    exclude_episode_id=args.exclude_episode,
+                    produced_only=True,
+                )
+            except Exception:
+                hist_idx = None
         candidates = build_event_shortlist(
             store.list_all(),
             store=store,
@@ -597,14 +695,40 @@ def main(argv: list[str] | None = None) -> int:
             window_hours=args.window_hours,
             max_age_days=args.max_age_days,
             top_k=stage1_k,
+            history_index=hist_idx,
         )
         if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
             llm_chk = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
             if llm_chk.ready or cfg.llm_fallback_base_url:
                 llm = build_llm_client(cfg)
-                candidates = rerank_shortlist_with_llm(candidates, llm, track=track, top_k=args.top_k)
+                ref_golden: list[str] = []
+                if track == "reference":
+                    ref_bm_path = Path("data/benchmark/reference_golden_topics.json")
+                    if not ref_bm_path.is_file() and args.benchmark and args.benchmark.is_file():
+                        ref_bm_path = args.benchmark
+                    if ref_bm_path.is_file():
+                        try:
+                            from citeline.investigate import benchmark as _bm_mod
+
+                            loader = getattr(_bm_mod, "load_reference_golden_examples", None)
+                            if callable(loader):
+                                ref_golden = list(loader(ref_bm_path, max_examples=8))
+                            else:
+                                bm = _bm_mod.BenchmarkDataset.model_validate_json(ref_bm_path.read_text(encoding="utf-8"))
+                                ref_golden = [t.summary for t in bm.topics if t.show_type == "reference"][:8]
+                        except Exception:
+                            ref_golden = []
+                candidates = rerank_shortlist_with_llm(
+                    candidates,
+                    llm,
+                    track=track,
+                    top_k=eff_top_k,
+                    golden_examples=ref_golden or None,
+                )
             else:
-                candidates = candidates[: args.top_k]
+                candidates = candidates[:eff_top_k]
+        elif len(candidates) > eff_top_k:
+            candidates = candidates[:eff_top_k]
 
         synthesized: list[SynthesizedProposal] = []
         if args.export_synth_pack is not None:
@@ -667,7 +791,21 @@ def main(argv: list[str] | None = None) -> int:
                     max_proposals=3,
                 )
 
-        rec_pack = pick_diverse_episode_pack(candidates, track=track)
+        if track == "reference":
+            pack_target = 6 if args.pack_size is None else max(5, min(7, args.pack_size))
+            rec_pack = pick_diverse_episode_pack(
+                candidates,
+                target_count=pack_target,
+                min_count=5,
+                max_count=7,
+                track=track,
+            )
+        else:
+            rec_pack = pick_diverse_episode_pack(
+                candidates,
+                count=args.pack_size,
+                track=track,
+            )
         default_md = "shortlist_deep_dive.md" if track == "deep_dive" else "shortlist.md"
         md_path = args.out_md or (store.root_dir / default_md)
         md_path.parent.mkdir(parents=True, exist_ok=True)
@@ -762,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
             topic_id=args.topic_id,
             title=args.title,
             keyword=args.keyword,
+            source_urls=list(args.source_url or []),
             max_items=args.max_items,
             mode=args.mode,
             web_supplement=args.web_supplement,
@@ -881,40 +1020,78 @@ def main(argv: list[str] | None = None) -> int:
 
         out_dir = args.out_dir or (data_dir / "video")
         out_dir.mkdir(parents=True, exist_ok=True)
-        if len(briefs_and_stores) == 1:
-            primary_brief, primary_store = briefs_and_stores[0]
-            script = build_video_script(
-                primary_brief,
-                primary_store,
-                max_claims=args.max_claims,
-                profile=profile,
-                allow_ugc_sources=args.allow_ugc_sources,
-            )
-        else:
-            script = build_episode_script(
-                briefs_and_stores,
-                episode_title=args.episode_title,
-                max_claims_per_topic=args.max_claims,
-                profile=profile,
-                allow_ugc_sources=args.allow_ugc_sources,
-            )
+        script_json_path = out_dir / "script.json"
+        existing_vo_path = out_dir / "vo_lines.txt"
+        reused_existing = False
+        if getattr(args, "reuse_script", False) and script_json_path.is_file():
+            try:
+                from citeline.produce.scriptwriter import VideoScript, sync_script_from_vo_lines
 
-        if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
-            llm = build_llm_client(cfg)
-            all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
-            script = polish_script_with_llm(
-                script,
-                all_claims,
-                llm,
-                briefs=[b for b, _ in briefs_and_stores],
-                stores=[s for _, s in briefs_and_stores],
-                profile=profile,
-                allow_ugc_sources=args.allow_ugc_sources,
-            )
+                script = VideoScript.model_validate_json(script_json_path.read_text(encoding="utf-8"))
+                if existing_vo_path.is_file():
+                    script = sync_script_from_vo_lines(
+                        script,
+                        existing_vo_path,
+                        briefs_and_stores=briefs_and_stores,
+                        allow_ugc_sources=args.allow_ugc_sources,
+                    )
+                reused_existing = True
+                print("[produce] 复用已有编导口播稿（保留手动编辑，跳过重复 LLM 编导）。", file=sys.stderr, flush=True)
+            except Exception:
+                reused_existing = False
+
+        if not reused_existing:
+            if len(briefs_and_stores) == 1:
+                primary_brief, primary_store = briefs_and_stores[0]
+                script = build_video_script(
+                    primary_brief,
+                    primary_store,
+                    max_claims=args.max_claims,
+                    profile=profile,
+                    allow_ugc_sources=args.allow_ugc_sources,
+                )
+            else:
+                script = build_episode_script(
+                    briefs_and_stores,
+                    episode_title=args.episode_title,
+                    max_claims_per_topic=args.max_claims,
+                    profile=profile,
+                    allow_ugc_sources=args.allow_ugc_sources,
+                )
+
+            if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
+                llm = build_llm_client(cfg)
+                all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
+                prior_map: dict[str, str] = {}
+                try:
+                    from citeline.investigate.continuity import build_prior_coverage_map
+
+                    episodes_root = out_dir.parent.parent if out_dir.parent.parent.name == "studio_episodes" else (data_dir.parent / "studio_episodes")
+                    cur_ep = out_dir.parent.name if out_dir.parent.parent.name == "studio_episodes" else ""
+                    prior_map = build_prior_coverage_map(
+                        [b for b, _ in briefs_and_stores],
+                        episodes_root=episodes_root,
+                        exclude_episode_id=cur_ep,
+                    )
+                except Exception:
+                    prior_map = {}
+                script = polish_script_with_llm(
+                    script,
+                    all_claims,
+                    llm,
+                    briefs=[b for b, _ in briefs_and_stores],
+                    stores=[s for _, s in briefs_and_stores],
+                    profile=profile,
+                    allow_ugc_sources=args.allow_ugc_sources,
+                    prior_coverage_map=prior_map or None,
+                )
 
         out_mp4 = args.out_mp4 or (out_dir / f"{script.topic_id}.mp4")
-        vo_lines_path = write_vo_lines(script, out_dir / "vo_lines.txt")
-        (out_dir / "script.json").write_text(script.model_dump_json(indent=2), encoding="utf-8")
+        if reused_existing and existing_vo_path.is_file():
+            vo_lines_path = existing_vo_path
+        else:
+            vo_lines_path = write_vo_lines(script, existing_vo_path)
+        script_json_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
 
         if args.stage == "script":
             print(
@@ -981,14 +1158,38 @@ def main(argv: list[str] | None = None) -> int:
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
         wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
 
+        eff_host_avatar = args.host_avatar
+        if eff_host_avatar is None and getattr(profile, "host_avatar_path", None):
+            cand_av = Path(str(profile.host_avatar_path))
+            if cand_av.is_file():
+                eff_host_avatar = cand_av
+
         print(f"[produce] (3/5) 构建渲染清单与混音广播音效（实测语速 {wpm_audit.get('wpm', '?')} 字/分）...", file=sys.stderr, flush=True)
         manifest = build_render_manifest(
             script,
             timeline,
             assets,
             profile=profile,
-            host_avatar_path=args.host_avatar,
+            host_avatar_path=eff_host_avatar,
         )
+        if not getattr(args, "no_align_whisper", False):
+            try:
+                from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
+
+                align_stats = align_manifest_subtitles_with_whisper(
+                    manifest,
+                    vo_wav,
+                    model_size=getattr(args, "whisper_model", "base") or "base",
+                )
+                if align_stats.get("aligned"):
+                    print(
+                        f"[produce] Faster-Whisper 字幕精对齐完成：{align_stats.get('groups_aligned', 0)} 组 / "
+                        f"{align_stats.get('words', 0)} 词（{align_stats.get('device', 'cpu')}）。",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[produce] Faster-Whisper 字幕精对齐跳过（{exc}），沿用字重比例切分。", file=sys.stderr, flush=True)
         (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         from citeline.produce.audio_sfx import mix_broadcast_sfx
@@ -1027,7 +1228,7 @@ def main(argv: list[str] | None = None) -> int:
                 hl1,
                 hl2,
                 bg_image_path=first_bg,
-                host_sticker_path=args.host_avatar,
+                host_sticker_path=eff_host_avatar,
                 glow_rgb=profile.palette.accent_glow_rgb,
             )
 
@@ -1287,6 +1488,7 @@ def run_investigate_command(
     topic_id: str,
     title: str,
     keyword: str | None = None,
+    source_urls: list[str] | None = None,
     max_items: int = 5,
     mode: str = "reference",
     web_supplement: bool = False,
@@ -1294,9 +1496,47 @@ def run_investigate_command(
     markdown_out: Path | None = None,
 ) -> int:
     """Execute 02_investigate pipeline and print structured JSON outcome."""
-    items = prefilter_items(store.list_all())
+    all_items = prefilter_items(store.list_all())
+
+    def _norm_url(u: str) -> str:
+        return (u or "").split("#", 1)[0].strip().rstrip("/").lower()
+
+    pinned_urls = {_norm_url(u) for u in (source_urls or []) if _norm_url(u)}
+    pinned: list[Any] = []
+    pinned_ids: set[str] = set()
+    if pinned_urls:
+        for it in all_items:
+            if _norm_url(it.url) in pinned_urls:
+                pinned.append(it)
+                pinned_ids.add(it.item_id)
+
+    kw_matches: list[Any] = []
     if keyword:
-        items = [it for it in items if keyword in (it.title or "") or keyword in it.raw_text]
+        def _title_bigrams(txt: str) -> set[str]:
+            clean = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", txt or "")
+            return {clean[i : i + 2] for i in range(len(clean) - 1)} if len(clean) >= 2 else set()
+
+        topic_bg = _title_bigrams(title)
+        for it in all_items:
+            if it.item_id in pinned_ids:
+                continue
+            if not (keyword in (it.title or "") or keyword in it.raw_text):
+                continue
+            # When explicit source URLs are pinned, guard against broad keyword drift pulling unrelated stories
+            if pinned and topic_bg:
+                cand_bg = _title_bigrams(it.title or "")
+                overlap = len(topic_bg & cand_bg) / max(1, min(len(topic_bg), len(cand_bg))) if cand_bg else 0.0
+                if overlap < 0.22:
+                    continue
+            kw_matches.append(it)
+
+    if pinned:
+        # Pinned card URLs always come first (zero drift, never 0-hit), topped up by keyword matches
+        items = pinned + kw_matches
+    elif keyword:
+        items = kw_matches
+    else:
+        items = all_items
     retriever = (
         CompositeRetriever([ArchiveRuleRetriever(store), GovWebRetriever()])
         if web_supplement

@@ -151,6 +151,7 @@ def _render_bilibili_description(
     title: str,
     chapters: list[dict[str, Any]],
     sources: list[PublishedSourceEntry],
+    related_prior_episodes: Optional[list[dict[str, str]]] = None,
     max_chars: int = 1950,
 ) -> str:
     def _build(title_limit: int) -> str:
@@ -184,6 +185,14 @@ def _render_bilibili_description(
                     lines.append(f"- {src.source_name}《{t}》 {src.url}{date_tag}")
                 else:
                     lines.append(f"- {src.source_name}: {src.url}")
+        if related_prior_episodes:
+            lines.append("")
+            lines.append("【相关往期回顾】")
+            for ref in related_prior_episodes[:3]:
+                ep_t = ref.get("episode_title") or ref.get("episode_id") or ""
+                pr_t = ref.get("prior_topic_title") or ""
+                if ep_t and pr_t:
+                    lines.append(f"- 《{ep_t}》：{pr_t[:28]}")
         return "\n".join(lines).strip() + "\n"
 
     for limit in (34, 18, 0):
@@ -278,11 +287,25 @@ def generate_publish_pack(
     show_name = str(manifest.get("show_name") or "引线简报")
     title = str(manifest.get("title") or script.title)
 
+    related_prior: list[dict[str, str]] = []
+    try:
+        from citeline.investigate.continuity import collect_related_prior_episodes
+
+        if out_dir.parent.parent.name == "studio_episodes":
+            related_prior = collect_related_prior_episodes(
+                [b for b, _ in briefs_and_stores],
+                episodes_root=out_dir.parent.parent,
+                exclude_episode_id=out_dir.parent.name,
+            )
+    except Exception:
+        related_prior = []
+
     desc_text = _render_bilibili_description(
         show_name=show_name,
         title=title,
         chapters=chapters,
         sources=sources,
+        related_prior_episodes=related_prior,
         max_chars=max_description_chars,
     )
     desc_path = publish_dir / "bilibili_description.txt"

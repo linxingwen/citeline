@@ -10,9 +10,153 @@ from pathlib import Path
 from typing import Any, Optional
 
 from citeline.produce.data_cards import make_visual_card_asset_key
-from citeline.produce.evidence_shot import EvidenceCardAsset, make_asset_key, make_photo_asset_key
+from citeline.produce.evidence_shot import (
+    EvidenceCardAsset,
+    make_asset_key,
+    make_clean_card_key,
+    make_photo_asset_key,
+)
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
 from citeline.produce.scriptwriter import VideoScript
+
+
+def _is_redline_run(asset_key: str, shot_type: str) -> bool:
+    """Return True when a visual run displays a high-salience red-underlined quote card."""
+    if shot_type in ("host_center", "context_clean", "news_photo"):
+        return False
+    ak = str(asset_key or "")
+    if not ak or ak.startswith(("clean_", "photo_", "vcard_")):
+        return False
+    return True
+
+
+def _stabilize_shot_dwell_times(
+    synced_sentences: list[dict[str, Any]],
+    *,
+    min_dwell_sec: float = 4.5,
+    available_assets: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    """Merge rapid intra-chapter visual cuts shorter than `min_dwell_sec` into adjacent runs.
+
+    Preserves:
+    - All `host_center` runs (intro/outro).
+    - Chapter boundaries (never merges across different `chapter_id`s).
+    - The first visual run of each chapter when its `shot_type == "news_photo"` (3-5s anchor).
+    - Strict Redline Congruence: NEVER stretches a red-underline card onto a sentence with a different/empty claim_id.
+    """
+    if len(synced_sentences) <= 1 or min_dwell_sec <= 0:
+        return [dict(s) for s in synced_sentences]
+
+    out = [dict(s) for s in synced_sentences]
+    n = len(out)
+
+    def _run_claim_ids(start_i: int, end_i: int) -> set[str]:
+        return {
+            str(out[k].get("claim_id") or "").strip()
+            for k in range(start_i, end_i + 1)
+            if str(out[k].get("claim_id") or "").strip()
+        }
+
+    def _can_absorb_into_target(
+        src_start: int,
+        src_end: int,
+        tgt_start: int,
+        tgt_end: int,
+        tgt_ak: str,
+        tgt_st: str,
+    ) -> bool:
+        if tgt_st == "host_center":
+            return False
+        if _is_redline_run(tgt_ak, tgt_st):
+            src_claims = _run_claim_ids(src_start, src_end)
+            tgt_claims = _run_claim_ids(tgt_start, tgt_end)
+            return bool(src_claims and tgt_claims and (src_claims & tgt_claims))
+        return True
+
+    def _clean_key_for_run(start_i: int, end_i: int) -> Optional[str]:
+        for k in range(start_i, end_i + 1):
+            iid = str(out[k].get("evidence_item_id") or "").strip()
+            if iid:
+                ck = make_clean_card_key(iid)
+                if available_assets is None or ck in available_assets:
+                    return ck
+            ak = str(out[k].get("asset_key") or "")
+            if ak and not ak.startswith(("clean_", "photo_", "vcard_")) and "_" in ak:
+                ck = f"clean_{ak.split('_', 1)[0]}"
+                if available_assets is not None and ck in available_assets:
+                    return ck
+        return None
+
+    for _ in range(n + 2):
+        runs: list[tuple[int, int, str, str, str, float]] = []
+        i = 0
+        while i < n:
+            ch = str(out[i].get("chapter_id") or "")
+            ak = str(out[i].get("asset_key") or "")
+            st = str(out[i].get("shot_type") or "")
+            j = i
+            while (
+                j + 1 < n
+                and str(out[j + 1].get("chapter_id") or "") == ch
+                and str(out[j + 1].get("asset_key") or "") == ak
+                and str(out[j + 1].get("shot_type") or "") == st
+            ):
+                j += 1
+            dwell = float(out[j].get("b", 0.0)) - float(out[i].get("a", 0.0))
+            runs.append((i, j, ch, ak, st, dwell))
+            i = j + 1
+
+        chapter_first_visual_run: dict[str, int] = {}
+        for r_idx, (_, _, ch, _, st, _) in enumerate(runs):
+            if st != "host_center" and ch not in chapter_first_visual_run:
+                chapter_first_visual_run[ch] = r_idx
+
+        merged_any = False
+        for r_idx, (start_i, end_i, ch, ak, st, dwell) in enumerate(runs):
+            if st == "host_center":
+                continue
+            if st == "news_photo" and chapter_first_visual_run.get(ch) == r_idx:
+                continue
+            if dwell >= min_dwell_sec:
+                continue
+
+            cands: list[int] = []
+            if r_idx > 0 and runs[r_idx - 1][2] == ch:
+                cands.append(r_idx - 1)
+            if r_idx + 1 < len(runs) and runs[r_idx + 1][2] == ch:
+                cands.append(r_idx + 1)
+
+            target_r: Optional[int] = None
+            for cand_r in cands:
+                c_s, c_e, _, c_ak, c_st, _ = runs[cand_r]
+                if _can_absorb_into_target(start_i, end_i, c_s, c_e, c_ak, c_st):
+                    target_r = cand_r
+                    break
+
+            if target_r is not None:
+                t_start, _, _, t_ak, t_st, _ = runs[target_r]
+                t_src = out[t_start].get("source_name")
+                for k in range(start_i, end_i + 1):
+                    out[k]["asset_key"] = t_ak
+                    out[k]["shot_type"] = t_st
+                    if t_src:
+                        out[k]["source_name"] = t_src
+                merged_any = True
+                break
+
+            if _is_redline_run(ak, st):
+                ck = _clean_key_for_run(start_i, end_i)
+                if ck:
+                    for k in range(start_i, end_i + 1):
+                        out[k]["asset_key"] = ck
+                        out[k]["shot_type"] = "context_clean"
+                    merged_any = True
+                    break
+
+        if not merged_any:
+            break
+
+    return out
 
 
 def build_render_manifest(
@@ -48,20 +192,39 @@ def build_render_manifest(
             if ln.tts_group is not None:
                 grouped_lines.setdefault(ln.tts_group, []).append(ln)
 
-    def _resolve_asset_key(ln: Any) -> str:
+    def _resolve_asset_and_shot(ln: Any) -> tuple[str, str]:
+        raw_shot = getattr(ln, "shot_type", "editorial_clipping") if ln else "editorial_clipping"
         if ln and getattr(ln, "visual_card_id", None):
             vc_cand = make_visual_card_asset_key(ln.visual_card_id)
             if vc_cand in assets:
-                return vc_cand
-        if ln and getattr(ln, "shot_type", None) == "news_photo" and ln.evidence_item_id:
+                return (vc_cand, raw_shot)
+        if ln and raw_shot == "context_clean" and ln.evidence_item_id:
+            clean_cand = make_clean_card_key(ln.evidence_item_id)
+            if clean_cand in assets:
+                return (clean_cand, "context_clean")
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:
-                return photo_cand
+                return (photo_cand, "context_clean")
+        if ln and raw_shot == "news_photo" and ln.evidence_item_id:
+            photo_cand = make_photo_asset_key(ln.evidence_item_id)
+            if photo_cand in assets:
+                return (photo_cand, "news_photo")
+            # NEVER fall back a missing news_photo to an unrelated red-underline card!
+            clean_cand = make_clean_card_key(ln.evidence_item_id)
+            if clean_cand in assets:
+                return (clean_cand, "context_clean")
         if ln and ln.evidence_item_id and ln.highlight_quote:
             cand = make_asset_key(ln.evidence_item_id, ln.highlight_quote)
             if cand in assets:
-                return cand
-        return next(iter(assets.keys())) if assets else ""
+                return (cand, "editorial_clipping" if raw_shot == "news_photo" else raw_shot)
+        if ln and ln.evidence_item_id:
+            clean_cand = make_clean_card_key(ln.evidence_item_id)
+            if clean_cand in assets:
+                return (clean_cand, "context_clean" if raw_shot != "host_center" else "host_center")
+            photo_cand = make_photo_asset_key(ln.evidence_item_id)
+            if photo_cand in assets:
+                return (photo_cand, "news_photo" if raw_shot != "host_center" else "host_center")
+        return (next(iter(assets.keys())) if assets else "", raw_shot)
 
     synced_sentences: list[dict[str, Any]] = []
     sub_idx = 0
@@ -85,7 +248,7 @@ def build_render_manifest(
             for j, ln in enumerate(grp):
                 w = weights[j] / total_weight
                 seg_end = b_ts if j == len(grp) - 1 else round(cursor + span * w, 3)
-                asset_key = _resolve_asset_key(ln)
+                asset_key, eff_shot = _resolve_asset_and_shot(ln)
                 synced_sentences.append(
                     {
                         "i": sub_idx,
@@ -94,8 +257,10 @@ def build_render_manifest(
                         "b": seg_end,
                         "chapter_id": ln.chapter_id,
                         "claim_id": ln.claim_id or "",
+                        "evidence_item_id": ln.evidence_item_id or "",
+                        "tts_group": idx,
                         "asset_key": asset_key,
-                        "shot_type": getattr(ln, "shot_type", "editorial_clipping"),
+                        "shot_type": eff_shot,
                         "depth_level": ln.depth_level or "L1_timeline",
                         "actor": ln.actor or "",
                         "event_time": ln.event_time or "",
@@ -107,7 +272,7 @@ def build_render_manifest(
             continue
 
         ln = lines_by_idx.get(idx)
-        asset_key = _resolve_asset_key(ln)
+        asset_key, eff_shot = _resolve_asset_and_shot(ln)
         synced_sentences.append(
             {
                 "i": sub_idx,
@@ -116,8 +281,10 @@ def build_render_manifest(
                 "b": b_ts,
                 "chapter_id": ln.chapter_id if ln else script.chapters[0].chapter_id,
                 "claim_id": ln.claim_id if ln else "",
+                "evidence_item_id": (ln.evidence_item_id or "") if ln else "",
+                "tts_group": idx,
                 "asset_key": asset_key,
-                "shot_type": getattr(ln, "shot_type", "editorial_clipping") if ln else "editorial_clipping",
+                "shot_type": eff_shot,
                 "depth_level": (ln.depth_level or "L1_timeline") if ln else "L1_timeline",
                 "actor": (ln.actor or "") if ln else "",
                 "event_time": (ln.event_time or "") if ln else "",
@@ -127,6 +294,12 @@ def build_render_manifest(
             }
         )
         sub_idx += 1
+
+    synced_sentences = _stabilize_shot_dwell_times(
+        synced_sentences,
+        min_dwell_sec=4.5,
+        available_assets=set(assets.keys()),
+    )
 
     prof = profile or REFERENCE_PROFILE
     if host_avatar_path is not None and host_avatar_path.is_file():
@@ -539,7 +712,7 @@ function drawChapterBar(active, t) {{
   if (!spans.length) return;
   const activeCh = active ? active.chapter_id : spans[0].chapter_id;
 
-  ctx.font = 'bold 24px "Microsoft YaHei", "PingFang SC", sans-serif';
+  const baseFontPx = spans.length >= 8 ? 16 : (spans.length >= 7 ? 18 : (spans.length >= 5 ? 21 : 24));
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
@@ -556,6 +729,8 @@ function drawChapterBar(active, t) {{
       ctx.fillStyle = "#2b303a";
       ctx.fillRect(Math.round(sx) - 1, barY + 10, 2, barH - 20);
     }}
+    const segFontPx = segW < 180 ? Math.min(baseFontPx, 17) : baseFontPx;
+    ctx.font = `bold ${{segFontPx}}px "Microsoft YaHei", "PingFang SC", sans-serif`;
     ctx.fillStyle = isAct ? "#ffffff" : "#a3aab5";
     ctx.fillText(ch.label, sx + segW / 2, barY + barH / 2 + 2, Math.max(40, segW - 16));
   }}

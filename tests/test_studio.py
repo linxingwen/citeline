@@ -527,3 +527,407 @@ def test_episode_detail_script_eval_absent_present_and_refresh(tmp_path: Path) -
     assert put_body["exists"] is True
     assert isinstance(put_body["script_eval"], dict)
     assert isinstance(put_body["script_eval"]["total_score"], (int, float))
+
+
+def test_reference_five_to_seven_capacity_prompt_and_studio_assets(tmp_path: Path) -> None:
+    from citeline.studio.server import _WEB_AI_REFERENCE_PICK_PROMPT
+
+    assert "5–7 条" in _WEB_AI_REFERENCE_PICK_PROMPT
+    assert "默认推荐 6 条" in _WEB_AI_REFERENCE_PICK_PROMPT
+    for bucket in ("国际与跨国科技", "民生政策", "宏观产业", "制度张力", "司法问责", "社会切面"):
+        assert bucket in _WEB_AI_REFERENCE_PICK_PROMPT
+
+    client = _make_client(tmp_path)
+    st = client.get("/api/status").json()
+    assert "5–7 条跨题材新闻拼盘（默认推荐 6 条）" in st["track_specs"]["reference"]["tagline"]
+    assert st["track_specs"]["reference"]["default_topic_count"] == 6
+    assert st["reference_pick_prompt"] == _WEB_AI_REFERENCE_PICK_PROMPT
+
+    client.post("/api/episodes", json={"episode_id": "ep_cap", "title": "容量测试期", "track": "reference"})
+    sl = client.get("/api/episodes/ep_cap/shortlist").json()
+    assert sl["reference_pick_prompt"] == _WEB_AI_REFERENCE_PICK_PROMPT
+
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert "挑 5–7 条简报拼盘（默认 6 条）" in r_html.text
+    assert "5–7 条跨题材新闻拼盘 · 默认推荐 6 条" in r_html.text
+    assert "4 条跨领域新闻拼盘" not in r_html.text
+
+    r_js = client.get("/static/app.js")
+    assert r_js.status_code == 200
+    assert "推荐 5–7 条 · 达标" in r_js.text
+    assert "capacity-badge ok" in r_js.text
+    assert "capacity-badge warn" in r_js.text
+    assert "capacity-badge over" in r_js.text
+
+    r_css = client.get("/static/studio.css")
+    assert r_css.status_code == 200
+    assert ".capacity-badge.ok" in r_css.text
+    assert ".capacity-badge.warn" in r_css.text
+    assert ".capacity-badge.over" in r_css.text
+
+
+def test_cloud_speedup_label_cleanup_tts_pause_and_channel_continuity(tmp_path: Path) -> None:
+    import json
+    from datetime import datetime, timedelta, timezone
+    from citeline.investigate.continuity import ChannelHistoryIndex
+    from citeline.produce.scriptwriter import (
+        ChapterSpec,
+        ScriptLine,
+        VideoScript,
+        _normalize_spoken_text,
+        make_clean_short_label,
+        sync_script_from_vo_lines,
+        write_vo_lines,
+    )
+    from citeline.schema.models import CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth
+    from citeline.studio.workspaces import _guess_keyword, inspect_vo_lines
+
+    # 1. Square-bracket prefix stripped cleanly (never produces "【独隧道火灾")
+    b = InvestigationBrief(
+        topic_id="t_tunnel",
+        title="【独家】吉坑隧道火灾事故致26死：超期服役的17.5米大板车彻夜跑专线",
+        claims=[
+            FactClaim(
+                claim_id="C1",
+                statement="吉坑隧道火灾事故致26人死亡。",
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[CitationSpan(item_id="0123456789abcdef", quote="吉坑隧道火灾事故", char_start=0, char_end=8)],
+            )
+        ],
+        stop_reason="done",
+    )
+    lbl = make_clean_short_label(b, max_len=6)
+    assert "【" not in lbl and "】" not in lbl and "独" not in lbl
+    assert "隧道火灾" in lbl
+
+    # 2. TTS pause between counter unit and adjacent digit
+    spk = _normalize_spoken_text("全市场974只货币基金中已有362只7日年化收益率低于1%")
+    assert "362只，7日" in spk
+
+    # 3. inspect_vo_lines ignores '#' metadata comments
+    vo_f = tmp_path / "vo_lines.txt"
+    vo_f.write_text(
+        "# topic: ep_demo\n"
+        "# title: " + "超长标题测试" * 25 + "\n"
+        "# chapter: ep_t1\n"
+        "这是正常的短句播报。 || 这是正常的短句播报。\n",
+        encoding="utf-8",
+    )
+    insp = inspect_vo_lines(vo_f)
+    assert insp["long_line_count"] == 0
+    assert len(insp["lines"]) == 1
+
+    # 4. Smart keyword extraction strips 【独家】 & generic lead verbs
+    assert "独家" not in _guess_keyword("【独家】吉坑隧道火灾事故致26死")
+    assert "吉坑隧道" in _guess_keyword("【独家】吉坑隧道火灾事故致26死")
+    assert "受贿数额特别巨大" not in _guess_keyword("受贿数额特别巨大，水利部原副部长田学斌被提起公诉")
+    assert "公安机关" not in _guess_keyword("公安机关成功摧毁向境外非法销售敏感化学品网络")
+
+    # 5. sync_script_from_vo_lines preserves manual edits + evidence bindings
+    sc = VideoScript(
+        topic_id="ep_sync",
+        title="测试",
+        chapters=[ChapterSpec(chapter_id="ep_t1", label="一·测试", title="测试")],
+        lines=[
+            ScriptLine(
+                line_id=0,
+                chapter_id="ep_t1",
+                claim_id="C1",
+                display_text="原句内容测试",
+                spoken_text="原句内容测试",
+                evidence_item_id="item_1",
+                highlight_quote="原句证据",
+                shot_type="editorial_clipping",
+            )
+        ],
+    )
+    vo_sync = write_vo_lines(sc, tmp_path / "vo_sync.txt")
+    vo_sync.write_text(
+        vo_sync.read_text(encoding="utf-8").replace("原句内容测试", "原句内容测试，人工微调"),
+        encoding="utf-8",
+    )
+    synced = sync_script_from_vo_lines(sc, vo_sync)
+    assert any("原句内容测试，人工微调" in ln.display_text for ln in synced.lines)
+    assert synced.lines[0].evidence_item_id == "item_1"
+    assert synced.lines[0].highlight_quote == "原句证据"
+
+    # 6. ChannelHistoryIndex detects recent duplicate & older follow-up callback
+    ep_root = tmp_path / "studio_episodes"
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    for ep_id, ep_title, created, b_title in (
+        ("ep_recent", "引线简报2", now - timedelta(days=1), "2026年前11个月医保基金预付927亿元"),
+        ("ep_old", "引线简报1", now - timedelta(days=20), "贵州兴义公费师范生引才政策违约争议调查"),
+    ):
+        d = ep_root / ep_id
+        (d / "briefs").mkdir(parents=True)
+        (d / "video").mkdir(parents=True)
+        (d / "video" / "demo.mp4").write_bytes(b"mp4")
+        (d / "episode.json").write_text(
+            json.dumps({"episode_id": ep_id, "title": ep_title, "created_at": created.isoformat()}),
+            encoding="utf-8",
+        )
+        (d / "briefs" / "t01_brief.json").write_text(
+            json.dumps({"topic_id": f"{ep_id}-01", "title": b_title, "claims": []}),
+            encoding="utf-8",
+        )
+    idx = ChannelHistoryIndex.from_episodes_root(ep_root, produced_only=True)
+    m_dup = idx.match_topic("2026年前11个月医保基金预付927亿元", now=now)
+    assert m_dup is not None and m_dup.relation == "duplicate_recent"
+    assert "已播" in m_dup.badge_text
+    m_fu = idx.match_topic("贵州兴义公费师范生引才违约最新处理结果通报", now=now)
+    assert m_fu is not None and m_fu.relation == "followup_callback"
+    assert "可接续" in m_fu.badge_text
+
+
+def test_studio_three_tier_shortlist_and_raw_items_api(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    client = _make_client(tmp_path)
+    arch_dir = tmp_path / "data" / "brief_live"
+    client.post(
+        "/api/episodes",
+        json={"episode_id": "ep_t3", "title": "三层目录测试", "track": "reference", "data_dir": str(arch_dir)},
+    )
+    store = ArchiveStore(arch_dir)
+    now = datetime(2026, 12, 10, 6, 0, tzinfo=timezone.utc)
+    store.save(
+        UnifiedItem.create(
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.CENTRAL_MEDIA,
+            source_name="RSSHub-中国新闻网",
+            published_at=now,
+            collected_at=now,
+            url="https://example.com/a1",
+            title="全国跨省异地就医直接结算达3.4亿人次",
+            raw_text="国家医保局披露，1至11月全国跨省异地就医直接结算3.4亿人次。",
+        )
+    )
+    store.save(
+        UnifiedItem.create(
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.LOCAL_MEDIA,
+            source_name="RSSHub-界面新闻中国",
+            published_at=now,
+            collected_at=now,
+            url="https://example.com/a2",
+            title="售电新规叫停场外返利，电网退出竞争性业务",
+            raw_text="国家发改委等三部门修订印发《售电公司管理办法》，叫停场外返利。",
+        )
+    )
+    # Write a Tier-1 shortlist.md containing only the first story
+    (arch_dir / "shortlist.md").write_text(
+        "# Citeline 备选选题推荐单\n\n## 1. 全国跨省异地就医直接结算达3.4亿人次\n- **综合评分**：`8.9`\n",
+        encoding="utf-8",
+    )
+
+    r_sl = client.get("/api/episodes/ep_t3/shortlist")
+    assert r_sl.status_code == 200
+    body_sl = r_sl.json()
+    assert len(body_sl["candidates"]) == 1
+    assert any("售电新规" in c["title"] for c in body_sl["stage1_candidates"])
+    assert body_sl["raw_recent_count"] == 2
+
+    r_raw = client.get("/api/episodes/ep_t3/raw-items", params={"days": 3, "q": "售电", "source": "界面新闻中国"})
+    assert r_raw.status_code == 200
+    body_raw = r_raw.json()
+    assert body_raw["total"] == 1
+    assert "售电新规" in body_raw["items"][0]["title"]
+    assert "中国新闻网" in body_raw["available_sources"]
+
+
+def test_reach_ingest_binds_url_to_topic_and_reinvestigates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    import citeline.studio.server as studio_server
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+    from citeline.studio.jobs import JobRecord
+
+    cfg = CitelineConfig(
+        data_dir=tmp_path / "data",
+        dailyhot_url="http://127.0.0.1:19991",
+        rsshub_url="http://127.0.0.1:19992",
+        llm_base_url="",
+    )
+    app = create_studio_app(cfg, repo_root=tmp_path, data_root=tmp_path / "data")
+    client = TestClient(app)
+
+    arch_dir = tmp_path / "data" / "brief_ingest"
+    r_ep = client.post(
+        "/api/episodes",
+        json={"episode_id": "ep_ing", "title": "补证闭环测试", "track": "reference", "data_dir": str(arch_dir)},
+    )
+    assert r_ep.status_code == 200
+
+    # Seed two selected topics
+    r_patch = client.patch(
+        "/api/episodes/ep_ing",
+        json={
+            "selected_topics": [
+                {"title": "多地调整阶梯水价听证机制", "keyword": "阶梯水价", "urls": ["https://example.com/orig1"]},
+                {"title": "新型储能并网调用细则落地", "keyword": "新型储能", "urls": []},
+            ]
+        },
+    )
+    assert r_patch.status_code == 200
+
+    captured_jobs: list[dict] = []
+
+    def fake_start_job(**kwargs):
+        captured_jobs.append(kwargs)
+        return JobRecord(
+            job_id=f"job_{len(captured_jobs)}",
+            kind=kwargs["kind"],
+            title=kwargs["title"],
+            episode_id=kwargs.get("episode_id") or "",
+            status="running",
+            commands=kwargs["commands"],
+            log_path=str(tmp_path / "dummy.log"),
+        )
+
+    monkeypatch.setattr(app.state.jobs, "start_job", fake_start_job)
+
+    now = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+
+    # 1) Too-short body (< 80 chars) -> 422 and no pollution
+    def fake_fetch_short(url: str) -> UnifiedItem:
+        return UnifiedItem.create(
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.COMMERCIAL_MEDIA,
+            source_name="paywall.example.com",
+            published_at=now,
+            collected_at=now,
+            url=url,
+            title="付费墙拦截页",
+            raw_text="请登录后继续阅读全文。",
+        )
+
+    monkeypatch.setattr(studio_server, "_fetch_url_for_ingest", fake_fetch_short)
+    r_short = client.post(
+        "/api/episodes/ep_ing/reach-ingest",
+        json={"url": "https://paywall.example.com/locked", "topic_index": 0, "auto_reinvestigate": True},
+    )
+    assert r_short.status_code == 422
+    assert not arch_dir.exists() or len(ArchiveStore(arch_dir).list_all()) == 0
+    assert len(captured_jobs) == 0
+
+    # 2) Valid body -> archive + bind to topic 0 + single-topic reinvestigate
+    long_body = (
+        "记者从多省发改委获悉，本轮居民阶梯水价调整普遍引入成本监审公开和第三方听证代表抽签制度。"
+        "数据显示，过去三年管网漏损率由14.2%压降至9.1%，但部分中小城市供水企业仍面临原水价格上行与老旧管网改造资金缺口。"
+    )
+    sup_url = "https://www.caixin.com/2026-12-10/water-pricing-audit.html"
+
+    def fake_fetch_ok(url: str) -> UnifiedItem:
+        return UnifiedItem.create(
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.LOCAL_MEDIA,
+            source_name="caixin.com",
+            published_at=now,
+            collected_at=now,
+            url=url,
+            title="财新调查：多地阶梯水价听证背后的管网改造账本",
+            raw_text=long_body,
+        )
+
+    monkeypatch.setattr(studio_server, "_fetch_url_for_ingest", fake_fetch_ok)
+    r_ok = client.post(
+        "/api/episodes/ep_ing/reach-ingest",
+        json={"url": sup_url, "topic_index": 0, "auto_reinvestigate": True},
+    )
+    assert r_ok.status_code == 200
+    body_ok = r_ok.json()
+    assert body_ok["topic_index"] == 0
+    assert body_ok["item"]["source_name"] == "caixin.com"
+    assert body_ok["item"]["char_count"] == len(long_body)
+    assert body_ok["job"]["job_id"] == "job_1"
+
+    # Archived in ArchiveStore
+    stored = ArchiveStore(arch_dir).list_all()
+    assert any(it.url == sup_url for it in stored)
+
+    # Bound to meta.selected_topics[0].urls
+    ep_detail = client.get("/api/episodes/ep_ing").json()
+    t0_urls = ep_detail["meta"]["selected_topics"][0]["urls"]
+    assert t0_urls == ["https://example.com/orig1", sup_url]
+
+    # Only topic 1 (t01_brief.json) was re-investigated, with both URLs passed
+    assert len(captured_jobs) == 1
+    cmds = captured_jobs[0]["commands"]
+    assert len(cmds) == 1
+    cmd_str = " ".join(cmds[0])
+    assert "t01_brief.json" in cmd_str
+    assert "t02_brief.json" not in cmd_str
+    assert sup_url in cmds[0]
+
+    # 3) create_new_topic=True appends a new topic and triggers t03_brief.json
+    new_url = "https://www.thepaper.cn/newsDetail_forward_99999"
+    r_new = client.post(
+        "/api/episodes/ep_ing/reach-ingest",
+        json={"url": new_url, "create_new_topic": True, "auto_reinvestigate": True},
+    )
+    assert r_new.status_code == 200
+    assert r_new.json()["topic_index"] == 2
+    assert len(captured_jobs) == 2
+    assert "t03_brief.json" in " ".join(captured_jobs[1]["commands"][0])
+
+    # 4) /investigate with topic_indices=[1] only runs t02_brief.json
+    r_single = client.post(
+        "/api/episodes/ep_ing/investigate",
+        json={
+            "topics": ep_detail["meta"]["selected_topics"],
+            "topic_indices": [1],
+        },
+    )
+    assert r_single.status_code == 200
+    assert len(captured_jobs) == 3
+    single_cmds = captured_jobs[2]["commands"]
+    assert len(single_cmds) == 1
+    assert "t02_brief.json" in " ".join(single_cmds[0])
+
+
+def test_polish_bundle_enforces_closed_book_rule(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from citeline.schema.models import CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth
+
+    client = _make_client(tmp_path)
+    r_ep = client.post("/api/episodes", json={"episode_id": "ep_cb", "title": "闭卷测试期", "track": "reference"})
+    assert r_ep.status_code == 200
+
+    ep_dir = tmp_path / "data" / "studio_episodes" / "ep_cb"
+    briefs_dir = ep_dir / "briefs"
+    video_dir = ep_dir / "video"
+    quote = "2026年11月全国规上工业发电量同比增长4.8%。"
+    brief = InvestigationBrief(
+        topic_id="ep_cb-01",
+        title="11月全国规上工业发电量同比增长4.8%",
+        claims=[
+            FactClaim(
+                claim_id="C1",
+                statement=quote,
+                depth_level=InvestigationDepth.L3_PUBLIC_DATA,
+                event_time=datetime(2026, 12, 10, tzinfo=timezone.utc),
+                citations=[CitationSpan(item_id="b" * 32, char_start=0, char_end=len(quote), quote=quote)],
+            )
+        ],
+    )
+    (briefs_dir / "t01_brief.json").write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    (video_dir / "vo_lines.txt").write_text(
+        "# topic: ep_cb\n# chapter: ep_t1\n11月全国发电量同比增长4.8%。 || 11月全国发电量同比增长百分之4.8。\n",
+        encoding="utf-8",
+    )
+
+    r = client.get("/api/episodes/ep_cb/polish-bundle")
+    assert r.status_code == 200
+    bundle = r.json()["bundle"]
+    head = bundle[:220]
+    assert "严禁联网检索" in head
+    assert "严禁凭记忆补充" in head
+    assert "100%出自下方已核验事实清单" in head

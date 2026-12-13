@@ -85,6 +85,7 @@ class JobManager:
         commands: list[list[str]],
         episode_id: str = "",
         env_overrides: dict[str, str] | None = None,
+        max_workers: int = 1,
     ) -> JobRecord:
         if not commands:
             raise ValueError("commands must not be empty")
@@ -114,7 +115,7 @@ class JobManager:
 
         worker = threading.Thread(
             target=self._run_worker,
-            args=(rec, dict(env_overrides or {})),
+            args=(rec, dict(env_overrides or {}), max(1, min(4, int(max_workers)))),
             daemon=True,
             name=f"citeline-job-{job_id}",
         )
@@ -202,14 +203,16 @@ class JobManager:
 
     def _emit(self, job_id: str, log_file: Path, text: str) -> None:
         line = text.rstrip("\r\n")
-        with log_file.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
         with self._lock:
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
             subs = list(self._subscribers.get(job_id, []))
         for q in subs:
             q.put(line)
 
-    def _run_worker(self, rec: JobRecord, env_overrides: dict[str, str]) -> None:
+    def _run_worker(self, rec: JobRecord, env_overrides: dict[str, str], max_workers: int = 1) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
         log_file = Path(rec.log_path)
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
@@ -224,44 +227,82 @@ class JobManager:
         final_status = "succeeded"
         try:
             total = len(rec.commands)
-            for idx, cmd in enumerate(rec.commands, start=1):
+            if max_workers > 1 and total > 1:
+                self._emit(rec.job_id, log_file, f"[studio] 云端并发模式已开启（{min(max_workers, total)} 路并行，共 {total} 条）。")
+
+                def _run_one(item: tuple[int, list[str]]) -> int:
+                    idx, cmd = item
+                    if rec.job_id in self._cancel_requested:
+                        return -1
+                    self._emit(rec.job_id, log_file, f"[studio] ({idx}/{total}) $ {' '.join(cmd)}")
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(self.cwd),
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        self._emit(rec.job_id, log_file, f"[{idx}/{total}] {raw_line}")
+                    code = proc.wait()
+                    if code != 0:
+                        self._emit(rec.job_id, log_file, f"[studio] 步骤 ({idx}/{total}) 退出码 {code}。")
+                    return code
+
+                with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
+                    codes = list(pool.map(_run_one, enumerate(rec.commands, start=1)))
                 if rec.job_id in self._cancel_requested:
                     final_status = "cancelled"
                     final_code = -1
-                    self._emit(rec.job_id, log_file, "[studio] 任务已由用户取消。")
-                    break
-                self._emit(rec.job_id, log_file, f"[studio] ({idx}/{total}) $ {' '.join(cmd)}")
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(self.cwd),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                )
-                with self._lock:
-                    self._active_proc = proc
+                else:
+                    bad = [c for c in codes if c != 0]
+                    if bad:
+                        final_status = "failed"
+                        final_code = bad[0]
+            else:
+                for idx, cmd in enumerate(rec.commands, start=1):
+                    if rec.job_id in self._cancel_requested:
+                        final_status = "cancelled"
+                        final_code = -1
+                        self._emit(rec.job_id, log_file, "[studio] 任务已由用户取消。")
+                        break
+                    self._emit(rec.job_id, log_file, f"[studio] ({idx}/{total}) $ {' '.join(cmd)}")
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(self.cwd),
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        bufsize=1,
+                    )
+                    with self._lock:
+                        self._active_proc = proc
 
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    self._emit(rec.job_id, log_file, raw_line)
-                code = proc.wait()
-                with self._lock:
-                    self._active_proc = None
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        self._emit(rec.job_id, log_file, raw_line)
+                    code = proc.wait()
+                    with self._lock:
+                        self._active_proc = None
 
-                if rec.job_id in self._cancel_requested:
-                    final_status = "cancelled"
-                    final_code = code
-                    self._emit(rec.job_id, log_file, "[studio] 任务已终止。")
-                    break
-                if code != 0:
-                    final_status = "failed"
-                    final_code = code
-                    self._emit(rec.job_id, log_file, f"[studio] 步骤 ({idx}/{total}) 退出码 {code}，后续步骤已中止。")
-                    break
+                    if rec.job_id in self._cancel_requested:
+                        final_status = "cancelled"
+                        final_code = code
+                        self._emit(rec.job_id, log_file, "[studio] 任务已终止。")
+                        break
+                    if code != 0:
+                        final_status = "failed"
+                        final_code = code
+                        self._emit(rec.job_id, log_file, f"[studio] 步骤 ({idx}/{total}) 退出码 {code}，后续步骤已中止。")
+                        break
             if final_status == "succeeded":
                 self._emit(rec.job_id, log_file, f"[studio] 全部步骤已完成（{time.strftime('%H:%M:%S')}）。")
         except Exception as exc:

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import html as _html
 import json
 import os
+import re as _re
 import shlex
 import shutil
 import sys
 import threading
 import time
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -23,7 +26,7 @@ from pydantic import BaseModel, Field
 from citeline.config import CitelineConfig
 from citeline.investigate.llm import list_openai_models
 from citeline.runtime_deps import probe_agent_reach, probe_ytdlp
-from citeline.schema.models import ActorLevel
+from citeline.schema.models import ActorLevel, UnifiedItem
 from citeline.storage.archive import ArchiveStore
 from citeline.studio.jobs import JobBusyError, JobManager
 from citeline.studio.workspaces import (
@@ -63,7 +66,7 @@ class ShortlistRequest(BaseModel):
     collect: bool = True
     llm_judge: bool = True
     synthesize: bool = False
-    top_k: int = 8
+    top_k: int = 18
     model: str = ""
     extra_args: str = ""
 
@@ -80,10 +83,12 @@ class SynthImportRequest(BaseModel):
 class TopicInput(BaseModel):
     title: str = Field(..., min_length=1)
     keyword: str = ""
+    urls: list[str] = Field(default_factory=list)
 
 
 class InvestigateRequest(BaseModel):
     topics: list[TopicInput] = Field(..., min_length=1)
+    topic_indices: list[int] | None = None
     web_supplement: bool = False
     max_items: int = 5
     model: str = ""
@@ -92,6 +97,11 @@ class InvestigateRequest(BaseModel):
 
 class ReachIngestRequest(BaseModel):
     url: str = Field(..., min_length=8)
+    topic_index: int | None = None
+    create_new_topic: bool = False
+    auto_reinvestigate: bool = True
+    model: str = ""
+    max_items: int = 5
 
 
 class ProduceRequest(BaseModel):
@@ -191,6 +201,136 @@ def _parse_extra_args(raw: str) -> list[str]:
     if not text:
         return []
     return shlex.split(text)
+
+
+_MIN_INGEST_CHARS = 80
+
+
+def _extract_html_title(raw_bytes: bytes, *, content_type: str | None = None) -> str:
+    encoding = "utf-8"
+    if content_type and "charset=" in content_type.lower():
+        encoding = content_type.lower().split("charset=", 1)[1].split(";")[0].strip()
+    else:
+        head = raw_bytes[:1024].decode("ascii", errors="ignore").lower()
+        if "gbk" in head or "gb2312" in head or "gb18030" in head:
+            encoding = "gb18030"
+    try:
+        html_text = raw_bytes.decode(encoding)
+    except Exception:
+        html_text = raw_bytes.decode("utf-8", errors="replace")
+
+    for pat in (r"<title[^>]*>(.*?)</title>", r"<h1[^>]*>(.*?)</h1>"):
+        m = _re.search(pat, html_text, flags=_re.S | _re.I)
+        if m:
+            cleaned = _html.unescape(_re.sub(r"<[^>]+>", " ", m.group(1)))
+            cleaned = _re.sub(r"\s+", " ", cleaned).strip()
+            if cleaned:
+                return cleaned[:160]
+    return ""
+
+
+def _fetch_url_for_ingest(url: str) -> UnifiedItem:
+    """Synchronously fetch a single external URL into a UnifiedItem (AgentReach first, HTTP fallback)."""
+    from citeline.collect.agent_reach_adapter import AgentReachAdapter, resolve_agent_reach_command
+    from citeline.investigate.web_retriever import extract_clean_text, infer_actor_level
+
+    reach_err: str = ""
+    if resolve_agent_reach_command() is not None:
+        try:
+            items = AgentReachAdapter(timeout_s=25.0).read_url(url)
+            if items:
+                best = max(items, key=lambda it: len((it.raw_text or "").strip()))
+                if len((best.raw_text or "").strip()) >= _MIN_INGEST_CHARS:
+                    return best
+                reach_err = f"AgentReach 返回正文仅 {len((best.raw_text or '').strip())} 字"
+        except Exception as exc:
+            reach_err = str(exc)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    try:
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers=headers) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            ct = resp.headers.get("content-type")
+            raw_bytes = resp.content
+    except Exception as exc:
+        suffix = f"（AgentReach: {reach_err}）" if reach_err else ""
+        raise RuntimeError(f"直连抓取失败：{exc}{suffix}") from exc
+
+    body = extract_clean_text(raw_bytes, content_type=ct).strip()
+    title = _extract_html_title(raw_bytes, content_type=ct)
+    channel, actor_level = infer_actor_level(url)
+    host = (urlparse(url).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    now = datetime.now(timezone.utc)
+    return UnifiedItem.create(
+        channel=channel,
+        actor_level=actor_level,
+        source_name=host or "web",
+        published_at=now,
+        collected_at=now,
+        url=url,
+        title=title or None,
+        raw_text=body,
+    )
+
+
+def _build_investigate_command(
+    *,
+    episode_id: str,
+    topic_idx_zero_based: int,
+    title: str,
+    keyword: str,
+    urls: list[str],
+    mode: str,
+    max_items: int,
+    archive_dir: Path,
+    briefs_dir: Path,
+    web_supplement: bool = False,
+    extra_args: list[str] | None = None,
+) -> list[str]:
+    idx = topic_idx_zero_based + 1
+    topic_id = f"{episode_id}-{idx:02d}"
+    brief_out = briefs_dir / f"t{idx:02d}_brief.json"
+    md_out = briefs_dir / f"t{idx:02d}_brief.md"
+    cmd = [
+        sys.executable,
+        "-m",
+        "citeline",
+        "investigate",
+        "--topic-id",
+        topic_id,
+        "--title",
+        title.strip(),
+        "--mode",
+        mode,
+        "--max-items",
+        str(max(1, min(15, max_items))),
+        "--data-dir",
+        str(archive_dir),
+        "--brief-out",
+        str(brief_out),
+        "--markdown-out",
+        str(md_out),
+    ]
+    if keyword.strip():
+        cmd.extend(["--keyword", keyword.strip()])
+    for u in (urls or [])[:6]:
+        if u and u.strip():
+            cmd.extend(["--source-url", u.strip()])
+    if web_supplement:
+        cmd.append("--web-supplement")
+    if extra_args:
+        cmd.extend(extra_args)
+    return cmd
 
 
 def _apply_vo_overrides(script: Any, vo_path: Path) -> Any:
@@ -366,6 +506,7 @@ def create_studio_app(
                 "label": config.cloud_llm_label,
                 "models": list(config.cloud_llm_models),
             },
+            "show_local_llm": os.getenv("CITELINE_STUDIO_SHOW_LOCAL_LLM", "").strip().lower() in ("1", "true", "yes"),
             "branding": local_brand,
             "services": {
                 "dailyhot": {"url": config.dailyhot_url, "ready": dailyhot_ok},
@@ -377,7 +518,8 @@ def create_studio_app(
                 "agent_reach": reach.get("available", False),
             },
             "active_job": active.to_dict() if active else None,
-            "track_specs": TRACK_SPECS,
+            "track_specs": _studio_track_specs(),
+            "reference_pick_prompt": _WEB_AI_REFERENCE_PICK_PROMPT,
         }
 
     @app.post("/api/services/up")
@@ -446,7 +588,7 @@ def create_studio_app(
 
     @app.get("/api/episodes")
     def list_episodes() -> dict[str, Any]:
-        return {"episodes": workspaces.list_episodes(), "track_specs": TRACK_SPECS}
+        return {"episodes": workspaces.list_episodes(), "track_specs": _studio_track_specs()}
 
     @app.post("/api/episodes")
     def create_episode(req: CreateEpisodeRequest) -> dict[str, Any]:
@@ -475,6 +617,8 @@ def create_studio_app(
         profiles_dir = config.profiles_dir if config.profiles_dir.is_absolute() else (root / config.profiles_dir)
         local_brand = discover_local_profiles(profiles_dir)
         detail["branding"] = local_brand
+        track_key = str((detail.get("meta") or {}).get("track") or "reference")
+        detail["track_spec"] = _studio_track_specs().get(track_key, detail.get("track_spec") or {})
         detail["quality_warnings"] = audit_episode_quality(
             detail, has_host_avatar=bool(local_brand.get("host_avatar"))
         )
@@ -494,19 +638,236 @@ def create_studio_app(
     def get_shortlist(episode_id: str) -> dict[str, Any]:
         try:
             detail = workspaces.get_episode_detail(episode_id)
+            paths = workspaces.get_paths(episode_id)
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         sp = detail.get("shortlist_path") or ""
-        if not sp or not Path(sp).is_file():
-            return {"exists": False, "path": "", "markdown": "", "proposals": [], "candidates": []}
-        md = Path(sp).read_text(encoding="utf-8", errors="replace")
-        parsed = parse_shortlist_markdown(md)
+        meta = detail.get("meta") or {}
+        track = meta.get("track") or "reference"
+
+        hist_idx = None
+        try:
+            from citeline.investigate.continuity import ChannelHistoryIndex
+
+            hist_idx = ChannelHistoryIndex.from_episodes_root(
+                workspaces.studio_root,
+                exclude_episode_id=episode_id,
+                produced_only=True,
+            )
+        except Exception:
+            hist_idx = None
+
+        exists = bool(sp and Path(sp).is_file())
+        md = Path(sp).read_text(encoding="utf-8", errors="replace") if exists else ""
+        parsed = parse_shortlist_markdown(md) if exists else {"proposals": [], "candidates": []}
+        try:
+            from citeline.investigate.funnel import detect_platform_compliance_warnings
+
+            for cand in parsed["candidates"]:
+                title = cand.get("title", "")
+                m = hist_idx.match_topic(title) if hist_idx else None
+                cand["history_match"] = m.to_dict() if m else None
+                if not cand.get("compliance_warning"):
+                    cw = detect_platform_compliance_warnings(title, cand.get("summary", ""))
+                    cand["compliance_warning"] = "；".join(cw) if cw else ""
+            parsed["candidates"].sort(
+                key=lambda c: 1 if (c.get("history_match") and c["history_match"].get("relation") == "duplicate_recent") else 0
+            )
+        except Exception:
+            pass
+
+        # Tier 2: Stage-1 clustered events not already in Tier 1 (zero LLM cost)
+        stage1_extra: list[dict[str, Any]] = []
+        raw_recent_count = 0
+        archive_dir = Path(paths["archive_dir"])
+        if archive_dir.is_dir():
+            try:
+                from datetime import timedelta
+
+                from citeline.investigate.funnel import build_event_shortlist
+                from citeline.storage.archive import ArchiveStore
+                from citeline.studio.workspaces import _guess_keyword
+
+                arch = ArchiveStore(archive_dir)
+                all_items = arch.list_all()
+                if all_items:
+                    anchor_ts = max(it.published_at for it in all_items)
+                    days_cut = 45 if track == "deep_dive" else 3
+                    cutoff = anchor_ts - timedelta(days=days_cut)
+                    raw_recent_count = sum(1 for it in all_items if it.published_at >= cutoff)
+
+                    tier1_titles = {str(c.get("title") or "").strip() for c in parsed["candidates"]}
+                    s1_cands = build_event_shortlist(
+                        all_items,
+                        store=arch,
+                        track=track,  # type: ignore[arg-type]
+                        top_k=80,
+                        history_index=hist_idx,
+                    )
+                    for sc in s1_cands:
+                        if sc.title.strip() in tier1_titles:
+                            continue
+                        stage1_extra.append(
+                            {
+                                "id": sc.event_id,
+                                "title": sc.title,
+                                "score": sc.score,
+                                "keyword": _guess_keyword(sc.title),
+                                "format": "深度专题" if sc.recommended_format == "deep_dive" else "简报快讯",
+                                "topic_bucket": sc.topic_bucket or "",
+                                "source_status": (
+                                    f"{'含免费权威源' if sc.has_free_authoritative else '需补一手免费源'}"
+                                    f"（{sc.item_count} 条 / {len(sc.distinct_sources)} 源）"
+                                ),
+                                "sources": sc.distinct_sources[:6],
+                                "editor_angle": sc.editor_angle or "",
+                                "editor_note": sc.editor_note or "",
+                                "compliance_warning": "；".join(sc.compliance_warnings) if sc.compliance_warnings else "",
+                                "silence_gap": "；".join(sc.silence_gaps) if sc.silence_gaps else "",
+                                "links": [
+                                    {
+                                        "source": lk.get("source_name", ""),
+                                        "date": lk.get("published_at", ""),
+                                        "title": lk.get("title", ""),
+                                        "url": lk.get("url", ""),
+                                    }
+                                    for lk in sc.sample_links[:3]
+                                ],
+                                "summary": ((sc.items[0].raw_text or "")[:220] if sc.items else ""),
+                                "history_match": sc.history_match,
+                            }
+                        )
+            except Exception:
+                pass
+
         return {
-            "exists": True,
-            "path": sp,
+            "exists": exists,
+            "path": sp if exists else "",
             "markdown": md,
             "proposals": parsed["proposals"],
             "candidates": parsed["candidates"],
+            "stage1_candidates": stage1_extra,
+            "raw_recent_count": raw_recent_count,
+            "reference_pick_prompt": _WEB_AI_REFERENCE_PICK_PROMPT,
+        }
+
+    @app.get("/api/episodes/{episode_id}/raw-items")
+    def get_raw_items(
+        episode_id: str,
+        days: int = 3,
+        q: str = "",
+        source: str = "",
+        limit: int = 60,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            detail = workspaces.get_episode_detail(episode_id)
+            paths = workspaces.get_paths(episode_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        archive_dir = Path(paths["archive_dir"])
+        if not archive_dir.is_dir():
+            return {"total": 0, "items": [], "available_sources": [], "has_more": False}
+
+        import re as _re
+        from datetime import timedelta
+
+        from citeline.investigate.continuity import ChannelHistoryIndex
+        from citeline.investigate.funnel import _headline_for_item, detect_platform_compliance_warnings
+        from citeline.storage.archive import ArchiveStore
+        from citeline.studio.workspaces import _guess_keyword
+
+        arch = ArchiveStore(archive_dir)
+        all_items = arch.list_all()
+        if not all_items:
+            return {"total": 0, "items": [], "available_sources": [], "has_more": False}
+
+        anchor_ts = max(it.published_at for it in all_items)
+        eff_days = max(1, min(60, days))
+        cutoff = anchor_ts - timedelta(days=eff_days)
+
+        # Deduplicate by URL and filter by time window
+        dedup: dict[str, Any] = {}
+        for it in all_items:
+            if it.published_at < cutoff:
+                continue
+            key = (it.url or "").split("#", 1)[0].strip().rstrip("/").lower() or it.item_id
+            prev = dedup.get(key)
+            if prev is None or (len(it.raw_text or ""), it.published_at) > (len(prev.raw_text or ""), prev.published_at):
+                dedup[key] = it
+
+        recent = sorted(dedup.values(), key=lambda x: x.published_at, reverse=True)
+        clean_src = lambda s: _re.sub(r"^(RSSHub-|DailyHot-)", "", s or "").strip()
+        avail_sources = sorted({clean_src(it.source_name) for it in recent if clean_src(it.source_name)})
+
+        q_norm = q.strip().lower()
+        src_norm = source.strip()
+        filtered = []
+        for it in recent:
+            cs = clean_src(it.source_name)
+            if src_norm and cs != src_norm:
+                continue
+            if q_norm:
+                hay = f"{it.title or ''} {it.raw_text or ''} {cs}".lower()
+                if q_norm not in hay:
+                    continue
+            filtered.append(it)
+
+        total = len(filtered)
+        eff_limit = max(1, min(200, limit))
+        eff_offset = max(0, offset)
+        page = filtered[eff_offset : eff_offset + eff_limit]
+
+        try:
+            hist_idx = ChannelHistoryIndex.from_episodes_root(
+                workspaces.studio_root,
+                exclude_episode_id=episode_id,
+                produced_only=True,
+            )
+        except Exception:
+            hist_idx = None
+
+        cards: list[dict[str, Any]] = []
+        for it in page:
+            title = _headline_for_item(it)
+            cs = clean_src(it.source_name)
+            pub_date = it.published_at.strftime("%Y-%m-%d")
+            body_clean = (it.raw_text or "").replace("\n", " ").strip()
+            cw = detect_platform_compliance_warnings(title, body_clean)
+            hm = hist_idx.match_topic(title) if hist_idx else None
+            cards.append(
+                {
+                    "id": it.item_id[:10],
+                    "title": title,
+                    "score": None,
+                    "keyword": _guess_keyword(title),
+                    "format": "原始入库",
+                    "topic_bucket": pub_date,
+                    "source_status": f"{len(body_clean)} 字",
+                    "sources": [cs] if cs else [],
+                    "editor_angle": "",
+                    "editor_note": "",
+                    "compliance_warning": "；".join(cw) if cw else "",
+                    "silence_gap": "",
+                    "links": [
+                        {
+                            "source": cs or it.source_name,
+                            "date": pub_date,
+                            "title": title,
+                            "url": it.url,
+                        }
+                    ],
+                    "summary": body_clean[:200],
+                    "history_match": hm.to_dict() if hm else None,
+                }
+            )
+
+        return {
+            "total": total,
+            "items": cards,
+            "available_sources": avail_sources,
+            "has_more": (eff_offset + len(page)) < total,
         }
 
     @app.post("/api/episodes/{episode_id}/shortlist")
@@ -530,6 +891,10 @@ def create_studio_app(
             track,
             "--top-k",
             str(max(1, min(30, req.top_k))),
+            "--history-root",
+            str(workspaces.studio_root),
+            "--exclude-episode",
+            episode_id,
         ]
         if req.collect and meta.get("sources_yaml"):
             cmd.extend(["--sources", str(meta["sources_yaml"])])
@@ -657,60 +1022,78 @@ def create_studio_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         meta = detail["meta"]
-        # Persist user-edited titles/keywords so UI refresh keeps them
+        # Persist user-edited titles/keywords/pinned URLs so UI refresh keeps them
         workspaces.update_meta(
             episode_id,
-            {"selected_topics": [{"title": t.title.strip(), "keyword": t.keyword.strip()} for t in req.topics]},
+            {
+                "selected_topics": [
+                    {
+                        "title": t.title.strip(),
+                        "keyword": t.keyword.strip(),
+                        "urls": [u.strip() for u in (t.urls or []) if u and u.strip()],
+                    }
+                    for t in req.topics
+                ]
+            },
         )
         mode = "deep_dive" if meta.get("track") == "deep_dive" else "reference"
         briefs_dir = paths["briefs_dir"]
         briefs_dir.mkdir(parents=True, exist_ok=True)
 
+        if req.topic_indices is not None:
+            seen_idx: set[int] = set()
+            indices_to_run: list[int] = []
+            for raw_i in req.topic_indices:
+                if 0 <= raw_i < len(req.topics) and raw_i not in seen_idx:
+                    seen_idx.add(raw_i)
+                    indices_to_run.append(raw_i)
+            if not indices_to_run:
+                raise HTTPException(status_code=400, detail="未指定有效的待核查选题序号")
+        else:
+            indices_to_run = list(range(len(req.topics)))
+
         commands: list[list[str]] = []
         extra = _parse_extra_args(req.extra_args)
-        for idx, topic in enumerate(req.topics, start=1):
-            topic_id = f"{episode_id}-{idx:02d}"
-            brief_out = briefs_dir / f"t{idx:02d}_brief.json"
-            md_out = briefs_dir / f"t{idx:02d}_brief.md"
-            cmd = [
-                sys.executable,
-                "-m",
-                "citeline",
-                "investigate",
-                "--topic-id",
-                topic_id,
-                "--title",
-                topic.title.strip(),
-                "--mode",
-                mode,
-                "--max-items",
-                str(max(1, min(15, req.max_items))),
-                "--data-dir",
-                str(paths["archive_dir"]),
-                "--brief-out",
-                str(brief_out),
-                "--markdown-out",
-                str(md_out),
-            ]
-            if topic.keyword.strip():
-                cmd.extend(["--keyword", topic.keyword.strip()])
-            if req.web_supplement:
-                cmd.append("--web-supplement")
-            cmd.extend(extra)
-            commands.append(cmd)
+        for i in indices_to_run:
+            topic = req.topics[i]
+            commands.append(
+                _build_investigate_command(
+                    episode_id=episode_id,
+                    topic_idx_zero_based=i,
+                    title=topic.title,
+                    keyword=topic.keyword,
+                    urls=topic.urls or [],
+                    mode=mode,
+                    max_items=req.max_items,
+                    archive_dir=paths["archive_dir"],
+                    briefs_dir=briefs_dir,
+                    web_supplement=req.web_supplement,
+                    extra_args=extra,
+                )
+            )
 
         smart_tier = "precision" if mode == "deep_dive" else "fast"
         try:
             env_ovr = _build_llm_env(req.model, config, smart_tier=smart_tier)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        is_cloud = (req.model or "").startswith("cloud:") or (
+            not (req.model or "").strip() and bool(config.cloud_llm_api_key and config.cloud_llm_base_url)
+        )
+        inv_workers = 3 if (is_cloud and len(commands) > 1) else 1
+        job_title = (
+            f"单条重核（第 {indices_to_run[0] + 1} 条，{mode}）"
+            if (req.topic_indices is not None and len(indices_to_run) == 1)
+            else f"事实核查（共 {len(commands)} 条，{mode}）"
+        )
         try:
             rec = jobs.start_job(
                 kind="investigate",
-                title=f"事实核查（共 {len(commands)} 条，{mode}）",
+                title=job_title,
                 commands=commands,
                 episode_id=episode_id,
                 env_overrides=env_ovr,
+                max_workers=inv_workers,
             )
             return rec.to_dict()
         except JobBusyError as exc:
@@ -774,6 +1157,7 @@ def create_studio_app(
     @app.post("/api/episodes/{episode_id}/reach-ingest")
     def reach_ingest(episode_id: str, req: ReachIngestRequest) -> dict[str, Any]:
         try:
+            detail = workspaces.get_episode_detail(episode_id)
             paths = workspaces.get_paths(episode_id)
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -782,27 +1166,106 @@ def create_studio_app(
         if not (url.startswith("http://") or url.startswith("https://")):
             raise HTTPException(status_code=400, detail="请输入以 http:// 或 https:// 开头的完整链接")
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "citeline",
-            "reach",
-            "read",
-            url,
-            "--save",
-            "--data-dir",
-            str(paths["archive_dir"]),
+        meta = detail["meta"]
+        selected_topics: list[dict[str, Any]] = [
+            {
+                "title": str(t.get("title") or "").strip(),
+                "keyword": str(t.get("keyword") or "").strip(),
+                "urls": [str(u).strip() for u in (t.get("urls") or []) if u and str(u).strip()],
+            }
+            for t in (meta.get("selected_topics") or [])
+            if isinstance(t, dict)
         ]
+        if req.topic_index is not None and not (0 <= req.topic_index < len(selected_topics)):
+            raise HTTPException(status_code=400, detail=f"无效的选题序号：{req.topic_index}")
+
         try:
-            rec = jobs.start_job(
-                kind="reach_ingest",
-                title="外部补证链接入库",
-                commands=[cmd],
-                episode_id=episode_id,
+            item = _fetch_url_for_ingest(url)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"外部链接抓取失败：{exc}") from exc
+
+        clean_body = (item.raw_text or "").strip()
+        char_count = len(clean_body)
+        if char_count < _MIN_INGEST_CHARS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"抓取到的正文过短（仅 {char_count} 字，至少需 {_MIN_INGEST_CHARS} 字），可能遇到反爬、登录墙或付费墙，未入库。",
             )
-            return rec.to_dict()
-        except JobBusyError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        paths["archive_dir"].mkdir(parents=True, exist_ok=True)
+        store = ArchiveStore(paths["archive_dir"])
+        store.save(item)
+
+        target_idx: int | None = None
+        if req.topic_index is not None:
+            target_idx = req.topic_index
+            existing_urls = list(selected_topics[target_idx].get("urls") or [])
+            if url not in existing_urls:
+                existing_urls.append(url)
+                selected_topics[target_idx]["urls"] = existing_urls
+            workspaces.update_meta(episode_id, {"selected_topics": selected_topics})
+        elif req.create_new_topic:
+            from citeline.studio.workspaces import _guess_keyword
+
+            inferred_title = (item.title or "").strip() or clean_body[:40]
+            selected_topics.append(
+                {
+                    "title": inferred_title,
+                    "keyword": _guess_keyword(inferred_title),
+                    "urls": [url],
+                }
+            )
+            target_idx = len(selected_topics) - 1
+            workspaces.update_meta(episode_id, {"selected_topics": selected_topics})
+
+        job_dict: dict[str, Any] | None = None
+        if req.auto_reinvestigate and target_idx is not None:
+            mode = "deep_dive" if meta.get("track") == "deep_dive" else "reference"
+            briefs_dir = paths["briefs_dir"]
+            briefs_dir.mkdir(parents=True, exist_ok=True)
+            t_obj = selected_topics[target_idx]
+            cmd = _build_investigate_command(
+                episode_id=episode_id,
+                topic_idx_zero_based=target_idx,
+                title=t_obj["title"],
+                keyword=t_obj.get("keyword", ""),
+                urls=t_obj.get("urls", []),
+                mode=mode,
+                max_items=req.max_items,
+                archive_dir=paths["archive_dir"],
+                briefs_dir=briefs_dir,
+            )
+            smart_tier = "precision" if mode == "deep_dive" else "fast"
+            try:
+                env_ovr = _build_llm_env(req.model, config, smart_tier=smart_tier)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
+                rec = jobs.start_job(
+                    kind="investigate",
+                    title=f"补证并重核第 {target_idx + 1} 条：{t_obj['title'][:18]}",
+                    commands=[cmd],
+                    episode_id=episode_id,
+                    env_overrides=env_ovr,
+                    max_workers=1,
+                )
+                job_dict = rec.to_dict()
+            except JobBusyError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        return {
+            "item": {
+                "item_id": item.item_id,
+                "title": item.title or "",
+                "source_name": item.source_name,
+                "url": item.url,
+                "char_count": char_count,
+                "published_at": item.published_at.isoformat(timespec="seconds"),
+            },
+            "topic_index": target_idx,
+            "selected_topics": selected_topics,
+            "job": job_dict,
+        }
 
     @app.get("/api/episodes/{episode_id}/briefs/{filename}")
     def read_brief_raw(episode_id: str, filename: str) -> JSONResponse:
@@ -875,6 +1338,8 @@ def create_studio_app(
             cmd.append("--prefer-snapshot")
         if req.polish_llm:
             cmd.append("--polish-llm")
+        if req.stage in ("review", "all"):
+            cmd.append("--reuse-script")
         if req.allow_archive_topic:
             cmd.append("--allow-archive-topic")
         if req.allow_ugc_sources:
@@ -909,6 +1374,87 @@ def create_studio_app(
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return inspect_vo_lines(paths["video_dir"] / "vo_lines.txt")
+
+    @app.get("/api/episodes/{episode_id}/polish-bundle")
+    def get_polish_bundle(episode_id: str) -> dict[str, Any]:
+        """Build a one-copy self-contained prompt bundle (issues + verified brief facts + vo_lines.txt) for Web AI."""
+        try:
+            detail = workspaces.get_episode_detail(episode_id)
+            paths = workspaces.get_paths(episode_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        vo_path = paths["video_dir"] / "vo_lines.txt"
+        vo_text = vo_path.read_text(encoding="utf-8") if vo_path.is_file() else ""
+        vo_info = inspect_vo_lines(vo_path)
+        ev = _compute_script_eval(paths, detail.get("briefs")) or {}
+
+        # 1. Collect evaluator issues + overlong line warnings
+        issues: list[str] = []
+        long_cnt = int(vo_info.get("long_line_count") or 0)
+        if long_cnt > 0:
+            over_idx = [
+                f"第{ln.get('line_no', ln.get('index', '?'))}行({ln.get('chars', 0)}字): {str(ln.get('display') or ln.get('text') or '')[:24]}"
+                for ln in (vo_info.get("lines") or [])
+                if ln.get("too_long") or ln.get("overlong") or int(ln.get("chars") or 0) > 56
+            ]
+            issues.append(f"超长句 {long_cnt} 行 (>56字)：" + "；".join(over_idx[:6]))
+        for iss in (ev.get("top_issues") or ev.get("issues") or []):
+            if isinstance(iss, str) and iss.strip():
+                issues.append(iss.strip())
+
+        # 2. Collect compact verified claims from briefs/t0X_brief.json so Web AI never hallucinates
+        brief_lines: list[str] = []
+        briefs_dir = paths["briefs_dir"]
+        if briefs_dir.is_dir():
+            for idx, bp in enumerate(sorted(briefs_dir.glob("*_brief.json")), start=1):
+                try:
+                    bd = json.loads(bp.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                b_title = str(bd.get("title") or bp.stem).strip()
+                brief_lines.append(f"### 选题 {idx}（# chapter: ep_t{idx}）：{b_title}")
+                for cl in (bd.get("claims") or [])[:14]:
+                    cid = cl.get("claim_id", "")
+                    dl = cl.get("depth_level", "")
+                    et = str(cl.get("event_time") or "")[:10]
+                    stmt = str(cl.get("statement") or "").strip()
+                    if stmt:
+                        tag = f"[{cid}|{dl}{'|' + et if et else ''}]"
+                        brief_lines.append(f"- {tag} {stmt}")
+                brief_lines.append("")
+
+        issues_block = "\n".join(f"- {x}" for x in issues) if issues else "- 暂无明显缺陷，仅做自然口语微调即可。"
+        facts_block = "\n".join(brief_lines).strip() if brief_lines else "（未检测到 brief.json，严禁新增任何未在原稿出现的事实或数字。）"
+
+        bundle = (
+            "【最高优先级闭卷铁律】\n"
+            "严禁联网检索、严禁凭记忆补充下方「已核验事实清单」之外的任何外部新闻、旧案、数字、机构或引语；"
+            "所有细节与历史对照必须100%出自下方已核验事实清单。\n\n"
+            "你是《参考信息》风格的专业新闻播音编导。请根据下方【待优化问题】与【一手已核验事实清单】，"
+            "对我提供的【当前 vo_lines.txt】做一次性精准修改，输出可直接整段粘贴回 vo_lines.txt 的最终版本。\n\n"
+            "【必须遵守的硬性规则】\n"
+            "1. **零幻觉与闭卷底线**：需要补充高反差数据、背景细节或结尾回应/影响落点时，**只能**从下方【一手已核验事实清单】中取材；严禁联网搜索，清单里没有的内容严禁自行脑补编造！若清单中某题确实无官方回应，保留冷静客观收束即可。\n"
+            "2. **严格保留文件格式**：必须原样保留所有 `# topic:`、`# title:`、`# chapter:` 开头行；每句正文必须保持 `屏幕字幕文本 || 配音朗读文本` 双轨格式（用 ` || ` 分隔）。\n"
+            "3. **字幕与播音规范**：\n"
+            "   - 每行 `||` 左侧不超过 56 字，禁止词中/数字中截断；\n"
+            "   - 仅在 `||` 右侧做播音读法转换（四位年份转汉字如 `2026年`→`二零二六年`，百分比转 `百分之72.6`，量词后紧接数字加逗号防吞字如 `362只，7日`）；`||` 左侧保持阿拉伯数字与标准 `%`。\n"
+            "4. **纯文本直出**：只输出一个完整的代码块（包含完整修改后的 `vo_lines.txt`），不要在正文中间插解释，方便我一键复制粘贴回去。\n\n"
+            f"【本次待优化问题（当前评分 {ev.get('total_score', '?')}/100）】\n"
+            f"{issues_block}\n\n"
+            "【一手已核验事实清单（唯一允许取材来源）】\n"
+            f"{facts_block}\n\n"
+            "【当前 vo_lines.txt 原文】\n"
+            "```text\n"
+            f"{vo_text.strip()}\n"
+            "```\n"
+        )
+        return {
+            "bundle": bundle,
+            "chars": len(bundle),
+            "issues_count": len(issues),
+            "briefs_count": len(list(briefs_dir.glob("*_brief.json"))) if briefs_dir.is_dir() else 0,
+        }
 
     @app.put("/api/episodes/{episode_id}/script")
     def save_script(episode_id: str, req: ScriptSaveRequest) -> dict[str, Any]:
@@ -1008,7 +1554,65 @@ def create_studio_app(
             os.startfile(str(folder))  # type: ignore[attr-defined]
         return {"opened": True, "path": str(folder)}
 
+    @app.post("/api/episodes/{episode_id}/export-jianying")
+    def api_export_jianying(episode_id: str, align_whisper: bool = False) -> dict[str, Any]:
+        """Export current episode's video artifacts into a fully decoupled multi-track JianYing Pro draft."""
+        try:
+            paths = workspaces.get_paths(episode_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        video_dir = paths["video_dir"]
+        if not (video_dir / "manifest.json").is_file():
+            raise HTTPException(status_code=400, detail="当前期次尚未生成 manifest.json，请先完成闸门 3 配音渲染")
+        from citeline.produce.jianying_export import export_jianying_draft
+
+        align_stats = None
+        if align_whisper:
+            from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
+
+            m_path = video_dir / "manifest.json"
+            manifest_obj = json.loads(m_path.read_text(encoding="utf-8"))
+            vo_cand = next(
+                (video_dir / n for n in ("voiceover_raw.wav", "vo.wav", "voiceover_mixed.wav", "vo_mixed.wav") if (video_dir / n).is_file()),
+                None,
+            )
+            if vo_cand is not None:
+                manifest_obj, align_stats = align_manifest_subtitles_with_whisper(manifest_obj, vo_cand)
+                if align_stats.get("aligned"):
+                    m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            res = export_jianying_draft(video_dir, draft_name=f"citeline_{episode_id}")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"导出剪映草稿失败：{exc}") from exc
+        if align_stats is not None:
+            res["whisper_align"] = align_stats
+        return res
+
     return app
+
+
+def _studio_track_specs() -> dict[str, dict[str, Any]]:
+    """Return studio track metadata with 5–7 story reference capacity defaults."""
+    specs = {k: dict(v) for k, v in TRACK_SPECS.items()}
+    if "reference" in specs:
+        specs["reference"].update(
+            {
+                "tagline": "5–7 条跨题材新闻拼盘（默认推荐 6 条） · 7–10 分钟 · 客观快节奏",
+                "default_topic_count": 6,
+                "min_topic_count": 5,
+                "max_topic_count": 7,
+            }
+        )
+    return specs
+
+
+_WEB_AI_REFERENCE_PICK_PROMPT = """这是本期《引线简报》（对标《参考信息》风格，5–7 条跨题材新闻拼盘，默认推荐 6 条）生成的 shortlist.md。
+请帮我从中挑出 **5–7 条（默认推荐 6 条）** 最值得做成一期 7–10 分钟快节奏新闻拼盘的组合：
+1. 优先选有明确制度/规则变化、宏观数据反差、跨国科技博弈或公共公平争议的新闻，剔除例行会议与日常央行逆回购；
+2. 5–7 条之间尽量覆盖多元《参考信息》题材桶，避免同质扎堆：
+   - 国际与跨国科技 / 民生政策 / 宏观产业 / 制度张力 / 司法问责 / 社会切面；
+3. 严禁合并成深度大议题，保持 5–7 条独立短评拼盘结构；
+4. 输出：5–7 条编号（默认 6 条）+ 建议口播标题 + 所属题材桶 + 一句话入选理由 + 每条核查建议关键词。"""
 
 
 _WEB_AI_SYNTH_PROMPT = """这是 Citeline 导出的深度轨候选包 synth_pack.json。
