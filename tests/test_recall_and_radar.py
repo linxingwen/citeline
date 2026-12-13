@@ -166,3 +166,61 @@ def test_recall_eval_splits_stories_and_audits_dead_sources(tmp_path: Path) -> N
     dead_only = audit_dead_sources(src_yaml, items)
     assert dead_only["configured_enabled"] == 2
     assert dead_only["active_count"] == 1
+
+
+def test_two_pass_clustering_merges_multi_angle_same_event_without_false_merge() -> None:
+    items = [
+        _make_item(
+            1,
+            title="塞尔维亚爆炸已致一千多人死伤，涉事军工厂卷入俄乌战局",
+            raw_text="外媒报道，塞尔维亚一处军工厂发生剧烈爆炸，已致一千多人死伤。",
+            source_name="RSSHub-联合早报国际",
+            actor_level=ActorLevel.COMMERCIAL_MEDIA,
+            hours_ago=3.0,
+        ),
+        _make_item(
+            2,
+            title="塞尔维亚军工厂爆炸事故已致11人死亡 超1600人就医",
+            raw_text="最新通报显示，塞尔维亚军工厂爆炸事故已致11人死亡，超1600人就医。",
+            source_name="RSSHub-中国新闻网",
+            actor_level=ActorLevel.CENTRAL_MEDIA,
+            hours_ago=2.0,
+        ),
+        _make_item(
+            3,
+            title="塞尔维亚军工厂爆炸波及邻近中企 20余名中方员工受伤",
+            raw_text="塞尔维亚军工厂爆炸波及邻近中企，20余名中方员工受伤。",
+            source_name="DailyHot-澎湃新闻",
+            actor_level=ActorLevel.LOCAL_MEDIA,
+            hours_ago=1.0,
+        ),
+        _make_item(
+            4,
+            title="国家电网通报“招考撞题”：已报案 将重新组织电工类招考",
+            raw_text="国家电网发布通报，针对招考撞题质疑已报案，将重新组织电工类招考。",
+            source_name="RSSHub-中国新闻网",
+            actor_level=ActorLevel.CENTRAL_MEDIA,
+            hours_ago=2.0,
+        ),
+        _make_item(
+            5,
+            title="武汉警方通报国家电网招聘考试试题疑似泄题",
+            raw_text="武汉警方通报称，针对国家电网招聘考试试题疑似泄题情况已立案调查。",
+            source_name="DailyHot-澎湃新闻",
+            actor_level=ActorLevel.LOCAL_MEDIA,
+            hours_ago=1.0,
+        ),
+        _make_item(
+            6,
+            title="中国民航局征求意见：不得在机上使用充电宝",
+            raw_text="中国民航局发布公开征求意见稿，拟规定旅客不得在机上使用充电宝。",
+            source_name="RSSHub-中国新闻网",
+            actor_level=ActorLevel.CENTRAL_MEDIA,
+            hours_ago=1.0,
+        ),
+    ]
+    cands = build_event_shortlist(items, track="reference", top_k=10)
+    # 6 items across 3 distinct real-world events must collapse cleanly into exactly 3 clusters!
+    assert len(cands) == 3
+    counts = sorted(c.item_count for c in cands)
+    assert counts == [1, 2, 3]

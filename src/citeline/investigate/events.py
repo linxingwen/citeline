@@ -48,7 +48,22 @@ _POLICY_CLAUSE_RE = re.compile(
 _POLICY_STRIP_PREFIX_RE = re.compile(r"^(?:20\d{2}年(?:度)?|全国|国家|关于|印发|推动|促进|加强|进一步|深入推进)")
 _POLICY_STRIP_SUFFIX_RE = re.compile(r"(?:若干措施|实施方案|工作方案|管理办法|实施细则|行动计划|指导意见|暂行办法|试行|通知|意见|公告|办法|条例)$")
 _GOV_ORG_RE = re.compile(
-    r"(国家发改委|发改委|国家统计局|市场监管总局|金融监管总局|国家医保局|国家卫健委|最高人民法院|最高法|最高检|中国人民银行|央行|证监会|工信部|商务部|住建部|网信办|[\u4e00-\u9fa5]{2,6}(?:自治县|县|市|区|省|教育局|财政局|人社局|市场监管局|公安局|国务院|教育部|司法部|人社部|财政部|应急管理部))"
+    r"(国家发改委|发改委|国家统计局|市场监管总局|金融监管总局|国家医保局|国家卫健委|最高人民法院|最高法|最高检|"
+    r"中国人民银行|央行|美联储|证监会|工信部|商务部|住建部|网信办|公安部|民航局|中科院|国家电网|"
+    r"[\u4e00-\u9fa5]{2,6}(?:自治县|县|市|区|省|教育局|财政局|人社局|市场监管局|公安局|国务院|教育部|司法部|人社部|财政部|应急管理部|残联|纪委|警方|法院|检察院))"
+)
+_GEO_ENTITY_RE = re.compile(
+    r"(?:塞尔维亚|俄罗斯|乌克兰|美国|日本|韩国|英国|法国|德国|印度|伊朗|以色列|越南|新加坡|泰国|"
+    r"澳大利亚|加拿大|巴西|墨西哥|欧盟|欧洲|中东|俄乌|香港|澳门|台湾|"
+    r"北京|上海|天津|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|内蒙古|广西|西藏|宁夏|新疆)"
+)
+_EVENT_ANCHOR_RE = re.compile(
+    r"(?:军工厂|爆炸|火灾|地震|坠机|泄题|撞题|重考|停暖|延误供暖|欠薪|化债|加息|降息|关税|充电宝|"
+    r"并购|退市|破产|强拆|假国企|伪造公章|捐器官|捐赠器官|有偿参观|禁售|配额|远程清空|两碗米饭|摆拍|冒领|收储|异地就医|抗癌药)"
+)
+_QUOTED_ENTITY_RE = re.compile(r"[“\"]([^”\"\n]{2,10})[”\"]")
+_GENERIC_QUOTED_STOP = frozenset(
+    {"高质量发展", "新质生产力", "重大违纪", "以旧换新", "新闻发言人", "有关部门", "工作人员", "一线", "最新"}
 )
 _ORG_ALIAS_MAP = {
     "国家发展和改革委员会": "国家发改委",
@@ -104,6 +119,41 @@ def extract_event_tokens(item: UnifiedItem) -> set[str]:
             tokens.add(kw)
 
     return tokens
+
+
+def extract_strong_entities(item: UnifiedItem) -> set[str]:
+    """Extract high-specificity proper entities & event anchors (excluding generic boilerplate words)."""
+    entities: set[str] = set()
+    headline = (item.title or "").strip() or ((item.raw_text or "").splitlines()[0].strip() if item.raw_text else "")
+    lead = f"{headline}\n{(item.raw_text or '')[:260]}"
+
+    for full_name, canonical in _ORG_ALIAS_MAP.items():
+        if full_name in lead:
+            entities.add(canonical)
+
+    for title in _BOOK_TITLE_RE.findall(lead):
+        entities.add(f"《{title}》")
+        core = _normalize_policy_phrase(title)
+        if 3 <= len(core) <= 14:
+            entities.add(core)
+
+    for q in _QUOTED_ENTITY_RE.findall(headline):
+        q_clean = q.strip()
+        if len(q_clean) >= 2 and q_clean not in _GENERIC_QUOTED_STOP:
+            entities.add(q_clean)
+
+    for org in _GOV_ORG_RE.findall(lead):
+        if org in _NOISE_TOKENS or _BAD_PREFIX_RE.match(org):
+            continue
+        entities.add(_ORG_ALIAS_MAP.get(org, org))
+
+    for geo in _GEO_ENTITY_RE.findall(headline):
+        entities.add(geo)
+
+    for ev in _EVENT_ANCHOR_RE.findall(headline):
+        entities.add(ev)
+
+    return entities
 
 
 @dataclass

@@ -243,13 +243,14 @@ sources:
     endpoint: "/zhongwen/simp/rss.xml"
     enabled: true
 
-  # === 5. 微信公众号（wechat / wewe-rss，订阅地方融媒体与政务首发后按需启用） ===
-  - name: "WeWeRSS-地方融媒体示例"
+  # === 5. 微信公众号标准 RSS 接入（we-mp-rss 本地端口 8001，已订阅司法/监管/民生部委与头部深度调查号） ===
+  - name: "WeRss-精选部委与深度公号"
     channel: "wechat"
     actor_level: "local_media"
-    adapter: "wewe_rss"
-    endpoint: "/feeds/example.json"
-    enabled: false
+    adapter: "rss"
+    base_url: "http://localhost:8001"
+    endpoint: "/feed/all.rss"
+    enabled: true
 
   # === 6. 社交与热榜引信雷达（individual，发现基层痛点引信后由权威源核实） ===
   - name: "DailyHot-知乎热榜"

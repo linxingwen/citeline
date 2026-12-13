@@ -223,6 +223,67 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
+def _overlap_coeff(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
+
+_LCS_BOILERPLATE_RE = re.compile(
+    r"(?:20\d{2}年|\d{1,2}月\d{1,2}日|记者|通报|发布|回应|最新|官方|关于|中国|我国|全国|独家|视频|现场|突发|快讯)"
+)
+
+
+def _longest_common_substantive_span(h1: str, h2: str) -> int:
+    """Length of the longest contiguous non-boilerplate substring shared by two headlines."""
+    s1 = _CLEAN_TOKEN_RE.sub("", _LCS_BOILERPLATE_RE.sub("", _COLUMN_PREFIX_RE.sub("", h1 or "")))
+    s2 = _CLEAN_TOKEN_RE.sub("", _LCS_BOILERPLATE_RE.sub("", _COLUMN_PREFIX_RE.sub("", h2 or "")))
+    if len(s1) < 3 or len(s2) < 3:
+        return 0
+    # Dynamic programming over short headlines (<= 60 chars) is sub-millisecond
+    s1, s2 = s1[:64], s2[:64]
+    prev = [0] * (len(s2) + 1)
+    best = 0
+    for c1 in s1:
+        curr = [0] * (len(s2) + 1)
+        for j, c2 in enumerate(s2, start=1):
+            if c1 == c2:
+                val = prev[j - 1] + 1
+                curr[j] = val
+                if val > best:
+                    best = val
+        prev = curr
+    return best
+
+
+def _event_similarity_score(
+    bg1: set[str],
+    ent1: set[str],
+    hl1: str,
+    bg2: set[str],
+    ent2: set[str],
+    hl2: str,
+    *,
+    eff_jaccard: float,
+    min_strong_entities: int = 2,
+) -> float:
+    """Return >0 similarity score if two items/clusters describe the same real-world event, else 0.0."""
+    sim = _jaccard(bg1, bg2)
+    ov = _overlap_coeff(bg1, bg2)
+    shared_ent = len(ent1 & ent2)
+    lcs = _longest_common_substantive_span(hl1, hl2)
+
+    if sim >= eff_jaccard:
+        return sim + shared_ent * 0.15 + lcs * 0.03
+    if ov >= 0.34 and lcs >= 4:
+        return ov + lcs * 0.04 + shared_ent * 0.15
+    if shared_ent >= 1 and lcs >= 4 and ov >= 0.18:
+        return 0.36 + ov + lcs * 0.03 + shared_ent * 0.12
+    if shared_ent >= min_strong_entities and (ov >= 0.18 or lcs >= 3):
+        return 0.35 + shared_ent * 0.18 + ov * 0.5
+    return 0.0
+
+
 @dataclass
 class ShortlistCandidate:
     """Ranked event-level candidate topic produced by the upgraded shortlist funnel."""
@@ -295,7 +356,7 @@ def build_event_shortlist(
     history_index: Optional[Any] = None,
 ) -> list[ShortlistCandidate]:
     """Cluster recent items into real-world events (without fixed keyword blind spots) and rank by editorial value."""
-    from citeline.investigate.events import detect_silence_gaps, extract_event_tokens
+    from citeline.investigate.events import detect_silence_gaps, extract_strong_entities
     from citeline.storage.snapshots import SnapshotStore, detect_paywall_text
 
     eff_top_k = top_k if top_k is not None else (18 if track == "reference" else 8)
@@ -339,30 +400,59 @@ def build_event_shortlist(
     ordered = sorted(cleaned, key=lambda x: x.published_at)
     window = timedelta(hours=eff_window_hours)
 
-    # Each group: (anchor_bigrams, anchor_event_tokens, items_list) - compare against anchor to prevent cluster drift
+    # Pass 1: Item-to-cluster assignment using Jaccard + Overlap/LCS + strong proper-entity convergence
     eff_jaccard = max(title_jaccard, 0.34) if track == "deep_dive" else title_jaccard
-    min_shared_toks = 3 if track == "deep_dive" else 2
-    groups: list[tuple[set[str], set[str], list[UnifiedItem]]] = []
+    min_strong_ents = 3 if track == "deep_dive" else 2
+    # Each group: [anchor_bg, strong_entities_union, anchor_headline, items_list]
+    groups: list[list[Any]] = []
     for it in ordered:
-        bg = _title_bigrams(_headline_for_item(it))
-        toks = extract_event_tokens(it)
+        hl = _headline_for_item(it)
+        bg = _title_bigrams(hl)
+        ents = extract_strong_entities(it)
         best_idx = -1
         best_sim = 0.0
-        for idx, (g_bg, g_toks, g_items) in enumerate(groups):
+        for idx, (g_bg, g_ents, g_hl, g_items) in enumerate(groups):
             if abs(it.published_at - g_items[0].published_at) > window:
                 continue
-            sim = _jaccard(bg, g_bg)
-            shared_toks = len(toks & g_toks)
-            if sim >= eff_jaccard or (shared_toks >= min_shared_toks and sim >= 0.10):
-                rank_val = sim + shared_toks * 0.15
-                if rank_val > best_sim:
-                    best_sim = rank_val
-                    best_idx = idx
+            rank_val = _event_similarity_score(
+                bg, ents, hl, g_bg, g_ents, g_hl,
+                eff_jaccard=eff_jaccard,
+                min_strong_entities=min_strong_ents,
+            )
+            if rank_val > best_sim:
+                best_sim = rank_val
+                best_idx = idx
         if best_idx >= 0:
-            _, _, g_items = groups[best_idx]
-            g_items.append(it)
+            groups[best_idx][1] |= ents
+            groups[best_idx][3].append(it)
         else:
-            groups.append((set(bg), set(toks), [it]))
+            groups.append([set(bg), set(ents), hl, [it]])
+
+    # Pass 2: Cluster-level agglomerative merge to eliminate order-dependent splits of multi-angle coverage
+    merged_groups: list[list[Any]] = []
+    for g in groups:
+        g_bg, g_ents, g_hl, g_items = g
+        g_ts = g_items[0].published_at
+        target_idx = -1
+        best_score = 0.0
+        for m_idx, (m_bg, m_ents, m_hl, m_items) in enumerate(merged_groups):
+            if abs(g_ts - m_items[0].published_at) > window:
+                continue
+            sc = _event_similarity_score(
+                g_bg, g_ents, g_hl, m_bg, m_ents, m_hl,
+                eff_jaccard=eff_jaccard,
+                min_strong_entities=min_strong_ents,
+            )
+            if sc > best_score:
+                best_score = sc
+                target_idx = m_idx
+        if target_idx >= 0:
+            merged_groups[target_idx][0] |= g_bg
+            merged_groups[target_idx][1] |= g_ents
+            merged_groups[target_idx][3].extend(g_items)
+        else:
+            merged_groups.append([set(g_bg), set(g_ents), g_hl, list(g_items)])
+    groups_final = [g[3] for g in merged_groups]
 
     if track == "deep_dive":
         # Give professional investigative, financial, international, and science media a level starting line
@@ -393,7 +483,7 @@ def build_event_shortlist(
     }
 
     candidates: list[ShortlistCandidate] = []
-    for _, _, g_items in groups:
+    for g_items in groups_final:
         sources = list(dict.fromkeys(re.sub(r"^(RSSHub-|DailyHot-)", "", it.source_name).strip() for it in g_items))
         channels = sorted({it.channel.value for it in g_items})
         levels = sorted({it.actor_level.value for it in g_items})
