@@ -11,6 +11,8 @@ secrets/
 weread_credentials*
 *.session
 config/*.local.yaml
+ops_state/
+screenshots/
 1/
 
 # === 本地运行时与缓存 ===

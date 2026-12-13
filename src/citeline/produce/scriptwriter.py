@@ -653,6 +653,8 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
         for i in range(6, len(part) - 5):
             if part[i - 1].isascii() and part[i].isascii():
                 continue
+            if part[i] in "》”’）】」』":
+                continue
             if part[i - 1 : i + 1] in no_split_pairs:
                 continue
             if any(part[i:].startswith(tok) for tok in break_before):

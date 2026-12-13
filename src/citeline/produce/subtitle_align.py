@@ -16,8 +16,14 @@ def _align_group_clauses_from_words(
     words: list[tuple[str, float, float]],
     group_start: float,
     group_end: float,
+    *,
+    lead_sec: float = 0.12,
 ) -> list[dict[str, Any]]:
-    """Refine intra-group clause boundaries using word-level timestamps strictly inside [group_start, group_end]."""
+    """Refine intra-group clause boundaries using word-level timestamps strictly inside [group_start, group_end].
+
+    Applies a small broadcast subtitle lead (`lead_sec`, default 0.12s) so each new subtitle line
+    appears right at the breath onset before the spoken syllable instead of lagging behind speech.
+    """
     if len(clauses) <= 1 or not words:
         return clauses
 
@@ -64,7 +70,14 @@ def _align_group_clauses_from_words(
                 break
 
         if matched_end_char is not None and 0 <= matched_end_char < len(char_times):
-            t_boundary = round(float(char_times[matched_end_char][2]), 3)
+            prev_end = float(char_times[matched_end_char][2])
+            if matched_end_char + 1 < len(char_times):
+                next_start = float(char_times[matched_end_char + 1][1])
+                # Place cut at breath midpoint or slightly ahead of next syllable onset
+                raw_cut = min(next_start - lead_sec, 0.5 * (prev_end + next_start))
+            else:
+                raw_cut = prev_end - lead_sec * 0.5
+            t_boundary = round(raw_cut, 3)
             # Clamp strictly inside group bounds and keep monotonic
             t_boundary = max(boundaries[-1] + 0.15, min(group_end - 0.15, t_boundary))
             boundaries.append(t_boundary)
@@ -88,6 +101,7 @@ def align_manifest_subtitles_with_whisper(
     *,
     model_size: str = "base",
     device: str = "auto",
+    lead_sec: float = 0.12,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Use local Faster-Whisper word timestamps to refine sub-sentence subtitle timing inside each tts_group.
 
@@ -179,10 +193,22 @@ def align_manifest_subtitles_with_whisper(
         if not g_words:
             continue
         clauses = [updated[i] for i in g_idxs]
-        aligned = _align_group_clauses_from_words(clauses, g_words, g_start, g_end)
+        aligned = _align_group_clauses_from_words(clauses, g_words, g_start, g_end, lead_sec=lead_sec)
         for i, new_c in zip(g_idxs, aligned):
             updated[i] = new_c
         adjusted_groups += 1
+
+    # Also apply a subtle broadcast lead to group-start boundaries (except the very first sentence at 0.0s)
+    # so new sentences appear slightly before the first spoken syllable during the inter-sentence pause.
+    if lead_sec > 0.0 and len(updated) > 1:
+        for idx in range(1, len(updated)):
+            if updated[idx].get("tts_group") != updated[idx - 1].get("tts_group"):
+                prev_b = float(updated[idx - 1]["b"])
+                cur_a = float(updated[idx]["a"])
+                gap = cur_a - prev_b
+                if gap > 0.06:
+                    shift = min(lead_sec, gap * 0.65)
+                    updated[idx]["a"] = round(cur_a - shift, 3)
 
     new_manifest = dict(manifest)
     new_manifest["sentences"] = updated
@@ -192,4 +218,5 @@ def align_manifest_subtitles_with_whisper(
         "model": model_size,
         "words_detected": len(all_words),
         "adjusted_groups": adjusted_groups,
+        "lead_sec": lead_sec,
     }

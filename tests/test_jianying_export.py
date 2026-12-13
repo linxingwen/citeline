@@ -100,3 +100,10 @@ def test_align_group_clauses_from_words_refines_internal_boundary() -> None:
     assert abs(aligned[0]["b"] - 55.6) < 0.05
     assert abs(aligned[1]["a"] - 55.6) < 0.05
     assert aligned[1]["b"] == 60.0
+
+
+def test_split_subtitle_clauses_never_leaves_orphan_closing_quote() -> None:
+    from citeline.produce.scriptwriter import _split_subtitle_clauses
+
+    parts = _split_subtitle_clauses("12月11日，中国民航局在官网发布《旅客携带充电宝乘机的规定》征求意见稿")
+    assert all(not p.startswith(("》", "”", "）", "】")) for p in parts)

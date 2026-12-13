@@ -6,7 +6,6 @@ from pathlib import Path
 import httpx
 
 from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter, WeweRssAdapter
-from citeline.collect.playwright_inspector import parse_xhr_records
 from citeline.collect.runner import CollectRunner
 from citeline.collect.video_adapter import BiliNoteTranscriptAdapter
 from citeline.config import load_keyword_pools, load_sources_config
@@ -104,14 +103,6 @@ def test_bilinote_adapter_and_xhr_parser() -> None:
     assert item.raw_text == "受访者表示签约时明确告知纳入事业编制。"
     assert "AI总结" not in item.raw_text
     assert item.media_refs == ["data/media/seg_01.json"]
-
-    xhr_items = parse_xhr_records(
-        [{"text": "现场补充说明文本", "url": "https://weibo.com/123", "author": "当事方"}],
-        channel=Channel.WEIBO,
-        source_name="weibo",
-    )
-    assert len(xhr_items) == 1
-    assert xhr_items[0].source_name == "当事方"
 
 
 def test_load_example_yaml_configs() -> None:

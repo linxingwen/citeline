@@ -167,14 +167,6 @@ def main(argv: list[str] | None = None) -> int:
     p_ep.add_argument("--no-snapshots", action="store_true", help="Skip the pre-produce webpage snapshot step")
     p_ep.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama when polish_llm is enabled")
 
-    p_rev = sub.add_parser("review", help="Launch lightweight human-review web UI")
-    p_rev.add_argument("--brief", type=Path, default=None, help="Path to a single InvestigationBrief JSON")
-    p_rev.add_argument("--briefs-dir", type=Path, default=None, help="Directory of brief JSON files for multi-topic review")
-    p_rev.add_argument("--data-dir", type=Path, default=None, help="Archive data directory")
-    p_rev.add_argument("--radar-dir", type=Path, default=None, help="Optional multi-channel archive directory for the Zhiwei radar tab")
-    p_rev.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
-    p_rev.add_argument("--no-open", action="store_true", help="Do not auto-open browser")
-
     p_studio = sub.add_parser("studio", help="Launch Citeline Studio all-in-one local web workbench")
     p_studio.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_studio.add_argument("--port", type=int, default=8766, help="Local HTTP port (default: 8766)")
@@ -258,6 +250,23 @@ def main(argv: list[str] | None = None) -> int:
     p_er.add_argument("--top-k", type=int, default=18, help="Shortlist Top-K cutoff for recall evaluation (default: 18)")
     p_er.add_argument("--max-age-days", type=int, default=7, help="Recency window in days for shortlist recall (default: 7)")
     p_er.add_argument("--offline", action="store_true", help="Use local benchmark JSON only without fetching GitHub")
+
+    p_ops = sub.add_parser(
+        "ops",
+        help="Bilibili creator operations: QR login, session check, analytics pull, guarded draft/publish",
+    )
+    p_ops.add_argument("ops_action", choices=("login", "check", "analytics", "publish"), help="Operations action")
+    p_ops.add_argument("--platform", choices=("bilibili",), default="bilibili", help="Target creator platform (default: bilibili)")
+    p_ops.add_argument("--data-dir", type=Path, default=None, help="Base data directory (state stored in <data-dir>/ops_state)")
+    p_ops.add_argument("--out-dir", type=Path, default=None, help="Video output directory for publish action")
+    p_ops.add_argument("--episode-id", default=None, help="Unique episode ID for anti-double-publish lock")
+    p_ops.add_argument("--title", default=None, help="Bilibili video title (<= 80 chars)")
+    p_ops.add_argument("--tags", default="", help="Comma-separated Bilibili tags (max 10)")
+    p_ops.add_argument("--mode", choices=("draft", "publish"), default="draft", help="Upload mode (default: draft)")
+    p_ops.add_argument("--dry-run", action="store_true", help="Run preflight & idempotency checks without opening browser")
+    p_ops.add_argument("--force", action="store_true", help="Bypass anti-double-publish lock")
+    p_ops.add_argument("--allow-high-risk", action="store_true", help="Override high-risk compliance warning")
+    p_ops.add_argument("--timeout", type=int, default=180, help="QR login wait timeout in seconds (default: 180)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
@@ -949,33 +958,51 @@ def main(argv: list[str] | None = None) -> int:
             markdown_out=args.markdown_out,
         )
 
-    if args.command == "review":
-        import webbrowser
-        from citeline.review.server import create_review_server
+    if args.command == "ops":
+        from citeline.ops.bilibili import (
+            bilibili_check_session,
+            bilibili_login,
+            bilibili_publish_video,
+            bilibili_pull_analytics,
+        )
 
-        briefs_dir = args.briefs_dir or (None if args.brief is not None else (data_dir / "briefs"))
-        radar_store = ArchiveStore(args.radar_dir) if args.radar_dir is not None else None
-        server = create_review_server(
-            store=store,
-            brief_path=args.brief,
-            briefs_dir=briefs_dir,
-            radar_store=radar_store,
-            port=args.port,
-        )
-        url = f"http://127.0.0.1:{args.port}/"
-        print(
-            json.dumps(
-                {"review_ui": url, "brief": str(args.brief) if args.brief else None, "briefs_dir": str(briefs_dir) if briefs_dir else None},
-                ensure_ascii=False,
+        ops_base = args.data_dir or Path("data")
+        if args.ops_action == "login":
+            res = bilibili_login(data_dir=ops_base, timeout_sec=args.timeout)
+        elif args.ops_action == "check":
+            res = bilibili_check_session(data_dir=ops_base)
+        elif args.ops_action == "analytics":
+            res = bilibili_pull_analytics(data_dir=ops_base)
+        else:
+            out_dir = args.out_dir
+            if out_dir is None or not out_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "publish 需要提供有效的 --out-dir 视频目录"}, ensure_ascii=False))
+                return 2
+            mp4s = sorted(out_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not mp4s:
+                print(json.dumps({"ok": False, "error": f"目录中未找到 .mp4 成片: {out_dir}"}, ensure_ascii=False))
+                return 2
+            covers = sorted(out_dir.glob("cover_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+            desc_file = out_dir / "publish_pack" / "bilibili_description.txt"
+            desc_text = desc_file.read_text(encoding="utf-8") if desc_file.is_file() else ""
+            ep_id = args.episode_id or out_dir.parent.name
+            title_val = (args.title or mp4s[0].stem).strip()
+            tag_list = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+            res = bilibili_publish_video(
+                episode_id=ep_id,
+                video_path=mp4s[0],
+                title=title_val,
+                description=desc_text,
+                cover_path=covers[0] if covers else None,
+                tags=tag_list,
+                mode=args.mode,
+                dry_run=args.dry_run,
+                force=args.force,
+                allow_high_risk=args.allow_high_risk,
+                data_dir=ops_base,
             )
-        )
-        if not args.no_open:
-            webbrowser.open(url)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            server.shutdown()
-        return 0
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
 
     if args.command == "run":
         if not (cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model):
@@ -1217,15 +1244,15 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
 
-                align_stats = align_manifest_subtitles_with_whisper(
+                manifest, align_stats = align_manifest_subtitles_with_whisper(
                     manifest,
                     vo_wav,
                     model_size=getattr(args, "whisper_model", "base") or "base",
                 )
                 if align_stats.get("aligned"):
                     print(
-                        f"[produce] Faster-Whisper 字幕精对齐完成：{align_stats.get('groups_aligned', 0)} 组 / "
-                        f"{align_stats.get('words', 0)} 词（{align_stats.get('device', 'cpu')}）。",
+                        f"[produce] Faster-Whisper 字幕精对齐完成：{align_stats.get('adjusted_groups', 0)} 组 / "
+                        f"{align_stats.get('words_detected', 0)} 词（{align_stats.get('device', 'cpu')}）。",
                         file=sys.stderr,
                         flush=True,
                     )

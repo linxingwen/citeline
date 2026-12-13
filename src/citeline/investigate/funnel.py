@@ -230,7 +230,8 @@ def _overlap_coeff(a: set[str], b: set[str]) -> float:
 
 
 _LCS_BOILERPLATE_RE = re.compile(
-    r"(?:20\d{2}年|\d{1,2}月\d{1,2}日|记者|通报|发布|回应|最新|官方|关于|中国|我国|全国|独家|视频|现场|突发|快讯)"
+    r"(?:20\d{2}年|\d{1,2}月\d{1,2}日|记者|通报|发布|回应|最新|官方|关于|中国|我国|全国|独家|视频|现场|突发|快讯|"
+    r"国家发展和改革委员会|国家发展改革委|国家发改委|国家统计局|市场监管总局|工业和信息化部|商务部|财政部|教育部|人社部|住建部|国家卫健委|国家医保局|应急管理部|中国人民银行|最高人民法院|最高人民检察院)"
 )
 
 
@@ -278,7 +279,14 @@ def _event_similarity_score(
     if ov >= 0.34 and lcs >= 4:
         return ov + lcs * 0.04 + shared_ent * 0.15
     if shared_ent >= 1 and lcs >= 4 and ov >= 0.18:
-        return 0.36 + ov + lcs * 0.03 + shared_ent * 0.12
+        # Guard against merging two unrelated press releases that only share one ministry/agency name
+        shared_ents = ent1 & ent2
+        ent_bgs: set[str] = set()
+        for e in shared_ents:
+            ent_bgs |= _title_bigrams(e)
+        extra_shared = len((bg1 & bg2) - ent_bgs)
+        if shared_ent >= 2 or extra_shared >= 1:
+            return 0.36 + ov + lcs * 0.03 + shared_ent * 0.12
     if shared_ent >= min_strong_entities and (ov >= 0.18 or lcs >= 3):
         return 0.35 + shared_ent * 0.18 + ov * 0.5
     return 0.0
