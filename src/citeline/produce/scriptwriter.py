@@ -605,9 +605,17 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     raw_parts = [p.strip() for p in re.split(r"[，。；！？：]+", text) if p.strip()]
     clauses: list[str] = []
 
-    # Natural syntactic break tokens in Chinese (never pause right after "的" or split common 2-char words like "存在"/"针对")
-    break_after = ("了", "之后", "以后", "过程中", "要求", "规定", "实施", "宣布")
+    # Natural syntactic break tokens in Chinese (never pause right after "的"/"了" or split common 2-char words like "存在"/"针对")
+    break_after = ("之后", "以后", "过程中", "要求", "规定", "实施", "宣布")
     break_before = ("但", "而", "并", "与", "对", "在", "从", "被", "以及", "或者", "如果", "同时", "此外")
+    atomic_re = re.compile(
+        r"(?:19|20)\d{2}\s*[至到—\-]\s*(?:19|20)\d{2}\s*年"
+        r"|\d+\s*年\s*\d+\s*月(?:\s*\d+\s*日)?"
+        r"|第[一二三四五六七八九十百千0-9]+条(?:之[一二三四五])?"
+        r"|\d+(?:\.\d+)?\s*(?:岁半|岁|年|月|日|点|万元|亿元|万|亿|元|%|‰|名|所|份|例|项|条|个月|分钟|小时)?"
+        r"|《[^》]{1,18}》"
+        r"|“[^”]{1,14}”"
+    )
     no_split_pairs = frozenset(
         {
             "存在",
@@ -649,11 +657,16 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     def _split_long_clause(part: str) -> list[str]:
         if len(part) <= max_chars:
             return [part]
+        protected = [(m.start(), m.end()) for m in atomic_re.finditer(part)]
         candidates: list[int] = []
         for i in range(6, len(part) - 5):
+            if any(s < i < e for s, e in protected):
+                continue
             if part[i - 1].isascii() and part[i].isascii():
                 continue
             if part[i] in "》”’）】」』":
+                continue
+            if part[i - 1] in "的了至":
                 continue
             if part[i - 1 : i + 1] in no_split_pairs:
                 continue
@@ -696,8 +709,8 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
     cleaned: list[str] = []
     for cl in (clauses or [text]):
         # Strip dangling comma/pause before closing quotes (e.g. "都认，”" -> "都认”")
-        cl_norm = re.sub(r"[，、；]+([”’」』\"'])$", r"\1", cl.strip())
-        cl_norm = cl_norm.rstrip("，、；")
+        cl_norm = re.sub(r"[，、；：]+([”’」』\"'])$", r"\1", cl.strip())
+        cl_norm = cl_norm.rstrip("，。、；：")
         if cl_norm:
             cleaned.append(cl_norm)
     return cleaned or [text]

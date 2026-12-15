@@ -190,9 +190,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--out-mp4", type=Path, default=None, help="Optional final MP4 output path")
     p_prod.add_argument("--episode-title", default=None, help="Optional title override for multi-topic episodes")
     p_prod.add_argument("--profile", default="reference", help="Show profile name ('reference', 'deep_dive') or custom YAML/JSON path")
-    p_prod.add_argument("--cover", action="store_true", help="Also generate a 1920x1080 broadcast cover PNG")
+    p_prod.add_argument("--cover", action="store_true", help="Also generate 16:9 + 4:3 broadcast cover PNGs")
     p_prod.add_argument("--cover-line1", default=None, help="Optional manual override for cover headline line 1")
     p_prod.add_argument("--cover-line2", default=None, help="Optional manual override for cover headline line 2")
+    p_prod.add_argument("--cover-badge", default=None, help="Optional tilted issue badge text (e.g. 引线简报第5期)")
+    p_prod.add_argument("--cover-bg", type=Path, default=None, help="Optional custom background image for the cover inner frame")
     p_prod.add_argument("--host-avatar", type=Path, default=None, help="Optional host avatar/sticker PNG for badge and cover")
     p_prod.add_argument("--tts-python", default=None, help="Override TTS python executable")
     p_prod.add_argument("--tts-script", default=None, help="Override TTS script path")
@@ -267,6 +269,48 @@ def main(argv: list[str] | None = None) -> int:
     p_ops.add_argument("--force", action="store_true", help="Bypass anti-double-publish lock")
     p_ops.add_argument("--allow-high-risk", action="store_true", help="Override high-risk compliance warning")
     p_ops.add_argument("--timeout", type=int, default=180, help="QR login wait timeout in seconds (default: 180)")
+
+    p_comm = sub.add_parser(
+        "commentary",
+        help="Long-form commentary (《引线观察》) tools: audio, cover, resolve-urls, fix-subtitles, visual-gate, render",
+    )
+    p_comm.add_argument(
+        "commentary_action",
+        choices=("audio", "cover", "resolve-urls", "fix-subtitles", "visual-gate", "render"),
+        help="Commentary pipeline action",
+    )
+    p_comm.add_argument("--input", type=Path, default=None, help="Input JSON/TXT file containing URLs (for resolve-urls)")
+    p_comm.add_argument("--url", action="append", default=None, help="Redirect URL to resolve (repeatable, for resolve-urls)")
+    p_comm.add_argument("--proxy", type=str, default=None, help="Optional HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:7897) for resolve-urls")
+    p_comm.add_argument("--all-urls", action="store_true", help="Resolve all HTTP URLs in JSON, not only grounding redirect wrappers")
+    p_comm.add_argument("--script", type=Path, default=None, help="Dual-host Markdown script path (for audio)")
+    p_comm.add_argument("--out-dir", type=Path, default=None, help="Output directory (for audio)")
+    p_comm.add_argument("--profile", type=Path, default=None, help="Commentary YAML profile path (default: profiles/yinxian_guancha.yaml)")
+    p_comm.add_argument("--pron-dict", type=Path, default=None, help="Optional episode pronunciation dictionary JSON/YAML (for audio)")
+    p_comm.add_argument("--omnivoice-python", type=str, default=None, help="OmniVoice Python executable (or env CITELINE_OMNIVOICE_PYTHON)")
+    p_comm.add_argument("--omnivoice-tts", type=str, default=None, help="OmniVoice tts.py path (or env CITELINE_OMNIVOICE_TTS)")
+    p_comm.add_argument("--topic", type=str, default="", help="Episode topic title (for audio / cover Banana prompt)")
+    p_comm.add_argument("--no-whisper", action="store_true", help="Skip Faster-Whisper alignment (for audio)")
+    p_comm.add_argument("--headline", type=str, default="", help="Primary poster headline (for cover)")
+    p_comm.add_argument("--sub-headline", type=str, default="", help="Secondary poster headline (for cover)")
+    p_comm.add_argument("--badge", type=str, default="", help="Top-left issue badge text (for cover, default: 引线观察)")
+    p_comm.add_argument("--bg-image", type=Path, default=None, help="Web Nano Banana generated background PNG/JPG (for cover)")
+    p_comm.add_argument("--host-sticker", type=Path, default=None, help="Primary host sticker PNG (for cover)")
+    p_comm.add_argument("--cohost-sticker", type=Path, default=None, help="Optional co-host sticker PNG (for cover)")
+    p_comm.add_argument("--out-4x3", type=Path, default=None, help="Optional explicit 4:3 cover output path (for cover)")
+    p_comm.add_argument("--visual-metaphor", type=str, default="", help="Scene description for exporting web Nano Banana background prompt")
+    p_comm.add_argument("--export-banana-prompt", action="store_true", help="Print ready-to-paste web Nano Banana cover background prompt and exit")
+    p_comm.add_argument("--manifest", type=Path, default=None, help="Path to vo_manifest JSON (for fix-subtitles / render)")
+    p_comm.add_argument("--out", type=Path, default=None, help="Output file path (JSON for fix-subtitles, MP4 for render)")
+    p_comm.add_argument("--max-len", type=int, default=29, help="Max single-line semantic length (default: 29)")
+    p_comm.add_argument("--cards-dir", type=Path, default=None, help="Directory of standard 1920x1080 editorial cards (for visual-gate)")
+    p_comm.add_argument("--charts-dir", type=Path, default=None, help="Directory of native 1560x796 dense charts (for visual-gate)")
+    p_comm.add_argument("--report", type=Path, default=None, help="Optional JSON report output path (for visual-gate)")
+    p_comm.add_argument("--episode-dir", type=Path, default=None, help="Episode working directory (for render)")
+    p_comm.add_argument("--storyboard", type=Path, default=None, help="Storyboard JSON path (default: <episode-dir>/storyboard.json)")
+    p_comm.add_argument("--audio", type=Path, default=None, help="Override master WAV path (for render)")
+    p_comm.add_argument("--start-sec", type=float, default=0.0, help="Clip start timestamp in seconds (for preview render)")
+    p_comm.add_argument("--duration-sec", type=float, default=None, help="Clip duration in seconds (omit for full episode)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
@@ -958,6 +1002,120 @@ def main(argv: list[str] | None = None) -> int:
             markdown_out=args.markdown_out,
         )
 
+    if args.command == "commentary":
+        from citeline.commentary.audio import load_commentary_profile, produce_commentary_audio
+        from citeline.commentary.cover import build_banana_bg_prompt, generate_commentary_covers
+        from citeline.commentary.renderer import render_commentary_episode
+        from citeline.commentary.subtitles import rebuild_single_line_manifest
+        from citeline.commentary.visual_gate import run_visual_gate
+
+        if args.commentary_action == "audio":
+            if args.script is None or not args.script.is_file():
+                print(json.dumps({"ok": False, "error": "audio 需要提供有效的 --script 文稿文件"}, ensure_ascii=False))
+                return 2
+            out_dir = args.out_dir or (args.script.parent / "audio")
+            res = produce_commentary_audio(
+                script_md=args.script,
+                out_dir=out_dir,
+                profile_path=args.profile,
+                pron_dict_path=args.pron_dict,
+                omnivoice_python=args.omnivoice_python,
+                omnivoice_tts=args.omnivoice_tts,
+                topic=args.topic,
+                run_whisper=not args.no_whisper,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.commentary_action == "cover":
+            if args.export_banana_prompt:
+                prompt = build_banana_bg_prompt(
+                    topic=args.topic or args.headline or "新闻深度观察选题",
+                    visual_metaphor=args.visual_metaphor or "editorial documentary scene matching the episode topic",
+                )
+                print(json.dumps({"ok": True, "banana_prompt": prompt}, ensure_ascii=False, indent=2))
+                return 0
+            if not args.headline.strip() or args.out is None:
+                print(json.dumps({"ok": False, "error": "cover 需要提供 --headline 与 --out（或使用 --export-banana-prompt）"}, ensure_ascii=False))
+                return 2
+            prof = load_commentary_profile(args.profile)
+            cov_cfg = prof.get("cover") or {}
+            host_p = args.host_sticker or (Path(cov_cfg["host_sticker_path"]) if cov_cfg.get("host_sticker_path") else None)
+            cohost_p = args.cohost_sticker or (Path(cov_cfg["cohost_sticker_path"]) if cov_cfg.get("cohost_sticker_path") else None)
+            if host_p is not None and not host_p.is_file():
+                host_p = None
+            if cohost_p is not None and not cohost_p.is_file():
+                cohost_p = None
+            p16, p4 = generate_commentary_covers(
+                out_png_16x9=args.out,
+                primary_headline=args.headline,
+                secondary_headline=args.sub_headline,
+                out_png_4x3=args.out_4x3,
+                bg_image_path=args.bg_image,
+                host_sticker_path=host_p,
+                cohost_sticker_path=cohost_p,
+                badge_text=args.badge or str(cov_cfg.get("badge_prefix", "引线观察")),
+                glow_rgb=str(cov_cfg.get("glow_rgb", "168, 85, 247")),
+            )
+            print(json.dumps({"ok": True, "cover_16x9": str(p16), "cover_4x3": str(p4)}, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.commentary_action == "resolve-urls":
+            from citeline.research.url_resolver import resolve_urls_batch, resolve_urls_in_json
+
+            if args.input is not None and args.input.is_file():
+                if args.input.suffix.lower() == ".json":
+                    res = resolve_urls_in_json(
+                        args.input,
+                        out_path=args.out,
+                        proxy=args.proxy,
+                        only_wrappers=not args.all_urls,
+                    )
+                else:
+                    raw_lines = [
+                        ln.strip()
+                        for ln in args.input.read_text(encoding="utf-8").splitlines()
+                        if ln.strip().startswith(("http://", "https://"))
+                    ]
+                    res = {"ok": True, "results": resolve_urls_batch(raw_lines, proxy=args.proxy)}
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            if args.url:
+                res = {"ok": True, "results": resolve_urls_batch(args.url, proxy=args.proxy)}
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            print(json.dumps({"ok": False, "error": "resolve-urls 需要提供 --input 文件或至少一个 --url"}, ensure_ascii=False))
+            return 2
+
+        if args.commentary_action == "fix-subtitles":
+            if args.manifest is None or not args.manifest.is_file():
+                print(json.dumps({"ok": False, "error": "fix-subtitles 需要提供有效的 --manifest 文件"}, ensure_ascii=False))
+                return 2
+            res = rebuild_single_line_manifest(args.manifest, args.out, max_len=args.max_len)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.commentary_action == "visual-gate":
+            report = run_visual_gate(cards_dir=args.cards_dir, charts_dir=args.charts_dir, report_path=args.report)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0 if report["fail_count"] == 0 else 1
+
+        if args.commentary_action == "render":
+            if args.episode_dir is None or not args.episode_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "render 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            out_p = render_commentary_episode(
+                episode_dir=args.episode_dir,
+                storyboard_path=args.storyboard,
+                manifest_path=args.manifest,
+                audio_path=args.audio,
+                out_video=args.out,
+                start_sec=args.start_sec,
+                duration_sec=args.duration_sec,
+            )
+            print(json.dumps({"ok": True, "output_video": str(out_p)}, ensure_ascii=False, indent=2))
+            return 0
+
     if args.command == "ops":
         from citeline.ops.bilibili import (
             bilibili_check_session,
@@ -1048,7 +1206,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "produce":
         from citeline.investigate.factgate import validate_news_worthiness
-        from citeline.produce.cover import generate_episode_cover
+        from citeline.produce.cover import generate_episode_covers
         from citeline.produce.evidence_shot import capture_episode_evidence_cards
         from citeline.produce.profiles import load_show_profile
         from citeline.produce.renderer import build_render_manifest, render_video
@@ -1282,21 +1440,30 @@ def main(argv: list[str] | None = None) -> int:
         print("[produce] (4/5) 视频渲染完成，正在生成封面与 B 站发布包...", file=sys.stderr, flush=True)
 
         cover_path = None
+        cover_4x3_path = None
         if args.cover:
             photo_candidates = sorted((out_dir / "evidence_cards").glob("photo_*.png"), key=lambda p: p.stat().st_size, reverse=True)
-            first_bg = photo_candidates[0] if photo_candidates else (
-                Path(next(iter(assets.values())).image_path) if assets else None
+            first_bg = (
+                args.cover_bg
+                if args.cover_bg and args.cover_bg.is_file()
+                else (
+                    photo_candidates[0]
+                    if photo_candidates
+                    else (Path(next(iter(assets.values())).image_path) if assets else None)
+                )
             )
             hl1 = (args.cover_line1 or "").strip() or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
             hl2 = (args.cover_line2 or "").strip() or (
                 make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
             )
-            cover_path = generate_episode_cover(
+            badge_text = (args.cover_badge or "").strip() or profile.show_name or "引线简报"
+            cover_path, cover_4x3_path = generate_episode_covers(
                 out_dir / f"cover_{out_mp4.stem}.png",
                 hl1,
                 hl2,
                 bg_image_path=first_bg,
                 host_sticker_path=eff_host_avatar,
+                badge_text=badge_text,
                 glow_rgb=profile.palette.accent_glow_rgb,
             )
 
@@ -1318,6 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
                     "profile": profile.profile_id,
                     "mp4": str(out_mp4),
                     "cover": str(cover_path) if cover_path else None,
+                    "cover_4x3": str(cover_4x3_path) if cover_4x3_path else None,
                     "review_board": str(review_board_path),
                     "publish_pack": pack.publish_dir,
                     "description": pack.description_path,

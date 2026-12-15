@@ -404,7 +404,14 @@ function getSentenceAt(t) {{
 function getDisplaySubtitle(t) {{
   const arr = MANIFEST.sentences || [];
   for (let i = 0; i < arr.length; i++) {{
-    if (t >= arr[i].a && t <= arr[i].b + 0.14) {{
+    if (t >= arr[i].a && t <= arr[i].b) {{
+      return arr[i].text;
+    }}
+  }}
+  // Anti-flicker micro-gap bridge (< 0.18s between consecutive clauses) without overwriting next onset
+  for (let i = 0; i < arr.length - 1; i++) {{
+    const gap = arr[i + 1].a - arr[i].b;
+    if (gap > 0 && gap <= 0.18 && t > arr[i].b && t < arr[i + 1].a) {{
       return arr[i].text;
     }}
   }}
@@ -607,57 +614,52 @@ function drawRightPanel(active, centered = false) {{
   ctx.restore();
 }}
 
-function splitBalancedSubtitleLines(text) {{
-  const mid = Math.floor(text.length / 2);
-  const punct = /[，、；：。,. ]/;
-  let best = -1;
-  let bestDist = 999;
-  for (let i = 6; i < text.length - 5; i++) {{
-    if (punct.test(text[i])) {{
-      const d = Math.abs(i - mid);
-      if (d < bestDist) {{
-        bestDist = d;
-        best = i + 1;
-      }}
-    }}
-  }}
-  if (best > 0 && bestDist <= 10) {{
-    return [text.slice(0, best).replace(/[，、；：]+$/, ""), text.slice(best).trim()];
-  }}
-  return [text.slice(0, mid), text.slice(mid)];
+function formatBroadcastSubtitle(text) {{
+  let s = (text || "").trim();
+  if (!s) return "";
+  // Strip dangling comma/pause before closing quotes
+  s = s.replace(/[，、；：]+([”’」』"'）\\)])/g, "$1");
+  // Strip trailing weak punctuation while preserving ？ and ！
+  s = s.replace(/[，。、；：]+$/g, "").trim();
+  // Replace internal pause commas/semicolons with crisp single space
+  s = s.replace(/[，；]+/g, " ");
+  // Remove redundant spaces between CJK characters and digits/ASCII
+  s = s.replace(/([\u4e00-\u9fff])\\s+([\\dA-Za-z])/g, "$1$2");
+  s = s.replace(/([\\dA-Za-z])\\s+([\u4e00-\u9fff])/g, "$1$2");
+  s = s.replace(/\\s{{2,}}/g, " ").trim();
+  return s;
 }}
 
 function drawSubtitle(text) {{
-  if (!text) return;
+  const clean = formatBroadcastSubtitle(text);
+  if (!clean) return;
   const showBar = MANIFEST.show_chapter_bar !== false;
-  const baseY = showBar ? 924 : 972;
-  const maxW = W - 160;
+  const baseY = showBar ? 928 : 972;
+  const maxW = W - 140;
   ctx.save();
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.lineJoin = "round";
-  ctx.font = 'bold 48px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
 
-  if (ctx.measureText(text).width <= maxW) {{
-    ctx.lineWidth = 8;
-    ctx.strokeStyle = "#1f1d1b";
-    ctx.strokeText(text, W / 2, baseY, maxW);
-    ctx.fillStyle = "#ffffff";
-    ctx.fillText(text, W / 2, baseY, maxW);
-  }} else {{
-    const lines = splitBalancedSubtitleLines(text);
-    ctx.font = 'bold 42px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
-    ctx.lineWidth = 7;
-    ctx.strokeStyle = "#1f1d1b";
-    const lineH = 52;
-    const topY = baseY - lineH / 2;
-    for (let i = 0; i < lines.length; i++) {{
-      const ly = topY + i * lineH;
-      ctx.strokeText(lines[i], W / 2, ly, maxW);
-      ctx.fillStyle = "#ffffff";
-      ctx.fillText(lines[i], W / 2, ly, maxW);
-    }}
+  // Strict single-line adaptive broadcast sizing (46px -> 32px, never two-line wrap)
+  let fs = 46;
+  const fontFamily = '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+  ctx.font = `bold ${{fs}}px ${{fontFamily}}`;
+  while (fs > 32 && ctx.measureText(clean).width > maxW) {{
+    fs -= 1;
+    ctx.font = `bold ${{fs}}px ${{fontFamily}}`;
   }}
+
+  ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+  ctx.shadowBlur = 4;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 2;
+  ctx.lineWidth = Math.max(6, Math.round(fs * 0.16));
+  ctx.strokeStyle = "#1f1d1b";
+  ctx.strokeText(clean, W / 2, baseY, maxW);
+  ctx.shadowColor = "transparent";
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(clean, W / 2, baseY, maxW);
   ctx.restore();
 }}
 

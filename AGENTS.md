@@ -12,7 +12,9 @@
 9. **云端主力并发与闸门零覆盖复用**：日常制作以云端大模型（如 DeepSeek）为主力（核查 3 并发、单条 `18000` 字放宽切块、编导 4 并发；本地 8080 引擎保留后端兼容但 Studio 前端默认隐去，设 `CITELINE_STUDIO_SHOW_LOCAL_LLM=1` 可按需恢复）；Gate 2 / Gate 3 必须启用 `--reuse-script` 复用并同步人工手改的 `vo_lines.txt` 与已有证据卡缓存，严禁重复调 LLM 或覆盖手改稿。
 10. **克制频道连续性与活人感边界**：基于本地只读 `ChannelHistoryIndex` 实现《参考信息》式三层克制回溯——选品台自动标 `已播`（近 3 天防撞车）/`可接续`（跨期进展），口播正文仅在确有前后对照价值时用 ≤10 字轻描淡写带过（绝不生硬推旧视频），跨期导流统一放在 B 站简介区底部的「相关往期回顾」。
 11. **方向 B 总编导优先、克制标红与整句原子性**：新对话启动制作时优先执行 `reference-video-production` 技能中的 **方向 B（Agent 总编导直出结构化分镜 + Citeline 确定性取证/TTS/Whisper 对齐/NVENC 渲染）**；严格闭卷不编造库外事实、1 条新闻 = 1 个完整短标（5–7 字）章节、每条仅 2–3 处原位红下划线（其余用无红线洁净 `clean_*` 卡或实景照，严禁红线图文错位）、同一完整句内 0 半句切卡、每卡驻留 ≥4.5s；日常 95% 期次走原生 `read_file` 看片自审闭环，仅需人工精修时调用 `citeline export-jianying` 导出 7 轨解耦剪映草稿。
-12. **Faster-Whisper 字幕精对齐与项目隔离环境**：`citeline produce` 默认自动调用本地 `Faster-Whisper`（直接经 `wave`+`numpy` 解码 16kHz PCM 绕过 PyAV 兼容问题）精修字幕切点，未安装时优雅回退字重切分；涉及 `faster-whisper`、`pyJianYingDraft` 等项目依赖时统一使用项目 `.venv/Scripts/python.exe`，严禁向 Anaconda `base` 安装业务依赖。
+12. **Faster-Whisper 120ms 字幕精对齐与项目隔离环境**：`citeline produce` 默认自动调用本地 `Faster-Whisper`（`wave`+`numpy` 直解 16kHz PCM 绕过 PyAV 兼容问题），调用方必须显式解包 `(manifest, stats)` 并施加 **`lead_sec=0.12`** 广电级字幕提前量，未安装时优雅回退字重切分；字幕断句严禁在闭合标点（`》”’）】」』`）前切分；项目专属依赖统一安装在 `.venv/Scripts/python.exe`，严禁向 Anaconda `base` 安装业务依赖。
+13. **28 源验活、两阶段聚类与反向回测闭环**：简报源池以 28 条实测活跃免登录源为主干（失效 503 路由默认关闭，`CollectRunner` 安全跳过 `ImmutableArchiveError` 防中断）；选品漏斗硬性清场拼盘聚合稿与油价搁浅通稿，启用两阶段强专有实体聚类（部委名称前缀不单独触发合并）、热榜引信与具体制度摩擦加权，并用 `citeline eval-recall` 定期对照最新《参考信息》量化检验召回率与死链。
+14. **B 站单进程直连托管与零凭证入库**：B 站创作者中心扫码登录、防重发投稿与后台数据回流统一走 `src/citeline/ops/`（`citeline ops login/check/analytics/publish`），采用单进程去代理直连（`--no-proxy-server`、`NO_PROXY=*`，绝不修改系统代理），强制执行 `PublishGuard` 防重发幂等锁与高危合规前置拦截；所有登录态、截图与数据落盘在 `.gitignore` 屏蔽的 `data/ops_state/`。
 
 ## 开源卫生与不可信数据边界
 - `data/`、`1/`、`profiles/`、`.env`、`.venv/` 严禁提交到仓库；本地路径（如 TTS 引擎路径、剪映草稿目录 `CITELINE_JIANYING_DRAFTS_DIR`）仅通过环境变量或 CLI 参数注入。

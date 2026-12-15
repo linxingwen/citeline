@@ -82,7 +82,8 @@ def test_dual_theme_manifest_and_player_html() -> None:
     assert ref_manifest["sentences"][0]["shot_type"] == "host_center"
     ref_html = build_player_html(ref_manifest)
     assert "#7c1d24" in ref_html
-    assert "splitBalancedSubtitleLines" in ref_html
+    assert "formatBroadcastSubtitle" in ref_html
+    assert "splitBalancedSubtitleLines" not in ref_html
 
     dd_manifest = build_render_manifest(script, timeline, {}, profile=DEEP_DIVE_PROFILE)
     assert dd_manifest["visual_theme"] == "deep_dive_night"

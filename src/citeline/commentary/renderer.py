@@ -1,0 +1,504 @@
+"""Generic 1080p30 dual-host commentary renderer (《引线观察》) driven by storyboard JSON/YAML.
+
+Features:
+- Level-4 muted purple-gray 48px editorial grid (#7f7499 / #6d6287, overridable via config)
+- Dual permanent big-head round avatars (left/right, height-aligned, active glow / dim listener, clean name pill)
+- Focus Mode: dense charts (marked `focus: true` or filename starting with `chart`) glide smoothly
+  to native 1560x796 (60.2% screen, 1.000x zero stretch) while avatars glide to compact lower corners
+- Restrained broadcast motion: 0.33s Focus Mode glide, 0.23s slide-up fade, 0.20s speaker light transition
+- 100% strict single-line broadcast subtitles + <0.18s micro-gap anti-flicker bridge
+- h264_nvenc encoding (auto fallback libx264) with ffmpeg stderr redirected to log file
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+from .cards import load_cjk_font
+from .subtitles import format_broadcast_subtitle
+
+W, H, FPS = 1920, 1080, 30
+
+DEFAULT_PALETTE = {
+    "paper_bg": (127, 116, 153),
+    "paper_grid": (109, 98, 135),
+    "accent_light": (196, 181, 253),
+    "chapter_bg": (20, 22, 26),
+    "chapter_active": (57, 60, 112),
+    "divider": (43, 48, 58),
+}
+
+
+def _hex_to_rgb(hex_str: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
+    s = (hex_str or "").strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _ease_out(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1.0 - (1.0 - t) ** 3
+
+
+def _has_nvenc() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-encoders"], stderr=subprocess.DEVNULL, text=True
+        )
+        return "h264_nvenc" in out
+    except Exception:
+        return False
+
+
+def _make_radial_glow(radius: int, color_rgb: tuple[int, int, int], max_alpha: int) -> Image.Image:
+    size = radius * 2
+    glow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    px = glow.load()
+    cx = cy = radius
+    r2 = float(radius * radius)
+    for y in range(size):
+        dy2 = (y - cy) ** 2
+        for x in range(size):
+            d2 = (x - cx) ** 2 + dy2
+            if d2 < r2:
+                t = 1.0 - (d2 / r2) ** 0.5
+                px[x, y] = (*color_rgb, int(max_alpha * (t ** 1.85)))
+    return glow
+
+
+def _make_grid_bg(show_name: str, subtitle: str, episode_tag: str, pal: dict[str, tuple[int, int, int]]) -> Image.Image:
+    img = Image.new("RGBA", (W, H), (*pal["paper_bg"], 255))
+    draw = ImageDraw.Draw(img)
+    for x in range(0, W + 1, 48):
+        draw.line([(x, 0), (x, H)], fill=(*pal["paper_grid"], 255), width=1)
+    for y in range(0, H + 1, 48):
+        draw.line([(0, y), (W, y)], fill=(*pal["paper_grid"], 255), width=1)
+
+    f_show = load_cjk_font(28, True)
+    f_sub = load_cjk_font(19, False)
+    x0, y0 = 52, 16
+    for dx in (-2, 0, 2):
+        for dy in (-2, 0, 2):
+            if dx or dy:
+                draw.text((x0 + dx, y0 + dy), show_name, font=f_show, fill=(*pal["chapter_active"], 190))
+    draw.text((x0, y0), show_name, font=f_show, fill=(255, 253, 248, 255))
+    sw = int(draw.textlength(show_name, font=f_show))
+    draw.text((x0 + sw + 16, 23), subtitle, font=f_sub, fill=(235, 229, 248, 210))
+    if episode_tag:
+        tw = int(draw.textlength(episode_tag, font=f_sub))
+        draw.text((W - 52 - tw, 23), episode_tag, font=f_sub, fill=(235, 229, 248, 200))
+    return img
+
+
+def _build_round_avatar_sprite(
+    avatar_path: Path,
+    *,
+    r: int,
+    name: str,
+    active: bool,
+    h_ratio: float,
+    top_pad_ratio: float,
+    pal: dict[str, tuple[int, int, int]],
+    compact: bool = False,
+) -> tuple[Image.Image, int, int]:
+    pad = int(r * 1.95) if active else (r + 30)
+    sw = pad * 2
+    sh = pad + r + (66 if compact else 84)
+    cx = cy = pad
+    sprite = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+
+    if active:
+        glow_r = int(r * 1.8)
+        sprite.alpha_composite(_make_radial_glow(glow_r, (232, 224, 255), 155), (cx - glow_r, cy - glow_r))
+
+    sh_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    ImageDraw.Draw(sh_layer).ellipse(
+        [cx - r, cy - r + 5, cx + r, cy + r + 7], fill=(22, 16, 36, 95 if active else 65)
+    )
+    sprite.alpha_composite(sh_layer.filter(ImageFilter.GaussianBlur(10)))
+
+    d = r * 2
+    disc = Image.new("RGBA", (d, d), (247, 244, 252, 255) if active else (108, 100, 128, 255))
+    im = Image.open(avatar_path).convert("RGBA")
+    scale = (d * h_ratio) / im.height
+    nw, nh = int(im.width * scale), int(im.height * scale)
+    im_r = im.resize((nw, nh), Image.Resampling.LANCZOS)
+
+    if active:
+        rgb = ImageEnhance.Contrast(ImageEnhance.Brightness(im_r.convert("RGB")).enhance(1.05)).enhance(1.03)
+    else:
+        rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.52)
+    im_proc = rgb.convert("RGBA")
+    im_proc.putalpha(im_r.getchannel("A"))
+    disc.alpha_composite(im_proc, ((d - nw) // 2, int(d * top_pad_ratio)))
+
+    mask = Image.new("L", (d, d), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, d - 1, d - 1], fill=255)
+    clipped = Image.new("RGBA", (d, d), (0, 0, 0, 0))
+    clipped.paste(disc, (0, 0), mask)
+    sprite.alpha_composite(clipped, (cx - r, cy - r))
+
+    ring = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    if active:
+        rd.ellipse([cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2], outline=(255, 255, 255, 245), width=4 if compact else 5)
+        rd.ellipse([cx - r - 5, cy - r - 5, cx + r + 5, cy + r + 5], outline=(*pal["accent_light"], 210), width=2 if compact else 3)
+    else:
+        rd.ellipse([cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1], outline=(165, 156, 188, 130), width=2 if compact else 3)
+    sprite.alpha_composite(ring)
+
+    draw = ImageDraw.Draw(sprite)
+    font_name = load_cjk_font(18 if compact else 24, True)
+    bbox = draw.textbbox((0, 0), name, font=font_name)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    pill_w = max(84, tw + 34) if compact else max(116, tw + 52)
+    pill_h = 30 if compact else 42
+    px1, py1 = cx - pill_w // 2, cy + r + (10 if compact else 16)
+    px2, py2 = px1 + pill_w, py1 + pill_h
+    if active:
+        pill_fill, pill_out, txt_fill, dot_fill = (*pal["chapter_active"], 240), (*pal["accent_light"], 235), (255, 255, 255, 255), (167, 243, 208, 255)
+    else:
+        pill_fill, pill_out, txt_fill, dot_fill = (42, 38, 56, 155), (160, 152, 185, 95), (205, 198, 220, 180), (140, 134, 160, 145)
+    draw.rounded_rectangle([px1, py1, px2, py2], radius=pill_h // 2, fill=pill_fill, outline=pill_out, width=2 if active else 1)
+    dot_y, dot_r = py1 + pill_h // 2, (4 if compact else 5)
+    dx0 = px1 + (11 if compact else 16)
+    draw.ellipse([dx0, dot_y - dot_r, dx0 + dot_r * 2, dot_y + dot_r], fill=dot_fill)
+    tx = px1 + (24 if compact else 34) + (pill_w - (32 if compact else 46) - tw) // 2
+    draw.text((tx, py1 + (pill_h - th) // 2 - 2), name, font=font_name, fill=txt_fill)
+    return sprite, cx, cy
+
+
+def _round_card_image(src_im: Image.Image, w: int, h: int, radius: int = 12) -> Image.Image:
+    frame = src_im.convert("RGBA") if src_im.size == (w, h) else src_im.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, fill=255)
+    rounded = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    rounded.paste(frame, (0, 0), mask)
+    border = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(border).rounded_rectangle([0, 0, w - 1, h - 1], radius=radius, outline=(255, 255, 255, 95), width=2)
+    rounded.alpha_composite(border)
+    return rounded
+
+
+def _make_shadow(x: int, y: int, w: int, h: int, radius: int = 12) -> Image.Image:
+    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).rounded_rectangle([x - 2, y + 8, x + w + 2, y + h + 12], radius=radius, fill=(20, 14, 34, 105))
+    return sh.filter(ImageFilter.GaussianBlur(16))
+
+
+def _measure_tracked(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, tracking: float) -> float:
+    return sum(draw.textlength(ch, font=font) for ch in text) + max(0, len(text) - 1) * tracking
+
+
+def _draw_tracked(draw: ImageDraw.ImageDraw, x: float, y: float, text: str, font: ImageFont.FreeTypeFont, fill, tracking: float) -> None:
+    cx = x
+    for ch in text:
+        draw.text((cx, y), ch, font=font, fill=fill)
+        cx += draw.textlength(ch, font=font) + tracking
+
+
+def render_commentary_episode(
+    *,
+    episode_dir: Path,
+    storyboard_path: Path | None = None,
+    manifest_path: Path | None = None,
+    audio_path: Path | None = None,
+    out_video: Path | None = None,
+    start_sec: float = 0.0,
+    duration_sec: float | None = None,
+    animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
+) -> Path:
+    """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
+    sb_path = storyboard_path or (episode_dir / "storyboard.json")
+    sb = json.loads(sb_path.read_text(encoding="utf-8"))
+
+    m_path = manifest_path or (episode_dir / sb.get("manifest", "audio/vo_manifest_v3.json"))
+    if not m_path.is_file():
+        m_path = episode_dir / "audio/vo_manifest.json"
+    manifest = json.loads(m_path.read_text(encoding="utf-8"))
+    sentences: list[dict[str, Any]] = manifest["sentences"]
+    full_duration = float(manifest["duration_sec"])
+
+    a_path = audio_path or (episode_dir / sb.get("audio", "audio/vo_full_v2.wav"))
+    target_out = out_video or (episode_dir / sb.get("output_video", "episode_1080p.mp4"))
+    log_path = target_out.with_suffix(".ffmpeg.log")
+
+    pal_cfg = sb.get("palette") or {}
+    pal = {
+        k: _hex_to_rgb(pal_cfg.get(k, ""), default_rgb)
+        for k, default_rgb in DEFAULT_PALETTE.items()
+    }
+
+    # Resolve shot bindings
+    shots = sb["shots"]
+    for s in sentences:
+        m = re.match(r"S(\d+)", s.get("tts_group", ""))
+        snum = int(m.group(1)) if m else 1
+        matched = shots[0]
+        for sh in shots:
+            if int(sh["from_s"]) <= snum <= int(sh["to_s"]):
+                matched = sh
+                break
+        asset_p = Path(matched["asset"])
+        if not asset_p.is_absolute():
+            asset_p = episode_dir / asset_p
+        s["asset_path"] = str(asset_p)
+        s["focus_mode"] = bool(matched.get("focus", asset_p.name.startswith("chart")))
+
+    # Chapter spans
+    chapters_cfg = sb.get("chapters") or [{"id": 1, "label": "正文", "turns": [1]}]
+    turn_to_cid: dict[int, int] = {}
+    for ch in chapters_cfg:
+        for t_i in ch.get("turns", []):
+            turn_to_cid[int(t_i)] = int(ch["id"])
+
+    bounds: dict[int, list[float]] = {}
+    for s in sentences:
+        cid = turn_to_cid.get(int(s["turn_idx"]), int(chapters_cfg[0]["id"]))
+        s["chapter_id"] = cid
+        if cid not in bounds:
+            bounds[cid] = [float(s["a"]), float(s["b"])]
+        else:
+            bounds[cid][0] = min(bounds[cid][0], float(s["a"]))
+            bounds[cid][1] = max(bounds[cid][1], float(s["b"]))
+
+    spans: list[dict[str, Any]] = []
+    cursor = 0.0
+    for i, ch in enumerate(chapters_cfg):
+        cid = int(ch["id"])
+        st = 0.0 if i == 0 else cursor
+        en = full_duration if i == len(chapters_cfg) - 1 else (bounds[cid][1] if cid in bounds else st + full_duration / len(chapters_cfg))
+        if i < len(chapters_cfg) - 1:
+            next_cid = int(chapters_cfg[i + 1]["id"])
+            if next_cid in bounds:
+                en = max(en, bounds[next_cid][0])
+        en = min(full_duration, max(st + 1.0, en))
+        spans.append({"cid": cid, "label": ch["label"], "start": st, "end": en})
+        cursor = en
+
+    # Hosts config
+    hosts_cfg = sb.get("hosts") or {}
+    left_cfg = hosts_cfg.get("left", {"id": "xiaoxia", "name": "小夏", "avatar": "profiles/avatars/xiaoxia_default.png", "h_ratio": 1.44, "top_pad": 0.04})
+    right_cfg = hosts_cfg.get("right", {"id": "dawei", "name": "大维", "avatar": "profiles/avatars/dawei_default.png", "h_ratio": 1.48, "top_pad": 0.05})
+
+    def _resolve_avatar(p_str: str) -> Path:
+        p = Path(p_str)
+        if p.is_file():
+            return p
+        for base in (episode_dir, Path.cwd()):
+            if (base / p).is_file():
+                return base / p
+        return p
+
+    left_avatar = _resolve_avatar(left_cfg["avatar"])
+    right_avatar = _resolve_avatar(right_cfg["avatar"])
+
+    base_bg = _make_grid_bg(
+        sb.get("show_name", "引线观察"),
+        sb.get("header_subtitle", "CITELINE · 深度观察"),
+        sb.get("episode_tag", ""),
+        pal,
+    )
+    std_shadow = _make_shadow(330, 96, 1260, 708)
+    foc_shadow = _make_shadow(180, 56, 1560, 796)
+
+    def _build_base(active_spk: str, focus: bool) -> Image.Image:
+        b = base_bg.copy()
+        b.alpha_composite(foc_shadow if focus else std_shadow)
+        l_act = active_spk == left_cfg["id"]
+        r_act = active_spk == right_cfg["id"]
+        if focus:
+            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True)
+            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True)
+            b.alpha_composite(lsp, (90 - lax, 732 - lay))
+            b.alpha_composite(rsp, (1830 - rax, 732 - ray))
+        else:
+            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False)
+            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False)
+            b.alpha_composite(lsp, (165 - lax, 450 - lay))
+            b.alpha_composite(rsp, (1755 - rax, 450 - ray))
+        return b
+
+    host_bases = {
+        (left_cfg["id"], False): _build_base(left_cfg["id"], False),
+        (right_cfg["id"], False): _build_base(right_cfg["id"], False),
+        (left_cfg["id"], True): _build_base(left_cfg["id"], True),
+        (right_cfg["id"], True): _build_base(right_cfg["id"], True),
+    }
+
+    card_cache: dict[tuple[str, bool], Image.Image] = {}
+    sub_fonts: dict[int, ImageFont.FreeTypeFont] = {}
+    f_chap = load_cjk_font(21, True)
+
+    def _get_card(path_str: str, focus: bool) -> Image.Image:
+        k = (path_str, focus)
+        if k not in card_cache:
+            w, h = (1560, 796) if focus else (1260, 708)
+            card_cache[k] = _round_card_image(Image.open(path_str).convert("RGB"), w, h)
+        return card_cache[k]
+
+    def _draw_sub(canvas: Image.Image, raw_text: str) -> None:
+        text = format_broadcast_subtitle(raw_text)
+        if not text:
+            return
+        tracking = 1.4
+        max_w = W - 150
+        tmp = ImageDraw.Draw(canvas)
+        px = 44
+        if px not in sub_fonts:
+            sub_fonts[px] = load_cjk_font(px, True)
+        lw = _measure_tracked(tmp, text, sub_fonts[px], tracking)
+        while lw > max_w and px > 30:
+            px -= 2
+            if px not in sub_fonts:
+                sub_fonts[px] = load_cjk_font(px, True)
+            lw = _measure_tracked(tmp, text, sub_fonts[px], tracking)
+        fnt = sub_fonts[px]
+        bb = tmp.textbbox((0, 0), text, font=fnt)
+        lh = bb[3] - bb[1]
+        tx, ty = (W - lw) / 2.0, 924 - lh / 2.0
+        sh_l = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        _draw_tracked(ImageDraw.Draw(sh_l), tx, ty + 3, text, fnt, (15, 12, 24, 195), tracking)
+        canvas.alpha_composite(sh_l.filter(ImageFilter.GaussianBlur(4)))
+        dr = ImageDraw.Draw(canvas)
+        for dx in range(-3, 4):
+            for dy in range(-3, 4):
+                if dx * dx + dy * dy <= 9:
+                    _draw_tracked(dr, tx + dx, ty + dy, text, fnt, (28, 25, 36, 245), tracking)
+        _draw_tracked(dr, tx, ty, text, fnt, (255, 255, 255, 255), tracking)
+
+    def _draw_chapters(canvas: Image.Image, active_cid: int, t_val: float) -> None:
+        dr = ImageDraw.Draw(canvas)
+        bar_y, bar_h = 1012, 68
+        dr.rectangle([0, bar_y, W, H], fill=(*pal["chapter_bg"], 255))
+        for i, sp in enumerate(spans):
+            sx = int((sp["start"] / full_duration) * W)
+            ex = W if i == len(spans) - 1 else int((sp["end"] / full_duration) * W)
+            is_act = sp["cid"] == active_cid
+            if is_act:
+                dr.rectangle([sx, bar_y + 4, ex, H], fill=(*pal["chapter_active"], 255))
+            if i > 0:
+                dr.rectangle([sx - 1, bar_y + 10, sx + 1, H - 10], fill=(*pal["divider"], 255))
+            bb = dr.textbbox((0, 0), sp["label"], font=f_chap)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            dr.text((sx + (max(1, ex - sx) - tw) // 2, bar_y + (bar_h - th) // 2 - 2), sp["label"], font=f_chap, fill=(255, 255, 255, 255) if is_act else (163, 170, 181, 255))
+        dr.rectangle([0, bar_y, W, bar_y + 4], fill=(*pal["divider"], 255))
+        dr.rectangle([0, bar_y, int(min(1.0, max(0.0, t_val / max(1.0, full_duration))) * W), bar_y + 4], fill=(*pal["accent_light"], 255))
+
+    end_sec = min(full_duration, start_sec + duration_sec) if duration_sec else full_duration
+    clip_dur = max(0.5, end_sec - start_sec)
+    start_f = int(round(start_sec * FPS))
+    total_frames = int(round(clip_dur * FPS))
+    encoder = "h264_nvenc" if _has_nvenc() else "libx264"
+
+    cmd = [
+        "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
+        "-i", "pipe:0", "-ss", f"{start_sec:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(a_path),
+        "-c:v", encoder,
+    ]
+    cmd += (["-preset", "p4", "-cq", "21", "-pix_fmt", "yuv420p"] if encoder == "h264_nvenc" else ["-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+    cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest", str(target_out)]
+
+    sent_idx = 0
+    n_sent = len(sentences)
+    while sent_idx + 1 < n_sent and start_sec >= float(sentences[sent_idx]["b"]):
+        sent_idx += 1
+
+    last_asset = sentences[sent_idx]["asset_path"]
+    last_spk = sentences[sent_idx]["speaker"]
+    last_focus = sentences[sent_idx]["focus_mode"]
+    prev_asset: str | None = None
+    prev_focus, prev_spk = last_focus, last_spk
+    asset_change_f = spk_change_f = -999
+    builders = animated_builders or {}
+
+    last_key: tuple[Any, ...] | None = None
+    last_bytes = b""
+
+    with log_path.open("w", encoding="utf-8") as logf:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=logf)
+        assert proc.stdin is not None
+        try:
+            for rel_f in range(total_frames):
+                f_idx = start_f + rel_f
+                t = f_idx / FPS
+                while sent_idx + 1 < n_sent and t >= float(sentences[sent_idx]["b"]):
+                    sent_idx += 1
+                cur = sentences[sent_idx]
+                next_a = float(sentences[sent_idx + 1]["a"]) if sent_idx + 1 < n_sent else 999999.0
+                bridge_b = next_a if (next_a - float(cur["b"])) < 0.18 else float(cur["b"])
+                sub_text = cur["text"] if (float(cur["a"]) <= t < bridge_b) else ""
+                cid = cur["chapter_id"]
+                cur_asset, cur_spk, cur_focus = cur["asset_path"], cur["speaker"], cur["focus_mode"]
+
+                if cur_asset != last_asset:
+                    prev_asset, prev_focus, asset_change_f = last_asset, last_focus, f_idx
+                    last_asset, last_focus = cur_asset, cur_focus
+                if cur_spk != last_spk:
+                    prev_spk, spk_change_f, last_spk = last_spk, f_idx, cur_spk
+
+                ae, se = f_idx - asset_change_f, f_idx - spk_change_f
+                in_focus = (prev_focus != cur_focus) and (0 <= ae < 10)
+                in_card = (prev_asset is not None) and (0 <= ae < 7)
+                in_spk = (prev_spk != cur_spk) and (0 <= se < 6)
+                aname = Path(cur_asset).name
+                in_grow = (aname in builders) and (0 <= ae < 21)
+
+                if not (in_focus or in_card or in_spk or in_grow):
+                    key = (cur_spk, cur_focus, cur_asset, sub_text, cid, int(t * 2.0))
+                    if key == last_key:
+                        proc.stdin.write(last_bytes)
+                        continue
+                    canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
+                    cx, cy = (180, 56) if cur_focus else (330, 96)
+                    canvas.alpha_composite(_get_card(cur_asset, cur_focus), (cx, cy))
+                    _draw_sub(canvas, sub_text)
+                    _draw_chapters(canvas, cid, t)
+                    last_bytes = canvas.convert("RGB").tobytes()
+                    last_key = key
+                    proc.stdin.write(last_bytes)
+                    continue
+
+                last_key = None
+                if in_focus:
+                    canvas = Image.blend(host_bases[(cur_spk, prev_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((ae + 1) / 10))
+                elif in_spk:
+                    canvas = Image.blend(host_bases[(prev_spk, cur_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((se + 1) / 6))
+                else:
+                    canvas = host_bases[(cur_spk, cur_focus)].copy()
+
+                cx, cy = (180, 56) if cur_focus else (330, 96)
+                cw, ch = (1560, 796) if cur_focus else (1260, 708)
+                card_im = _round_card_image(builders[aname]((ae + 1) / 21), cw, ch) if in_grow else _get_card(cur_asset, cur_focus)
+                if in_card and prev_asset:
+                    tp = _ease_out((ae + 1) / 7)
+                    if prev_focus == cur_focus:
+                        canvas.alpha_composite(_get_card(prev_asset, prev_focus), (cx, cy))
+                    dy = int((1.0 - tp) * 16)
+                    if tp < 0.99:
+                        r_c, g_c, b_c, a_c = card_im.split()
+                        card_im = Image.merge("RGBA", (r_c, g_c, b_c, a_c.point(lambda v: int(v * tp))))
+                    canvas.alpha_composite(card_im, (cx, cy + dy))
+                else:
+                    canvas.alpha_composite(card_im, (cx, cy))
+
+                _draw_sub(canvas, sub_text)
+                _draw_chapters(canvas, cid, t)
+                last_bytes = canvas.convert("RGB").tobytes()
+                proc.stdin.write(last_bytes)
+        finally:
+            proc.stdin.close()
+        ret = proc.wait()
+
+    if ret != 0:
+        raise RuntimeError(f"FFmpeg render failed (exit {ret}), see {log_path}")
+    return target_out

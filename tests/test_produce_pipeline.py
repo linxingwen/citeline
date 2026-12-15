@@ -439,7 +439,7 @@ def test_v2_funnel_latest_window_and_retriever_relevance(tmp_path: Path) -> None
 
 
 def test_v2_show_profiles_cover_and_wpm_audit(tmp_path: Path) -> None:
-    from citeline.produce.cover import build_cover_html, generate_episode_cover
+    from citeline.produce.cover import build_cover_html, generate_episode_cover, generate_episode_covers
     from citeline.produce.profiles import load_show_profile
     from citeline.produce.scriptwriter import audit_audio_wpm, make_clean_short_label
     from citeline.schema.models import StanceShift
@@ -483,10 +483,16 @@ def test_v2_show_profiles_cover_and_wpm_audit(tmp_path: Path) -> None:
     audit = audit_audio_wpm(vo_path, tl_path, profile=deep_prof)
     assert audit["wpm"] > 0 and "target_range" in audit
 
-    html_cov = build_cover_html("主标题测试", "副标题测试")
-    assert "主标题测试" in html_cov and "副标题测试" in html_cov
+    html_cov = build_cover_html("主标题测试", "副标题测试", aspect_ratio="16:9")
+    assert "主标题测试" in html_cov and "副标题测试" in html_cov and "width: 1920px;" in html_cov
+    html_cov_43 = build_cover_html("主标题测试", "副标题测试", aspect_ratio="4:3")
+    assert "主标题测试" in html_cov_43 and "width: 1440px;" in html_cov_43
     out_cov = generate_episode_cover(tmp_path / "cover.png", "主标题测试", "副标题测试", use_playwright=False)
     assert out_cov.exists()
+    out_169, out_43 = generate_episode_covers(
+        tmp_path / "dual_cover.png", "主标题测试", "副标题测试", use_playwright=False
+    )
+    assert out_169.exists() and out_43.exists() and out_43.name == "dual_cover_4x3.png"
 
 
 def test_v21_ugc_source_filter_and_bilibili_clean_script() -> None:

@@ -1,19 +1,86 @@
-"""Modular 16:9 broadcast cover generator for 03_produce."""
+"""Modular dual-ratio (16:9 + 4:3) broadcast cover generator for 03_produce.
+
+Implements the standardized 《引线简报》 visual shell:
+- Deep midnight-purple outer canvas (#090616)
+- Smooth hand-drawn violet marker-brush frame enclosing the episode background image
+- Chamfered tilted top-left issue sticker breaking out of the frame (e.g. 引线简报第N期)
+- Heavy weight-900 Noto Sans SC poster headlines (vertical gold-amber gradient + crisp white,
+  with thick rounded black outline via SVG paint-order)
+- Frame-breaking host sticker anchored at bottom-right with crisp white outline
+"""
 
 from __future__ import annotations
 
 import base64
 import html
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
+
+AspectRatio = Literal["16:9", "4:3"]
+
+RATIO_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "16:9": (1920, 1080),
+    "4:3": (1440, 1080),
+}
 
 
 def _encode_image_data_uri(path: Optional[Path]) -> str:
     if path is None or not path.is_file():
         return ""
-    mime = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        mime = "image/jpeg"
+    elif ext == ".webp":
+        mime = "image/webp"
+    else:
+        mime = "image/png"
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
     return f"data:{mime};base64,{b64}"
+
+
+def _smooth_marker_frame_paths(x: float, y: float, w: float, h: float, r: float = 38.0) -> tuple[str, str, str]:
+    """Build 3 smooth, organically bowed SVG paths simulating a sleek hand-drawn marker border."""
+    x2, y2 = x + w, y + h
+    mx, my = x + w * 0.5, y + h * 0.5
+    # Primary bold marker stroke (subtle organic bow on each edge, zero noisy jaggedness)
+    p1 = (
+        f"M {x + r:.1f} {y + 2:.1f} "
+        f"Q {mx:.1f} {y - 5:.1f} {x2 - r:.1f} {y + 1:.1f} "
+        f"Q {x2 + 2:.1f} {y + 2:.1f} {x2 - 1:.1f} {y + r:.1f} "
+        f"Q {x2 + 5:.1f} {my:.1f} {x2 - 2:.1f} {y2 - r:.1f} "
+        f"Q {x2 - 2:.1f} {y2 + 3:.1f} {x2 - r:.1f} {y2 + 1:.1f} "
+        f"Q {mx:.1f} {y2 + 6:.1f} {x + r:.1f} {y2 - 1:.1f} "
+        f"Q {x - 2:.1f} {y2 - 1:.1f} {x + 1:.1f} {y2 - r:.1f} "
+        f"Q {x - 5:.1f} {my:.1f} {x + 2:.1f} {y + r:.1f} "
+        f"Q {x + 2:.1f} {y - 2:.1f} {x + r:.1f} {y + 2:.1f} Z"
+    )
+    # Secondary overlapping brush pass (slightly offset for natural thick-thin variation)
+    p2 = (
+        f"M {x + r + 10:.1f} {y - 2:.1f} "
+        f"Q {mx + 40:.1f} {y + 3:.1f} {x2 - r - 6:.1f} {y - 2:.1f} "
+        f"Q {x2 + 5:.1f} {y + 5:.1f} {x2 + 3:.1f} {y + r + 8:.1f} "
+        f"Q {x2 - 2:.1f} {my + 30:.1f} {x2 + 2:.1f} {y2 - r - 8:.1f} "
+        f"Q {x2 + 1:.1f} {y2 + 6:.1f} {x2 - r - 10:.1f} {y2 + 3:.1f} "
+        f"Q {mx - 30:.1f} {y2 - 2:.1f} {x + r + 8:.1f} {y2 + 4:.1f} "
+        f"Q {x - 5:.1f} {y2 + 2:.1f} {x - 3:.1f} {y2 - r - 10:.1f} "
+        f"Q {x + 2:.1f} {my - 25:.1f} {x - 2:.1f} {y + r + 8:.1f} "
+        f"Q {x - 1:.1f} {y - 4:.1f} {x + r + 10:.1f} {y - 2:.1f} Z"
+    )
+    # Crisp inner dry-brush highlight line
+    ix, iy, iw, ih, ir = x + 9, y + 9, w - 18, h - 18, r - 6
+    ix2, iy2 = ix + iw, iy + ih
+    p3 = (
+        f"M {ix + ir:.1f} {iy:.1f} "
+        f"Q {mx:.1f} {iy - 2:.1f} {ix2 - ir:.1f} {iy:.1f} "
+        f"Q {ix2:.1f} {iy:.1f} {ix2:.1f} {iy + ir:.1f} "
+        f"Q {ix2 + 2:.1f} {my:.1f} {ix2:.1f} {iy2 - ir:.1f} "
+        f"Q {ix2:.1f} {iy2:.1f} {ix2 - ir:.1f} {iy2:.1f} "
+        f"Q {mx:.1f} {iy2 + 2:.1f} {ix + ir:.1f} {iy2:.1f} "
+        f"Q {ix:.1f} {iy2:.1f} {ix:.1f} {iy2 - ir:.1f} "
+        f"Q {ix - 2:.1f} {my:.1f} {ix:.1f} {iy + ir:.1f} "
+        f"Q {ix:.1f} {iy:.1f} {ix + ir:.1f} {iy:.1f} Z"
+    )
+    return p1, p2, p3
 
 
 def build_cover_html(
@@ -22,25 +89,108 @@ def build_cover_html(
     *,
     bg_image_path: Optional[Path] = None,
     host_sticker_path: Optional[Path] = None,
-    badge_text: str = "NEWS",
-    glow_rgb: str = "174, 150, 228",
+    badge_text: str = "引线简报",
+    glow_rgb: str = "168, 85, 247",
+    aspect_ratio: AspectRatio = "16:9",
 ) -> str:
-    """Build deterministic 1920x1080 HTML cover matching Bilibili 4:3 + 16:9 dual safe zones."""
+    """Build deterministic HTML cover matching the 《引线简报》 purple-frame shell for 16:9 or 4:3."""
+    if aspect_ratio not in RATIO_DIMENSIONS:
+        raise ValueError(f"Unsupported aspect_ratio: {aspect_ratio!r} (expected '16:9' or '4:3')")
+
+    width, height = RATIO_DIMENSIONS[aspect_ratio]
     bg_uri = _encode_image_data_uri(bg_image_path)
     sticker_uri = _encode_image_data_uri(host_sticker_path)
     bg_css = (
         f"background-image: url('{bg_uri}');"
         if bg_uri
-        else "background: linear-gradient(135deg, #252742, #14172b);"
+        else "background: linear-gradient(180deg, #1b3158 0%, #243b61 44%, #3c4152 72%, #1d1a24 100%);"
     )
     sticker_tag = f'<img class="host-sticker" src="{sticker_uri}" />' if sticker_uri else ""
-    # Keep all critical elements inside Bilibili's 4:3 center safe zone (x=240..1680 on 1920px canvas)
-    right_pad = "510px" if sticker_uri else "260px"
-    sub_tag = f'<div class="hl-white">{html.escape(secondary_headline)}</div>' if secondary_headline.strip() else ""
-    n1 = len(primary_headline.strip())
-    hl1_size = 128 if n1 <= 7 else (112 if n1 == 8 else (98 if n1 <= 10 else 84))
-    n2 = len(secondary_headline.strip())
-    hl2_size = 116 if n2 <= 7 else (104 if n2 == 8 else (90 if n2 <= 10 else 76))
+    hl1 = primary_headline.strip()
+    hl2 = secondary_headline.strip()
+    safe_badge = html.escape((badge_text or "引线简报").strip())
+
+    n1 = len(hl1)
+    n2 = len(hl2)
+
+    if aspect_ratio == "16:9":
+        fx, fy, fw, fh = 104, 102, 1712, 876
+        hl1_size = 152 if n1 <= 7 else (138 if n1 == 8 else (124 if n1 <= 10 else 104))
+        hl2_size = 140 if n2 <= 7 else (128 if n2 == 8 else (114 if n2 <= 10 else 96))
+        tx = 205
+        ty1 = 505 if hl2 else 575
+        ty2 = 665
+        pill_left, pill_top, pill_font = 48, 80, 56
+        sticker_right, sticker_bottom, sticker_h = 30, 14, 595
+        stroke1, stroke2 = 24, 22
+    else:
+        fx, fy, fw, fh = 84, 82, 1272, 916
+        hl1_size = 122 if n1 <= 7 else (110 if n1 == 8 else (98 if n1 <= 10 else 84))
+        hl2_size = 112 if n2 <= 7 else (100 if n2 == 8 else (88 if n2 <= 10 else 76))
+        tx = 138
+        ty1 = 472 if hl2 else 530
+        ty2 = 602
+        pill_left, pill_top, pill_font = 36, 68, 48
+        sticker_right, sticker_bottom, sticker_h = 18, 12, 470
+        stroke1, stroke2 = 20, 18
+
+    p1, p2, p3 = _smooth_marker_frame_paths(fx, fy, fw, fh, r=36.0)
+
+    # SVG poster typography gives true Weight-900 Noto Sans SC + vertical gold gradient + rounded black outline
+    text2_svg = (
+        f"""
+    <text x="{tx}" y="{ty2}" font-size="{hl2_size}" font-weight="900" letter-spacing="2"
+          font-family="'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei', sans-serif"
+          fill="#ffffff" stroke="#07070c" stroke-width="{stroke2}"
+          stroke-linejoin="round" stroke-linecap="round" paint-order="stroke fill"
+          filter="url(#text-shadow)">{html.escape(hl2)}</text>"""
+        if hl2
+        else ""
+    )
+
+    overlay_svg = f"""
+  <svg class="overlay-svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="purple-main" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#a855f7"/>
+        <stop offset="50%" stop-color="#8b5cf6"/>
+        <stop offset="100%" stop-color="#7c3aed"/>
+      </linearGradient>
+      <linearGradient id="gold-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#fff066"/>
+        <stop offset="52%" stop-color="#ffd018"/>
+        <stop offset="100%" stop-color="#f59e0b"/>
+      </linearGradient>
+      <filter id="frame-glow" x="-6%" y="-6%" width="112%" height="112%">
+        <feGaussianBlur stdDeviation="7" result="blur"/>
+        <feMerge>
+          <feMergeNode in="blur"/>
+          <feMergeNode in="SourceGraphic"/>
+        </feMerge>
+      </filter>
+      <filter id="text-shadow" x="-10%" y="-20%" width="120%" height="150%">
+        <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#000000" flood-opacity="0.72"/>
+      </filter>
+    </defs>
+
+    <!-- Smooth hand-drawn marker purple frame (3 layered organic Bezier passes) -->
+    <path d="{p1}" fill="none" stroke="rgba({glow_rgb}, 0.34)" stroke-width="24"
+          stroke-linejoin="round" stroke-linecap="round" filter="url(#frame-glow)"/>
+    <path d="{p1}" fill="none" stroke="url(#purple-main)" stroke-width="14"
+          stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="{p2}" fill="none" stroke="#a855f7" stroke-width="6.5" stroke-opacity="0.85"
+          stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="{p3}" fill="none" stroke="#c4b5fd" stroke-width="2.5" stroke-opacity="0.58"
+          stroke-dasharray="320 28 190 22 460 24" stroke-linejoin="round" stroke-linecap="round"/>
+
+    <!-- Heavy Weight-900 Poster Headlines -->
+    <text x="{tx}" y="{ty1}" font-size="{hl1_size}" font-weight="900" letter-spacing="2"
+          font-family="'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei', sans-serif"
+          fill="url(#gold-grad)" stroke="#07070c" stroke-width="{stroke1}"
+          stroke-linejoin="round" stroke-linecap="round" paint-order="stroke fill"
+          filter="url(#text-shadow)">{html.escape(hl1)}</text>
+    {text2_svg}
+  </svg>"""
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -49,101 +199,111 @@ def build_cover_html(
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
-    width: 1920px;
-    height: 1080px;
-    background: #14172b;
+    width: {width}px;
+    height: {height}px;
+    background: #090616;
     overflow: hidden;
-    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    font-family: "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", sans-serif;
     position: relative;
+  }}
+  .inner-stage {{
+    position: absolute;
+    left: {fx + 4}px;
+    top: {fy + 4}px;
+    width: {fw - 8}px;
+    height: {fh - 8}px;
+    border-radius: 32px;
+    overflow: hidden;
+    z-index: 2;
+    background: #101628;
   }}
   .bg-photo {{
     position: absolute;
-    inset: 0;
+    inset: -10px;
     {bg_css}
     background-size: cover;
-    background-position: center 35%;
-    transform: scale(1.18);
-    transform-origin: 45% 30%;
-    filter: blur(1.5px) brightness(0.68) contrast(1.06) saturate(0.95);
+    background-position: center;
+    filter: brightness(0.88) contrast(1.06);
   }}
   .bg-vignette {{
     position: absolute;
     inset: 0;
     background:
-      linear-gradient(180deg, rgba(14,16,30,0.38) 0%, rgba(14,16,30,0.18) 45%, rgba(10,12,24,0.68) 100%),
-      radial-gradient(circle at 46% 52%, rgba(16,18,34,0.10) 0%, rgba(10,12,24,0.62) 100%);
+      linear-gradient(90deg, rgba(8,10,22,0.48) 0%, rgba(8,10,22,0.22) 55%, rgba(8,10,22,0.12) 100%),
+      linear-gradient(180deg, rgba(8,10,22,0.20) 0%, rgba(8,10,22,0.06) 46%, rgba(6,8,18,0.48) 100%);
   }}
-  .top-badge {{
+  .overlay-svg {{
     position: absolute;
-    top: 42px;
-    left: 268px;
-    z-index: 10;
-    filter: drop-shadow(0 8px 18px rgba(0,0,0,0.45));
-  }}
-  .headlines {{
-    position: absolute;
-    left: 265px;
-    right: {right_pad};
-    top: 56%;
-    transform: translateY(-48%);
+    inset: 0;
     z-index: 8;
-    display: flex;
-    flex-direction: column;
-    gap: 26px;
+    pointer-events: none;
   }}
-  .hl-yellow {{
-    font-size: {hl1_size}px;
-    font-weight: 900;
-    line-height: 1.12;
-    color: #ffd426;
-    letter-spacing: 2px;
-    -webkit-text-stroke: 18px #090b14;
-    paint-order: stroke fill;
-    filter: drop-shadow(0 12px 22px rgba(0,0,0,0.88));
+  .issue-pill-wrap {{
+    position: absolute;
+    left: {pill_left}px;
+    top: {pill_top}px;
+    z-index: 12;
+    transform: rotate(-6.5deg);
+    transform-origin: left center;
+    filter: drop-shadow(0 12px 24px rgba(0,0,0,0.72));
   }}
-  .hl-white {{
-    font-size: {hl2_size}px;
-    font-weight: 900;
-    line-height: 1.15;
+  .issue-pill-outer {{
+    background: #ffffff;
+    padding: 8px;
+    border-radius: 22px;
+    clip-path: polygon(0 0, 100% 0, 100% 72%, 94% 100%, 0 100%);
+    display: inline-block;
+  }}
+  .issue-pill-accent {{
+    background: linear-gradient(135deg, #a855f7 0%, #7c3aed 100%);
+    padding: 0 11px 12px 0;
+    border-radius: 16px;
+    clip-path: polygon(0 0, 100% 0, 100% 74%, 94.5% 100%, 0 100%);
+    display: inline-block;
+  }}
+  .issue-pill-core {{
+    background: #0d0821;
     color: #ffffff;
-    letter-spacing: 2px;
-    -webkit-text-stroke: 16px #090b14;
-    paint-order: stroke fill;
-    filter: drop-shadow(0 12px 22px rgba(0,0,0,0.88));
+    font-size: {pill_font}px;
+    font-weight: 900;
+    letter-spacing: 3px;
+    line-height: 1.08;
+    padding: 20px 42px 22px 36px;
+    border-radius: 14px;
+    clip-path: polygon(0 0, 100% 0, 100% 76%, 95% 100%, 0 100%);
+    white-space: nowrap;
   }}
   .host-sticker {{
     position: absolute;
-    right: 245px;
-    bottom: 18px;
-    height: 600px;
-    z-index: 12;
+    right: {sticker_right}px;
+    bottom: {sticker_bottom}px;
+    height: {sticker_h}px;
+    max-width: 520px;
+    object-fit: contain;
+    z-index: 14;
     filter:
-      drop-shadow(0 0 26px rgba({glow_rgb}, 0.48))
-      drop-shadow(0 14px 26px rgba(0,0,0,0.72));
+      drop-shadow(4px 0 0 #ffffff)
+      drop-shadow(-4px 0 0 #ffffff)
+      drop-shadow(0 4px 0 #ffffff)
+      drop-shadow(0 -4px 0 #ffffff)
+      drop-shadow(3px 3px 0 #ffffff)
+      drop-shadow(-3px -3px 0 #ffffff)
+      drop-shadow(0 14px 28px rgba(0,0,0,0.78));
   }}
 </style>
 </head>
 <body>
-  <div class="bg-photo"></div>
-  <div class="bg-vignette"></div>
-  <div class="top-badge">
-    <svg width="260" height="176" viewBox="0 0 280 190" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <rect x="44" y="16" width="186" height="132" rx="10" fill="#f8fafc" stroke="#1e293b" stroke-width="5"/>
-      <rect x="58" y="30" width="90" height="28" rx="4" fill="#e2e8f0"/>
-      <text x="66" y="51" font-family="Arial Black, sans-serif" font-size="22" font-weight="900" fill="#0f172a">{html.escape(badge_text[:6])}</text>
-      <rect x="58" y="68" width="76" height="58" rx="4" fill="#60a5fa"/>
-      <rect x="146" y="68" width="68" height="8" rx="3" fill="#94a3b8"/>
-      <rect x="146" y="84" width="68" height="8" rx="3" fill="#94a3b8"/>
-      <rect x="146" y="100" width="54" height="8" rx="3" fill="#94a3b8"/>
-      <rect x="146" y="116" width="60" height="8" rx="3" fill="#94a3b8"/>
-      <circle cx="222" cy="48" r="36" fill="#f1f5f9" stroke="#1e293b" stroke-width="5"/>
-      <circle cx="222" cy="48" r="22" fill="#451a03"/>
-      <path d="M16 140 L36 42 L48 45 L28 143 Z" fill="#2563eb" stroke="#0f172a" stroke-width="4"/>
-    </svg>
+  <div class="inner-stage">
+    <div class="bg-photo"></div>
+    <div class="bg-vignette"></div>
   </div>
-  <div class="headlines">
-    <div class="hl-yellow">{html.escape(primary_headline)}</div>
-    {sub_tag}
+  {overlay_svg}
+  <div class="issue-pill-wrap">
+    <div class="issue-pill-outer">
+      <div class="issue-pill-accent">
+        <div class="issue-pill-core">{safe_badge}</div>
+      </div>
+    </div>
   </div>
   {sticker_tag}
 </body>
@@ -157,29 +317,92 @@ def generate_episode_cover(
     *,
     bg_image_path: Optional[Path] = None,
     host_sticker_path: Optional[Path] = None,
-    glow_rgb: str = "174, 150, 228",
+    badge_text: str = "引线简报",
+    glow_rgb: str = "168, 85, 247",
+    aspect_ratio: AspectRatio = "16:9",
     use_playwright: bool = True,
 ) -> Path:
-    """Render a 1920x1080 PNG episode cover via Playwright msedge."""
+    """Render a single 16:9 (1920x1080) or 4:3 (1440x1080) PNG episode cover."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
+    width, height = RATIO_DIMENSIONS[aspect_ratio]
     html_text = build_cover_html(
         primary_headline,
         secondary_headline,
         bg_image_path=bg_image_path,
         host_sticker_path=host_sticker_path,
+        badge_text=badge_text,
         glow_rgb=glow_rgb,
+        aspect_ratio=aspect_ratio,
     )
     if not use_playwright:
-        out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + primary_headline.encode("utf-8")[:16])
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + f"{aspect_ratio}:{primary_headline}".encode("utf-8")[:24])
         return out_png
 
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel="msedge", headless=True)
-        page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+        page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
         page.set_content(html_text, wait_until="load")
         page.wait_for_timeout(300)
         page.screenshot(path=str(out_png))
         browser.close()
     return out_png
+
+
+def generate_episode_covers(
+    out_png_16x9: Path,
+    primary_headline: str,
+    secondary_headline: str = "",
+    *,
+    out_png_4x3: Optional[Path] = None,
+    bg_image_path: Optional[Path] = None,
+    host_sticker_path: Optional[Path] = None,
+    badge_text: str = "引线简报",
+    glow_rgb: str = "168, 85, 247",
+    use_playwright: bool = True,
+) -> tuple[Path, Path]:
+    """Render both native 16:9 (1920x1080) and 4:3 (1440x1080) covers in one browser session."""
+    out_png_16x9.parent.mkdir(parents=True, exist_ok=True)
+    if out_png_4x3 is None:
+        out_png_4x3 = out_png_16x9.with_name(f"{out_png_16x9.stem}_4x3{out_png_16x9.suffix}")
+    out_png_4x3.parent.mkdir(parents=True, exist_ok=True)
+
+    html_16x9 = build_cover_html(
+        primary_headline,
+        secondary_headline,
+        bg_image_path=bg_image_path,
+        host_sticker_path=host_sticker_path,
+        badge_text=badge_text,
+        glow_rgb=glow_rgb,
+        aspect_ratio="16:9",
+    )
+    html_4x3 = build_cover_html(
+        primary_headline,
+        secondary_headline,
+        bg_image_path=bg_image_path,
+        host_sticker_path=host_sticker_path,
+        badge_text=badge_text,
+        glow_rgb=glow_rgb,
+        aspect_ratio="4:3",
+    )
+    if not use_playwright:
+        out_png_16x9.write_bytes(b"\x89PNG\r\n\x1a\n" + f"16:9:{primary_headline}".encode("utf-8")[:24])
+        out_png_4x3.write_bytes(b"\x89PNG\r\n\x1a\n" + f"4:3:{primary_headline}".encode("utf-8")[:24])
+        return out_png_16x9, out_png_4x3
+
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        for target_path, html_doc, (w, h) in (
+            (out_png_16x9, html_16x9, RATIO_DIMENSIONS["16:9"]),
+            (out_png_4x3, html_4x3, RATIO_DIMENSIONS["4:3"]),
+        ):
+            page = browser.new_page(viewport={"width": w, "height": h}, device_scale_factor=1)
+            page.set_content(html_doc, wait_until="load")
+            page.wait_for_timeout(300)
+            page.screenshot(path=str(target_path))
+            page.close()
+        browser.close()
+    return out_png_16x9, out_png_4x3

@@ -53,7 +53,7 @@ description: >-
 调用 Citeline 确定性引擎完成以下 4 步（CLI `produce` 已自动串联）：
 1. **Playwright 2× 真实网页 DOM 隔离精裁**：`capture_episode_evidence_cards()` 自动生成红线卡、无红线 `clean_*` 卡与去商用水印实景照（自动抑制内嵌乱版图表/图注噪点）。
 2. **OmniVoice GPU 增量配音**：`synthesize_voiceover()` 锁定 `.pt` 声纹（默认 `female_news_low`，`speed=0.84`、`pause_ms=260`），`tts_cache/` 单句级缓存。
-3. **Faster-Whisper 毫秒级字幕精对齐**：`align_manifest_subtitles_with_whisper()` 基于真实 WAV 词级时间戳重写组内分句切点（消除逗号/数字处 0.2s 字幕滞后），未安装 `faster-whisper` 时自动优雅回退字重比例切分。
+3. **Faster-Whisper 毫秒级字幕精对齐**：`manifest, stats = align_manifest_subtitles_with_whisper()`（必须显式解包元组）基于真实 WAV 词级时间戳重写组内分句切点，并默认施加 **`lead_sec=0.12`** 广电字幕提前量（消除逗号/数字处滞后），未安装 `faster-whisper` 时自动优雅回退字重比例切分。
 4. **1080p30 NVENC 渲染 + 封面 + B 站发布包**：`mix_broadcast_sfx()` + `render_video()` 输出成片、`cover_*.png` 与 1:1 时间戳 `bilibili_description.txt`。
 
 ### Step 4：原生直读成片自审闭环（95% 日常期次直接定稿）
@@ -68,6 +68,16 @@ description: >-
   --draft-name citeline_<ep>
 ```
 导出 7 条完全独立轨道（背景纸面 / 独立新闻证据卡+转场 / 主持人头像 / 底部章节栏 / 原生可编辑单行字幕 / 口播人声 / 独立广播音效），打开剪映专业版首页即可直接看到。
+
+### Step 6：B 站直连投稿与后台数据回流（`citeline ops`）
+1. **首次扫码 / 会话巡检**（单进程直连，不碰系统代理）：
+   - `.venv\Scripts\python.exe -m citeline ops check --platform bilibili`（若返回 `auth_required`，运行 `ops login` 弹桌面 Edge 扫码保存至 `data/ops_state/bilibili_storage_state.json`）。
+2. **防重发预检与直连投稿**：
+   - 先过 `preflight_bilibili_publish`（≤80 字标题、≤2000 字简介、≤10 标签、高危落马官员拦截）与 `PublishGuard` 防重发锁。
+   - **B 站 2026 投稿页实测 DOM 避坑**：封面按钮为 `+ 添加封面`（传图后依次点 `完成` → 弹窗 `16:9封面同步后预览` 点 `确认同步` → 若编辑框未关再点一次 `完成`）；必填项 `* 创作声明` 为 `<input placeholder>` 控件，须用 placeholder 定位并选择 `内容无需标注`；Playwright 严禁把 `text=` 混在 CSS 逗号选择器中。
+3. **后台数据回流复盘**：
+   - `.venv\Scripts\python.exe -m citeline ops analytics --platform bilibili` 无头拦截 `/x/web/archives` 真实播放/互动数据，增量落盘 90 天曲线至 `data/ops_state/analytics_history.json` 与 `daily_brief.md`。
+4. **微信公号补充源注意**：原 `wewe-rss` 已归档停更，改用 `we-mp-rss`（`config.yaml` 切 `api` 模式，接入标准 RSS）时务必克制刷新频率，避免连续批量拉取触发微信公众平台频控。
 
 ---
 

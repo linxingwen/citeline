@@ -310,3 +310,7 @@ def test_split_subtitle_clauses_avoids_mid_word_and_dangling_comma() -> None:
 
     parts2 = _split_subtitle_clauses("对于处罚，我们都认，”")
     assert all(not p.endswith("，”") for p in parts2)
+
+    parts3 = _split_subtitle_clauses("公报汇总了1997至2023年全国80份公开裁判文书并公布了统计结果。")
+    assert any("1997至2023年" in p for p in parts3)
+    assert all(not p.endswith(("。", "，", "、", "；", "：")) for p in parts3)

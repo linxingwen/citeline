@@ -6,16 +6,16 @@
 面向时事简报与周末深度专题的开源**证据优先（Evidence-First）**信息采集、事实核查与视频生产流水线
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/Tests-142%20Passed-2ea44f?style=flat-square)](tests/)
-[![Dual Track](https://img.shields.io/badge/Show%20Tracks-reference%20%7C%20deep__dive-c8102e?style=flat-square)](#双栏目分轨架构)
-[![FactGate](https://img.shields.io/badge/FactGate-Verbatim%20Grounded-1f2937?style=flat-square)](#核心工程护栏)
+[![Tests](https://img.shields.io/badge/Tests-161%20Tests-2ea44f?style=flat-square)](tests/)
+[![Tracks](https://img.shields.io/badge/Show%20Tracks-reference%20%7C%20deep__dive%20%7C%20commentary-c8102e?style=flat-square)](#双栏目分轨架构)
+[![FactGate](https://img.shields.io/badge/FactGate%20%2B%20VisualGate-Grounded-1f2937?style=flat-square)](#核心工程护栏)
 
 </div>
 
 ---
 
 **Citeline** 致力于把「每一句话都有一手出处、每一个数字都可回溯核验」做成可复现的代码门禁：
-- **双栏目分轨**：同一套代码底座，同时驱动快节奏多条简报（`reference`，5–7 条拼盘，对标《参考信息》）与 10–15 分钟结构化周末深度专题（`deep_dive`，对标《睡前消息》）。
+- **双栏目分轨 + 长评演播室套件**：同一套代码底座，同时驱动快节奏多条简报（`reference`，5–7 条拼盘，对标《参考信息》）与 15–25 分钟双人深度社论（`deep_dive` / `commentary`，85:15 单核主讲 + Focus Mode 原生 `1560×796` 零拉伸大图表）。
 - **逐字溯源硬门禁（FactGate）**：每条事实声明必须精确绑定本地存档 `item_id` 与原文切片 `raw_text[char_start:char_end] == quote`，未通过校验直接拦截；同步支持同事件相关性隔离，防止无关独立新闻串进同一简报。
 - **数字零捏造 + 防删稿留档**：图表卡入图数值强制校验出自核验引文；支持 `.mhtml`/`.html` 网页快照与 `yt-dlp` 字幕/音轨 SHA-256 防删留档。
 - **Agent 总编导 + Studio 工作台 + 剪映 7 轨解耦**：支持由主 Agent 直出结构化分镜驱动确定性取证、**Faster-Whisper 毫秒级字幕精对齐**与 NVENC 渲染，也提供 Citeline Studio 本地 Web 工作台与可选一键导出 **剪映专业版 7 轨独立草稿**（`pyJianYingDraft`）。
@@ -98,8 +98,8 @@ flowchart LR
 
 1. **逐字溯源门禁（`FactGate`）与同事件隔离**：所有 `FactClaim` 必须通过本地存档精确字符切片核验与权威度加权；召回关联报道时校验标题核心实体重合度，防止无关独立新闻串进同一简报。
 2. **克制标红与整句视觉原子性**：每条新闻精选 2–3 处核心数据/结论句做原位红下划线卡，其余过渡与背景句自动回退无红线洁净原文卡（`clean_*`）或实景照；同一完整自然句（`tts_group`）锁定单一画面，消除半句闪切与声画错位。
-3. **Faster-Whisper 毫秒级字幕精对齐**：渲染前基于真实 WAV 词级时间戳自动校准多子句字幕切点（直接经 `wave`+`numpy` 解码 16kHz PCM，无需额外 FFmpeg 绑定），未安装 `faster-whisper` 时自动优雅回退。
-4. **图表零捏造数字与洁净取证护栏**：`extract_visual_data_cards()` 校验每个入图数值真实存在于核验引文；自动过滤商业图库（`视觉中国`/`VCG`/`Getty` 等）、内嵌乱版图表、图注噪点、侧栏与付费墙尾注。
+3. **Faster-Whisper 毫秒级精对齐 + 严格单行广电字幕**：渲染前基于真实 WAV 词级时间戳自动校准多子句切点并施加 `120ms` 提前量；《引线简报》与《引线观察》统一采用严格单行自适应缩放字幕、原子实体防断词（年份区间/日期/量词/书名号）与 `< 0.18s` 微间隙防闪烁桥接。
+4. **双门禁零捏造（`fact_gate` + `visual_gate`）**：`fact_gate.py` 强制校验文章级直达 URL、数据口径与算术一致性（配合 `url_resolver.py` 批量还原搜索跳转链接）；`visual_gate.py` 强制校验画面裁切、屏占比与 WCAG 对比度（≥ 7.0:1）；自动过滤商业图库、侧栏与付费墙尾注。
 5. **防删稿双轨留档与一键运维自愈**：支持 `.mhtml`/`.html` 网页快照与 `yt-dlp` 字幕/音轨 SHA-256 留档；`citeline up` 与 `citeline doctor --deep` 一键拉起并体检全链路依赖。
 
 ---
@@ -150,6 +150,15 @@ python -m citeline produce --profile reference --stage all --reuse-script --brie
 # 修改单张证据卡后跳过 TTS 热重渲
 python -m citeline rerender --out-dir data/demo/video
 
+# 长评社论套件（《引线观察》：URL 溯源还原 / 双人配音与响度归一化 / 单行字幕修复 / 视觉门禁 / 双安全区封面 / Focus Mode 渲染）
+python -m citeline commentary resolve-urls --input data/commentary/demo/verified_facts.json --out data/commentary/demo/verified_facts.json
+python -m citeline commentary audio --script data/commentary/demo/script_final.md --out-dir data/commentary/demo/audio
+python -m citeline commentary fix-subtitles --manifest data/commentary/demo/audio/vo_manifest.json --out data/commentary/demo/audio/vo_manifest_v3.json
+python -m citeline commentary visual-gate --cards-dir data/commentary/demo/cards --charts-dir data/commentary/demo/charts
+python -m citeline commentary cover --export-banana-prompt --topic "示例选题" --visual-metaphor "对应新闻场景空镜"
+python -m citeline commentary cover --headline "主标题八字内" --sub-headline "副标题补充冲突" --bg-image data/commentary/demo/bg.png --out data/commentary/demo/cover_16x9.png
+python -m citeline commentary render --episode-dir data/commentary/demo --out data/commentary/demo/out.mp4
+
 # 可选：导出剪映专业版 7 轨解耦草稿（需安装 pyJianYingDraft；可通过 CITELINE_JIANYING_DRAFTS_DIR 指定草稿目录）
 python -m citeline export-jianying --out-dir data/demo/video --draft-name citeline_demo
 ```
@@ -167,13 +176,15 @@ citeline/
 ├── src/citeline/
 │   ├── collect/               # RSSHub / RSS / DailyHot / WeWeRSS / BiliNote / yt-dlp 与源验活
 │   ├── investigate/           # 双轨选品漏斗、8维/7维/Stage3评分器、黄金基准、频道连续性索引、三问深挖与 FactGate
+│   ├── research/              # 全栈实证工具箱、fact_gate 确定性硬锁与 url_resolver 重定向直达还原
+│   ├── commentary/            # 长评社论套件（双人配音响度归一化、严格单行字幕、visual_gate、双安全区封面、Focus Mode 渲染）
 │   ├── produce/               # ShowProfile、口播脚本、2x网页精裁、报刊信息图卡、Whisper精对齐、NVENC渲染、剪映7轨导出、封面与发布包
 │   ├── studio/                # Citeline Studio 本地 Web 工作台（四目录选品、库外补证、100分文稿评测、一键出片）
 │   ├── review/                # 轻量人工审阅 Web UI
 │   ├── storage/               # Append-Only 归档与防删 MHTML/HTML 快照存储
 │   ├── runtime_deps.py        # Docker Desktop / 采集容器 / Ollama 自动拉起与 yt-dlp 探测
 │   └── cli.py                 # 统一 CLI 入口
-└── tests/                     # 142 项全离线单元测试
+└── tests/                     # 161 项全离线单元测试
 ```
 
 ---
