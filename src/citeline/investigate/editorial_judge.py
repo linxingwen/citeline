@@ -96,6 +96,7 @@ class EditorialScorecard(BaseModel):
     macro_industry: float = Field(default=0.0, ge=0.0, le=10.0)
     fact_delta: float = Field(default=0.0, ge=0.0, le=10.0)
     verifiability: float = Field(default=0.0, ge=0.0, le=10.0)
+    depth_potential: float = Field(default=0.0, ge=0.0, le=10.0)
     topic_bucket: str = Field(default="民生政策")
     is_routine_fluff: bool = Field(default=False)
     editor_note: str = Field(default="")
@@ -117,18 +118,23 @@ def compute_editorial_score(card: EditorialScorecard) -> float:
     )
     p1, p2 = core_vals[0], core_vals[1]
     base = 0.45 * p1 + 0.25 * p2 + 0.18 * card.fact_delta + 0.12 * card.verifiability
-    # Concrete institutional friction & verifiable grassroots/judicial contrast bonus (Reference-Info signature)
+    # Concrete institutional friction, verifiable contrast & depth-ammo bonus (150-ep Reference-Info signature)
     friction_bonus = 0.0
     if card.institutional_friction >= 7.5:
         friction_bonus += 0.35
     elif card.accountability >= 7.5 and card.quantifiable_anomaly >= 7.0:
         friction_bonus += 0.25
+    depth_bonus = 0.0
+    if card.depth_potential >= 7.5:
+        depth_bonus += 0.45
+    elif card.depth_potential >= 6.0:
+        depth_bonus += 0.25
     penalty = 0.0
     if card.is_routine_fluff or card.fact_delta <= 2.0 or card.topic_bucket == "例行通稿/噪音":
         penalty += 4.0
     if card.verifiability <= 2.5:
         penalty += 1.5
-    return round(min(10.0, max(0.0, base + friction_bonus - penalty)), 2)
+    return round(min(10.0, max(0.0, base + friction_bonus + depth_bonus - penalty)), 2)
 
 
 class DeepDiveScorecard(BaseModel):
@@ -193,11 +199,12 @@ _JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考
 6. macro_industry（宏观产业与跨国科技增量）：改变行业格局、国家发展坐标或国际贸易/关税/供应链/跨国科技博弈的实质里程碑。
 7. fact_delta（实质事实增量，底线维）：必须有新事件、新通报、新数据、新判例或具体多方回应；**浅薄的一两句无数据快讯、例行研讨会/座谈会/学习贯彻会/领导调研考察/空泛表态一律给 0–1 分并将 is_routine_fluff 设为 true**。
 8. verifiability（可核查与可视化度，底线维）：是否有权威一手信源（部委/地方报/央媒/国际权威媒体）支撑且适合真实网页/图表呈现。
+9. depth_potential（可深挖纵深潜力，加分维）：是否具备展开为 500–750 字扎实读报的纵深空间——如存在现行制度/法规/国标条文反差、历史同类事件或官方宣传“合订本”对照、多方权威媒体评论空间，或具体当事人/行业微观算账细节。
 
 标杆参照：
-- 高分正样本：《最高法发布物业纠纷典型案例：物业费不能说涨就涨》（livelihood_scale=9, accountability=8, fact_delta=9, verifiability=9, topic_bucket="司法问责"）
-- 高分正样本：《34米宽人行道绿灯仅12秒，残疾男子被撞身亡各担半责》（institutional_friction=9.5, quantifiable_anomaly=8.5, accountability=8, fact_delta=8.5, verifiability=8, topic_bucket="制度张力"）
-- 低分负样本：《某部委举办第十六届中青年干部经济研讨会》（fact_delta=1, is_routine_fluff=true, topic_bucket="例行通稿/噪音"）
+- 高分正样本：《最高法发布物业纠纷典型案例：物业费不能说涨就涨》（livelihood_scale=9, accountability=8, fact_delta=9, verifiability=9, depth_potential=8.5, topic_bucket="司法问责"）
+- 高分正样本：《34米宽人行道绿灯仅12秒，残疾男子被撞身亡各担半责》（institutional_friction=9.5, quantifiable_anomaly=8.5, accountability=8, fact_delta=8.5, verifiability=8, depth_potential=9, topic_bucket="制度张力"）
+- 低分负样本：《某部委举办第十六届中青年干部经济研讨会》（fact_delta=1, depth_potential=1, is_routine_fluff=true, topic_bucket="例行通稿/噪音"）
 
 请严格输出 JSON 对象：
 {
@@ -212,6 +219,7 @@ _JUDGE_SYSTEM_PROMPT = """你是一位资深时事新闻总编（对标《参考
       "macro_industry": 0,
       "fact_delta": 0,
       "verifiability": 0,
+      "depth_potential": 0,
       "topic_bucket": "民生政策|制度张力|司法问责|社会切面|宏观产业|公共安全|国际与跨国科技|例行通稿/噪音",
       "is_routine_fluff": false,
       "editor_note": "不超过28字的一句话总编点评",
@@ -270,6 +278,7 @@ def _coerce_scorecard(raw: dict[str, Any], fallback_eid: str) -> Optional[Editor
             *CORE_DIMENSIONS,
             "fact_delta",
             "verifiability",
+            "depth_potential",
         ):
             val = raw.get(field, 0.0)
             try:
@@ -619,7 +628,63 @@ def pick_diverse_episode_pack(
                 b = _effective_bucket(c)
                 bucket_counts[b] = bucket_counts.get(b, 0) + 1
 
-    return picked
+    return order_episode_pack_for_chaining(picked)
+
+
+_CHAINING_COMPLEMENTARY_PAIRS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"民生政策", "制度张力"}),
+        frozenset({"制度张力", "司法问责"}),
+        frozenset({"社会切面", "民生政策"}),
+        frozenset({"社会切面", "制度张力"}),
+        frozenset({"宏观产业", "国际与跨国科技"}),
+        frozenset({"宏观产业", "民生政策"}),
+        frozenset({"公共安全", "司法问责"}),
+    }
+)
+
+
+def order_episode_pack_for_chaining(
+    picked: list[ShortlistCandidate],
+) -> list[ShortlistCandidate]:
+    """Reorder selected reference stories so thematically related topics sit adjacent for soft chaining.
+
+    Keeps the highest-scoring anchor story first, then greedily chooses the next topic with the
+    strongest thematic affinity (shared entities/bigrams + same/complementary topic bucket).
+    """
+    if len(picked) <= 2:
+        return list(picked)
+
+    from citeline.investigate.funnel import _jaccard, _title_bigrams
+
+    def _cand_bgs(cand: ShortlistCandidate) -> set[str]:
+        snippet = cand.items[0].raw_text[:120] if cand.items else ""
+        kw = cand.search_keyword or ""
+        return _title_bigrams(f"{cand.title} {kw} {snippet}")
+
+    bgs_map = {c.event_id: _cand_bgs(c) for c in picked}
+    remaining = list(picked)
+    ordered = [remaining.pop(0)]
+
+    while remaining:
+        prev = ordered[-1]
+        prev_bg = bgs_map[prev.event_id]
+        prev_bucket = prev.topic_bucket or "综合"
+
+        def _affinity(cand: ShortlistCandidate) -> tuple[float, float]:
+            cand_bucket = cand.topic_bucket or "综合"
+            bucket_sim = 0.0
+            if cand_bucket == prev_bucket and cand_bucket != "综合":
+                bucket_sim = 2.0
+            elif frozenset({prev_bucket, cand_bucket}) in _CHAINING_COMPLEMENTARY_PAIRS:
+                bucket_sim = 0.85
+            lexical_sim = _jaccard(prev_bg, bgs_map[cand.event_id]) * 8.0
+            return (round(bucket_sim + lexical_sim, 4), cand.score)
+
+        best_idx = max(range(len(remaining)), key=lambda i: _affinity(remaining[i]))
+        ordered.append(remaining.pop(best_idx))
+
+    return ordered
 
 
 select_diverse_episode = pick_diverse_episode_pack

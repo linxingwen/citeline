@@ -1,0 +1,79 @@
+# Citeline we-mp-rss (端口 8001) 核心公众号订阅建议清单
+# 对标依据：100 期《参考信息》（437..538）+ 35 期《睡前消息》（1011..1124）实测高频信息源
+# 使用原则：
+#   1. 优先订阅“官网无公开 RSS 或 RSSHub 503”的部委与头部调查媒体，避免与已直连源重复拉取；
+#   2. 严格克制 we-mp-rss 刷新频率（建议单次间隔 >= 60 分钟、开启 api 模式），防止微信公众平台频控。
+
+subscriptions:
+  # === A. 尚未打通直连的中央部委与监管公号（补齐《参考信息》高频部委缺口） ===
+  central_gov:
+    - name: "市说新语"
+      agency: "国家市场监督管理总局"
+      priority: "P0"
+      reason: "食品安全、反垄断、国标与消费维权核心一手源（RSSHub 503）"
+    - name: "中国人民银行"
+      agency: "中国人民银行"
+      priority: "P0"
+      reason: "货币政策、金融监管、虚拟货币与支付牌照注销一手源（RSSHub 503）"
+    - name: "微言教育"
+      agency: "教育部"
+      priority: "P0"
+      reason: "招生考试、高校治理与基础教育政策一手源（RSSHub 503）"
+    - name: "健康中国"
+      agency: "国家卫生健康委员会"
+      priority: "P0"
+      reason: "医疗医药、人口与公共卫生通报一手源（RSSHub 503）"
+    - name: "人力资源和社会保障部"
+      agency: "人社部"
+      priority: "P1"
+      reason: "就业、社保、养老金与劳动仲裁典型案例一手源"
+    - name: "商务微新闻"
+      agency: "商务部"
+      priority: "P1"
+      reason: "经贸反制、关税与跨境供应链表态一手源"
+    - name: "中央纪委国家监委网站"
+      agency: "中纪委"
+      priority: "P1"
+      reason: "系统性纠风、基层形式主义与行业通报（避开高危落马官员）"
+
+  # === B. 头部深度调查与官媒评论矩阵（提供暗访、微观算账与“合订本”评论切片） ===
+  investigative_and_commentary:
+    - name: "澎湃新闻"
+      priority: "P0"
+      reason: "暗访调查与突发事件深挖主力（100 期《参考信息》高频）"
+    - name: "新京报"
+      priority: "P0"
+      reason: "深度调查与社评主力（100 期《参考信息》12 次，RSSHub 503）"
+    - name: "经济观察报"
+      priority: "P0"
+      reason: "地方财政、城投债与政商结构深度报道（RSSHub 503）"
+    - name: "三联生活周刊"
+      priority: "P1"
+      reason: "社会切面、农业气象与基层人物微观账本（RSSHub 503）"
+    - name: "上观新闻"
+      priority: "P1"
+      reason: "长三角公共治理与政策评论矩阵代表"
+    - name: "潮新闻"
+      priority: "P1"
+      reason: "浙江官媒锐评矩阵代表（政务沟通、营商环境）"
+    - name: "新黄河"
+      priority: "P1"
+      reason: "山东调查与评论媒体，民生/政务监督高频源"
+    - name: "每日经济新闻"
+      priority: "P1"
+      reason: "上市公司公告、债市与宏观数据快报（RSSHub 503）"
+    - name: "晚点LatePost"
+      priority: "P2"
+      reason: "科技大厂、新能源与具身智能产业一线深报"
+
+  # === C. 《睡前消息》主节目级深度刊物补充 ===
+  deep_policy_magazines:
+    - name: "半月谈"
+      priority: "P0"
+      reason: "35 期《睡前消息》提及 25 次，基层治理/县域财政痛点首选"
+    - name: "中国新闻周刊"
+      priority: "P1"
+      reason: "35 期《睡前消息》提及 10 次，制度专题深报"
+    - name: "南方农村报"
+      priority: "P2"
+      reason: "三农、种养殖与食安供应链一线报道"

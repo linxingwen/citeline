@@ -455,3 +455,94 @@ def test_freshness_history_demotion_compliance_warnings_and_dailyhot_ts() -> Non
     pack = pick_diverse_episode_pack(cands, count=2, min_count=1, track="reference")
     assert all("原副部长" not in c.title for c in pack)
     assert all(not (c.history_match and c.history_match.get("relation") == "duplicate_recent") for c in pack)
+
+
+def test_order_episode_pack_for_chaining_places_related_topics_adjacent() -> None:
+    from citeline.investigate.editorial_judge import (
+        EditorialScorecard,
+        compute_editorial_score,
+        order_episode_pack_for_chaining,
+    )
+
+    common_kw = dict(sources=["新华社"], actor_levels=["central_media"], has_free_authoritative=True)
+    c_lead = _make_candidate(
+        "e1",
+        "小电驴新国标落地引发座椅与限速争议",
+        "电动自行车新国标正式实施，多家企业致歉回应。",
+        topic_bucket="民生政策",
+        **common_kw,
+    )
+    c_lead.score = 9.5
+    c_macro = _make_candidate(
+        "e2",
+        "11月城投债发行规模同比下降32%",
+        "城投债一级市场明显收缩，信用利差走阔。",
+        topic_bucket="宏观产业",
+        **common_kw,
+    )
+    c_macro.score = 8.8
+    c_waimai = _make_candidate(
+        "e3",
+        "外卖新国标出台限制骑手日均接单时长与车速",
+        "外卖新国标规定电动车配送平均时速不超过15公里。",
+        topic_bucket="民生政策",
+        **common_kw,
+    )
+    c_waimai.score = 8.5
+    c_crypto = _make_candidate(
+        "e4",
+        "13部委召开会议重申打击虚拟货币交易炒作",
+        "央行联合多部委强调虚拟货币属于非法金融活动。",
+        topic_bucket="宏观产业",
+        **common_kw,
+    )
+    c_crypto.score = 8.2
+
+    ordered = order_episode_pack_for_chaining([c_lead, c_macro, c_waimai, c_crypto])
+    assert ordered[0].event_id == "e1"
+    assert ordered[1].event_id == "e3"  # chained adjacent to e1 (民生政策 + 新国标/电动车)
+    assert {ordered[2].event_id, ordered[3].event_id} == {"e2", "e4"}
+
+    low_depth = EditorialScorecard(
+        event_id="x1",
+        institutional_friction=7.0,
+        quantifiable_anomaly=7.0,
+        fact_delta=8.0,
+        verifiability=8.0,
+        depth_potential=3.0,
+    )
+    high_depth = low_depth.model_copy(update={"depth_potential": 8.5})
+    assert compute_editorial_score(high_depth) > compute_editorial_score(low_depth)
+
+
+def test_enrich_claims_depth_ammo_tags_roles_deterministically(tmp_path) -> None:
+    from citeline.investigate.investigator import enrich_claims_depth_ammo
+    from citeline.schema.models import CitationSpan, FactClaim, InvestigationDepth
+    from citeline.storage.archive import ArchiveStore
+
+    store = ArchiveStore(tmp_path)
+    claims = [
+        FactClaim(
+            claim_id="C1",
+            statement="按现行《生猪屠宰管理条例》，生猪入场须静养不少于12小时。",
+            depth_level=InvestigationDepth.L2_RULES,
+            citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=10, quote="按现行《生猪屠宰管理")],
+        ),
+        FactClaim(
+            claim_id="C2",
+            statement="潮新闻评论指出，政务号关闭评论区等于人为堵塞沟通渠道。",
+            depth_level=InvestigationDepth.L1_TIMELINE,
+            citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=10, quote="潮新闻评论指出，政务")],
+        ),
+        FactClaim(
+            claim_id="C3",
+            statement="受访骑手算账称，严守25码时速送餐每天收入从200元降到100多元。",
+            depth_level=InvestigationDepth.L1_TIMELINE,
+            citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=10, quote="受访骑手算账称，严守")],
+        ),
+    ]
+    enriched, summary = enrich_claims_depth_ammo(claims, store)
+    assert [c.evidence_role for c in enriched] == ["rule_regulation", "media_commentary", "micro_account"]
+    assert "制度/法规条款" in summary
+    assert "权威媒体评论切片" in summary
+    assert "微观当事人/算账" in summary

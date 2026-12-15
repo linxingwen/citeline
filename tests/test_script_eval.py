@@ -352,3 +352,77 @@ def test_single_topic_and_empty_briefs_graceful() -> None:
     rep_empty = evaluate_episode_script(script, [])
     assert isinstance(rep_empty, ScriptEvalReport)
     assert 0.0 <= rep_empty.total_score <= 100.0
+
+
+def test_ai_cliche_redline_and_long_depth_story_budget() -> None:
+    q1 = "涉事企业单月猪胴体销量达426万公斤，折算约21万头生猪。"
+    q2 = "按现行《生猪屠宰管理条例》，待宰静养不得少于12小时且实行一猪一标机制。"
+    q3 = "当地媒体此前宣传云智眼平台已实现100%纳管，宣称“监管无盲区，值守不断档”。"
+    brief = InvestigationBrief(
+        topic_id="t_depth",
+        title="某市生猪屠宰监管漏洞调查",
+        depth_ammo_summary=["制度/法规条款", "历史/同类对照", "权威媒体评论切片"],
+        claims=[
+            FactClaim(
+                claim_id="C1",
+                statement=q1,
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                evidence_role="core_fact",
+                citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=len(q1), quote=q1)],
+            ),
+            FactClaim(
+                claim_id="C2",
+                statement=q2,
+                depth_level=InvestigationDepth.L2_RULES,
+                evidence_role="rule_regulation",
+                citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=len(q2), quote=q2)],
+            ),
+            FactClaim(
+                claim_id="C3",
+                statement=q3,
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                evidence_role="historical_parallel",
+                citations=[CitationSpan(item_id="0123456789abcdef0123456789abcdef", char_start=0, char_end=len(q3), quote=q3)],
+            ),
+        ],
+    )
+
+    # 1. Script with AI cliches & hollow elevation must be heavily penalized
+    bad_script = VideoScript(
+        topic_id="ep_ai_cliche",
+        title=brief.title,
+        chapters=[ChapterSpec(chapter_id="ep_t1", label="一·屠宰监管", title=brief.title)],
+        lines=[
+            _make_line(0, "ep_t1", "下面这条新闻堪称魔幻，涉事企业单月销量达426万公斤", claim_id="C1"),
+            _make_line(1, "ep_t1", "颇具讽刺意味的是，此前宣传平台已实现百分之百纳管", claim_id="C3"),
+            _make_line(2, "ep_t1", "值得注意的是，食品安全的边界正进一步收紧，官方已介入调查", claim_id="C3"),
+        ],
+    )
+    bad_rep = evaluate_episode_script(bad_script, [brief])
+    assert bad_rep.ai_cliche_hits >= 3
+    assert bad_rep.de_template_score <= 55.0
+    assert any("AI 评价腔" in iss for iss in _dim(bad_rep, "conciseness_dedup").issues)
+    assert any("空洞升华" in iss for iss in _dim(bad_rep, "narrative_structure").issues)
+
+    # 2. Clean 500-char deep story with verbatim quote & depth ammo must NOT trigger >360 penalty
+    clean_script = VideoScript(
+        topic_id="ep_clean_deep",
+        title=brief.title,
+        chapters=[ChapterSpec(chapter_id="ep_t1", label="一·屠宰监管", title=brief.title)],
+        lines=[
+            _make_line(0, "ep_t1", "先看一起食品安全暗访调查，涉事企业单月猪胴体销量达426万公斤", claim_id="C1"),
+            _make_line(1, "ep_t1", "按行业折算大约对应21万头生猪进入市场流转环节", claim_id="C1"),
+            _make_line(2, "ep_t1", "按照现行生猪屠宰管理条例，入场生猪待宰静养不得少于12小时", claim_id="C2"),
+            _make_line(3, "ep_t1", "同时日常检疫管理实行一猪一标机制，耳标不得在市场私下流通", claim_id="C2"),
+            _make_line(4, "ep_t1", "当地媒体此前公开报道，云智眼平台已实现百分之百全量纳管", claim_id="C3"),
+            _make_line(5, "ep_t1", "报道当时还总结了三句话：“监管无盲区，值守不断档”", claim_id="C3"),
+            _make_line(6, "ep_t1", "对照此次暗访呈现的现场画面，目前联合调查组已查封现场并回应介入调查", claim_id="C3"),
+        ],
+    )
+    clean_rep = evaluate_episode_script(clean_script, [brief])
+    assert clean_rep.ai_cliche_hits == 0
+    assert clean_rep.de_template_score == 100.0
+    assert clean_rep.depth_ammo_coverage == 1.0
+    assert clean_rep.direct_quote_ratio == 1.0
+    assert clean_rep.total_score >= 90.0
+    assert not any("偏长" in iss for iss in _dim(clean_rep, "conciseness_dedup").issues)

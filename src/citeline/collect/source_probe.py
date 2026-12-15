@@ -9,7 +9,12 @@ from typing import Any, Optional
 
 import httpx
 
-from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter, WeweRssAdapter
+from citeline.collect.http_adapters import (
+    DailyHotApiAdapter,
+    DirectListAdapter,
+    RssHubAdapter,
+    WeweRssAdapter,
+)
 from citeline.config import CitelineConfig, SourceConfig, load_sources_config
 
 
@@ -66,6 +71,17 @@ def _build_single_adapter(
             name=src.name,
             base_url=base,
             endpoint=src.endpoint,
+            actor_level=src.actor_level,
+            location_hint=src.location_hint,
+            client=client,
+        )
+    elif src.adapter == "html_list":
+        base = (src.base_url or "").rstrip("/")
+        ad = DirectListAdapter(
+            name=src.name,
+            base_url=base,
+            endpoint=src.endpoint,
+            channel=src.channel,
             actor_level=src.actor_level,
             location_hint=src.location_hint,
             client=client,

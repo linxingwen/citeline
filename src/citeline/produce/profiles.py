@@ -50,7 +50,9 @@ class ShowProfile(BaseModel):
     )
 
     feature_max_claims: int = Field(default=12, ge=1)
-    brief_max_claims: int = Field(default=6, ge=1)
+    brief_max_claims: int = Field(default=10, ge=1)
+    story_target_chars_min: int = Field(default=320, ge=60)
+    story_target_chars_max: int = Field(default=780, ge=200)
     include_stance_shifts: bool = Field(default=False)
     include_core_question: bool = Field(default=False)
 
@@ -72,7 +74,9 @@ REFERENCE_PROFILE = ShowProfile(
     topic_transition_template="再来看下一条消息，{spoken_title}。",
     closing_template="好的，本期{show_name}就是这些，我们下期再见。",
     feature_max_claims=12,
-    brief_max_claims=6,
+    brief_max_claims=10,
+    story_target_chars_min=380,
+    story_target_chars_max=780,
     include_stance_shifts=False,
     include_core_question=False,
     tts_speed=0.84,

@@ -545,6 +545,13 @@ def build_event_shortlist(
                 _CONCRETE_FRICTION_RE.search(f"{_headline_for_item(it)} {(it.raw_text or '')[:700]}")
                 for it in g_items
             )
+            has_depth_ammo = any(
+                re.search(
+                    r"(?:《[^》]{2,20}(?:法|条例|规定|办法|标准|意见)》|国标|此前|去年|两年前|评论|刊文|专栏|受访|每斤|每天|每月|单月|工资|收入)",
+                    (it.raw_text or "")[:1000],
+                )
+                for it in g_items
+            )
             max_body_len = max(len((it.raw_text or "").strip()) for it in g_items)
             if has_quant:
                 ref_detail_bonus += 0.6
@@ -552,6 +559,10 @@ def build_event_shortlist(
                 ref_detail_bonus += 0.4
             if has_friction:
                 ref_detail_bonus += 1.2
+            if has_depth_ammo:
+                ref_detail_bonus += 0.55
+            if max_body_len >= 450 and len(sources) >= 2:
+                ref_detail_bonus += 0.35
             if max_body_len < 120 and not has_quant and not has_multiparty and not has_friction:
                 ref_detail_bonus -= 0.8
         free_bonus = 1.5 if has_free_auth else 0.0

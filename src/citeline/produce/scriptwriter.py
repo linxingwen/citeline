@@ -1248,13 +1248,14 @@ def _compose_story_with_llm(
     extra_allowed_text: str = "",
     allow_ugc_sources: bool = False,
     prior_coverage: Optional[str] = None,
+    prev_topic_title: Optional[str] = None,
 ) -> Optional[list[ScriptLine]]:
     """Run 1 compact Story-Level Editorial Composer LLM call for a single topic."""
     candidates = _rank_story_candidates_for_llm(
         brief,
         store,
         allow_ugc_sources=allow_ugc_sources,
-        limit=12,
+        limit=max(12, profile.feature_max_claims),
     )
     if not candidates:
         return None
@@ -1266,25 +1267,40 @@ def _compose_story_with_llm(
             "claim_id": c.claim_id,
             "event_time": c.event_time.strftime("%Y-%m-%d") if c.event_time else "",
             "depth_level": c.depth_level.value,
+            "evidence_role": c.evidence_role or "core_fact",
             "statement": c.statement,
+            "quote": (c.citations[0].quote[:110] if c.citations else ""),
         }
         for c in candidates
     ]
 
+    if len(candidates) >= 6:
+        length_guidance = (
+            f"共 7–12 句，总字数约 {max(420, profile.story_target_chars_min)}–"
+            f"{min(750, profile.story_target_chars_max)} 字（充分展开三段式纵深，严禁为凑字数重复或注水）"
+        )
+    else:
+        length_guidance = "共 5–8 句，总字数约 260–480 字（按素材实际信息量展开，严禁编造或注水）"
+
     sys_prompt = (
-        "你是《参考信息》风格专业新闻读报节目的资深口播编导。"
-        "请基于给定选题的核查候选事实，为这一条新闻撰写紧凑、克制、信息密度高的 4 拍倒金字塔口播稿（共 4–6 句，总字数约 150–250 字，对应 35–55 秒）：\n"
-        "1. 第1拍（领域/时间锚点导语，≤30字）：3秒内让观众听出所属领域与核心新闻。"
-        "若 position=='first' 且需要问候，以“欢迎收看本期<show_name>，”自然带入首条新闻；"
-        "若 position=='subsequent' 或 'last'，用简洁的领域转场切入，严禁机械重复“再来看下一条消息，”，也不要照念带空格或专栏前缀的网页原标题。"
-        "特别注意：如果新闻属于司法/公安/监管部门当日首次集中披露数月前侦破或办结的案件，第1拍必须点明披露日期与披露主体（如“X月X日，XX部门首次披露……”），再按时间顺叙交代经过，避免观众产生时间错位感。\n"
-        "2. 第2拍（核心头条事实）：倒金字塔先行，先交代最核心主体、时间节点与关键数字/结论，绝不把空泛政策意义放在核心事实前面。\n"
-        "3. 第3拍（1–2 组最锋利的具体细节或反差）：从候选池挑选最具对比感的数据分项、具体案例或首次/拐点变化；必删“予以保障”“一体推进”“专业化水平”“良性运营”等公文官话套话，必删“某某对数据进行解读”类无结论元叙述，不要机械使用“从公开数据来看，”。\n"
-        "4. 第4拍（官方回应/制度背景与冷静收束）：自然交代各方回应或实际影响，冷静克制收尾，不煽情、不上价值。\n"
-        "5. 往期延续原则：仅当输入中提供了 prior_coverage 且与本条确有前后进展对照价值时，允许用不超过 10 字极克制地带过一句（如“我们此前也关注过这一动向”），严禁生硬推销旧视频；未提供或无强关联则完全不提。\n"
+        "你是《参考信息》成熟期风格专业新闻读报节目的资深口播编导。"
+        f"请基于给定选题的核查候选事实，撰写扎实、克制、冷峻白描的“三段式纵深”口播稿（{length_guidance}）：\n"
+        "1. 第一段（领域锚点/软串联导语 + 当期核心事实与关键数字）：\n"
+        "   - 若 position=='first' 且需要问候，以“欢迎收看本期<show_name>，”自然带入首条新闻；\n"
+        "   - 若 position=='subsequent' 或 'last'，先看 prev_topic_title：若与本条存在真实领域/政策/金融/民生关联，用 10–18 字结合前条具体议题自然软串联（严禁套用任何固定口头禅或重复过渡句），无强关联则直接给简洁领域锚点（≤30字），严禁机械重复“再来看下一条消息，”，也不要照念带空格或专栏前缀的网页原标题；\n"
+        "   - 若属司法/公安/监管部门当日集中披露数月前办结案件，首句必须点明披露日期与主体；倒金字塔先行，先抛最核心主体、时间与关键数字。\n"
+        "2. 第二段（纵深弹药展开——制度规则 / 历史同类对照 / 多方评论或微观算账）：\n"
+        "   - 充分调用 candidates 中具备 `rule_regulation`、`historical_parallel`、`media_commentary`、`micro_account` 角色及 `L2_rules`/`L3_public_data` 的核查事实，把“现行规则/往期宣传”与“现实事实/个体账本”直接并置白描，让事实自己产生反差，绝不替观众总结“多讽刺”；\n"
+        "   - 必删“予以保障”“一体推进”“专业化水平”“良性运营”等公文官话套话，必删“某某对数据进行解读”类无结论元叙述，禁用“从公开数据来看，”。\n"
+        "3. 第三段（原话直引与冷峻事实收尾）：\n"
+        "   - 若 candidates 的 `quote` 字段含具冲击力或代表性的原话（官方通报原句、受访者/媒体评论金句），每条优先保留 1–2 处原话直引（用中文双引号“……”标出，忠实于输入，不篡改字义）；\n"
+        "   - 结尾用最新官方进展、未解硬事实、具体数据或原话冷静落定，严禁煽情拔高、喊口号或空洞宏大总结句（如“……的边界正进一步收紧”“……值得我们持续关注”）。\n"
+        "4. 去 AI 评价腔红线（零容忍）：\n"
+        "   - 严禁使用“颇具讽刺意味的是”“讽刺的是”“堪称魔幻”“值得深思”“令人深思”“不难看出”“总而言之”“综上所述”“换言之”“不可否认”；慎用“值得注意的是”（单条最多 0 次，全篇极克制）。\n"
+        "5. 往期延续原则：仅当输入中提供了 prior_coverage 且确有前后进展对照价值时，允许用不超过 10 字极克制地带过一句，未提供则完全不提。\n"
         "硬约束：\n"
-        "- 严格闭卷红线（最高优先级）：严禁联网搜索或凭记忆引入、编造任何给定 candidates 列表之外的新闻事件、历史旧案、数字、机构或引语；一切事实、细节与背景对照必须严格来自本次输入的 candidates（及可选的 prior_coverage），禁止自行扩展库外信息；\n"
-        "- 每条输出必须严格绑定候选池中真实存在的单一 claim_id，且单句气口自然，严禁在引语动词（“发帖称”“回应称”“表示”“指出”）后落句号截断；\n"
+        "- 严格闭卷红线（最高优先级）：严禁引入或编造任何给定 candidates 列表之外的事件、旧案、数字、机构或引语；一切事实与引语必须严格来自本次输入的 candidates（及可选的 prior_coverage）；\n"
+        "- 每条输出必须严格绑定候选池中真实存在的单一 claim_id，单句气口自然，严禁在引语动词（“发帖称”“回应称”“表示”“指出”）后落句号截断；\n"
         "- 零幻觉红线：严禁编造或篡改任何数字、百分比、金额、年份、日期、人名或机构名，严禁主观煽情词；\n"
         '- 严格输出 JSON：{"lines": [{"claim_id": "C1", "text": "..."}]}。'
     )
@@ -1292,8 +1308,11 @@ def _compose_story_with_llm(
         "position": position,
         "show_name": profile.show_name,
         "title": clean_title,
+        "depth_ammo_summary": list(brief.depth_ammo_summary or []),
         "candidates": cand_payload,
     }
+    if prev_topic_title:
+        user_payload_obj["prev_topic_title"] = _clean_spoken_title(prev_topic_title)
     if prior_coverage:
         user_payload_obj["prior_coverage"] = prior_coverage
     user_prompt = json.dumps(user_payload_obj, ensure_ascii=False)
@@ -1484,6 +1503,7 @@ def polish_script_with_llm(
                 pos: Literal["first", "subsequent", "last"] = (
                     "first" if t_idx == 0 else ("last" if t_idx == len(briefs) - 1 and len(briefs) >= 3 else "subsequent")
                 )
+                prev_title = briefs[t_idx - 1].title if t_idx > 0 else None
                 story_lines = _compose_story_with_llm(
                     brief,
                     st,
@@ -1495,6 +1515,7 @@ def polish_script_with_llm(
                     extra_allowed_text=extra_allowed_text,
                     allow_ugc_sources=allow_ugc_sources,
                     prior_coverage=(prior_coverage_map or {}).get(brief.topic_id),
+                    prev_topic_title=prev_title,
                 )
                 return story_lines if story_lines is not None else fallback_lines
 
@@ -1550,8 +1571,8 @@ def polish_script_with_llm(
     sys_prompt = (
         "你是《参考信息》风格专业新闻读报节目的资深口播编导。"
         "下面是一整期多条新闻的口播初稿，请你逐条润色，使其听起来像专业新闻主播在自然、流畅、克制地讲新闻：\n"
-        "1. 去公文腔：把“旨在”“予以保障”“延续总体平稳向新向优态势”等僵硬书面语改写成干脆利落的播报口语；\n"
-        "2. 补自然连线：在同章节相邻条目间适当加入轻量衔接词（如“具体来看”“其中”“对此”“值得留意的是”），消灭碎纸条拼接感；\n"
+        "1. 去公文腔与去 AI 评价腔：把“旨在”“予以保障”“延续总体平稳向新向优态势”等僵硬书面语改写成干脆利落的播报口语；严禁加入“颇具讽刺意味的是”“讽刺的是”“堪称魔幻”“值得深思”“不难看出”等主观评价连接词；\n"
+        "2. 补自然连线：在同章节相邻条目间适当加入克制客观的衔接（如“具体来看”“其中”“对此”），消灭碎纸条拼接感，避免滥用“值得注意的是”；\n"
         "3. 气口自然：单条控制在 15–46 字，绝不切出“发帖称。”这类半截断气句；\n"
         "4. 零幻觉红线：严禁新增、修改或省略原文中的任何数字、百分比、金额、年份、日期、人名或机构名，严禁主观煽情；\n"
         "5. 严格输出 JSON: {\"items\": [{\"idx\": 0, \"text\": \"...\"}]}。"

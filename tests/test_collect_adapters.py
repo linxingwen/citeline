@@ -148,3 +148,56 @@ def test_collect_runner_isolates_502_failure(tmp_path: Path) -> None:
     assert stats.saved == 1
     assert len(stats.errors) == 1
     assert "broken_wewe" in stats.errors[0]
+
+
+def test_direct_list_adapter_json_and_html_gbk() -> None:
+    from citeline.collect.http_adapters import DirectListAdapter
+
+    def _json_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "TITLE": "国务院关于防洪规划的批复文件",
+                    "URL": "/zhengce/content/202612/content_1.htm",
+                    "DOCRELPUBTIME": "2026-12-15",
+                }
+            ],
+        )
+
+    gbk_html = (
+        '<html><head><meta charset="gb2312"></head><body><ul>'
+        '<li><a href="/art/20261214/1001.html">财政部发布消费税征收环节调整公告 2026-12-14</a><span>2026-12-14</span></li>'
+        '<li><a href="http://www.beian.gov.cn/portal/registerSystemInfo?recordcode=110">京公网安备11010202000001号</a><span>2026-12-14</span></li>'
+        "</ul></body></html>"
+    ).encode("gb18030")
+
+    def _html_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=gbk_html, headers={"content-type": "text/html; charset=gb2312"})
+
+    ad_json = DirectListAdapter(
+        name="gov_json",
+        base_url="https://www.gov.cn",
+        endpoint="/zhengce/zuixin/ZUIXINZHENGCE.json",
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        client=httpx.Client(transport=httpx.MockTransport(_json_handler)),
+    )
+    items_j = ad_json.fetch()
+    assert len(items_j) == 1
+    assert items_j[0].url == "https://www.gov.cn/zhengce/content/202612/content_1.htm"
+    assert items_j[0].published_at.date().isoformat() == "2026-12-15"
+
+    ad_html = DirectListAdapter(
+        name="mof_html",
+        base_url="https://www.mof.gov.cn",
+        endpoint="/zhengwuxinxi/index.htm",
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        client=httpx.Client(transport=httpx.MockTransport(_html_handler)),
+    )
+    items_h = ad_html.fetch()
+    assert len(items_h) == 1
+    assert items_h[0].raw_text == "财政部发布消费税征收环节调整公告"
+    assert items_h[0].url == "https://www.mof.gov.cn/art/20261214/1001.html"
+    assert items_h[0].published_at.date().isoformat() == "2026-12-14"

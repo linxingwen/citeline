@@ -15,9 +15,9 @@ description: >-
 - 播客站点仓库：`bedtimenews/podcasts`
 - 第三方镜像/抓取仓库：`mdark-org/btnews`、`AlkeySheng/Beforegoingtobednews`
 - **参考使用场景**：`funnel`/`shortlist` 选题权重（民生契约+地方治理+官方通报）、`scriptwriter` 客观中立口径与多条新闻自然过渡节奏。
-- **《参考信息》50 期专属选品基准与 5–7 条容量**：
-  - 一键刷新基准：`python -m citeline sync-benchmark --show reference --reference-episodes 50`（落盘至 `data/benchmark/reference_golden_topics.json`）；
-  - 《引线简报》（`reference`）单期固定 **5–7 条（默认 6 条）**跨题材拼盘，涵盖 `社会切面 / 民生政策 / 宏观产业 / 国际与跨国科技 / 制度张力 / 司法问责 / 公共安全`，`shortlist --track reference` 自动注入黄金样例并按细节密度加权。
+- **《参考信息》150 期选品 + 100 期正文基准与 5–7 条容量**：
+  - 一键刷新基准：`python -m citeline sync-benchmark --show reference --reference-episodes 150`（落盘至 `data/benchmark/reference_golden_topics.json`，正文统计落盘至 `data/benchmark/reference_corpus_profile.json`）；
+  - 《引线简报》（`reference`）单期固定 **5–7 条（默认 6 条）**跨题材拼盘，涵盖 `社会切面 / 民生政策 / 宏观产业 / 国际与跨国科技 / 制度张力 / 司法问责 / 公共安全`，`shortlist --track reference` 自动注入黄金样例、按可深挖纵深潜力加权，并在最终排序中将主题相关条目相邻排布以支持软串联。
 - **Stage 3 跨条深度选题终审 3 层冗余链（防止单一模型失效）**：
   1. **Tier 1（Agent 首选，零额外 API 费）**：运行 `citeline shortlist --track deep_dive --export-synth-pack data/deep_dive_live/synth_pack.json`，将候选包 + `data/benchmark/golden_topics.json`（60 期《睡前消息》）交由 `subq-savant-1.4` MCP 跨条合成 3 个可证伪深度提案，再用 `--import-proposals` 回填渲染；若 `subq` 限流或不可用，通过 `list_opencode_free_models` 自动切换其他可用长上下文免费模型。
   2. **Tier 2（CLI 独立强模型）**：在 `.env` 配置 `CITELINE_SYNTH_LLM_BASE_URL / API_KEY / MODEL` 后，`citeline shortlist --track deep_dive --synthesize` 自动调用独立强模型并内置回退主模型。
@@ -45,8 +45,9 @@ description: >-
    - 每条新闻仅挑 **2–3 处**最具数字/结论反差的原文金句做 `highlight_quote`（必须**逐字拷贝自 `raw_text`**），切为红下划线证据卡；
    - 其余过渡/背景/归因句统一绑定无红线洁净原文卡（`clean_{item_id[:10]}`）或实景照（`news_photo`），严禁出现「画面划红线 A、口播讲 B」。
 3. **整句视觉原子性（0 半句切卡）**：每个完整自然句（`tts_group`）锁定单一画面，所有切镜 100% 落在句号停顿处；每张卡片驻留 ≥ 4.5 秒，全片平均镜头时长（ASL）控制在 7–11 秒。
-4. **4 拍倒金字塔与播报洁净度**：
-   - 每条结构：领域/披露时效锚点 → 核心事实与关键数字 → 高反差细节/多方回应 → 冷静收束（不留悬空结尾，也不生硬强加转折）。
+4. **三段式纵深、原话直引与去 AI 评价腔（对标 100 期《参考信息》正文基准）**：
+   - 每条打破 250 字短平快均等模板，按素材丰度展开为 **450–720 字**（素材偏简则 260–480 字不注水）的**三段式纵深**：① 领域锚点/相邻条软串联 + 核心事实与关键数字 → ② 制度规则/历史同类“合订本”对照/权威媒体评论或微观算账（纯事实并置白描） → ③ 1–2 处原话直引（中文双引号）与冷峻事实收尾（不留悬空、不上价值）。
+   - **去 AI 评价腔红线**：严禁使用`颇具讽刺意味的是`、`讽刺的是`、`堪称魔幻`、`值得深思`、`令人深思`、`不难看出`、`总而言之`、`综上所述`、`不可否认`、`……的边界正进一步收紧`；全片严控`值得注意的是`出现频次（≤1 次）。
    - 四位年份转汉字（`2026年` → `二零二六年`），量词后紧接数字补逗号（`362只，7日`），英文缩写按播报习惯确认读音。
 
 ### Step 3：确定性取证、TTS、Faster-Whisper 精对齐与 NVENC 渲染

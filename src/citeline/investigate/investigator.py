@@ -100,6 +100,7 @@ class _LLMClaimDraft(BaseModel):
     citations: list[_LLMCitationDraft] = Field(..., min_length=1)
     event_time: str | None = None
     actor: str | None = None
+    evidence_role: str | None = None
 
 
 class _LLMBriefDraft(BaseModel):
@@ -222,6 +223,71 @@ def normalize_claim_depths(claims: list[FactClaim], store: ArchiveStore) -> list
     return normalized
 
 
+_VALID_EVIDENCE_ROLES = frozenset(
+    {
+        "core_fact",
+        "rule_regulation",
+        "historical_parallel",
+        "media_commentary",
+        "micro_account",
+        "official_response",
+    }
+)
+
+_ROLE_LABELS: dict[str, str] = {
+    "rule_regulation": "制度/法规条款",
+    "historical_parallel": "历史/同类对照",
+    "media_commentary": "权威媒体评论切片",
+    "micro_account": "微观当事人/算账",
+}
+
+_HIST_PARALLEL_RE = re.compile(
+    r"(?:此前|去年|前年|两年前|三年前|早在|历史上|过去|同期|曾经|累计发生|(?:19|20)\d{2}年.*?(?:就曾|曾|脱钩|印发|上线|规定|出台|发生))"
+)
+_MEDIA_COMMENT_RE = re.compile(
+    r"(?:评论|刊文|发文指出|专栏|社论|财新|澎湃|上观|新黄河|潮新闻|三联|经济观察报|南方周末|专家(?:表示|指出|认为)|研究人士|律师(?:表示|指出|认为))"
+)
+_MICRO_ACCOUNT_RE = re.compile(
+    r"(?:受访|记者.*?(?:购买|暗访|走访|测验)|前员工|农户|骑手|家长|车主|消费者|市民|底薪|生活费|社保|每斤|每天|每月|收入|工资|学费|门票)"
+)
+_OFFICIAL_RESP_RE = re.compile(
+    r"(?:通报|回应|声明|公告|联合调查组|已介入调查|立案|约谈|责令|撤回|解除.*劳动关系|成立专项组|答复)"
+)
+
+
+def enrich_claims_depth_ammo(
+    claims: list[FactClaim],
+    store: ArchiveStore,
+) -> tuple[list[FactClaim], list[str]]:
+    """Deterministically tag missing evidence_role values and summarize captured depth ammo."""
+    enriched: list[FactClaim] = []
+    ammo_seen: list[str] = []
+
+    for claim in claims:
+        role = claim.evidence_role if claim.evidence_role in _VALID_EVIDENCE_ROLES else None
+        if role is None:
+            combined = f"{claim.statement} {claim.citations[0].quote if claim.citations else ''}"
+            if claim.depth_level == InvestigationDepth.L2_RULES or _L2_RULE_RE.search(combined):
+                role = "rule_regulation"
+            elif _MEDIA_COMMENT_RE.search(combined):
+                role = "media_commentary"
+            elif _MICRO_ACCOUNT_RE.search(combined):
+                role = "micro_account"
+            elif _HIST_PARALLEL_RE.search(combined):
+                role = "historical_parallel"
+            elif _OFFICIAL_RESP_RE.search(combined):
+                role = "official_response"
+            else:
+                role = "core_fact"
+        updated = claim.model_copy(update={"evidence_role": role}) if claim.evidence_role != role else claim
+        enriched.append(updated)
+        label = _ROLE_LABELS.get(role)
+        if label and label not in ammo_seen:
+            ammo_seen.append(label)
+
+    return enriched, ammo_seen
+
+
 def detect_evidence_gaps(claims: list[FactClaim]) -> list[str]:
     """Identify missing L2 (explicit rules) or L3 (public structural data) dimensions."""
     depths = {c.depth_level for c in claims}
@@ -235,15 +301,19 @@ def detect_evidence_gaps(claims: list[FactClaim]) -> list[str]:
 _SYSTEM_PROMPT = """You are Citeline's factual investigation synthesizer.
 Rules (strictly enforced by deterministic FactGate):
 1. State ONLY objective facts directly supported by the provided archived items. Never speculate on motives.
-2. Extract 4 to 8 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact, do NOT copy news datelines, and NEVER extract hollow boilerplate sentences with zero concrete facts/numbers such as "某官员/统计师对某数据进行了解读" or "延续总体平稳、向新向优发展态势").
-3. Title-core priority: ALWAYS prioritize extracting the exact core numbers, sub-metrics, and direct trigger event mentioned in the investigation title FIRST (e.g., if the title is about "11月CPI同比上涨0.6%", extract the 11月 CPI/PPI breakdown and core drivers BEFORE any older prior-month macro figures). Whenever a source mentions an official announcement, bureau response, or joint investigation team ("联合调查组" / "情况通报"), extract it as an explicit "L1_timeline" claim.
-4. Whenever a source contains first-hand interviewee accounts, affected-party stories, or concrete impact details (e.g. named/aliased interviewees like "梅子", signed agreements, lost opportunities, wage/class suspension), you MUST extract them as dedicated "L1_timeline" claims rather than omitting personal testimony.
+2. Extract 6 to 10 distinct, high-information-density factual claims across all provided sources (do NOT repeat the same fact, do NOT copy news datelines, and NEVER extract hollow boilerplate sentences with zero concrete facts/numbers such as "某官员/统计师对某数据进行了解读" or "延续总体平稳、向新向优发展态势").
+3. Title-core priority & Depth-Ammo Completeness: ALWAYS prioritize extracting the exact core numbers, sub-metrics, and direct trigger event mentioned in the investigation title FIRST (e.g., if the title is about "11月CPI同比上涨0.6%", extract the 11月 CPI/PPI breakdown and core drivers BEFORE any older prior-month macro figures). Whenever a source mentions an official announcement, bureau response, or joint investigation team ("联合调查组" / "情况通报"), extract it as an explicit "L1_timeline" claim. In addition, actively mine the provided sources for at least 1–2 "depth ammo" claims whenever present:
+   - Explicit institutional rules / regulations / national standards (`evidence_role="rule_regulation"`, `L2_rules`)
+   - Historical parallels, prior announcements/propaganda contrast ("合订本"), or multi-year trends (`evidence_role="historical_parallel"`)
+   - Authoritative media commentary / named expert analysis with punchy verbatim quotes (`evidence_role="media_commentary"`)
+   - First-hand interviewee accounts or micro-level cost/income/enforcement calculations (`evidence_role="micro_account"`)
+4. Whenever a source contains first-hand interviewee accounts, affected-party stories, or concrete impact details (e.g. named/aliased interviewees like "梅子", signed agreements, lost opportunities, wage/class suspension), you MUST extract them as dedicated "L1_timeline" claims with `evidence_role="micro_account"` rather than omitting personal testimony.
 5. Write "statement" in clear, concise, readable Chinese summarizing the concrete fact, date, number, obligation, or rule change. Set "event_time" to the actual date/time the event happened in the text (not the article publish date if different), or null if unspecified.
 5. Classify each claim STRICTLY:
    - "L1_timeline": event milestones, promises, reversals, compensation changes, party responses, and official investigation notices.
    - "L2_rules": ONLY explicit legal articles, national regulations, or binding procedural rules (e.g.《条例》条文、招录程序规定). Do NOT put case-specific compensation amounts or individual disputes into "L2_rules".
    - "L3_public_data": public quantitative data (budgets, fiscal self-sufficiency ratios, inspection counts) when present in sources.
-6. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor".
+6. Every claim MUST use exact keys: "claim_id", "statement", "depth_level", "citations", "event_time", "actor", and optional "evidence_role" (`core_fact`|`rule_regulation`|`historical_parallel`|`media_commentary`|`micro_account`|`official_response`).
 7. Journalistic objectivity: attribute claims to their speaker/source (e.g. "官方通报称", "受访者表示"). Before an official accident or legal conclusion is issued, NEVER use verbs implying intentional human agency (e.g. "引燃", "蓄意", "故意"); describe observable physical facts neutrally (e.g. "燃烧的物体").
 8. Source credibility ladder & strict topic focus: NEVER rely on unverified personal UGC/repost accounts when official notices or licensed media reports exist for the same fact; NEVER merge two unrelated facts into one claim; if a source is a multi-story digest/roundup (e.g. "能源早报", "财经早报", "要闻速览"), extract ONLY facts strictly about the given investigation title and IGNORE all other unrelated company announcements or items in that digest.
 9. Every citation MUST use exact keys: "item_id" and "quote", where "quote" is a single focused verbatim sentence (15-90 chars) copied character-for-character from raw_text (NEVER cite empty news wire datelines like "新华社北京X月X日电" or "本报讯").
@@ -293,6 +363,8 @@ def resolve_citation_offsets(
     for claim in claims:
         if not isinstance(claim, dict):
             continue
+        if "evidence_role" in claim and claim["evidence_role"] not in _VALID_EVIDENCE_ROLES:
+            claim["evidence_role"] = None
         citations = claim.get("citations")
         if not isinstance(citations, list):
             continue
@@ -498,7 +570,7 @@ class Investigator:
                 topic_id=topic_id,
                 title=title,
                 items=scoped_items,
-                max_claims_target=8 if mode == "reference" else 16,
+                max_claims_target=12 if mode == "reference" else 16,
             )
         else:
             outcome = self._investigate_batch(topic_id=topic_id, title=title, items=scoped_items)
@@ -565,11 +637,13 @@ class Investigator:
             if not core_question and inquiry_points:
                 core_question = inquiry_points[0].question
 
+        claims, depth_ammo = enrich_claims_depth_ammo(claims, self.store)
         final_brief = outcome.brief.model_copy(
             update={
                 "claims": claims,
                 "stance_shifts": shifts,
                 "evidence_gaps": gaps,
+                "depth_ammo_summary": depth_ammo,
                 "inquiry_points": inquiry_points,
                 "visual_cards": visual_cards,
                 "core_question": core_question,

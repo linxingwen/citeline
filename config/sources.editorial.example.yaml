@@ -1,8 +1,8 @@
-# Citeline《引线简报》（reference）全国均衡媒体分层信源配置模板（28 条实测验活）
+# Citeline《引线简报》（reference）全国均衡媒体分层信源配置模板（对标 100 期《参考信息》信息源对齐版）
 # 使用方式：
 #   1. 启动 Docker Desktop 后运行 `python -m citeline up`
 #   2. 运行 `python -m citeline probe-sources --sources config/sources.editorial.example.yaml`
-#      实测各路由可达性与条目数；已失效的 RSSHub 路由默认 enabled: false，避免拖慢采集。
+#      实测各路由可达性与条目数；已失效或暂未验活的 RSSHub 路由默认 enabled: false，避免拖慢采集。
 #   3. 运行 `python -m citeline eval-recall --episodes 3 --data-dir data/brief_live --sources config/sources.editorial.example.yaml`
 #      定期用最新《参考信息》反向校验信源召回率与死链状态。
 
@@ -79,14 +79,196 @@ sources:
     endpoint: "/gov/pbc/goutongjiaoliu"
     enabled: false
 
-  # === 2. 央媒直连与核心快讯（central_media，全部实测验活） ===
+  # 对标 100 期《参考信息》高频部委/司法监管候选路由（Docker 启动后运行 probe-sources 验活再改 true）
+  - name: "RSSHub-财政部新闻"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/mof/xwfb"
+    enabled: false
+
+  - name: "RSSHub-商务部新闻"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/mofcom/article/xwfb"
+    enabled: false
+
+  - name: "RSSHub-证监会要闻"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/csrc/news"
+    enabled: true
+
+  # === 1B. 中央部委与司法监管官网直连（html_list，零 Docker，绕开 RSSHub 503，2026-12 实测鲜活） ===
+  - name: "中国政府网最新政策直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.gov.cn"
+    endpoint: "/zhengce/zuixin/ZUIXINZHENGCE.json"
+    enabled: true
+
+  - name: "财政部财政新闻直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.mof.gov.cn"
+    endpoint: "/zhengwuxinxi/caizhengxinwen/index.htm"
+    enabled: true
+
+  - name: "财政部政策发布直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.mof.gov.cn"
+    endpoint: "/zhengwuxinxi/zhengcefabu/index.htm"
+    enabled: true
+
+  - name: "最高法新闻直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.court.gov.cn"
+    endpoint: "/zixun/gengduo/24.html"
+    enabled: true
+
+  - name: "最高检权威发布直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.spp.gov.cn"
+    endpoint: "/spp/qwfb/index.shtml"
+    enabled: true
+
+  - name: "国家医保局新闻直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.nhsa.gov.cn"
+    endpoint: "/col/col14/index.html"
+    enabled: true
+
+  - name: "教育部新闻直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "http://www.moe.gov.cn"
+    endpoint: "/jyb_xwfb/gzdt_gzdt/index.html"
+    enabled: true
+
+  - name: "教育部政策文件直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "http://www.moe.gov.cn"
+    endpoint: "/jyb_xxgk/moe_1777/moe_1778/index.html"
+    enabled: true
+
+  - name: "商务部新闻发布直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "http://www.mofcom.gov.cn"
+    endpoint: "/xwfb/index.html"
+    enabled: true
+
+  - name: "中纪委要闻直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.ccdi.gov.cn"
+    endpoint: "/yaowenn/index.html"
+    enabled: true
+
+  - name: "RSSHub-中纪委要闻"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/ccdi/yw"
+    enabled: false
+
+  - name: "RSSHub-最高检权威发布"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/spp/qwfb"
+    enabled: false
+
+  - name: "RSSHub-国家医保局"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rsshub"
+    endpoint: "/gov/nhsa/xwzx"
+    enabled: false
+
+  # === 2. 央媒直连与核心快讯（central_media，2026-12 实测鲜活零 Docker 直连为主） ===
+  # 注：原人民网直连 XML（politics/society/world）实测已停更于 2025-06-05，故关闭并改用分钟级更新的中新网直连分频道 RSS
+  - name: "中新网国内RSS"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "https://www.chinanews.com.cn"
+    endpoint: "/rss/china.xml"
+    enabled: true
+
+  - name: "中新网财经RSS"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "https://www.chinanews.com.cn"
+    endpoint: "/rss/finance.xml"
+    enabled: true
+
+  - name: "中新网法治RSS"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "https://www.chinanews.com.cn"
+    endpoint: "/rss/fz.xml"
+    enabled: true
+
+  - name: "中新网社会RSS"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "https://www.chinanews.com.cn"
+    endpoint: "/rss/society.xml"
+    enabled: true
+
+  - name: "中新网国际RSS"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "rss"
+    base_url: "https://www.chinanews.com.cn"
+    endpoint: "/rss/world.xml"
+    enabled: true
+
+  # 对标《睡前消息》主节目高频官媒深度刊物（零 Docker 官网直连，2026-12 实测鲜活）
+  - name: "半月谈基层治理直连"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "html_list"
+    base_url: "http://www.banyuetan.org"
+    endpoint: "/byt/jicengzhili/index.html"
+    enabled: true
+
+  - name: "中国新闻周刊直连"
+    channel: "news_app"
+    actor_level: "central_media"
+    adapter: "html_list"
+    base_url: "https://news.inewsweek.cn"
+    endpoint: "/"
+    enabled: true
+
   - name: "人民网时政频道"
     channel: "news_app"
     actor_level: "central_media"
     adapter: "rss"
     base_url: "http://www.people.com.cn"
     endpoint: "/rss/politics.xml"
-    enabled: true
+    enabled: false
 
   - name: "人民网社会法治RSS"
     channel: "news_app"
@@ -94,7 +276,7 @@ sources:
     adapter: "rss"
     base_url: "http://www.people.com.cn"
     endpoint: "/rss/society.xml"
-    enabled: true
+    enabled: false
 
   - name: "人民网国际RSS"
     channel: "news_app"
@@ -102,7 +284,7 @@ sources:
     adapter: "rss"
     base_url: "http://www.people.com.cn"
     endpoint: "/rss/world.xml"
-    enabled: true
+    enabled: false
 
   - name: "RSSHub-人民网财经"
     channel: "news_app"
@@ -141,6 +323,13 @@ sources:
     endpoint: "/netease-news"
     enabled: true
 
+  - name: "DailyHot-新浪新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "dailyhot"
+    endpoint: "/sina-news"
+    enabled: true
+
   - name: "RSSHub-南方周末"
     channel: "news_app"
     actor_level: "local_media"
@@ -177,12 +366,66 @@ sources:
     endpoint: "/yicai/brief"
     enabled: true
 
+  - name: "RSSHub-第一财经新闻"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/yicai/news"
+    enabled: true
+
+  - name: "RSSHub-第一财经头条"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/yicai/headline"
+    enabled: true
+
+  - name: "新京报国内直连"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "html_list"
+    base_url: "https://www.bjnews.com.cn"
+    endpoint: "/news"
+    location_hint: "北京"
+    enabled: true
+
+  # 对标 100 期《参考信息》高频调查/评论媒体候选路由（实测 503 默认关闭，上游恢复后可改 true）
+  - name: "RSSHub-澎湃新闻精选"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/thepaper/featured"
+    location_hint: "上海"
+    enabled: false
+
+  - name: "RSSHub-新京报"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/bjnews/news"
+    location_hint: "北京"
+    enabled: false
+
+  - name: "RSSHub-三联生活周刊"
+    channel: "news_app"
+    actor_level: "local_media"
+    adapter: "rsshub"
+    endpoint: "/lifeweek/channel/all"
+    enabled: false
+
   # === 4. 财经深度、科技产经与国际/跨国对照（commercial_media，全部实测验活） ===
   - name: "RSSHub-财新网"
     channel: "news_app"
     actor_level: "commercial_media"
     adapter: "rsshub"
     endpoint: "/caixin/latest"
+    enabled: true
+
+  - name: "RSSHub-财新文章"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rsshub"
+    endpoint: "/caixin/article"
     enabled: true
 
   - name: "RSSHub-观察者网头条"
@@ -243,7 +486,50 @@ sources:
     endpoint: "/zhongwen/simp/rss.xml"
     enabled: true
 
-  # === 5. 微信公众号标准 RSS 接入（we-mp-rss 本地端口 8001，已订阅司法/监管/民生部委与头部深度调查号） ===
+  - name: "RSSHub-日经中文网"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rsshub"
+    endpoint: "/nikkei/cn"
+    enabled: false
+
+  # 以下 4 条对标《参考信息》国际财经/跨国对照高频源（2026-12 实测鲜活，零 Docker 直连）
+  - name: "Bloomberg-Markets"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://feeds.bloomberg.com"
+    endpoint: "/markets/news.rss"
+    enabled: true
+
+  - name: "SCMP-China"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://www.scmp.com"
+    endpoint: "/rss/4/feed"
+    enabled: true
+
+  - name: "SCMP-Economy"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://www.scmp.com"
+    endpoint: "/rss/92/feed"
+    enabled: true
+
+  - name: "NYT中文RSS"
+    channel: "news_app"
+    actor_level: "commercial_media"
+    adapter: "rss"
+    base_url: "https://cn.nytimes.com"
+    endpoint: "/rss/"
+    enabled: true
+
+  # === 5. 微信公众号标准 RSS 接入（we-mp-rss 本地端口 8001，补齐国内部委与调查媒体最大缺口） ===
+  # 对标 100 期《参考信息》建议订阅核心公号：中国政府网、财政部、最高人民法院、最高人民检察院、
+  # 中国人民银行、国家医保局、市说新语(市场监管总局)、财新网、澎湃新闻、新京报、经济观察报、
+  # 三联生活周刊、南方周末、上观新闻、新黄河、潮新闻
   - name: "WeRss-精选部委与深度公号"
     channel: "wechat"
     actor_level: "local_media"
@@ -273,3 +559,11 @@ sources:
     adapter: "dailyhot"
     endpoint: "/bilibili"
     enabled: true
+
+  # 对标《参考信息》微博引信（Docker DailyHot 启动后验活可改 true）
+  - name: "DailyHot-微博热搜"
+    channel: "news_app"
+    actor_level: "individual"
+    adapter: "dailyhot"
+    endpoint: "/weibo"
+    enabled: false

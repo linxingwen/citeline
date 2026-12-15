@@ -127,6 +127,19 @@ class FactClaim(BaseModel):
     citations: list[CitationSpan] = Field(..., min_length=1)
     event_time: Optional[datetime] = None
     actor: Optional[str] = None
+    evidence_role: Optional[
+        Literal[
+            "core_fact",
+            "rule_regulation",
+            "historical_parallel",
+            "media_commentary",
+            "micro_account",
+            "official_response",
+        ]
+    ] = Field(
+        default=None,
+        description="Structured editorial role for depth-ammo tracking in reference briefs.",
+    )
 
     @field_validator("statement")
     @classmethod
@@ -178,6 +191,10 @@ class InvestigationBrief(BaseModel):
     claims: list[FactClaim] = Field(..., min_length=1)
     stance_shifts: list[StanceShift] = Field(default_factory=list)
     evidence_gaps: list[str] = Field(default_factory=list)
+    depth_ammo_summary: list[str] = Field(
+        default_factory=list,
+        description="Verified depth dimensions captured (e.g. 制度/法规条款, 历史/同类对照, 权威媒体评论切片, 微观当事人/算账).",
+    )
     inquiry_points: list[DeepInquiryPoint] = Field(default_factory=list)
     visual_cards: list[VisualDataCardSpec] = Field(default_factory=list)
     short_label: Optional[str] = Field(

@@ -11,7 +11,12 @@ from typing import Any
 
 import httpx
 
-from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter, WeweRssAdapter
+from citeline.collect.http_adapters import (
+    DailyHotApiAdapter,
+    DirectListAdapter,
+    RssHubAdapter,
+    WeweRssAdapter,
+)
 from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
 from citeline.runtime_deps import ensure_collect_services, ensure_local_llm
@@ -57,6 +62,17 @@ def _build_adapters(config_path: Path, cfg: CitelineConfig) -> list:
                 RssHubAdapter(
                     name=src.name,
                     base_url=src.base_url or cfg.rsshub_url,
+                    endpoint=src.endpoint,
+                    channel=src.channel,
+                    actor_level=src.actor_level,
+                    location_hint=src.location_hint,
+                )
+            )
+        elif src.adapter == "html_list":
+            adapters.append(
+                DirectListAdapter(
+                    name=src.name,
+                    base_url=src.base_url or "",
                     endpoint=src.endpoint,
                     channel=src.channel,
                     actor_level=src.actor_level,

@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -280,3 +280,198 @@ class RssHubAdapter(_BaseHttpAdapter):
                 )
 
         return items
+
+
+_DIRECT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+_LIST_BLOCK_RE = re.compile(r"<(?:li|tr|dd)\b[^>]*>(.*?)</(?:li|tr|dd)>", re.IGNORECASE | re.DOTALL)
+_ANCHOR_RE = re.compile(
+    r"""<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""",
+    re.IGNORECASE | re.DOTALL,
+)
+_ATTR_TITLE_RE = re.compile(r"""\btitle\s*=\s*["']([^"']{6,})["']""", re.IGNORECASE)
+_INLINE_DATE_RE = re.compile(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})")
+_SKIP_TITLE_WORDS = frozenset({"首页", "下一页", "上一页", "尾页", "更多", "查看详情", "点击查看", "返回顶部"})
+
+
+def _is_direct_domestic_or_loopback(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1") or host.endswith(".cn") or host.endswith(".banyuetan.org")
+
+
+class DirectListAdapter(_BaseHttpAdapter):
+    """Generic direct JSON/HTML news-list collector for official bulletins & magazines without RSSHub."""
+
+    def __init__(self, *args: Any, max_items: int = 40, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.max_items = max_items
+
+    def _get(self) -> httpx.Response:
+        url = f"{self.base_url}{self.endpoint}"
+        if self._external_client is not None:
+            resp = self._external_client.get(url)
+            resp.raise_for_status()
+            return resp
+        with httpx.Client(
+            timeout=self._timeout,
+            follow_redirects=True,
+            trust_env=not _is_direct_domestic_or_loopback(self.base_url),
+            headers={"User-Agent": _DIRECT_UA},
+        ) as client:
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    resp = client.get(url)
+                    if resp.status_code in (502, 503, 504) and attempt == 0:
+                        continue
+                    resp.raise_for_status()
+                    return resp
+                except httpx.TransportError as exc:
+                    last_exc = exc
+            assert last_exc is not None
+            raise last_exc
+
+    @staticmethod
+    def _parse_date_token(text: str, fallback: datetime) -> datetime:
+        m = _INLINE_DATE_RE.search(text or "")
+        if not m:
+            return parse_timestamp(text, fallback)
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        except ValueError:
+            return fallback
+
+    def _parse_json_list(self, payload: Any, page_url: str, now: datetime) -> list[UnifiedItem]:
+        rows: list[dict[str, Any]] = []
+        if isinstance(payload, list):
+            rows = [r for r in payload if isinstance(r, dict)]
+        elif isinstance(payload, dict):
+            for key in ("data", "list", "items", "articles", "records"):
+                val = payload.get(key)
+                if isinstance(val, list):
+                    rows = [r for r in val if isinstance(r, dict)]
+                    break
+        items: list[UnifiedItem] = []
+        seen_urls: set[str] = set()
+        for row in rows:
+            title = strip_html(
+                str(row.get("TITLE") or row.get("title") or row.get("name") or "")
+            )
+            href = str(row.get("URL") or row.get("url") or row.get("link") or "").strip()
+            if len(title) < 6 or not href:
+                continue
+            full_url = urljoin(page_url, href)
+            if full_url in seen_urls or not full_url.startswith(("http://", "https://")):
+                continue
+            seen_urls.add(full_url)
+            desc = strip_html(
+                str(row.get("SUB_TITLE") or row.get("summary") or row.get("abstract") or row.get("desc") or "")
+            )
+            raw_date = (
+                row.get("DOCRELPUBTIME")
+                or row.get("PUBDATE")
+                or row.get("pubDate")
+                or row.get("publishTime")
+                or row.get("date")
+                or row.get("time")
+            )
+            pub = self._parse_date_token(str(raw_date or ""), now)
+            raw_text = f"{title}\n{desc}".strip() if desc and desc != title else title
+            items.append(
+                UnifiedItem.create(
+                    channel=self.channel,
+                    actor_level=self.actor_level,
+                    source_name=self.name,
+                    published_at=pub,
+                    collected_at=now,
+                    url=full_url,
+                    location_hint=self.location_hint,
+                    raw_text=raw_text,
+                )
+            )
+            if len(items) >= self.max_items:
+                break
+        return items
+
+    def _parse_html_list(self, html_text: str, page_url: str, now: datetime) -> list[UnifiedItem]:
+        items: list[UnifiedItem] = []
+        seen_urls: set[str] = set()
+
+        def _try_add(anchor_html: str, href: str, inner: str, context_text: str) -> None:
+            href_clean = href.strip()
+            if not href_clean or href_clean.startswith(("#", "javascript:", "mailto:")):
+                return
+            full_url = urljoin(page_url, href_clean)
+            if full_url in seen_urls or not full_url.startswith(("http://", "https://")):
+                return
+            low_path = urlparse(full_url).path.lower()
+            low_host = (urlparse(full_url).hostname or "").lower()
+            if low_host.endswith("beian.gov.cn") or low_path.endswith(
+                ("/", "/index.html", "/index.htm", "/index.shtml")
+            ):
+                return
+            tm = _ATTR_TITLE_RE.search(anchor_html)
+            title = strip_html(tm.group(1) if tm else inner)
+            title = re.sub(r"\s*20\d{2}[-/.]\d{1,2}(?:[-/.]\d{1,2})?\s*$", "", title).strip()
+            if len(title) < 8 or title in _SKIP_TITLE_WORDS or "京公网安备" in title or "ICP备" in title:
+                return
+            pub = self._parse_date_token(context_text, now)
+            seen_urls.add(full_url)
+            items.append(
+                UnifiedItem.create(
+                    channel=self.channel,
+                    actor_level=self.actor_level,
+                    source_name=self.name,
+                    published_at=pub,
+                    collected_at=now,
+                    url=full_url,
+                    location_hint=self.location_hint,
+                    raw_text=title,
+                )
+            )
+
+        for blk in _LIST_BLOCK_RE.findall(html_text):
+            if len(items) >= self.max_items:
+                break
+            if not _INLINE_DATE_RE.search(blk):
+                continue
+            for m in _ANCHOR_RE.finditer(blk):
+                _try_add(m.group(0), m.group(1), m.group(2), blk)
+                if len(items) >= self.max_items:
+                    break
+
+        if len(items) < 5:
+            for m in _ANCHOR_RE.finditer(html_text):
+                if len(items) >= self.max_items:
+                    break
+                win_start = max(0, m.start() - 120)
+                win_end = min(len(html_text), m.end() + 160)
+                window = html_text[win_start:win_end]
+                _try_add(m.group(0), m.group(1), m.group(2), window)
+
+        return items
+
+    def fetch(self) -> list[UnifiedItem]:
+        now = datetime.now(timezone.utc)
+        resp = self._get()
+        page_url = str(resp.url)
+        ctype = (resp.headers.get("content-type") or "").lower()
+        raw_bytes = resp.content
+        decoded = resp.text
+        if (
+            "gbk" in ctype
+            or "gb2312" in ctype
+            or "gb18030" in ctype
+            or "\ufffd" in decoded
+            or re.search(rb"charset\s*=\s*['\"]?gb(?:k|2312|18030)", raw_bytes[:2048], re.IGNORECASE)
+        ):
+            decoded = raw_bytes.decode("gb18030", errors="replace")
+        text = decoded.lstrip()
+        if "json" in ctype or text.startswith(("[", "{")):
+            try:
+                return self._parse_json_list(resp.json(), page_url, now)
+            except Exception:
+                pass
+        return self._parse_html_list(decoded, page_url, now)

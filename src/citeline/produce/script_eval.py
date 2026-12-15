@@ -39,6 +39,10 @@ class ScriptEvalReport(BaseModel):
     topics: list[TopicEvalSummary]
     summary: str
     top_issues: list[str] = Field(default_factory=list)
+    ai_cliche_hits: int = Field(default=0)
+    depth_ammo_coverage: float = Field(default=1.0)
+    direct_quote_ratio: float = Field(default=0.0)
+    de_template_score: float = Field(default=100.0)
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +87,27 @@ _BUREAUCRATIC_PHRASES = (
     "高质量发展",
     "提供有力支撑",
 )
+
+# Grounded in 100-episode Reference-Info full-text audit (512k chars: 0-1 hits total)
+_AI_EVAL_CLICHES = (
+    "颇具讽刺意味的是",
+    "讽刺的是",
+    "堪称魔幻",
+    "值得深思",
+    "令人深思",
+    "不难看出",
+    "总而言之",
+    "综上所述",
+    "换言之",
+    "不可否认",
+)
+
+_HOLLOW_ELEVATION_RE = re.compile(
+    r"(?:的边界正进一步收紧|值得我们持续关注|引发社会广泛深思|敲响了警钟|背后折射出.{0,10}深层(?:问题|矛盾)|亟待各方共同努力)"
+)
+
+_DIRECT_QUOTE_RE = re.compile(r"(?:“[^”]{4,}”|「[^」]{4,}」|\"[^\"]{6,}\")")
+_DEPTH_AMMO_ROLES = frozenset({"rule_regulation", "historical_parallel", "media_commentary", "micro_account"})
 
 _POLICY_SLOGAN_RE = re.compile(
     r"(?:支持.{0,14}调配|确保.{0,16}(?:治疗|及时|有效)|予以.{0,6}保障|良性运营|"
@@ -486,6 +511,20 @@ def _eval_salience_contrast(
                     t_issues.append(msg)
                     issues.append(msg)
 
+            # 4. Depth-ammo coverage check (when brief has verified rule/history/commentary/micro claims)
+            depth_claims = [c for c in brief.claims if c.evidence_role in _DEPTH_AMMO_ROLES]
+            if len(depth_claims) >= 2:
+                emitted_cids = {cid for cid, _ in blocks}
+                depth_covered = sum(1 for dc in depth_claims if dc.claim_id in emitted_cids)
+                if depth_covered == 0:
+                    t_score -= 2.5
+                    msg = (
+                        f"[{title[:14]}] 简报含 {len(depth_claims)} 条纵深弹药（制度/历史/评论/微观），"
+                        "但文稿未展开任何一条"
+                    )
+                    t_issues.append(msg)
+                    issues.append(msg)
+
         per_topic[tid] = (max(0.0, t_score), t_issues)
 
     avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
@@ -558,6 +597,15 @@ def _eval_narrative_structure(
         if not has_closing:
             t_score -= 3.5
             msg = f"[{title[:14]}] 结尾缺少回应、影响或收束落点，呈数据/事实悬空结束"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        # 2b. Hollow macro-elevation ending redline
+        full_topic_text = "，".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))
+        elev_m = _HOLLOW_ELEVATION_RE.search(full_topic_text)
+        if elev_m:
+            t_score -= 2.0
+            msg = f"[{title[:14]}] 含空洞升华套话「{elev_m.group(0)}」（应以硬事实/原话冷静收尾）"
             t_issues.append(msg)
             issues.append(msg)
 
@@ -639,7 +687,7 @@ def _eval_conciseness_dedup(
         if dup_pairs:
             t_score -= min(6.0, 2.5 * dup_pairs)
 
-        # 2. Bureaucratic boilerplate density
+        # 2. Bureaucratic boilerplate & AI evaluative cliche density
         full_text = "，".join(ln.display_text for ln in content_lines)
         bureau_hits = [p for p in _BUREAUCRATIC_PHRASES if p in full_text]
         if bureau_hits:
@@ -648,26 +696,44 @@ def _eval_conciseness_dedup(
             t_issues.append(msg)
             issues.append(msg)
 
-        # 3. Per-story word budget
+        ai_hits = [p for p in _AI_EVAL_CLICHES if p in full_text]
+        if ai_hits:
+            t_score -= min(7.5, 2.5 * len(ai_hits))
+            msg = f"[{title[:14]}] 含 AI 评价腔禁用词：{'、'.join(ai_hits[:4])}"
+            t_issues.append(msg)
+            issues.append(msg)
+
+        # 3. Per-story word budget (aligned with 100-ep Reference-Info Q25-Q75 705-843 chars)
         char_count = len(_clean_text(full_text))
         if char_count < 60:
             t_score -= 2.5
             msg = f"[{title[:14]}] 单条口播字数过短（{char_count}字 < 60字）"
             t_issues.append(msg)
             issues.append(msg)
-        elif char_count > 360:
+        elif char_count > 880:
             t_score -= 2.5
-            msg = f"[{title[:14]}] 单条口播字数偏长（{char_count}字 > 360字）"
+            msg = f"[{title[:14]}] 单条口播字数过长（{char_count}字 > 880字）"
             t_issues.append(msg)
             issues.append(msg)
 
         per_topic[tid] = (max(0.0, t_score), t_issues)
 
     avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+    # Episode-level overuse guard for "值得注意的是" (allowed <=1 per episode, matching 100-ep baseline)
+    notable_cnt = sum(
+        (ln.display_text or "").count("值得注意的是")
+        for _b, _tid, _t, t_lines in topics
+        for ln in t_lines
+    )
+    notable_penalty = 0.0
+    if notable_cnt >= 2:
+        notable_penalty = min(4.5, 1.5 * (notable_cnt - 1))
+        issues.append(f"过渡词「值得注意的是」全片高频出现 {notable_cnt} 次（应控制在 ≤1 次）")
+
     dim = DimensionScore(
         name="简洁与去冗余",
         key="conciseness_dedup",
-        score=round(max(0.0, min(max_score, avg_score)), 1),
+        score=round(max(0.0, min(max_score, avg_score - notable_penalty)), 1),
         max_score=max_score,
         issues=issues,
     )
@@ -916,6 +982,32 @@ def evaluate_episode_script(
             f"（{weakest.score}/{weakest.max_score:g}），共检出 {sum(len(d.issues) for d in dimensions)} 项待优化问题。"
         )
 
+    # Compute Reference-Info 100-ep diagnostic indicators
+    ai_cliche_hits = 0
+    notable_total = 0
+    topics_with_quote = 0
+    depth_eligible = 0
+    depth_hit = 0
+    for brief, _tid, _title, t_lines in topics:
+        topic_text = "，".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))
+        ai_cliche_hits += sum(topic_text.count(p) for p in _AI_EVAL_CLICHES)
+        ai_cliche_hits += len(_HOLLOW_ELEVATION_RE.findall(topic_text))
+        notable_total += topic_text.count("值得注意的是")
+        if _DIRECT_QUOTE_RE.search(topic_text):
+            topics_with_quote += 1
+        if brief is not None:
+            d_claims = [c for c in brief.claims if c.evidence_role in _DEPTH_AMMO_ROLES]
+            if d_claims:
+                depth_eligible += 1
+                emitted_cids = {ln.claim_id for ln in t_lines if ln.claim_id}
+                if any(dc.claim_id in emitted_cids for dc in d_claims):
+                    depth_hit += 1
+    if notable_total >= 2:
+        ai_cliche_hits += notable_total - 1
+    direct_quote_ratio = round(topics_with_quote / max(1, len(topics)), 3)
+    depth_ammo_coverage = round(depth_hit / depth_eligible, 3) if depth_eligible > 0 else 1.0
+    de_template_score = round(max(0.0, 100.0 - 15.0 * ai_cliche_hits), 1)
+
     return ScriptEvalReport(
         total_score=total_score,
         grade=grade,
@@ -923,6 +1015,10 @@ def evaluate_episode_script(
         topics=topic_summaries,
         summary=summary,
         top_issues=top_issues,
+        ai_cliche_hits=ai_cliche_hits,
+        depth_ammo_coverage=depth_ammo_coverage,
+        direct_quote_ratio=direct_quote_ratio,
+        de_template_score=de_template_score,
     )
 
 
@@ -932,6 +1028,9 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         f"## 文稿专业评分：{report.total_score:.1f}/100（{report.grade}级）",
         "",
         report.summary,
+        "",
+        f"- 去模板化得分：**{report.de_template_score:.1f}/100**（AI 评价腔命中 `{report.ai_cliche_hits}` 次）",
+        f"- 纵深弹药覆盖率：**{report.depth_ammo_coverage:.0%}** ｜ 原话直引覆盖率：**{report.direct_quote_ratio:.0%}**",
         "",
         "### 六维得分",
         "",
