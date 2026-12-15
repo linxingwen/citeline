@@ -1,0 +1,150 @@
+"""Hybrid cross-episode memory recall (Entity overlap + FTS5 + Salient Bigrams + Open-Prediction Boost).
+
+Generates restrained, 《睡前消息》-style callback briefs (`callback_brief.md`) for
+Gate 1 research and `related_episodes` payloads for `publish_pack.py`.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from citeline.investigate.continuity import _jaccard, _salient_bigrams
+
+from .ingest import extract_entities
+from .store import ChannelMemoryStore
+
+_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}")
+
+
+def _query_terms(query: str) -> list[str]:
+    ents = [name for name, _, _ in extract_entities(query)]
+    words = _TOKEN_RE.findall(query)
+    # Also include 2-char salient bigrams for Chinese substring recall in FTS5
+    bgs = list(_salient_bigrams(query))[:12]
+    return list(dict.fromkeys(ents + words + bgs))
+
+
+def recall_related_memory(
+    store: ChannelMemoryStore,
+    query: str,
+    *,
+    exclude_episode_id: str = "",
+    top_k: int = 3,
+    min_score: float = 0.14,
+) -> list[dict[str, Any]]:
+    """Retrieve top-K prior episodes related to a new topic/news query."""
+    q_clean = (query or "").strip()
+    if not q_clean:
+        return []
+
+    q_entities = {name for name, _, _ in extract_entities(q_clean)}
+    q_bigrams = _salient_bigrams(q_clean)
+    fts_scores = store.fts_search_episode_ids(_query_terms(q_clean), limit=20)
+
+    episodes = store.list_episodes()
+    ranked: list[dict[str, Any]] = []
+
+    for ep in episodes:
+        ep_id = str(ep["episode_id"])
+        if exclude_episode_id and ep_id == exclude_episode_id:
+            continue
+
+        ep_ent_map = {str(e["name"]): float(e.get("weight", 1.0)) for e in (ep.get("entities") or [])}
+        # Also allow substring match for entities directly mentioned in query
+        matched_entities = sorted(
+            name for name in ep_ent_map if (name in q_entities or name in q_clean)
+        )
+        ent_score = min(1.0, sum(ep_ent_map[n] for n in matched_entities) / 3.5) if matched_entities else 0.0
+
+        ep_text = f"{ep.get('title', '')} {ep.get('summary', '')} " + " ".join(
+            str(c.get("statement", "")) for c in (ep.get("claims") or [])[:6]
+        )
+        bg_score = _jaccard(q_bigrams, _salient_bigrams(ep_text))
+        fts_score = float(fts_scores.get(ep_id, 0.0))
+
+        # Check matching open predictions / warnings
+        open_claims = [c for c in (ep.get("claims") or []) if c.get("status") == "open"]
+        matched_claims: list[dict[str, Any]] = []
+        for c in open_claims:
+            st = str(c.get("statement", ""))
+            c_ov = _jaccard(q_bigrams, _salient_bigrams(st))
+            ent_hit = any(n in st for n in matched_entities)
+            if c_ov >= 0.08 or ent_hit:
+                matched_claims.append(c)
+        open_boost = 0.16 if matched_claims else 0.0
+
+        total_score = round(0.50 * ent_score + 0.30 * bg_score + 0.20 * fts_score + open_boost, 4)
+        if total_score < min_score:
+            continue
+
+        # Select top 4 most relevant baseline metrics
+        matched_metrics: list[dict[str, Any]] = []
+        for m in ep.get("metrics") or []:
+            mk = str(m.get("metric_key", ""))
+            if any(n in mk for n in matched_entities) or _jaccard(q_bigrams, _salient_bigrams(mk)) >= 0.06:
+                matched_metrics.append(m)
+        if not matched_metrics:
+            matched_metrics = (ep.get("metrics") or [])[:3]
+
+        show_label = "引线观察" if ep.get("show_type") == "guancha" else "引线简报"
+        ep_num = ep.get("episode_num")
+        ep_label = f"《{show_label}》第{ep_num}期" if ep_num else f"《{show_label}》({ep_id})"
+        badge = "[合订本可核验]" if matched_claims else "[往期背景对照]"
+
+        ranked.append(
+            {
+                "episode_id": ep_id,
+                "show_type": ep.get("show_type"),
+                "episode_num": ep_num,
+                "episode_label": ep_label,
+                "title": ep.get("title"),
+                "published_at": ep.get("published_at"),
+                "bvid": ep.get("bvid") or "",
+                "score": total_score,
+                "badge": badge,
+                "matched_entities": matched_entities,
+                "matched_open_claims": matched_claims[:3],
+                "baseline_metrics": matched_metrics[:4],
+                "callback_hint": (
+                    f"可在口播中克制带一句（≤15字）：例如“我们在{ep_label}算过这笔账/提示过这个风险”，"
+                    f"并将往期链接放入简介底部【相关往期回顾】。"
+                ),
+            }
+        )
+
+    ranked.sort(key=lambda x: x["score"], reverse=True)
+    return ranked[: max(1, int(top_k))]
+
+
+def render_callback_brief(query: str, matches: list[dict[str, Any]]) -> str:
+    """Render a concise Markdown callback brief for Gate 1 research & drafting."""
+    lines = [
+        "# 跨期回溯底账卡（Channel Memory Callback Brief）",
+        "",
+        f"> **查询选题**：{query.strip()}",
+        f"> **命中往期数**：{len(matches)} 条（严格克制：仅在确有前后对照/预测兑现价值时于口播轻带 1 句，导流放简介底部）",
+        "",
+    ]
+    if not matches:
+        lines.append("未命中高相关往期记录，本期为全新独立议题。")
+        return "\n".join(lines) + "\n"
+
+    for idx, m in enumerate(matches, start=1):
+        bvid_str = f" ｜ `{m['bvid']}`" if m.get("bvid") else ""
+        lines.append(f"## {idx}. {m['badge']} {m['episode_label']}：{m['title']}{bvid_str}")
+        lines.append(f"- **发布日期**：{m.get('published_at', '')} ｜ **匹配度**：`{m['score']:.3f}`")
+        if m.get("matched_entities"):
+            lines.append(f"- **重合实体**：{', '.join(m['matched_entities'])}")
+        if m.get("matched_open_claims"):
+            lines.append("- **待核验的往期判断 / 预测**：")
+            for c in m["matched_open_claims"]:
+                ts = f"[{c['chapter_ts']}] " if c.get("chapter_ts") else ""
+                lines.append(f"  - `#{c['claim_id']}` ({c['kind']}/{c['status']}) {ts}{c['statement']}")
+        if m.get("baseline_metrics"):
+            lines.append("- **往期基线数据（可用于算跨期差值）**：")
+            for mt in m["baseline_metrics"]:
+                per = f"[{mt['period_label']}] " if mt.get("period_label") else ""
+                lines.append(f"  - {per}{mt['metric_key']} -> **{mt['raw_value']}**")
+        lines.append(f"- **克制口播建议**：{m['callback_hint']}")
+        lines.append("")
+    return "\n".join(lines)

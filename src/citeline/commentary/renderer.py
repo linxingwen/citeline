@@ -93,10 +93,9 @@ def _make_grid_bg(show_name: str, subtitle: str, episode_tag: str, pal: dict[str
                 draw.text((x0 + dx, y0 + dy), show_name, font=f_show, fill=(*pal["chapter_active"], 190))
     draw.text((x0, y0), show_name, font=f_show, fill=(255, 253, 248, 255))
     sw = int(draw.textlength(show_name, font=f_show))
-    draw.text((x0 + sw + 16, 23), subtitle, font=f_sub, fill=(235, 229, 248, 210))
-    if episode_tag:
-        tw = int(draw.textlength(episode_tag, font=f_sub))
-        draw.text((W - 52 - tw, 23), episode_tag, font=f_sub, fill=(235, 229, 248, 200))
+    # Keep top-right 100% clear for Bilibili's platform watermark; place episode_tag on top-left
+    left_meta = f"{subtitle}  ｜  {episode_tag}" if episode_tag else subtitle
+    draw.text((x0 + sw + 16, 23), left_meta, font=f_sub, fill=(235, 229, 248, 210))
     return img
 
 

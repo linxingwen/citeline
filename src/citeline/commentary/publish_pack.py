@@ -78,6 +78,7 @@ def build_commentary_publish_pack(
     out_dir: Path | None = None,
     show_name: str = "引线观察",
     summary_blurb: str = "",
+    related_episodes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generate Bilibili description text (timestamps + verified references) and JSON pack."""
     sb_p = storyboard_path or (episode_dir / "storyboard.json")
@@ -120,6 +121,16 @@ def build_commentary_publish_pack(
         for idx, ref in enumerate(references, start=1):
             desc_lines.append(f"[{idx}] {ref['source']} {ref['url']}")
 
+    rel_list = [r for r in (related_episodes or []) if r.get("title")]
+    if rel_list:
+        desc_lines.extend(["", "【相关往期回顾】"])
+        for rel in rel_list[:3]:
+            ep_lbl = str(rel.get("episode_label") or rel.get("episode_id") or "").strip()
+            bvid = str(rel.get("bvid") or "").strip()
+            bvid_part = f" {bvid}" if bvid else ""
+            prefix = f"{ep_lbl}：" if ep_lbl else ""
+            desc_lines.append(f"- {prefix}{rel['title']}{bvid_part}")
+
     desc_text = "\n".join(desc_lines) + "\n"
     target_dir = out_dir or episode_dir
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -136,6 +147,7 @@ def build_commentary_publish_pack(
         "reference_count": len(references),
         "chapters": chapters,
         "references": references,
+        "related_episodes": rel_list[:3],
         "description_path": str(desc_path),
         "pack_path": str(pack_path),
     }

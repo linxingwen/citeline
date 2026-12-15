@@ -264,6 +264,7 @@ def bilibili_publish_video(
     description: str = "",
     cover_path: Optional[Path] = None,
     tags: Optional[list[str]] = None,
+    category: str = "知识",
     mode: str = "draft",
     dry_run: bool = False,
     force: bool = False,
@@ -295,6 +296,7 @@ def bilibili_publish_video(
     payload_preview = {
         "episode_id": episode_id,
         "mode": mode,
+        "category": category,
         "video_path": str(video_path),
         "cover_path": str(cover_path) if cover_path else None,
         "title": title,
@@ -326,32 +328,157 @@ def bilibili_publish_video(
         try:
             page.goto(BILIBILI_UPLOAD_URL, wait_until="domcontentloaded", timeout=30000)
             page.wait_for_timeout(2500)
-            # Attach video file to the uploader file input
+            # 1. Attach video file to the uploader file input
             file_input = page.locator("input[type='file'][accept*='mp4'], input[type='file']").first
             file_input.set_input_files(str(video_path.resolve()))
-            page.wait_for_timeout(4000)
+            page.wait_for_timeout(4500)
 
-            # Fill title if input is visible
+            # 2. Upload custom cover if provided
+            cover_uploaded = False
+            cover_error = ""
+            if cover_path is not None and cover_path.is_file():
+                try:
+                    page.evaluate("window.scrollTo(0, 260)")
+                    page.wait_for_timeout(400)
+                    cover_trigger = page.locator(".cover-empty-pill, .cover-empty, .cover-main").first
+                    cover_trigger.click(force=True, timeout=6000)
+                    page.wait_for_timeout(1800)
+                    # Enable dual-ratio sync if checkbox is present so both 4:3 & 16:9 update together
+                    sync_lbl = page.locator("text=双比例同步改动").first
+                    if sync_lbl.count() > 0 and sync_lbl.is_visible():
+                        sync_lbl.click(force=True)
+                        page.wait_for_timeout(300)
+                    img_input = page.locator("input[type='file'][accept*='image']").first
+                    img_input.set_input_files(str(cover_path.resolve()))
+                    page.wait_for_timeout(3000)
+                    done_btn = page.locator("div.bcc-dialog__footer button:has-text('完成'), button:has-text('完成'), div:has-text('完成')").last
+                    done_btn.click(force=True, timeout=6000)
+                    page.wait_for_timeout(2500)
+                    cover_uploaded = True
+                except Exception as exc:
+                    cover_uploaded = False
+                    cover_error = str(exc)
+
+            # 3. Fill title
             title_input = page.locator("input[placeholder*='标题']").first
             if title_input.is_visible(timeout=8000):
                 title_input.fill(title[:80])
+                page.wait_for_timeout(300)
 
-            # Fill description if textarea/editor is visible
+            # 4. Select category (flat 2025/2026 Bilibili category dropdown)
+            selected_category = ""
+            if category:
+                try:
+                    cat_ctrl = page.locator(".select-controller").first
+                    if cat_ctrl.is_visible(timeout=5000):
+                        cat_ctrl.click()
+                        page.wait_for_timeout(700)
+                        # Try requested category first, then fallback to "知识"
+                        for cand in [category, "财经商业", "知识", "资讯"]:
+                            opt = page.locator(f".drop-list-v2-item:has-text('{cand}')").first
+                            if opt.count() > 0 and opt.is_visible():
+                                opt.click()
+                                selected_category = cand
+                                page.wait_for_timeout(600)
+                                break
+                except Exception:
+                    pass
+
+            # 5. Clear auto-filled default tags and add real tags
+            applied_tags: list[str] = []
+            if tags:
+                try:
+                    close_btns = page.locator(".tag-pre-wrp .label-item-v2-container .close")
+                    for _ in range(12):
+                        if close_btns.count() == 0:
+                            break
+                        close_btns.first.click()
+                        page.wait_for_timeout(150)
+                    tag_input = page.locator("input[placeholder='按回车键Enter创建标签']").first
+                    if tag_input.is_visible(timeout=4000):
+                        for tg in tags[:10]:
+                            clean_tg = tg.strip()[:20]
+                            if not clean_tg:
+                                continue
+                            tag_input.fill(clean_tg)
+                            tag_input.press("Enter")
+                            applied_tags.append(clean_tg)
+                            page.wait_for_timeout(200)
+                except Exception:
+                    pass
+
+            # 6. Fill description
             if description:
                 desc_box = page.locator("div.ql-editor[contenteditable='true'], textarea[placeholder*='简介']").first
                 if desc_box.is_visible(timeout=5000):
+                    desc_box.click()
                     desc_box.fill(description[:2000])
+                    page.wait_for_timeout(400)
 
-            # Save screenshot of filled form for audit; never blindly force-submit if DOM changed
+            # 7. Wait for video upload completion (up to 180s) before submitting
+            upload_finished = False
+            for _ in range(90):
+                body_txt = page.locator("body").inner_text()
+                if "上传完成" in body_txt or "100%" in body_txt:
+                    upload_finished = True
+                    break
+                page.wait_for_timeout(2000)
+
+            pre_submit_shot = shot_dir / f"bilibili_{episode_id}_{mode}_form_{int(time.time())}.png"
+            page.screenshot(path=str(pre_submit_shot), full_page=True)
+
+            # 8. Actually click submit ("立即投稿") or save draft ("存草稿")
+            submitted = False
+            if mode == "publish":
+                submit_btn = page.locator("span.submit-add, button:has-text('立即投稿')").first
+            else:
+                submit_btn = page.locator("span.submit-draft, button:has-text('存草稿')").first
+            if submit_btn.is_visible(timeout=5000):
+                submit_btn.click()
+                page.wait_for_timeout(5000)
+                submitted = True
+
             audit_shot = shot_dir / f"bilibili_{episode_id}_{mode}_{int(time.time())}.png"
             page.screenshot(path=str(audit_shot))
-            status_val = "draft_ready" if mode == "draft" else "done"
-            guard.mark(episode_id, "bilibili", status=status_val, mode=mode, title=title, note=str(audit_shot))
+
+            # 9. Verify real archive entry via Bilibili creator API (get real bvid if published)
+            bvid = ""
+            try:
+                api_res = page.evaluate(
+                    """async () => {
+                      const r = await fetch('https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=5', {credentials: 'include'});
+                      return await r.json();
+                    }"""
+                )
+                for row in (api_res.get("data") or {}).get("arc_audits") or []:
+                    arc = row.get("Archive") or {}
+                    if title[:14] in (arc.get("title") or ""):
+                        bvid = str(arc.get("bvid") or "")
+                        break
+            except Exception:
+                pass
+
+            status_val = "draft_saved" if (mode == "draft" and submitted) else ("published" if (mode == "publish" and submitted) else "form_filled")
+            guard.mark(
+                episode_id,
+                "bilibili",
+                status=status_val,
+                mode=mode,
+                title=title,
+                note=f"bvid={bvid} cat={selected_category} cover={cover_uploaded} shot={audit_shot}",
+            )
             browser.close()
             return {
                 "platform": "bilibili",
-                "ok": True,
+                "ok": submitted,
                 "status": status_val,
+                "bvid": bvid,
+                "upload_finished": upload_finished,
+                "cover_uploaded": cover_uploaded,
+                "cover_error": cover_error,
+                "selected_category": selected_category,
+                "applied_tags": applied_tags,
+                "pre_submit_screenshot": str(pre_submit_shot),
                 "audit_screenshot": str(audit_shot),
                 **payload_preview,
             }

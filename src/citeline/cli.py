@@ -270,6 +270,29 @@ def main(argv: list[str] | None = None) -> int:
     p_ops.add_argument("--allow-high-risk", action="store_true", help="Override high-risk compliance warning")
     p_ops.add_argument("--timeout", type=int, default=180, help="QR login wait timeout in seconds (default: 180)")
 
+    p_mem = sub.add_parser(
+        "memory",
+        help="Bi-temporal cross-episode memory & prediction ledger: ingest, recall, ledger, resolve, set-bvid, stats",
+    )
+    p_mem.add_argument(
+        "memory_action",
+        choices=("ingest", "recall", "ledger", "resolve", "set-bvid", "stats"),
+        help="Memory system action",
+    )
+    p_mem.add_argument("--db", type=Path, default=None, help="Path to SQLite memory DB (default: data/memory/channel_memory.db)")
+    p_mem.add_argument("--episode-dir", type=Path, default=None, help="Episode directory to ingest")
+    p_mem.add_argument("--show", choices=("guancha", "brief"), default="guancha", help="Show type for ingest")
+    p_mem.add_argument("--episode-id", default=None, help="Episode ID (for ingest / set-bvid / exclude)")
+    p_mem.add_argument("--episode-num", type=int, default=None, help="Issue number (for ingest)")
+    p_mem.add_argument("--bvid", default="", help="Bilibili BV ID (for ingest / set-bvid)")
+    p_mem.add_argument("--query", default="", help="New topic or news text to recall related prior episodes")
+    p_mem.add_argument("--top-k", type=int, default=3, help="Max related episodes to recall (default: 3)")
+    p_mem.add_argument("--out", type=Path, default=None, help="Optional Markdown output path (for recall / ledger)")
+    p_mem.add_argument("--status", choices=("open", "verified", "falsified", "superseded", "all"), default="open", help="Claim status filter or target status")
+    p_mem.add_argument("--claim-id", type=int, default=None, help="Claim ID to resolve")
+    p_mem.add_argument("--by-episode", default="", help="Episode ID that verified/falsified a prior claim")
+    p_mem.add_argument("--note", default="", help="Resolution note (for resolve)")
+
     p_comm = sub.add_parser(
         "commentary",
         help="Long-form commentary (《引线观察》) tools: audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render",
@@ -1216,7 +1239,8 @@ def main(argv: list[str] | None = None) -> int:
             if not mp4s:
                 print(json.dumps({"ok": False, "error": f"目录中未找到 .mp4 成片: {out_dir}"}, ensure_ascii=False))
                 return 2
-            covers = sorted(out_dir.glob("cover_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+            cover_16x9 = out_dir / "cover_16x9.png"
+            covers = [cover_16x9] if cover_16x9.is_file() else sorted(out_dir.glob("cover_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
             desc_candidates = [
                 out_dir / "publish_pack" / "bilibili_description.txt",
                 out_dir / "bilibili_description.txt",
@@ -1251,6 +1275,97 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
+
+    if args.command == "memory":
+        from citeline.memory import (
+            ChannelMemoryStore,
+            export_prediction_ledger,
+            ingest_brief_episode,
+            ingest_commentary_episode,
+            recall_related_memory,
+            render_callback_brief,
+        )
+
+        mstore = ChannelMemoryStore(args.db)
+        if args.memory_action == "stats":
+            print(json.dumps(mstore.stats(), ensure_ascii=False, indent=2))
+            return 0
+        if args.memory_action == "ingest":
+            if args.episode_dir is None or not args.episode_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "ingest 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            if args.show == "brief":
+                res = ingest_brief_episode(mstore, args.episode_dir, bvid=args.bvid)
+            else:
+                res = ingest_commentary_episode(
+                    mstore,
+                    args.episode_dir,
+                    episode_id=args.episode_id,
+                    episode_num=args.episode_num,
+                    bvid=args.bvid,
+                )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.memory_action == "recall":
+            if not args.query.strip():
+                print(json.dumps({"ok": False, "error": "recall 需要提供 --query"}, ensure_ascii=False))
+                return 2
+            matches = recall_related_memory(
+                mstore,
+                args.query,
+                exclude_episode_id=args.episode_id or "",
+                top_k=args.top_k,
+            )
+            brief_md = render_callback_brief(args.query, matches)
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(brief_md, encoding="utf-8")
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "query": args.query,
+                        "match_count": len(matches),
+                        "out": str(args.out) if args.out else None,
+                        "matches": matches,
+                        "callback_brief_preview": brief_md[:1200],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if args.memory_action == "ledger":
+            md_text = export_prediction_ledger(mstore, status=args.status)
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(md_text, encoding="utf-8")
+                print(json.dumps({"ok": True, "status": args.status, "out": str(args.out)}, ensure_ascii=False, indent=2))
+            else:
+                print(md_text)
+            return 0
+        if args.memory_action == "resolve":
+            if args.claim_id is None or args.status == "all":
+                print(json.dumps({"ok": False, "error": "resolve 需要 --claim-id 与有效 --status (verified/falsified/superseded/open)"}, ensure_ascii=False))
+                return 2
+            updated = mstore.resolve_claim(
+                args.claim_id,
+                status=args.status,
+                resolved_by_episode_id=args.by_episode,
+                resolution_note=args.note,
+            )
+            if updated is None:
+                print(json.dumps({"ok": False, "error": f"未找到 claim_id={args.claim_id}"}, ensure_ascii=False))
+                return 1
+            print(json.dumps({"ok": True, "claim": updated}, ensure_ascii=False, indent=2))
+            return 0
+        if args.memory_action == "set-bvid":
+            if not args.episode_id or not args.bvid.strip():
+                print(json.dumps({"ok": False, "error": "set-bvid 需要 --episode-id 与 --bvid"}, ensure_ascii=False))
+                return 2
+            ok = mstore.set_episode_bvid(args.episode_id, args.bvid)
+            print(json.dumps({"ok": ok, "episode_id": args.episode_id, "bvid": args.bvid}, ensure_ascii=False))
+            return 0 if ok else 1
 
     if args.command == "run":
         if not (cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model):
