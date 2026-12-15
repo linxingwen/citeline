@@ -45,12 +45,17 @@ DEFAULT_PROFILE: dict[str, Any] = {
         },
     },
     "audio": {
-        "max_tts_chunk_len": 52,
+        "max_tts_chunk_len": 72,
         "intro_pad_sec": 0.30,
-        "pause_speaker_switch_sec": 0.45,
-        "pause_paragraph_sec": 0.34,
-        "pause_sentence_sec": 0.22,
-        "pause_intra_sentence_sec": 0.13,
+        "pause_speaker_switch_sec": 0.38,
+        "pause_paragraph_sec": 0.32,
+        "pause_sentence_sec": 0.20,
+        "pause_intra_sentence_sec": 0.09,
+        "trim_silence_db": -40.0,
+        "trim_pad_ms": 22.0,
+        "edge_fade_ms": 12.0,
+        "min_cps_guard": 2.1,
+        "max_cps_guard": 8.5,
         "whisper_model_size": "base",
         "whisper_onset_lead_sec": 0.12,
         "peak_ceiling_db": -1.0,
@@ -91,37 +96,211 @@ def load_pronunciation_dict(path: Path | None) -> dict[str, str]:
     return {str(k): str(v) for k, v in data.items()}
 
 
+_ZH_DIGITS = "零一二三四五六七八九"
+_ZH_SMALL_UNITS = ("", "十", "百", "千")
+_ZH_BIG_UNITS = ("", "万", "亿", "兆")
+
+
+def int_to_zh(n: int) -> str:
+    """Convert a non-negative integer to natural spoken Mandarin Chinese."""
+    if n < 0:
+        return "负" + int_to_zh(-n)
+    if n == 0:
+        return "零"
+    if n < 10:
+        return _ZH_DIGITS[n]
+
+    def _four_digits_to_zh(num: int) -> str:
+        out: list[str] = []
+        zero_pending = False
+        for pos in range(3, -1, -1):
+            d = (num // (10**pos)) % 10
+            if d == 0:
+                if out:
+                    zero_pending = True
+            else:
+                if zero_pending:
+                    out.append("零")
+                    zero_pending = False
+                out.append(_ZH_DIGITS[d] + _ZH_SMALL_UNITS[pos])
+        return "".join(out)
+
+    groups: list[int] = []
+    rem = n
+    while rem > 0:
+        groups.append(rem % 10000)
+        rem //= 10000
+
+    parts: list[str] = []
+    need_zero = False
+    for idx in range(len(groups) - 1, -1, -1):
+        g = groups[idx]
+        if g == 0:
+            if parts:
+                need_zero = True
+            continue
+        seg = _four_digits_to_zh(g)
+        if parts and (need_zero or g < 1000):
+            parts.append("零")
+        need_zero = False
+        parts.append(seg + _ZH_BIG_UNITS[idx])
+
+    res = "".join(parts)
+    # Natural Mandarin drops leading '一' for 10..19 (e.g. 12 -> 十二, not 一十二)
+    if res.startswith("一十"):
+        res = res[1:]
+    return res
+
+
+def num_str_to_zh(num_str: str) -> str:
+    """Convert an Arabic integer/decimal string (optional leading '-' and commas) to spoken Chinese."""
+    clean = num_str.replace(",", "").strip()
+    if not clean:
+        return ""
+    neg = False
+    if clean.startswith("-"):
+        neg = True
+        clean = clean[1:]
+    if "." in clean:
+        int_part, frac_part = clean.split(".", 1)
+        int_zh = int_to_zh(int(int_part)) if int_part else "零"
+        frac_zh = frac_part.translate(YEAR_DIGITS)
+        res = f"{int_zh}点{frac_zh}"
+    else:
+        res = int_to_zh(int(clean))
+    return ("负" + res) if neg else res
+
+
 def to_pronunciation(text: str, extra_replacements: dict[str, str] | None = None) -> str:
-    """Convert display sentence to smooth Chinese TTS pronunciation track (universal rules)."""
+    """Convert display sentence to pure-Chinese spoken TTS pronunciation track.
+
+    Proactively eliminates mixed Chinese+Arabic script boundaries (e.g. `百分之100` -> `百分之一百`,
+    `50%增值税` -> `百分之五十增值税`) that trigger stutters or mid-phrase pauses in zero-shot
+    TTS models like OmniVoice.
+    """
     s = text
-    # Remove spaces between CJK characters and ASCII/digits first so downstream Chinese replacements leave no stray gaps
+
+    # 1. Remove spaces between CJK characters and ASCII/digits first
     s = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\dA-Za-z])", "", s)
     s = re.sub(r"(?<=[\dA-Za-z])\s+(?=[\u4e00-\u9fff])", "", s)
-    # Percentage and per-mille -> spoken Chinese '百分之' / '千分之' so TTS never drops '%'
-    s = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"百分之\1", s)
-    s = re.sub(r"(\d+(?:\.\d+)?)\s*‰", r"千分之\1", s)
-    # Four-digit years -> Chinese digit reading (e.g. 2024 年 -> 二零二四年)
-    s = re.sub(r"(?<!\d)(19\d{2}|20\d{2})\s*年", lambda m: m.group(1).translate(YEAR_DIGITS) + "年", s)
-    # Spoken Mandarin quantifier rule: '2' + quantifier -> '两' (excludes 2月, 2.0, 10.2%)
-    s = re.sub(r"(?<![\d\.])2\s*(岁|点|万|个|名|条|次|年|项|类|种|家|所|起|倍)", r"两\1", s)
 
-    # Apply episode-specific pronunciation overrides if provided
+    # 2. Apply episode-specific pronunciation overrides early so custom terms/acronyms always win
     if extra_replacements:
         for old, new in extra_replacements.items():
             s = s.replace(old, new)
 
-    # Universal punctuation & symbol normalization for natural TTS prosody
+    # 3. Strip thousands commas inside numbers (e.g. 87,051 -> 87051, 1,494.8 -> 1494.8)
+    while True:
+        new_s = re.sub(r"(\d),(\d{3})(?!\d)", r"\1\2", s)
+        if new_s == s:
+            break
+        s = new_s
+
+    # 4. Normalize numeric ranges before digit conversion (e.g. 2023—2025年, 5–8米, 10%–15%, 1000亿–1500亿元)
+    s = re.sub(
+        r"(\d+(?:\.\d+)?(?:[%‰万亿元年米辆家个岁月日])?)\s*[–—\-~～]\s*(\d+(?:\.\d+)?)",
+        r"\1到\2",
+        s,
+    )
+
+    # 5. Four-digit years -> digit-by-digit Mandarin (e.g. 2027年 -> 二零二七年, 2023到2025年 -> 二零二三到二零二五年)
+    s = re.sub(
+        r"(?<!\d)(19\d{2}|20\d{2})(?=\s*(?:年|到(?:19\d{2}|20\d{2})年))",
+        lambda m: m.group(1).translate(YEAR_DIGITS),
+        s,
+    )
+
+    # 6. Ratios (e.g. 85:15 -> 八十五比十五) and simple fractions (e.g. 3/4 -> 四分之三)
+    s = re.sub(
+        r"(?<!\d)(\d{1,3})\s*[:：]\s*(\d{1,3})(?!\d)",
+        lambda m: f"{int_to_zh(int(m.group(1)))}比{int_to_zh(int(m.group(2)))}",
+        s,
+    )
+    s = re.sub(
+        r"(?<!\d)(\d{1,2})\s*/\s*(\d{1,2})(?!\d)",
+        lambda m: f"{int_to_zh(int(m.group(2)))}分之{int_to_zh(int(m.group(1)))}",
+        s,
+    )
+
+    # 7. Percentages and per-mille -> PURE Chinese spoken words (never '百分之100')
+    s = re.sub(
+        r"(-?\d+(?:\.\d+)?)\s*%",
+        lambda m: (
+            f"负百分之{num_str_to_zh(m.group(1)[1:])}"
+            if m.group(1).startswith("-")
+            else f"百分之{num_str_to_zh(m.group(1))}"
+        ),
+        s,
+    )
+    s = re.sub(
+        r"(-?\d+(?:\.\d+)?)\s*‰",
+        lambda m: (
+            f"负千分之{num_str_to_zh(m.group(1)[1:])}"
+            if m.group(1).startswith("-")
+            else f"千分之{num_str_to_zh(m.group(1))}"
+        ),
+        s,
+    )
+
+    # 8. Spoken Mandarin quantifier rule: standalone '2' + quantifier -> '两' (excludes 2月, 2.0, 第2)
+    s = re.sub(
+        r"(?<![\d\.第])2\s*(岁|点|万|亿|个|名|条|次|年|项|类|种|家|所|起|倍|套|笔|道|轮|成|位|米|辆|艘|元)",
+        r"两\1",
+        s,
+    )
+
+    # 9. Insert light pause between quantifier + immediate date digit (e.g. 362只7日 -> 362只，7日)
+    s = re.sub(r"([只名所例条元项])\s*(\d+日)", r"\1，\2", s)
+
+    # 10. Convert all remaining Arabic integers/decimals to pure spoken Chinese
+    s = re.sub(
+        r"(?<![A-Za-z0-9])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9])",
+        lambda m: num_str_to_zh(m.group(1)),
+        s,
+    )
+
+    # 11. Universal punctuation & symbol normalization for smooth zero-shot TTS prosody
     s = s.replace("×", "和")
     s = s.replace("——", "，")
     s = s.replace("：", "，")
-    # Insert light pause between quantifier + immediate date digit (e.g. 362只7日 -> 362只，7日)
-    s = re.sub(r"([只名所例条元项])\s*(\d+日)", r"\1，\2", s)
+    # Convert parenthetical notes into smooth comma clauses
+    s = re.sub(r"[（(]([^（）()]+)[）)]", r"，\1，", s)
+    # Strip quotation and book-title brackets that cause subtle token-boundary pauses
+    s = re.sub(r"[“”‘’《》【】「」『』]", "", s)
+    # Collapse repeated commas/pauses and tidy boundary punctuation
+    s = re.sub(r"[，,]{2,}", "，", s)
+    s = re.sub(r"，([。！？；])", r"\1", s)
+    s = re.sub(r"^，+", "", s)
     return s.strip()
 
 
-def split_prosodic_chunks(paragraph: str, max_tts_len: int = 52) -> list[tuple[str, list[int]]]:
-    """Split a paragraph into natural broadcast TTS chunks (strictly <= max_tts_len at punctuation
-    boundaries) to prevent dropped syllables on overly long sentences.
+def _balanced_comma_split(text: str, max_len: int) -> list[str]:
+    """Split an overly long clause at the comma closest to its midpoint (recursively)
+    so zero-shot TTS never receives an imbalanced 50+6 stub.
+    """
+    text = text.strip()
+    if len(text) <= max_len:
+        return [text] if text else []
+    comma_positions = [m.end() for m in re.finditer(r"，", text)]
+    if not comma_positions:
+        return [text]
+    mid = len(text) / 2.0
+    best_pos = min(comma_positions, key=lambda p: abs(p - mid))
+    left = text[:best_pos].strip()
+    right = text[best_pos:].strip()
+    if not left or not right:
+        return [text]
+    return _balanced_comma_split(left, max_len) + _balanced_comma_split(right, max_len)
+
+
+def split_prosodic_chunks(paragraph: str, max_tts_len: int = 72) -> list[tuple[str, list[int]]]:
+    """Split a paragraph into prosody-safe TTS chunks (target <= max_tts_len, default 72).
+
+    Key rules:
+    - Never hard-split on colon `：` (keeps lead-in + payload in one natural breath).
+    - Prefer keeping full sentences intact when <= max_tts_len.
+    - When splitting long sentences, split on `；` first, then balanced midpoint commas.
+    - Merge short trailing fragments (<= 12 chars) into their neighbor to avoid zero-shot speed spikes.
     """
     raw_chunks = re.findall(r"[^。！？]+[。！？]+(?:[”’])?(?:\[\d+\])*", paragraph)
     if not raw_chunks:
@@ -139,34 +318,24 @@ def split_prosodic_chunks(paragraph: str, max_tts_len: int = 52) -> list[tuple[s
         if len(clean) <= max_tts_len:
             sub_parts = [clean]
         else:
-            major = [s.strip() for s in re.split(r"(?<=[；：])|——", clean) if s.strip()]
+            # Split on semicolon first (never on colon `:`), then balanced midpoint commas
+            major = [s.strip() for s in re.split(r"(?<=；)", clean) if s.strip()]
             sub_parts = []
             for mseg in major:
                 if len(mseg) <= max_tts_len:
                     sub_parts.append(mseg)
                 else:
-                    commas = [c.strip() for c in re.split(r"(?<=，)", mseg) if c.strip()]
-                    buf = ""
-                    for c in commas:
-                        if not buf:
-                            buf = c
-                        elif len(buf) + len(c) <= max_tts_len:
-                            buf += c
-                        else:
-                            sub_parts.append(buf)
-                            buf = c
-                    if buf:
-                        sub_parts.append(buf)
+                    sub_parts.extend(_balanced_comma_split(mseg, max_tts_len))
 
         merged_subs: list[str] = []
         for sp in sub_parts:
-            if merged_subs and len(sp) <= 8:
+            if merged_subs and len(sp) <= 12:
                 merged_subs[-1] += sp
             else:
                 merged_subs.append(sp)
 
         for sp in merged_subs:
-            if out and len(sp) <= 8:
+            if out and len(sp) <= 12:
                 prev_txt, prev_cites = out[-1]
                 out[-1] = (prev_txt + sp, sorted(set(prev_cites + cites)))
             else:
@@ -181,7 +350,7 @@ def parse_dual_host_script(
     right_name: str = "大维",
     left_id: str = "xiaoxia",
     right_id: str = "dawei",
-    max_tts_len: int = 52,
+    max_tts_len: int = 72,
     extra_replacements: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse a Markdown dual-host script (`**大维**：...` / `**小夏**：...`) into TTS chunks."""
@@ -209,6 +378,85 @@ def parse_dual_host_script(
                     }
                 )
     return items
+
+
+def trim_edge_silence(
+    samples: np.ndarray,
+    sr: int,
+    *,
+    threshold_db: float = -40.0,
+    pad_ms: float = 22.0,
+    frame_ms: float = 10.0,
+) -> np.ndarray:
+    """Trim unpredictable leading/trailing dead air from a TTS chunk using RMS frames
+    while keeping `pad_ms` natural breath margin on both ends.
+    """
+    if len(samples) == 0:
+        return samples.astype(np.float32)
+    frame_len = max(1, int(round(sr * frame_ms / 1000.0)))
+    thresh = 10.0 ** (threshold_db / 20.0)
+    n_frames = max(1, len(samples) // frame_len)
+    active_frames: list[int] = []
+    for i in range(n_frames):
+        seg = samples[i * frame_len : (i + 1) * frame_len]
+        rms = float(np.sqrt(np.mean(seg**2)))
+        if rms >= thresh:
+            active_frames.append(i)
+    if not active_frames:
+        return samples.astype(np.float32)
+    pad_samples = int(round(sr * pad_ms / 1000.0))
+    start = max(0, active_frames[0] * frame_len - pad_samples)
+    end = min(len(samples), (active_frames[-1] + 1) * frame_len + pad_samples)
+    if end <= start:
+        return samples.astype(np.float32)
+    return samples[start:end].astype(np.float32)
+
+
+def apply_edge_fade(
+    samples: np.ndarray,
+    sr: int,
+    *,
+    fade_ms: float = 12.0,
+) -> np.ndarray:
+    """Apply gentle linear fade-in and fade-out at chunk boundaries to prevent splice clicks."""
+    if len(samples) == 0 or fade_ms <= 0:
+        return samples.astype(np.float32)
+    out = samples.astype(np.float32, copy=True)
+    fade_n = min(len(out) // 2, int(round(sr * fade_ms / 1000.0)))
+    if fade_n > 1:
+        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        out[:fade_n] *= ramp
+        out[-fade_n:] *= ramp[::-1]
+    return out
+
+
+def count_spoken_chars(pron_text: str) -> int:
+    """Count meaningful spoken Chinese/alphanumeric units for speech-rate sanity checks."""
+    return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", pron_text))
+
+
+def check_chunk_speech_rate(
+    pron_text: str,
+    dur_sec: float,
+    *,
+    min_cps: float = 2.1,
+    max_cps: float = 8.5,
+) -> tuple[bool, float, str]:
+    """Check whether a synthesized chunk's speech rate is within natural broadcast bounds.
+
+    Returns (is_anomaly, cps, reason).
+    - cps > max_cps: likely swallowed/dropped words.
+    - cps < min_cps: likely hallucinated repetition or long trailing stall.
+    """
+    chars = count_spoken_chars(pron_text)
+    if chars < 6 or dur_sec <= 0.05:
+        return False, round(chars / max(dur_sec, 0.05), 2), "ok"
+    cps = round(chars / dur_sec, 2)
+    if cps > max_cps:
+        return True, cps, f"too_fast_dropped_words ({cps} cps > {max_cps})"
+    if cps < min_cps:
+        return True, cps, f"too_slow_stutter_or_stall ({cps} cps < {min_cps})"
+    return False, cps, "ok"
 
 
 def normalize_speaker_wave(
@@ -279,10 +527,18 @@ def _synth_speaker_batch(
     omnivoice_python: str,
     omnivoice_tts: str,
     peak_ceiling_db: float = -1.0,
-) -> dict[str, dict[str, Any]]:
-    txt_path = audio_dir / f"batch_{speaker}.txt"
-    wav_path = audio_dir / f"batch_{speaker}.wav"
-    tl_path = audio_dir / f"batch_{speaker}_timeline.json"
+    trim_silence_db: float = -40.0,
+    trim_pad_ms: float = 22.0,
+    edge_fade_ms: float = 12.0,
+    min_cps_guard: float = 2.1,
+    max_cps_guard: float = 8.5,
+    batch_tag: str = "",
+    allow_retry: bool = True,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    suffix = f"_{batch_tag}" if batch_tag else ""
+    txt_path = audio_dir / f"batch_{speaker}{suffix}.txt"
+    wav_path = audio_dir / f"batch_{speaker}{suffix}.wav"
+    tl_path = audio_dir / f"batch_{speaker}{suffix}_timeline.json"
 
     lines = [f"{it['display']} || {it['pron']}" for it in speaker_items]
     txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -305,7 +561,7 @@ def _synth_speaker_batch(
         "--timeline",
         str(tl_path),
     ]
-    log_path = audio_dir / f"tts_{speaker}.log"
+    log_path = audio_dir / f"tts_{speaker}{suffix}.log"
     with log_path.open("w", encoding="utf-8") as lf:
         proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, check=False)
     if proc.returncode != 0:
@@ -327,13 +583,84 @@ def _synth_speaker_batch(
         peak_ceiling_db=peak_ceiling_db,
     )
     out_map: dict[str, dict[str, Any]] = {}
+    anomalies: list[dict[str, Any]] = []
+    retry_items: list[dict[str, Any]] = []
+
     for it, ent in zip(speaker_items, entries):
         a = float(ent.get("start", ent.get("a", 0.0)))
         b = float(ent.get("end", ent.get("b", a)))
         i0 = max(0, int(round(a * sr)))
         i1 = min(len(full_wave), int(round(b * sr)))
-        out_map[it["id"]] = {"sr": sr, "wave": full_wave[i0:i1], "dur": (i1 - i0) / sr}
-    return out_map
+        seg = trim_edge_silence(
+            full_wave[i0:i1],
+            sr,
+            threshold_db=trim_silence_db,
+            pad_ms=trim_pad_ms,
+        )
+        seg = apply_edge_fade(seg, sr, fade_ms=edge_fade_ms)
+        dur = len(seg) / sr
+        is_bad, cps, reason = check_chunk_speech_rate(
+            it["pron"],
+            dur,
+            min_cps=min_cps_guard,
+            max_cps=max_cps_guard,
+        )
+        out_map[it["id"]] = {"sr": sr, "wave": seg, "dur": dur, "cps": cps}
+        if is_bad:
+            anomalies.append(
+                {
+                    "id": it["id"],
+                    "speaker": speaker,
+                    "cps": cps,
+                    "dur_sec": round(dur, 3),
+                    "reason": reason,
+                    "pron": it["pron"],
+                    "retried": False,
+                }
+            )
+            if allow_retry:
+                retry_it = dict(it)
+                # Slightly adjust trailing punctuation to bust stale cache & nudge prosody
+                pron_clean = it["pron"].rstrip("。！？，")
+                retry_it["pron"] = pron_clean + "。"
+                retry_items.append(retry_it)
+
+    # Auto-retry flagged chunks once in an isolated cache dir and keep whichever is closer to ~4.6 cps
+    if allow_retry and retry_items:
+        retry_cache = cache_dir / "_retry"
+        retry_cache.mkdir(parents=True, exist_ok=True)
+        retry_map, _ = _synth_speaker_batch(
+            speaker,
+            retry_items,
+            host_cfg=host_cfg,
+            audio_dir=audio_dir,
+            cache_dir=retry_cache,
+            omnivoice_python=omnivoice_python,
+            omnivoice_tts=omnivoice_tts,
+            peak_ceiling_db=peak_ceiling_db,
+            trim_silence_db=trim_silence_db,
+            trim_pad_ms=trim_pad_ms,
+            edge_fade_ms=edge_fade_ms,
+            min_cps_guard=min_cps_guard,
+            max_cps_guard=max_cps_guard,
+            batch_tag="retry",
+            allow_retry=False,
+        )
+        target_cps = 4.6
+        for anom in anomalies:
+            cid = anom["id"]
+            if cid in retry_map:
+                orig = out_map[cid]
+                cand = retry_map[cid]
+                anom["retried"] = True
+                anom["retry_cps"] = cand["cps"]
+                if abs(cand["cps"] - target_cps) < abs(orig["cps"] - target_cps):
+                    out_map[cid] = cand
+                    anom["adopted_retry"] = True
+                else:
+                    anom["adopted_retry"] = False
+
+    return out_map, anomalies
 
 
 def produce_commentary_audio(
@@ -381,21 +708,27 @@ def produce_commentary_audio(
         by_spk[it["speaker"]].append(it)
 
     wav_map: dict[str, dict[str, Any]] = {}
+    qa_anomalies: list[dict[str, Any]] = []
     for spk, spk_items in by_spk.items():
         if not spk_items:
             continue
-        wav_map.update(
-            _synth_speaker_batch(
-                spk,
-                spk_items,
-                host_cfg=host_cfgs[spk],
-                audio_dir=out_dir,
-                cache_dir=cache_dir,
-                omnivoice_python=py_exe,
-                omnivoice_tts=tts_script,
-                peak_ceiling_db=float(aud_cfg["peak_ceiling_db"]),
-            )
+        spk_map, spk_anoms = _synth_speaker_batch(
+            spk,
+            spk_items,
+            host_cfg=host_cfgs[spk],
+            audio_dir=out_dir,
+            cache_dir=cache_dir,
+            omnivoice_python=py_exe,
+            omnivoice_tts=tts_script,
+            peak_ceiling_db=float(aud_cfg["peak_ceiling_db"]),
+            trim_silence_db=float(aud_cfg.get("trim_silence_db", -40.0)),
+            trim_pad_ms=float(aud_cfg.get("trim_pad_ms", 22.0)),
+            edge_fade_ms=float(aud_cfg.get("edge_fade_ms", 12.0)),
+            min_cps_guard=float(aud_cfg.get("min_cps_guard", 2.1)),
+            max_cps_guard=float(aud_cfg.get("max_cps_guard", 8.5)),
         )
+        wav_map.update(spk_map)
+        qa_anomalies.extend(spk_anoms)
 
     sr = next(iter(wav_map.values()))["sr"]
     stitched: list[np.ndarray] = []
@@ -466,6 +799,11 @@ def produce_commentary_audio(
         "topic": topic or script_md.stem,
         "sample_rate": sr,
         "duration_sec": round(len(full_audio) / sr, 3),
+        "audio_qa_report": {
+            "total_chunks": len(items),
+            "anomaly_count": len(qa_anomalies),
+            "anomalies": qa_anomalies,
+        },
         "sentences": manifest_sentences,
     }
 

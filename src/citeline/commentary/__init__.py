@@ -16,6 +16,14 @@ from .cover import (
     build_commentary_cover_html,
     generate_commentary_covers,
 )
+from .evidence import capture_official_redline_card
+from .publish_pack import build_commentary_publish_pack, compute_chapter_timestamps
+from .retro import (
+    bootstrap_rubric_from_archive,
+    load_our_topics_from_json,
+    run_commentary_retro,
+    score_candidate_with_rubric,
+)
 from .subtitles import (
     format_broadcast_subtitle,
     rebuild_single_line_manifest,

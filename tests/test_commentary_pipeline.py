@@ -128,15 +128,41 @@ def test_card_builders_pass_visual_gate(tmp_path: Path):
 def test_audio_pronunciation_chunking_and_loudness_norm(tmp_path: Path):
     import numpy as np
     from citeline.commentary.audio import (
+        apply_edge_fade,
+        check_chunk_speech_rate,
         load_commentary_profile,
         normalize_speaker_wave,
         parse_dual_host_script,
+        split_prosodic_chunks,
         to_pronunciation,
+        trim_edge_silence,
     )
 
-    assert to_pronunciation("2024 年判医院担责 85%，收治 2 岁男童") == "二零二四年判医院担责百分之85，收治两岁男童"
-    assert to_pronunciation("2月，2.0版，10.2%") == "2月，2.0版，百分之10.2"
+    assert to_pronunciation("2024 年判医院担责 85%，收治 2 岁男童") == "二零二四年判医院担责百分之八十五，收治两岁男童"
+    assert to_pronunciation("2月，2.0版，10.2%") == "二月，二点零版，百分之十点二"
+    assert to_pronunciation("国务院国发85号文把消费税划为100%中央固定收入") == "国务院国发八十五号文把消费税划为百分之一百中央固定收入"
+    assert to_pronunciation("50%增值税按生产地征收、40%企业所得税") == "百分之五十增值税按生产地征收、百分之四十企业所得税"
+    assert to_pronunciation("87,051亿元，5–8米，2023—2025年，-25.5%") == "八万七千零五十一亿元，五到八米，二零二三到二零二五年，负百分之二十五点五"
     assert to_pronunciation("测试 BMJ Open", {"BMJ Open": "英国医学杂志开放版"}) == "测试英国医学杂志开放版"
+
+    # Colon should NOT hard-split a <= 72 char sentence into two TTS calls
+    colon_chunks = split_prosodic_chunks("先说结论，这种判断漏掉了最关键的前提：2027年1月1日落地的是征收环节后移。", max_tts_len=72)
+    assert len(colon_chunks) == 1
+
+    # Silence trim & edge fade check
+    sr = 16000
+    t = np.linspace(0, 0.5, sr // 2, dtype=np.float32)
+    tone = 0.2 * np.sin(2 * np.pi * 440 * t)
+    padded = np.concatenate([np.zeros(sr // 2, dtype=np.float32), tone, np.zeros(sr // 2, dtype=np.float32)])
+    trimmed = trim_edge_silence(padded, sr, threshold_db=-40.0, pad_ms=20.0)
+    assert len(trimmed) < len(padded) * 0.7
+    faded = apply_edge_fade(trimmed, sr, fade_ms=10.0)
+    assert abs(float(faded[0])) < 1e-6 and abs(float(faded[-1])) < 1e-6
+
+    # Speech-rate anomaly guard check
+    assert check_chunk_speech_rate("这是一句正常语速的中文播报句子。", 3.2)[0] is False
+    assert check_chunk_speech_rate("这是一句被吞掉很多字的极快异常测试句。", 1.0)[0] is True
+    assert check_chunk_speech_rate("这是一句出现复读拖音的超慢测试句。", 12.0)[0] is True
 
     md = tmp_path / "script.md"
     md.write_text(
@@ -219,3 +245,159 @@ def test_url_resolver_replaces_grounding_redirects_in_json(tmp_path: Path):
     updated = json.loads(out.read_text(encoding="utf-8"))
     assert updated["facts"][0]["url"] == direct
     assert updated["facts"][1]["url"] == direct
+
+
+def test_commentary_retro_bootstrap_and_dynamic_rubric_update(tmp_path: Path):
+    from citeline.commentary.retro import (
+        bootstrap_rubric_from_archive,
+        run_commentary_retro,
+        score_candidate_with_rubric,
+    )
+
+    bench = tmp_path / "golden_topics.json"
+    bench.write_text(
+        json.dumps(
+            {
+                "topics": [
+                    {
+                        "show_type": "main",
+                        "episode_num": 1139,
+                        "episode_title": "【睡前消息1139】国民党选举惨败 怪不了别人",
+                        "date": "2026-12-04",
+                        "summary": "国民党九合一选举貌似11:10胜利，实则卖掉了未来",
+                    },
+                    {
+                        "show_type": "main",
+                        "episode_num": 1138,
+                        "episode_title": "【睡前消息1138】美帝国撤退 1岁婴儿硬扛埃博拉",
+                        "date": "2026-12-04",
+                        "summary": "乌干达招募埃博拉疫苗I期志愿者，年龄下限1岁",
+                    },
+                    {
+                        "show_type": "main",
+                        "episode_num": 1137,
+                        "episode_title": "【睡前消息1137】电池配维C 国产AI审论文",
+                        "date": "2026-12-04",
+                        "summary": "上海人工智能实验室书生AI发现储能电池加维生素C提升性能，获科技奖",
+                    },
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rubric_path = tmp_path / "commentary_rubric.json"
+    rubric = bootstrap_rubric_from_archive(bench, rubric_path)
+    assert rubric["version"] == 1
+    assert rubric["source_episodes_analyzed"] == 3
+    assert rubric_path.is_file()
+
+    ours = [
+        {
+            "title": "国产AI实验室给储能电池配维C拿了科技奖，科研范式真变了吗",
+            "summary": "上海人工智能实验室书生AI发现电池添加剂，引发学界关于AI科研效率与制度考核的争议",
+            "date": "2026-12-10",
+        },
+        {
+            "title": "全国医保DRG2.0改革落地：基层医院亏损30%与财政补贴缺口谁来兜底",
+            "summary": "医保支付制度改革与财政预算博弈导致多地医院出现亏损反差",
+            "date": "2026-12-12",
+        },
+    ]
+    sc = score_candidate_with_rubric(ours[1], rubric)
+    assert sc["score"] >= 45.0
+    assert sc["stale_warning"] is False
+
+    report_md = tmp_path / "retro.md"
+    res = run_commentary_retro(
+        ours,
+        benchmark_path=bench,
+        rubric_path=rubric_path,
+        peer_count=3,
+        apply_update=True,
+        report_md_path=report_md,
+    )
+    assert res["rubric_version"] == 2
+    assert len(res["matched_hits"]) == 1
+    assert len(res["peer_blind_spots"]) == 2
+    assert len(res["differentiation_wins"]) == 1
+    assert report_md.is_file()
+    updated_rubric = json.loads(rubric_path.read_text(encoding="utf-8"))
+    assert updated_rubric["version"] == 2
+    assert len(updated_rubric["history_log"]) == 2
+
+
+def test_commentary_publish_pack_and_shortlist_retro_loader(tmp_path: Path):
+    from citeline.commentary.publish_pack import build_commentary_publish_pack
+    from citeline.commentary.retro import load_our_topics_from_json
+
+    ep_dir = tmp_path / "ep01"
+    (ep_dir / "audio").mkdir(parents=True)
+    (ep_dir / "storyboard.json").write_text(
+        json.dumps(
+            {
+                "chapters": [
+                    {"id": 1, "label": "核心冲突", "turns": [1]},
+                    {"id": 2, "label": "数据算账", "turns": [2]},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ep_dir / "audio/vo_manifest.json").write_text(
+        json.dumps(
+            {
+                "topic": "测试深度社论",
+                "duration_sec": 300.0,
+                "sentences": [
+                    {"id": "S001_1", "turn_idx": 1, "a": 0.0, "b": 125.0, "text": "开场"},
+                    {"id": "S002_1", "turn_idx": 2, "a": 125.0, "b": 300.0, "text": "算账"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ep_dir / "verified_facts.json").write_text(
+        json.dumps(
+            {
+                "topic": "测试深度社论",
+                "facts": [
+                    {"id": "F1", "source": "国家卫健委公报", "url": "https://www.nhc.gov.cn/demo/2025.html"},
+                    {"id": "F2", "source": "重复链接测试", "url": "https://www.nhc.gov.cn/demo/2025.html"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    pack = build_commentary_publish_pack(ep_dir)
+    assert pack["chapter_count"] == 2
+    assert pack["reference_count"] == 1
+    desc = Path(pack["description_path"]).read_text(encoding="utf-8")
+    assert "00:00 核心冲突" in desc
+    assert "02:05 数据算账" in desc
+    assert "[1] 国家卫健委公报 https://www.nhc.gov.cn/demo/2025.html" in desc
+
+    # Verify shortlist raw JSON format loads directly into retro
+    sl_json = tmp_path / "shortlist.json"
+    sl_json.write_text(
+        json.dumps(
+            {
+                "candidates": [
+                    {
+                        "headline": "医保DRG改革新规落地",
+                        "rationale": "全国基层医院财政补贴反差",
+                        "latest_at": "2026-12-14T08:00:00Z",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_our_topics_from_json(sl_json)
+    assert len(loaded) == 1
+    assert loaded[0]["title"] == "医保DRG改革新规落地"
+    assert loaded[0]["date"] == "2026-12-14"

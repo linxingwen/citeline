@@ -13,16 +13,75 @@ import ast
 import json
 import operator
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from citeline.research.url_resolver import is_redirect_wrapper_url
+
 # Matches numeric tokens tied to factual units/metrics (excludes bare rhetorical ordinals like "第一", "三个老师").
 NUMBER_WITH_UNIT_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])"
-    r"(\d+(?:\.\d+)?)"
+    r"(?<![A-Za-z0-9_.,])"
+    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
     r"\s*"
-    r"(亿元|万元|万件|万人|万所|万|亿|元|块钱|块|毛|分|%|千卡|kcal|大卡|克|g|斤|公斤|kg|分钟|秒|小时|年|月|日|号令|号|条|所|件)"
+    r"(亿元|万元|万件|万人|万所|万|亿|元|块钱|块|毛|分|%|‰|倍|岁半|岁|名|例|起|次|家|"
+    r"美元|欧元|港元|日元|平方米|公顷|亩|吨|台|辆|座|份|项|户|"
+    r"千卡|kcal|大卡|克|g|斤|公斤|kg|分钟|秒|小时|年|月|日|号令|号|条|所|件)"
+)
+
+# Secondary news-aggregator domains that should trigger a WARN urging primary-source replacement
+AGGREGATOR_DOMAINS: tuple[str, ...] = (
+    "sohu.com",
+    "163.com",
+    "donews.com",
+    "baijiahao.baidu.com",
+    "toutiao.com",
+    "sina.cn",
+)
+# High-frequency Chinese AI-cliché / mechanical prose patterns (emits STYLE WARN for human/editor review).
+# Synthesized from open-source Chinese De-AI guides (Humanizer-zh, plainspoken-writing, anti-vibe-writing)
+# while strictly avoiding false positives on legitimate fiscal/legal/policy terminology.
+AI_CLICHE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "咨询/研报大词",
+        re.compile(
+            r"(?:底层逻辑|底层教训|赋能|组合拳|制度错位|安全冗余|生态约束|万能胶|"
+            r"直接抓手|核心抓手|重要抓手|有力抓手|撬动|前置硬锁|票表比对闭环|计税基数|"
+            r"里程碑式|深刻变革|生动写照|全方位|多维度|注入强劲动能|谱写[^，。！？]{0,4}篇章)"
+        ),
+    ),
+    (
+        "假深刻万能动词",
+        re.compile(r"(?:折射出|深刻彰显|充分彰显|深刻体现)"),
+    ),
+    (
+        "废话过渡/写稿自白腔",
+        re.compile(
+            r"(?:值得一提的是|不可否认的是|毫无疑问|总而言之|综上所述|归根结底|说到底|"
+            r"先说结论|实事求是地说|这里不能一概而论|答案一目了然|这就有意思了|"
+            r"背后有一条[^，。！？]{0,12}(?:规律|逻辑)|"
+            r"补一句严谨的口径|严谨交代一个[^，。！？]{1,8}|先交代一个[^，。！？]{1,8})"
+        ),
+    ),
+    (
+        "人机开场/自媒体腔",
+        re.compile(
+            r"(?:撕掉滤镜|把[^，。！？]{0,14}摆上桌面|把时间轴拉回|下一盘什么棋|算一道账|看清了吗|"
+            r"让我们拭目以待|共同见证|对此[^，。！？]{0,6}你怎么看)"
+        ),
+    ),
+    (
+        "机械对仗/假两难",
+        re.compile(
+            r"(?:从来不是[^。！？]{2,36}而是|不仅[是要]?[^。！？]{2,32}更是|"
+            r"与其说[^。！？]{2,32}不如说|一方面[^。！？]{4,95}另一方面)"
+        ),
+    ),
+    (
+        "书面嵌套破折号",
+        re.compile(r"——[^。！？\n]{4,40}——"),
+    ),
 )
 
 # Chinese double-quoted spans
@@ -93,17 +152,17 @@ def eval_safe_assertion(expr: str) -> bool:
 
 
 def _norm_text(s: str) -> str:
-    return re.sub(r"\s+", "", s).replace("，", ",").replace("。", ".").strip()
+    return re.sub(r"\s+", "", s).replace("，", ",").replace("。", ".").strip().rstrip(".")
 
 
 def _norm_num_str(num_str: str) -> str:
     try:
-        val = float(num_str)
+        val = float(num_str.replace(",", ""))
         if val.is_integer():
             return str(int(val))
         return f"{val:g}"
     except ValueError:
-        return num_str.strip()
+        return num_str.replace(",", "").strip()
 
 
 @dataclass
@@ -200,7 +259,7 @@ def run_fact_gate(
     ]
     body_text = "\n".join(body_lines)
 
-    # 1. Verify arithmetic assertions
+    # 1. Verify arithmetic assertions & weight_groups (sum == 100%)
     assertions = facts_bundle.get("assertions", [])
     for a in assertions:
         expr = a.get("expr", "")
@@ -212,6 +271,20 @@ def run_fact_gate(
             continue
         if not ok:
             issues.append(GateIssue("FAIL", "ARITHMETIC", f"算术断言未通过: {desc}", expr))
+
+    for wg in facts_bundle.get("weight_groups", []):
+        vals = [float(x) for x in wg.get("values", [])]
+        desc = wg.get("desc", "权重组")
+        total = round(sum(vals), 4)
+        if abs(total - 100.0) > 0.5:
+            issues.append(
+                GateIssue(
+                    "FAIL",
+                    "ARITHMETIC",
+                    f"权重/占比加总不等于 100%（{desc}：{vals} 合计 = {total}%）",
+                    f"{vals} -> {total}%",
+                )
+            )
 
     # 2. Verify long direct quotes (>= min_direct_quote_len) against verified exact_quotes
     checked_quotes = 0
@@ -255,14 +328,125 @@ def run_fact_gate(
                     )
                 )
 
-    # 4. Warn if any verified fact lacks URL (needed for downstream Playwright evidence cards)
+    # 4. Enforce article-level direct URL hard lock (blocks missing, redirect wrappers, and bare homepages)
     for f in facts:
-        if not f.get("url"):
+        fid = f.get("id", "?")
+        fsrc = f.get("source", "")
+        raw_url = (f.get("url") or "").strip()
+        if not raw_url:
+            issues.append(
+                GateIssue(
+                    "FAIL",
+                    "URL",
+                    f"事实条目 {fid} ({fsrc}) 缺少一手文章级直达 URL",
+                )
+            )
+            continue
+        if is_redirect_wrapper_url(raw_url):
+            issues.append(
+                GateIssue(
+                    "FAIL",
+                    "URL",
+                    f"事实条目 {fid} ({fsrc}) 仍为搜索临时跳转链接，请先运行 `citeline commentary resolve-urls` 还原",
+                    raw_url[:100],
+                )
+            )
+            continue
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            issues.append(
+                GateIssue(
+                    "FAIL",
+                    "URL",
+                    f"事实条目 {fid} ({fsrc}) 的 URL 格式无效",
+                    raw_url[:100],
+                )
+            )
+            continue
+        norm_path = (parsed.path or "").strip().lower()
+        if norm_path in ("", "/", "/index.html", "/index.htm", "/default.htm") and not parsed.query:
+            issues.append(
+                GateIssue(
+                    "FAIL",
+                    "URL",
+                    f"事实条目 {fid} ({fsrc}) 仅填写了域名首页，必须提供可直达具体文章/公告/论文的精确 URL",
+                    raw_url,
+                )
+            )
+            continue
+        host = parsed.netloc.lower()
+        if any(host == dom or host.endswith("." + dom) for dom in AGGREGATOR_DOMAINS):
             issues.append(
                 GateIssue(
                     "WARN",
-                    "EVIDENCE",
-                    f"事实条目 {f.get('id', '?')} ({f.get('source', '')}) 缺少一手 URL，后续视频证据卡需补齐",
+                    "URL",
+                    f"事实条目 {fid} ({fsrc}) 使用了二手聚合站域名 ({host})，正式发布前建议替换为官网/权威一手链接",
+                    raw_url[:100],
+                )
+            )
+
+    # 5. Non-blocking AI-cliché / mechanical phrasing & repetition audit (WARN only)
+    for label, pat in AI_CLICHE_PATTERNS:
+        for m in pat.finditer(body_text):
+            line_no = body_text.count("\n", 0, m.start()) + 1
+            start = max(0, m.start() - 12)
+            end = min(len(body_text), m.end() + 12)
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"L{line_no} 检测到疑似 AI 机械腔（{label}）：`{m.group(0)}`（局部微创改写，严禁降智或丢失专业口径）",
+                    body_text[start:end].replace("\n", " "),
+                )
+            )
+
+    # 5b. Repeated high-salience analogy/transition phrases (>= 2 occurrences in one script)
+    for phrase in ("一模一样", "说得很直白", "非常直观", "本质上", "换句话说", "毫无疑问"):
+        hits = list(re.finditer(re.escape(phrase), body_text))
+        if len(hits) >= 2:
+            line_nos = [body_text.count("\n", 0, h.start()) + 1 for h in hits]
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"重复模板词 `{phrase}` 在正文出现 {len(hits)} 次（行号 {line_nos}），建议更换其中一处避免撞句式",
+                )
+            )
+
+    # 5c. Mechanical co-host name-calling check (e.g. calling '大维，' in >= 4 separate turns)
+    dawei_calls = re.findall(r"大维[，,]", body_text)
+    if len(dawei_calls) >= 4:
+        issues.append(
+            GateIssue(
+                "WARN",
+                "STYLE",
+                f"副播机械呼唤主讲 `大维，` 达 {len(dawei_calls)} 次（建议全期 ≤ 2 次，其余回合自然接话）",
+            )
+        )
+
+    # 5d. Long verbatim legal/policy quote embedded mid-sentence inside 把“...”... (unbreathable TTS clause)
+    for m in re.finditer(r"把“[^”]{16,}”[^，。！？]{1,10}", body_text):
+        line_no = body_text.count("\n", 0, m.start()) + 1
+        issues.append(
+            GateIssue(
+                "WARN",
+                "STYLE",
+                f"L{line_no} 检测到长法条直接嵌在“把……并入/纳入”句式中，口播极易断气，建议先用人话转述",
+                m.group(0)[:48],
+            )
+        )
+
+    # 5e. Non-opening co-host turn turning into a long data-reciting wall (> 180 chars)
+    cohost_turns = re.findall(r"\*\*小夏\*\*：(.*?)(?=\n\*\*(?:大维|小夏)\*\*：|\n---|\Z)", body_text, re.S)
+    for idx, turn_body in enumerate(cohost_turns[1:], start=2):
+        clean_len = len(re.sub(r"\[\d+\]|\s+", "", turn_body))
+        if clean_len > 180:
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"小夏第 {idx} 次出场长达 {clean_len} 字（中段追问建议 ≤ 180 字短打，大段统计数据交由大维算账展开）",
+                    turn_body.strip()[:48].replace("\n", " "),
                 )
             )
 

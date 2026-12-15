@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
+from .audio import load_commentary_profile
 from .cards import load_cjk_font
 from .subtitles import format_broadcast_subtitle
 
@@ -138,8 +139,14 @@ def _build_round_avatar_sprite(
     else:
         rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.52)
     im_proc = rgb.convert("RGBA")
-    im_proc.putalpha(im_r.getchannel("A"))
-    disc.alpha_composite(im_proc, ((d - nw) // 2, int(d * top_pad_ratio)))
+    alpha_ch = im_r.getchannel("A")
+    im_proc.putalpha(alpha_ch)
+    # Auto-center horizontally using upper-head alpha mass (top 55%) so asymmetric arms/props never push the face off-center
+    head_band = alpha_ch.crop((0, 0, nw, max(1, int(nh * 0.55))))
+    h_bbox = head_band.getbbox()
+    head_cx = (h_bbox[0] + h_bbox[2]) // 2 if h_bbox else nw // 2
+    paste_x = (d // 2) - head_cx
+    disc.alpha_composite(im_proc, (paste_x, int(d * top_pad_ratio)))
 
     mask = Image.new("L", (d, d), 0)
     ImageDraw.Draw(mask).ellipse([0, 0, d - 1, d - 1], fill=255)
@@ -213,26 +220,38 @@ def render_commentary_episode(
     manifest_path: Path | None = None,
     audio_path: Path | None = None,
     out_video: Path | None = None,
+    profile_path: Path | None = None,
     start_sec: float = 0.0,
     duration_sec: float | None = None,
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
 ) -> Path:
     """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
+    prof = load_commentary_profile(profile_path)
     sb_path = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
 
-    m_path = manifest_path or (episode_dir / sb.get("manifest", "audio/vo_manifest_v3.json"))
+    m_path = manifest_path or (episode_dir / sb.get("manifest", "audio/vo_manifest.json"))
     if not m_path.is_file():
-        m_path = episode_dir / "audio/vo_manifest.json"
+        for alt in ("audio/vo_manifest_v3.json", "audio/vo_manifest.json"):
+            cand = episode_dir / alt
+            if cand.is_file():
+                m_path = cand
+                break
     manifest = json.loads(m_path.read_text(encoding="utf-8"))
     sentences: list[dict[str, Any]] = manifest["sentences"]
     full_duration = float(manifest["duration_sec"])
 
-    a_path = audio_path or (episode_dir / sb.get("audio", "audio/vo_full_v2.wav"))
+    a_path = audio_path or (episode_dir / sb.get("audio", "audio/vo_full.wav"))
+    if not a_path.is_file():
+        for alt in ("audio/vo_full.wav", "audio/vo_full_v2.wav"):
+            cand = episode_dir / alt
+            if cand.is_file():
+                a_path = cand
+                break
     target_out = out_video or (episode_dir / sb.get("output_video", "episode_1080p.mp4"))
     log_path = target_out.with_suffix(".ffmpeg.log")
 
-    pal_cfg = sb.get("palette") or {}
+    pal_cfg = {**(prof.get("palette") or {}), **(sb.get("palette") or {})}
     pal = {
         k: _hex_to_rgb(pal_cfg.get(k, ""), default_rgb)
         for k, default_rgb in DEFAULT_PALETTE.items()
@@ -285,10 +304,27 @@ def render_commentary_episode(
         spans.append({"cid": cid, "label": ch["label"], "start": st, "end": en})
         cursor = en
 
-    # Hosts config
+    # Hosts config (reads defaults from profiles/yinxian_guancha.yaml, overridden by storyboard.json)
+    prof_hosts = prof.get("hosts") or {}
+    p_left = prof_hosts.get("left") or {}
+    p_right = prof_hosts.get("right") or {}
     hosts_cfg = sb.get("hosts") or {}
-    left_cfg = hosts_cfg.get("left", {"id": "xiaoxia", "name": "小夏", "avatar": "profiles/avatars/xiaoxia_default.png", "h_ratio": 1.44, "top_pad": 0.04})
-    right_cfg = hosts_cfg.get("right", {"id": "dawei", "name": "大维", "avatar": "profiles/avatars/dawei_default.png", "h_ratio": 1.48, "top_pad": 0.05})
+    left_cfg = {
+        "id": p_left.get("id", "xiaoxia"),
+        "name": p_left.get("name", "小夏"),
+        "avatar": p_left.get("avatar_path", "profiles/host_avatar.png"),
+        "h_ratio": float(p_left.get("h_ratio", 1.44)),
+        "top_pad": float(p_left.get("top_pad", 0.04)),
+        **(hosts_cfg.get("left") or {}),
+    }
+    right_cfg = {
+        "id": p_right.get("id", "dawei"),
+        "name": p_right.get("name", "大维"),
+        "avatar": p_right.get("avatar_path", "profiles/host_male_avatar.png"),
+        "h_ratio": float(p_right.get("h_ratio", 1.48)),
+        "top_pad": float(p_right.get("top_pad", 0.05)),
+        **(hosts_cfg.get("right") or {}),
+    }
 
     def _resolve_avatar(p_str: str) -> Path:
         p = Path(p_str)

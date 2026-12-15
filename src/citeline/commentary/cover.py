@@ -48,6 +48,7 @@ def build_commentary_cover_html(
     secondary_headline: str = "",
     *,
     bg_image_path: Optional[Path] = None,
+    duo_sticker_path: Optional[Path] = None,
     host_sticker_path: Optional[Path] = None,
     cohost_sticker_path: Optional[Path] = None,
     badge_text: str = "引线观察",
@@ -60,8 +61,9 @@ def build_commentary_cover_html(
 
     width, height = RATIO_DIMENSIONS[aspect_ratio]
     bg_uri = _encode_image_data_uri(bg_image_path)
-    host_uri = _encode_image_data_uri(host_sticker_path)
-    cohost_uri = _encode_image_data_uri(cohost_sticker_path)
+    duo_uri = _encode_image_data_uri(duo_sticker_path)
+    host_uri = "" if duo_uri else _encode_image_data_uri(host_sticker_path)
+    cohost_uri = "" if duo_uri else _encode_image_data_uri(cohost_sticker_path)
 
     bg_css = (
         f"background-image: url('{bg_uri}');"
@@ -80,9 +82,10 @@ def build_commentary_cover_html(
         hl1_size = 152 if n1 <= 7 else (138 if n1 == 8 else (124 if n1 <= 10 else 104))
         hl2_size = 140 if n2 <= 7 else (128 if n2 == 8 else (114 if n2 <= 10 else 96))
         tx = 205
-        ty1 = 505 if hl2 else 575
-        ty2 = 665
+        ty1 = 475 if hl2 else 555
+        ty2 = 635
         pill_left, pill_top, pill_font = 48, 80, 56
+        duo_right, duo_bottom, duo_h, duo_max_w = 24, 14, 495, 710
         host_right, host_bottom, host_h = 34, 14, 560
         cohost_right, cohost_bottom, cohost_h = 310, 14, 440
         stroke1, stroke2 = 24, 22
@@ -94,12 +97,14 @@ def build_commentary_cover_html(
         ty1 = 472 if hl2 else 530
         ty2 = 602
         pill_left, pill_top, pill_font = 36, 68, 48
+        duo_right, duo_bottom, duo_h, duo_max_w = 18, 12, 415, 590
         host_right, host_bottom, host_h = 20, 12, 445
         cohost_right, cohost_bottom, cohost_h = 235, 12, 355
         stroke1, stroke2 = 20, 18
 
     p1, p2, p3 = _smooth_marker_frame_paths(fx, fy, fw, fh, r=36.0)
 
+    duo_tag = f'<img class="duo-sticker" src="{duo_uri}" />' if duo_uri else ""
     cohost_tag = f'<img class="cohost-sticker" src="{cohost_uri}" />' if cohost_uri else ""
     host_tag = f'<img class="host-sticker" src="{host_uri}" />' if host_uri else ""
 
@@ -237,6 +242,21 @@ def build_commentary_cover_html(
     clip-path: polygon(0 0, 100% 0, 100% 76%, 95% 100%, 0 100%);
     white-space: nowrap;
   }}
+  .duo-sticker {{
+    position: absolute;
+    right: {duo_right}px;
+    bottom: {duo_bottom}px;
+    height: {duo_h}px;
+    max-width: {duo_max_w}px;
+    object-fit: contain;
+    z-index: 14;
+    filter:
+      drop-shadow(3px 0 0 #ffffff)
+      drop-shadow(-3px 0 0 #ffffff)
+      drop-shadow(0 3px 0 #ffffff)
+      drop-shadow(0 -3px 0 #ffffff)
+      drop-shadow(0 14px 28px rgba(0,0,0,0.72));
+  }}
   .cohost-sticker {{
     position: absolute;
     right: {cohost_right}px;
@@ -284,6 +304,7 @@ def build_commentary_cover_html(
       </div>
     </div>
   </div>
+  {duo_tag}
   {cohost_tag}
   {host_tag}
 </body>
@@ -297,6 +318,7 @@ def generate_commentary_covers(
     *,
     out_png_4x3: Optional[Path] = None,
     bg_image_path: Optional[Path] = None,
+    duo_sticker_path: Optional[Path] = None,
     host_sticker_path: Optional[Path] = None,
     cohost_sticker_path: Optional[Path] = None,
     badge_text: str = "引线观察",
@@ -313,6 +335,7 @@ def generate_commentary_covers(
         primary_headline,
         secondary_headline,
         bg_image_path=bg_image_path,
+        duo_sticker_path=duo_sticker_path,
         host_sticker_path=host_sticker_path,
         cohost_sticker_path=cohost_sticker_path,
         badge_text=badge_text,
@@ -323,6 +346,7 @@ def generate_commentary_covers(
         primary_headline,
         secondary_headline,
         bg_image_path=bg_image_path,
+        duo_sticker_path=duo_sticker_path,
         host_sticker_path=host_sticker_path,
         cohost_sticker_path=cohost_sticker_path,
         badge_text=badge_text,

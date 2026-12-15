@@ -15,6 +15,11 @@
 12. **Faster-Whisper 120ms 字幕精对齐与项目隔离环境**：`citeline produce` 默认自动调用本地 `Faster-Whisper`（`wave`+`numpy` 直解 16kHz PCM 绕过 PyAV 兼容问题），调用方必须显式解包 `(manifest, stats)` 并施加 **`lead_sec=0.12`** 广电级字幕提前量，未安装时优雅回退字重切分；字幕断句严禁在闭合标点（`》”’）】」』`）前切分；项目专属依赖统一安装在 `.venv/Scripts/python.exe`，严禁向 Anaconda `base` 安装业务依赖。
 13. **28 源验活、两阶段聚类与反向回测闭环**：简报源池以 28 条实测活跃免登录源为主干（失效 503 路由默认关闭，`CollectRunner` 安全跳过 `ImmutableArchiveError` 防中断）；选品漏斗硬性清场拼盘聚合稿与油价搁浅通稿，启用两阶段强专有实体聚类（部委名称前缀不单独触发合并）、热榜引信与具体制度摩擦加权，并用 `citeline eval-recall` 定期对照最新《参考信息》量化检验召回率与死链。
 14. **B 站单进程直连托管与零凭证入库**：B 站创作者中心扫码登录、防重发投稿与后台数据回流统一走 `src/citeline/ops/`（`citeline ops login/check/analytics/publish`），采用单进程去代理直连（`--no-proxy-server`、`NO_PROXY=*`，绝不修改系统代理），强制执行 `PublishGuard` 防重发幂等锁与高危合规前置拦截；所有登录态、截图与数据落盘在 `.gitignore` 屏蔽的 `data/ops_state/`。
+15. **《引线观察》人工拍板红线、非破坏性去 AI 味与 4 层防错配音**：
+    - **人工审稿未放行严禁渲染**：在用户明确表示“文稿通过 / 可以渲染”前，严禁擅自启动全篇 TTS 配音或视频渲染；
+    - **非破坏性去 AI 味与反降智**：保留原稿 `script_final.md` 不动，复制出 `script_final_deai.md` 做局部微创并复跑 `fact_gate.py`（0 FAIL / 0 WARN），严禁为了“像人话”把严谨的财税/法律术语与口径降级为廉价口水话；
+    - **陈述句标题与固定角色资产**：封面与 B 站标题优先采用《睡前消息》式非问句硬判断（封面每行 6–8 字）；小夏统一使用驼色牛角扣大衣版本（`profiles/avatars/xiaoxia_default.png`，严禁水手服），封面默认复用透明双人贴纸（`profiles/avatars/guancha_duo_cover.png`），头像圆框按上半身头部质心自动居中；
+    - **零样本 TTS 4 层防错**：强制全量纯中文口语正则化（消灭 `百分之100` 等中阿混排）、`72` 字均衡韵律切块（禁冒号硬切）、`-40 dB` 静音裁剪 + `12 ms` 边缘淡入淡出、`2.1–8.5 字/秒` 语速异常自动重试，且验收音频须用 `read_file` 原生实听。
 
 ## 开源卫生与不可信数据边界
 - `data/`、`1/`、`profiles/`、`.env`、`.venv/` 严禁提交到仓库；本地路径（如 TTS 引擎路径、剪映草稿目录 `CITELINE_JIANYING_DRAFTS_DIR`）仅通过环境变量或 CLI 参数注入。

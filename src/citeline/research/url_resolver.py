@@ -141,7 +141,7 @@ def resolve_urls_in_json(
     resolver: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Scan a JSON file (e.g. `verified_facts.json` or `{key: url}` dict) and replace redirect URLs."""
-    data = json.loads(in_path.read_text(encoding="utf-8"))
+    data = json.loads(in_path.read_text(encoding="utf-8-sig"))
     found: set[str] = set()
 
     def _collect(obj: Any) -> None:

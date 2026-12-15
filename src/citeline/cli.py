@@ -272,13 +272,21 @@ def main(argv: list[str] | None = None) -> int:
 
     p_comm = sub.add_parser(
         "commentary",
-        help="Long-form commentary (《引线观察》) tools: audio, cover, resolve-urls, fix-subtitles, visual-gate, render",
+        help="Long-form commentary (《引线观察》) tools: audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render",
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("audio", "cover", "resolve-urls", "fix-subtitles", "visual-gate", "render"),
+        choices=("audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render"),
         help="Commentary pipeline action",
     )
+    p_comm.add_argument("--facts", type=Path, default=None, help="Path to verified_facts.json (for publish-pack)")
+    p_comm.add_argument("--blurb", type=str, default="", help="Optional summary blurb for Bilibili description (for publish-pack)")
+    p_comm.add_argument("--bootstrap", action="store_true", help="Bootstrap living commentary_rubric.json from synced 《睡前消息》 archive (for retro)")
+    p_comm.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Path to golden_topics.json (for retro)")
+    p_comm.add_argument("--rubric", type=Path, default=Path("data/benchmark/commentary_rubric.json"), help="Path to living commentary_rubric.json (for retro)")
+    p_comm.add_argument("--our-topics", type=Path, default=None, help="JSON file of our candidate/episode topics (for retro)")
+    p_comm.add_argument("--peer-count", type=int, default=10, help="Number of latest peer episodes to compare against (for retro)")
+    p_comm.add_argument("--apply", action="store_true", help="Apply bounded weight updates to commentary_rubric.json (for retro)")
     p_comm.add_argument("--input", type=Path, default=None, help="Input JSON/TXT file containing URLs (for resolve-urls)")
     p_comm.add_argument("--url", action="append", default=None, help="Redirect URL to resolve (repeatable, for resolve-urls)")
     p_comm.add_argument("--proxy", type=str, default=None, help="Optional HTTP/HTTPS proxy URL (e.g. http://127.0.0.1:7897) for resolve-urls")
@@ -1040,8 +1048,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             prof = load_commentary_profile(args.profile)
             cov_cfg = prof.get("cover") or {}
+            duo_p = Path(cov_cfg["duo_sticker_path"]) if cov_cfg.get("duo_sticker_path") else None
             host_p = args.host_sticker or (Path(cov_cfg["host_sticker_path"]) if cov_cfg.get("host_sticker_path") else None)
             cohost_p = args.cohost_sticker or (Path(cov_cfg["cohost_sticker_path"]) if cov_cfg.get("cohost_sticker_path") else None)
+            if duo_p is not None and not duo_p.is_file():
+                duo_p = None
+            if args.host_sticker or args.cohost_sticker:
+                duo_p = None
             if host_p is not None and not host_p.is_file():
                 host_p = None
             if cohost_p is not None and not cohost_p.is_file():
@@ -1052,6 +1065,7 @@ def main(argv: list[str] | None = None) -> int:
                 secondary_headline=args.sub_headline,
                 out_png_4x3=args.out_4x3,
                 bg_image_path=args.bg_image,
+                duo_sticker_path=duo_p,
                 host_sticker_path=host_p,
                 cohost_sticker_path=cohost_p,
                 badge_text=args.badge or str(cov_cfg.get("badge_prefix", "引线观察")),
@@ -1087,6 +1101,67 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "error": "resolve-urls 需要提供 --input 文件或至少一个 --url"}, ensure_ascii=False))
             return 2
 
+        if args.commentary_action == "retro":
+            from citeline.commentary.retro import (
+                bootstrap_rubric_from_archive,
+                load_our_topics_from_json,
+                run_commentary_retro,
+            )
+
+            if args.bootstrap:
+                rubric = bootstrap_rubric_from_archive(
+                    benchmark_path=args.benchmark,
+                    rubric_path=args.rubric,
+                )
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "rubric_path": str(args.rubric),
+                            "version": rubric["version"],
+                            "episodes_analyzed": rubric["source_episodes_analyzed"],
+                            "episode_range": rubric["episode_range"],
+                            "bucket_shares_empirical": rubric["bucket_shares_empirical"],
+                            "bucket_weights": rubric["bucket_weights"],
+                            "signal_profile": rubric["signal_profile"],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            if args.our_topics is None or not args.our_topics.is_file():
+                print(json.dumps({"ok": False, "error": "retro 需要 --bootstrap 或提供有效的 --our-topics JSON 文件"}, ensure_ascii=False))
+                return 2
+            our_list = load_our_topics_from_json(args.our_topics)
+            res = run_commentary_retro(
+                our_list,
+                benchmark_path=args.benchmark,
+                rubric_path=args.rubric,
+                peer_count=args.peer_count,
+                apply_update=args.apply,
+                report_md_path=args.out,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.commentary_action == "publish-pack":
+            from citeline.commentary.publish_pack import build_commentary_publish_pack
+
+            if args.episode_dir is None or not args.episode_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "publish-pack 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            pack = build_commentary_publish_pack(
+                episode_dir=args.episode_dir,
+                storyboard_path=args.storyboard,
+                manifest_path=args.manifest,
+                facts_path=args.facts,
+                out_dir=args.out_dir,
+                summary_blurb=args.blurb,
+            )
+            print(json.dumps(pack, ensure_ascii=False, indent=2))
+            return 0
+
         if args.commentary_action == "fix-subtitles":
             if args.manifest is None or not args.manifest.is_file():
                 print(json.dumps({"ok": False, "error": "fix-subtitles 需要提供有效的 --manifest 文件"}, ensure_ascii=False))
@@ -1110,6 +1185,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_path=args.manifest,
                 audio_path=args.audio,
                 out_video=args.out,
+                profile_path=args.profile,
                 start_sec=args.start_sec,
                 duration_sec=args.duration_sec,
             )
@@ -1141,8 +1217,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": f"目录中未找到 .mp4 成片: {out_dir}"}, ensure_ascii=False))
                 return 2
             covers = sorted(out_dir.glob("cover_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
-            desc_file = out_dir / "publish_pack" / "bilibili_description.txt"
-            desc_text = desc_file.read_text(encoding="utf-8") if desc_file.is_file() else ""
+            desc_candidates = [
+                out_dir / "publish_pack" / "bilibili_description.txt",
+                out_dir / "bilibili_description.txt",
+            ]
+            desc_file = next((p for p in desc_candidates if p.is_file()), None)
+            desc_text = desc_file.read_text(encoding="utf-8") if desc_file is not None else ""
+            if len(desc_text) > 1950:
+                lines_kept: list[str] = []
+                total = 0
+                footer = "\n（完整一手信源清单见置顶评论）"
+                for ln in desc_text.splitlines():
+                    if total + len(ln) + 1 + len(footer) > 1950:
+                        break
+                    lines_kept.append(ln)
+                    total += len(ln) + 1
+                desc_text = "\n".join(lines_kept).rstrip() + footer
             ep_id = args.episode_id or out_dir.parent.name
             title_val = (args.title or mp4s[0].stem).strip()
             tag_list = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
