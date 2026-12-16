@@ -179,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ep = sub.add_parser("episode", help="One-command episode: snapshot -> produce -> publish pack from an episode YAML")
     p_ep.add_argument("--spec", type=Path, required=True, help="Episode YAML (profile, briefs, out_dir, options)")
-    p_ep.add_argument("--stage", choices=("script", "review", "all"), default="all", help="Execution gate passed to produce")
+    p_ep.add_argument("--stage", choices=("script", "review", "audio", "all"), default="all", help="Execution gate passed to produce")
     p_ep.add_argument("--no-snapshots", action="store_true", help="Skip the pre-produce webpage snapshot step")
     p_ep.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama when polish_llm is enabled")
 
@@ -218,22 +218,25 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
     p_prod.add_argument("--max-claims", type=int, default=None, help="Override max claims per topic (default: from ShowProfile feature/brief caps)")
     p_prod.add_argument("--polish-llm", action="store_true", help="Polish spoken narration with configured LLM (zero-hallucination guarded)")
-    p_prod.add_argument("--reuse-script", action="store_true", help="Reuse existing script.json & manual vo_lines.txt edits instead of regenerating via LLM")
+    p_prod.add_argument("--reuse-script", action="store_true", help="Reuse existing script.json (SSOT) instead of regenerating via LLM")
+    p_prod.add_argument("--import-vo", action="store_true", help="Explicitly reverse-sync manual vo_lines.txt edits back into script.json")
     p_prod.add_argument("--max-news-age-days", type=int, default=90, help="Reject stale non-news briefs older than N days (default: 90)")
     p_prod.add_argument("--allow-archive-topic", action="store_true", help="Bypass recency/news-worthiness gate for historical retrospectives")
     p_prod.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav and timeline.json in out-dir")
     p_prod.add_argument("--skip-live-shot", action="store_true", help="Render evidence cards without fetching live URLs")
     p_prod.add_argument(
         "--stage",
-        choices=("script", "review", "all"),
+        choices=("script", "review", "audio", "all"),
         default="all",
-        help="Execution gate: 'script' (text only), 'review' (script + shots + review_board.html), or 'all' (full render)",
+        help="Execution gate: 'script' (text + eval + review_pack), 'review' (shots + review_board), 'audio' (TTS vo.wav audit only), or 'all' (full render)",
     )
     p_prod.add_argument("--allow-ugc-sources", action="store_true", help="Allow unverified personal UGC/repost sources")
     p_prod.add_argument("--force-recapture", action="store_true", help="Ignore cached evidence card PNGs and recapture live pages")
     p_prod.add_argument("--prefer-snapshot", action="store_true", help="Prefer local archived MHTML/HTML snapshots over live URLs when cropping cards")
     p_prod.add_argument("--no-align-whisper", action="store_true", help="Disable automatic Faster-Whisper subtitle timestamp alignment")
     p_prod.add_argument("--whisper-model", default="base", help="Faster-Whisper model size for subtitle alignment (default: base)")
+    p_prod.add_argument("--approve-script", action="store_true", help="Write SHA-256 script approval record (approval.json) for current script.json")
+    p_prod.add_argument("--skip-approval-check", action="store_true", help="Bypass script approval gate for preview/testing runs")
 
     p_pub = sub.add_parser("publish-pack", help="Export Bilibili description (timestamps + per-story URLs) and source audit pack")
     p_pub.add_argument("--out-dir", type=Path, required=True, help="Episode output directory containing script.json and manifest.json")
@@ -311,13 +314,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_comm = sub.add_parser(
         "commentary",
-        help="Long-form commentary (《引线观察》) tools: audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render",
+        help="Long-form commentary (《引线观察》) tools: approve, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render",
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render"),
+        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render"),
         help="Commentary pipeline action",
     )
+    p_comm.add_argument("--approval-stage", choices=("script", "review"), default="script", help="Approval gate stage (for approve)")
+    p_comm.add_argument("--note", type=str, default="", help="Human approval note (for approve)")
+    p_comm.add_argument("--skip-approval-check", action="store_true", help="Bypass approval.json gate (for automated tests / previews)")
     p_comm.add_argument("--facts", type=Path, default=None, help="Path to verified_facts.json (for publish-pack)")
     p_comm.add_argument("--blurb", type=str, default="", help="Optional summary blurb for Bilibili description (for publish-pack)")
     p_comm.add_argument("--bootstrap", action="store_true", help="Bootstrap living commentary_rubric.json from synced 《睡前消息》 archive (for retro)")
@@ -337,7 +343,9 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--omnivoice-python", type=str, default=None, help="OmniVoice Python executable (or env CITELINE_OMNIVOICE_PYTHON)")
     p_comm.add_argument("--omnivoice-tts", type=str, default=None, help="OmniVoice tts.py path (or env CITELINE_OMNIVOICE_TTS)")
     p_comm.add_argument("--topic", type=str, default="", help="Episode topic title (for audio / cover Banana prompt)")
-    p_comm.add_argument("--no-whisper", action="store_true", help="Skip Faster-Whisper alignment (for audio)")
+    p_comm.add_argument("--no-whisper", action="store_true", help="Skip Faster-Whisper / forced alignment (for audio)")
+    p_comm.add_argument("--align-backend", choices=("auto", "qwen3", "whisper"), default="auto", help="Subtitle alignment backend (for audio)")
+    p_comm.add_argument("--external-audio", type=Path, default=None, help="Human-recorded WAV/MP3 path to skip TTS and relay directly to alignment (for audio)")
     p_comm.add_argument("--headline", type=str, default="", help="Primary poster headline (for cover)")
     p_comm.add_argument("--sub-headline", type=str, default="", help="Secondary poster headline (for cover)")
     p_comm.add_argument("--badge", type=str, default="", help="Top-left issue badge text (for cover, default: 引线观察)")
@@ -492,19 +500,43 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "rerender":
         import base64
-        from citeline.produce.renderer import render_video
+        from citeline.produce.evidence_shot import is_png_transparent_floating
+        from citeline.produce.renderer import audit_rendered_manifest, render_video
+        from citeline.produce.scriptwriter import VideoScript
 
         out_dir = args.out_dir
         m_path = out_dir / "manifest.json"
         manifest_obj = json.loads(m_path.read_text(encoding="utf-8"))
         cards_dir = out_dir / "evidence_cards"
         refreshed = 0
+        transparent_keys: list[str] = []
         for key in list((manifest_obj.get("images") or {}).keys()):
+            if key == "__host_avatar__":
+                continue
             png = cards_dir / f"{key}.png"
             if png.is_file():
                 b64 = base64.b64encode(png.read_bytes()).decode("ascii")
                 manifest_obj["images"][key] = f"data:image/png;base64,{b64}"
                 refreshed += 1
+                if is_png_transparent_floating(png):
+                    transparent_keys.append(key)
+        manifest_obj["transparent_cards"] = sorted(set(transparent_keys))
+        script_path = out_dir / "script.json"
+        script_obj = (
+            VideoScript.model_validate_json(script_path.read_text(encoding="utf-8"))
+            if script_path.is_file()
+            else None
+        )
+        visual_audit = audit_rendered_manifest(manifest_obj, script=script_obj, raise_on_critical=True)
+        manifest_obj["visual_audit"] = visual_audit
+        print(
+            f"[rerender] 视觉防呆审计：passed={visual_audit['passed']} | "
+            f"跨章串卡={len(visual_audit['cross_chapter_violations'])} | "
+            f"连续死卡={len(visual_audit['stuck_card_warnings'])} | "
+            f"脏文本={len(visual_audit['dirty_text_warnings'])}",
+            file=sys.stderr,
+            flush=True,
+        )
         m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
         audio_wav = out_dir / "vo_mixed.wav"
@@ -526,6 +558,7 @@ def main(argv: list[str] | None = None) -> int:
                     "mp4": str(target_mp4),
                     "refreshed_images": refreshed,
                     "audio": str(audio_wav),
+                    "visual_audit": visual_audit,
                 },
                 ensure_ascii=False,
             )
@@ -1050,27 +1083,49 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.command == "commentary":
+        from citeline.commentary.approval_gate import ApprovalGateError, record_approval
         from citeline.commentary.audio import load_commentary_profile, produce_commentary_audio
         from citeline.commentary.cover import build_banana_bg_prompt, generate_commentary_covers
         from citeline.commentary.renderer import render_commentary_episode
         from citeline.commentary.subtitles import rebuild_single_line_manifest
         from citeline.commentary.visual_gate import run_visual_gate
 
+        if args.commentary_action == "approve":
+            ep_dir = args.episode_dir or (args.script.parent if args.script else None)
+            if ep_dir is None or not ep_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "approve 需要提供有效的 --episode-dir 或 --script"}, ensure_ascii=False))
+                return 2
+            payload = record_approval(
+                ep_dir,
+                stage=args.approval_stage,
+                script_path=args.script,
+                note=args.note,
+            )
+            print(json.dumps({"ok": True, **payload}, ensure_ascii=False, indent=2))
+            return 0
+
         if args.commentary_action == "audio":
             if args.script is None or not args.script.is_file():
                 print(json.dumps({"ok": False, "error": "audio 需要提供有效的 --script 文稿文件"}, ensure_ascii=False))
                 return 2
             out_dir = args.out_dir or (args.script.parent / "audio")
-            res = produce_commentary_audio(
-                script_md=args.script,
-                out_dir=out_dir,
-                profile_path=args.profile,
-                pron_dict_path=args.pron_dict,
-                omnivoice_python=args.omnivoice_python,
-                omnivoice_tts=args.omnivoice_tts,
-                topic=args.topic,
-                run_whisper=not args.no_whisper,
-            )
+            try:
+                res = produce_commentary_audio(
+                    script_md=args.script,
+                    out_dir=out_dir,
+                    profile_path=args.profile,
+                    pron_dict_path=args.pron_dict,
+                    omnivoice_python=args.omnivoice_python,
+                    omnivoice_tts=args.omnivoice_tts,
+                    topic=args.topic,
+                    run_whisper=not args.no_whisper,
+                    align_backend=args.align_backend,
+                    external_audio_path=args.external_audio,
+                    skip_approval_check=args.skip_approval_check,
+                )
+            except ApprovalGateError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                return 3
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
@@ -1218,16 +1273,21 @@ def main(argv: list[str] | None = None) -> int:
             if args.episode_dir is None or not args.episode_dir.is_dir():
                 print(json.dumps({"ok": False, "error": "render 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
                 return 2
-            out_p = render_commentary_episode(
-                episode_dir=args.episode_dir,
-                storyboard_path=args.storyboard,
-                manifest_path=args.manifest,
-                audio_path=args.audio,
-                out_video=args.out,
-                profile_path=args.profile,
-                start_sec=args.start_sec,
-                duration_sec=args.duration_sec,
-            )
+            try:
+                out_p = render_commentary_episode(
+                    episode_dir=args.episode_dir,
+                    storyboard_path=args.storyboard,
+                    manifest_path=args.manifest,
+                    audio_path=args.audio,
+                    out_video=args.out,
+                    profile_path=args.profile,
+                    start_sec=args.start_sec,
+                    duration_sec=args.duration_sec,
+                    skip_approval_check=args.skip_approval_check,
+                )
+            except ApprovalGateError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                return 3
             print(json.dumps({"ok": True, "output_video": str(out_p)}, ensure_ascii=False, indent=2))
             return 0
 
@@ -1475,15 +1535,16 @@ def main(argv: list[str] | None = None) -> int:
                 from citeline.produce.scriptwriter import VideoScript, sync_script_from_vo_lines
 
                 script = VideoScript.model_validate_json(script_json_path.read_text(encoding="utf-8"))
-                if existing_vo_path.is_file():
+                if getattr(args, "import_vo", False) and existing_vo_path.is_file():
                     script = sync_script_from_vo_lines(
                         script,
                         existing_vo_path,
                         briefs_and_stores=briefs_and_stores,
                         allow_ugc_sources=args.allow_ugc_sources,
                     )
+                    print("[produce] 已按 --import-vo 将 vo_lines.txt 反向同步至 script.json。", file=sys.stderr, flush=True)
                 reused_existing = True
-                print("[produce] 复用已有编导口播稿（保留手动编辑，跳过重复 LLM 编导）。", file=sys.stderr, flush=True)
+                print("[produce] 复用已有编导口播稿 script.json（SSOT，跳过重复 LLM 编导）。", file=sys.stderr, flush=True)
             except Exception:
                 reused_existing = False
 
@@ -1534,11 +1595,34 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         out_mp4 = args.out_mp4 or (out_dir / f"{script.topic_id}.mp4")
-        if reused_existing and existing_vo_path.is_file():
+        if reused_existing and getattr(args, "import_vo", False) and existing_vo_path.is_file():
             vo_lines_path = existing_vo_path
         else:
-            vo_lines_path = write_vo_lines(script, existing_vo_path)
+            vo_lines_path = write_vo_lines(script, existing_vo_path, profile=profile)
         script_json_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
+
+        from citeline.produce.script_eval import evaluate_episode_script
+        from citeline.produce.scriptwriter import (
+            check_script_approval,
+            write_review_pack,
+            write_script_approval,
+        )
+
+        eval_report = evaluate_episode_script(
+            script,
+            [b for b, _ in briefs_and_stores],
+            stores=[s for _, s in briefs_and_stores],
+            profile=profile,
+        )
+        review_pack_path = write_review_pack(
+            script,
+            briefs_and_stores,
+            out_dir / "review_pack.md",
+            eval_report=eval_report,
+        )
+        if getattr(args, "approve_script", False):
+            approval_path = write_script_approval(out_dir, script)
+            print(f"[produce] 已写入文稿审批放行记录：{approval_path}", file=sys.stderr, flush=True)
 
         if args.stage == "script":
             print(
@@ -1549,7 +1633,77 @@ def main(argv: list[str] | None = None) -> int:
                         "profile": profile.profile_id,
                         "script": str(out_dir / "script.json"),
                         "vo_lines": str(vo_lines_path),
+                        "review_pack": str(review_pack_path),
+                        "approved": bool(getattr(args, "approve_script", False)),
                         "lines": len(script.lines),
+                        "eval_score": eval_report.total_score,
+                        "eval_grade": eval_report.grade,
+                        "blocking_issues": eval_report.blocking_issues,
+                        "compliance_warnings": eval_report.compliance_warnings,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
+        if args.stage in ("audio", "all") and not getattr(args, "skip_approval_check", False):
+            ok_appr, appr_msg = check_script_approval(out_dir, script)
+            if not ok_appr:
+                print(
+                    json.dumps(
+                        {
+                            "error": "script_approval_required",
+                            "message": appr_msg,
+                            "review_pack": str(review_pack_path),
+                            "hint": "请先对照 review_pack.md 审阅全文，确认通过后加 --approve-script 放行（或测试时传 --skip-approval-check）。",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
+            if eval_report.blocking_issues:
+                print(
+                    json.dumps(
+                        {
+                            "error": "script_blocking_issues",
+                            "message": f"文稿存在 {len(eval_report.blocking_issues)} 项硬性结构错误，已阻断配音/渲染。",
+                            "blocking_issues": eval_report.blocking_issues,
+                            "review_pack": str(review_pack_path),
+                            "hint": "请先修复 script.json 中的上述阻断项（中置句号/顿号行尾劈行/信源层级错配），再重新执行。",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
+
+        if args.stage == "audio":
+            vo_wav = out_dir / "vo.wav"
+            timeline_path = out_dir / "timeline.json"
+            if not args.skip_tts:
+                print("[produce] (audio) 正在调用 OmniVoice GPU 合成配音（含单句增量缓存与语速重试）...", file=sys.stderr, flush=True)
+                synthesize_voiceover(
+                    vo_lines_path,
+                    vo_wav,
+                    timeline_path,
+                    tts_python=args.tts_python,
+                    tts_script=args.tts_script,
+                    voice=args.voice or profile.tts_voice,
+                    speed=profile.tts_speed,
+                    pause_ms=profile.tts_pause_ms,
+                    pronunciation_dict_path=profile.pronunciation_dict_path,
+                )
+                print("[produce] (audio) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
+            wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
+            print(
+                json.dumps(
+                    {
+                        "stage": "audio",
+                        "topic_id": script.topic_id,
+                        "profile": profile.profile_id,
+                        "vo_wav": str(vo_wav),
+                        "timeline": str(timeline_path),
+                        "eval_score": eval_report.total_score,
+                        "wpm_audit": wpm_audit,
                     },
                     ensure_ascii=False,
                 )
@@ -1557,14 +1711,21 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         print(f"[produce] (1/5) 抓取证据卡与生成审片板 ({len(briefs_and_stores)} 条选题)...", file=sys.stderr, flush=True)
+        eff_card_mode = (
+            "editorial_html"
+            if args.skip_live_shot
+            else getattr(profile, "card_render_mode", "editorial_html")
+        )
         assets = capture_episode_evidence_cards(
             briefs_and_stores,
             out_dir / "evidence_cards",
-            prefer_live_webpage=not args.skip_live_shot,
+            prefer_live_webpage=(not args.skip_live_shot and eff_card_mode == "live_web"),
             prefer_snapshot=args.prefer_snapshot,
             force_recapture=args.force_recapture,
             profile=profile,
             script=script,
+            card_render_mode=eff_card_mode,
+            fetch_news_photos=(not args.skip_live_shot),
         )
         print(f"[produce] (1/5) 证据卡就绪：共 {len(assets)} 项，正在生成审片板...", file=sys.stderr, flush=True)
         review_board_path, review_summary = generate_review_board_html(
@@ -1600,6 +1761,7 @@ def main(argv: list[str] | None = None) -> int:
                 voice=args.voice or profile.tts_voice,
                 speed=profile.tts_speed,
                 pause_ms=profile.tts_pause_ms,
+                pronunciation_dict_path=profile.pronunciation_dict_path,
             )
             print("[produce] (2/5) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
@@ -1637,6 +1799,26 @@ def main(argv: list[str] | None = None) -> int:
                     )
             except Exception as exc:
                 print(f"[produce] Faster-Whisper 字幕精对齐跳过（{exc}），沿用字重比例切分。", file=sys.stderr, flush=True)
+
+        from citeline.produce.renderer import audit_rendered_manifest
+
+        visual_audit = audit_rendered_manifest(
+            manifest,
+            script=script,
+            assets=assets,
+            raise_on_critical=True,
+        )
+        manifest["visual_audit"] = visual_audit
+        print(
+            f"[produce] (3/5) 视觉防呆门禁：passed={visual_audit['passed']} | "
+            f"跨章串卡={len(visual_audit['cross_chapter_violations'])} | "
+            f"连续死卡={len(visual_audit['stuck_card_warnings'])} | "
+            f"脏文本={len(visual_audit['dirty_text_warnings'])}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if not visual_audit["passed"]:
+            print(f"[produce][WARN] 视觉防呆告警明细：{json.dumps(visual_audit, ensure_ascii=False)}", file=sys.stderr, flush=True)
         (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         from citeline.produce.audio_sfx import mix_broadcast_sfx
@@ -1647,6 +1829,8 @@ def main(argv: list[str] | None = None) -> int:
             manifest,
             enable_intro_chime=profile.enable_intro_chime,
             enable_page_turn=profile.enable_page_turn_sfx,
+            enable_loudnorm=profile.enable_audio_loudnorm,
+            target_lufs=profile.target_lufs,
         )
 
         print(f"[produce] (4/5) 正在渲染 1080p{args.fps} 成片：{out_mp4.name} ...", file=sys.stderr, flush=True)
@@ -1715,6 +1899,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sentences": len(manifest["sentences"]),
                     "evidence_cards": len(assets),
                     "wpm_audit": wpm_audit,
+                    "visual_audit": visual_audit,
                 },
                 ensure_ascii=False,
             )

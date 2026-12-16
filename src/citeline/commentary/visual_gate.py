@@ -9,6 +9,8 @@ Audits every storyboard card (standard 1920x1080 or native Focus Mode 1560x796) 
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -96,10 +98,186 @@ def audit_card(path: Path, *, is_dense_chart: bool = False) -> dict[str, Any]:
     }
 
 
+def audit_storyboard_rhythm(
+    storyboard_items: list[dict[str, Any]],
+    *,
+    max_single_hold_sec: float = 22.0,
+    min_card_hold_sec: float = 4.5,
+) -> dict[str, Any]:
+    """6-dimension Slideshow Risk Scoring (inspired by OpenMontage governance).
+
+    Evaluates storyboard pacing & visual variety before rendering to prevent static
+    PowerPoint-like outputs:
+      1. Repetition / over-long holds (> max_single_hold_sec)
+      2. High-frequency flicker cuts (< min_card_hold_sec)
+      3. Weak visual diversity (low ratio of charts/evidence vs pure text/title cards)
+      4. Zero motion / static-only chart ratio
+      5. Consecutive duplicate asset runs
+      6. Chapter visual stagnation (single card covering an entire chapter)
+    Returns a 0..100 risk score (lower is better) plus actionable findings.
+    """
+    if not storyboard_items:
+        return {
+            "slideshow_risk_score": 0,
+            "risk_level": "low",
+            "total_clips": 0,
+            "findings": [],
+        }
+
+    # Merge consecutive identical assets into visual runs
+    runs: list[dict[str, Any]] = []
+    for item in storyboard_items:
+        asset = str(item.get("asset_path") or item.get("asset") or item.get("card") or "")
+        a = float(item.get("a", item.get("start", 0.0)))
+        b = float(item.get("b", item.get("end", a)))
+        cid = item.get("chapter_id", 0)
+        is_motion = asset.lower().endswith(".mp4") or bool(item.get("motion"))
+        if runs and runs[-1]["asset"] == asset and runs[-1]["chapter_id"] == cid:
+            runs[-1]["b"] = max(runs[-1]["b"], b)
+        else:
+            runs.append({"asset": asset, "a": a, "b": b, "chapter_id": cid, "is_motion": is_motion})
+
+    total_runs = len(runs)
+    durations = [max(0.0, r["b"] - r["a"]) for r in runs]
+    long_holds = [r for r, d in zip(runs, durations) if d > max_single_hold_sec]
+    short_cuts = [r for r, d in zip(runs, durations) if 0.0 < d < min_card_hold_sec]
+
+    chart_or_ev = 0
+    title_or_text = 0
+    motion_cnt = 0
+    chapters_assets: dict[Any, set[str]] = {}
+    for r in runs:
+        name = Path(r["asset"]).name.lower() if r["asset"] else ""
+        if r["is_motion"]:
+            motion_cnt += 1
+        if any(k in name for k in ("chart", "vcard", "ev_", "evidence", "shot", "photo")):
+            chart_or_ev += 1
+        else:
+            title_or_text += 1
+        chapters_assets.setdefault(r["chapter_id"], set()).add(name)
+
+    stagnant_chapters = [cid for cid, aset in chapters_assets.items() if len(aset) <= 1 and len(chapters_assets) > 1]
+
+    score = 0
+    findings: list[str] = []
+
+    if long_holds:
+        pts = min(25, len(long_holds) * 8)
+        score += pts
+        findings.append(f"overlong_holds: {len(long_holds)} clips exceed {max_single_hold_sec:.0f}s (+{pts})")
+
+    short_ratio = len(short_cuts) / max(1, total_runs)
+    if short_ratio > 0.25:
+        pts = min(20, int(round(short_ratio * 35)))
+        score += pts
+        findings.append(f"short_flicker_cuts: {len(short_cuts)}/{total_runs} clips < {min_card_hold_sec:.1f}s (+{pts})")
+
+    text_ratio = title_or_text / max(1, total_runs)
+    if text_ratio > 0.65:
+        pts = min(20, int(round((text_ratio - 0.50) * 50)))
+        score += pts
+        findings.append(f"text_card_overreliance: {text_ratio*100:.0f}% non-evidence/non-chart cards (+{pts})")
+
+    unique_assets = len({Path(r["asset"]).name for r in runs if r["asset"]})
+    if total_runs >= 4 and (unique_assets / total_runs) < 0.6:
+        pts = 15
+        score += pts
+        findings.append(f"high_asset_repetition: {unique_assets} unique across {total_runs} runs (+{pts})")
+
+    if stagnant_chapters:
+        pts = min(15, len(stagnant_chapters) * 6)
+        score += pts
+        findings.append(f"stagnant_chapters: {len(stagnant_chapters)} chapter(s) hold only 1 visual (+{pts})")
+
+    if chart_or_ev >= 3 and motion_cnt == 0:
+        score += 5
+        findings.append("static_only_charts: 0 motion cards detected (consider HyperFrames for key data charts, +5)")
+
+    score = min(100, score)
+    level = "high" if score >= 50 else ("medium" if score >= 25 else "low")
+    return {
+        "slideshow_risk_score": score,
+        "risk_level": level,
+        "total_clips": total_runs,
+        "unique_assets": unique_assets,
+        "motion_clips": motion_cnt,
+        "findings": findings,
+    }
+
+
+def audit_rendered_video(video_path: Path) -> dict[str, Any]:
+    """Post-render deterministic health check via ffprobe/ffmpeg (resolution, fps, audio, black frames)."""
+    vp = Path(video_path)
+    if not vp.is_file():
+        return {"passed": False, "issues": [f"file_not_found: {vp}"]}
+
+    issues: list[str] = []
+    meta: dict[str, Any] = {"file": str(vp)}
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height,r_frame_rate,codec_name:format=duration",
+                "-of",
+                "json",
+                str(vp),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=20,
+        )
+        info = json.loads(raw)
+        streams = info.get("streams") or []
+        v_streams = [s for s in streams if s.get("codec_type") == "video"]
+        a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+        dur = float((info.get("format") or {}).get("duration") or 0.0)
+        meta["duration_sec"] = round(dur, 2)
+        if not v_streams:
+            issues.append("missing_video_stream")
+        else:
+            vs = v_streams[0]
+            meta["width"] = int(vs.get("width") or 0)
+            meta["height"] = int(vs.get("height") or 0)
+            meta["video_codec"] = vs.get("codec_name")
+            if (meta["width"], meta["height"]) != (1920, 1080):
+                issues.append(f"unexpected_resolution={meta['width']}x{meta['height']}")
+        if not a_streams:
+            issues.append("missing_audio_stream")
+        if dur <= 0.5:
+            issues.append(f"duration_too_short={dur:.2f}s")
+    except Exception as exc:
+        issues.append(f"ffprobe_failed: {exc}")
+
+    # Lightweight audio silence check via volumedetect
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-i", str(vp), "-af", "volumedetect", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        m_mean = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB", proc.stderr or "")
+        if m_mean:
+            mean_db = float(m_mean.group(1))
+            meta["mean_volume_db"] = mean_db
+            if mean_db < -55.0:
+                issues.append(f"near_silent_audio={mean_db:.1f}dB")
+    except Exception:
+        pass
+
+    meta["passed"] = len(issues) == 0
+    meta["issues"] = issues
+    return meta
+
+
 def run_visual_gate(
     cards_dir: Path | None = None,
     charts_dir: Path | None = None,
     report_path: Path | None = None,
+    storyboard_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     targets: list[tuple[Path, bool]] = []
     if cards_dir and cards_dir.is_dir():
@@ -124,6 +302,8 @@ def run_visual_gate(
         "min_contrast": min((r["contrast"] for r in results), default=0.0),
         "fails": fails,
     }
+    if storyboard_items is not None:
+        report["rhythm_audit"] = audit_storyboard_rhythm(storyboard_items)
     if report_path:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

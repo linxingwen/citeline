@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
+from .approval_gate import require_approval, resolve_episode_script_path
 from .audio import load_commentary_profile
 from .cards import load_cjk_font
 from .subtitles import format_broadcast_subtitle
@@ -223,8 +224,11 @@ def render_commentary_episode(
     start_sec: float = 0.0,
     duration_sec: float | None = None,
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
+    skip_approval_check: bool = False,
 ) -> Path:
     """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
+    if not skip_approval_check and duration_sec is None and resolve_episode_script_path(episode_dir) is not None:
+        require_approval(episode_dir, stage="script")
     prof = load_commentary_profile(profile_path)
     sb_path = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
@@ -371,10 +375,59 @@ def render_commentary_episode(
     }
 
     card_cache: dict[tuple[str, bool], Image.Image] = {}
+    motion_cache: dict[tuple[str, bool], list[Image.Image]] = {}
     sub_fonts: dict[int, ImageFont.FreeTypeFont] = {}
     f_chap = load_cjk_font(21, True)
 
-    def _get_card(path_str: str, focus: bool) -> Image.Image:
+    def _get_motion_frames(path_str: str, focus: bool) -> list[Image.Image]:
+        """Decode a short (3-5s) HyperFrames MP4 data card into rounded RGBA frames once per render."""
+        k = (path_str, focus)
+        if k in motion_cache:
+            return motion_cache[k]
+        w, h = (1560, 796) if focus else (1260, 708)
+        frames: list[Image.Image] = []
+        try:
+            proc = subprocess.Popen(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    path_str,
+                    "-vf",
+                    f"fps={FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            assert proc.stdout is not None
+            frame_bytes = w * h * 3
+            max_frames = FPS * 12  # cap safety at 12s per motion card
+            while len(frames) < max_frames:
+                chunk = proc.stdout.read(frame_bytes)
+                if len(chunk) < frame_bytes:
+                    break
+                im = Image.frombytes("RGB", (w, h), chunk)
+                frames.append(_round_card_image(im, w, h))
+            proc.stdout.close()
+            proc.wait(timeout=10)
+        except Exception:
+            frames = []
+        motion_cache[k] = frames
+        return frames
+
+    def _get_card(path_str: str, focus: bool, rel_frame: int = 0) -> Image.Image:
+        if path_str.lower().endswith(".mp4"):
+            mframes = _get_motion_frames(path_str, focus)
+            if mframes:
+                idx = max(0, min(len(mframes) - 1, rel_frame))
+                return mframes[idx]
         k = (path_str, focus)
         if k not in card_cache:
             w, h = (1560, 796) if focus else (1260, 708)
@@ -487,15 +540,18 @@ def render_commentary_episode(
                 in_spk = (prev_spk != cur_spk) and (0 <= se < 6)
                 aname = Path(cur_asset).name
                 in_grow = (aname in builders) and (0 <= ae < 21)
+                is_motion_mp4 = cur_asset.lower().endswith(".mp4")
+                mframes_len = len(_get_motion_frames(cur_asset, cur_focus)) if is_motion_mp4 else 0
+                in_motion = is_motion_mp4 and (0 <= ae < mframes_len)
 
-                if not (in_focus or in_card or in_spk or in_grow):
+                if not (in_focus or in_card or in_spk or in_grow or in_motion):
                     key = (cur_spk, cur_focus, cur_asset, sub_text, cid, int(t * 2.0))
                     if key == last_key:
                         proc.stdin.write(last_bytes)
                         continue
                     canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
                     cx, cy = (180, 56) if cur_focus else (330, 96)
-                    canvas.alpha_composite(_get_card(cur_asset, cur_focus), (cx, cy))
+                    canvas.alpha_composite(_get_card(cur_asset, cur_focus, rel_frame=ae), (cx, cy))
                     _draw_sub(canvas, sub_text)
                     _draw_chapters(canvas, cid, t)
                     last_bytes = canvas.convert("RGB").tobytes()
@@ -513,7 +569,7 @@ def render_commentary_episode(
 
                 cx, cy = (180, 56) if cur_focus else (330, 96)
                 cw, ch = (1560, 796) if cur_focus else (1260, 708)
-                card_im = _round_card_image(builders[aname]((ae + 1) / 21), cw, ch) if in_grow else _get_card(cur_asset, cur_focus)
+                card_im = _round_card_image(builders[aname]((ae + 1) / 21), cw, ch) if in_grow else _get_card(cur_asset, cur_focus, rel_frame=ae)
                 if in_card and prev_asset:
                     tp = _ease_out((ae + 1) / 7)
                     if prev_focus == cur_focus:

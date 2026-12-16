@@ -144,7 +144,8 @@ def render_callback_brief(query: str, matches: list[dict[str, Any]]) -> str:
             lines.append("- **往期基线数据（可用于算跨期差值）**：")
             for mt in m["baseline_metrics"]:
                 per = f"[{mt['period_label']}] " if mt.get("period_label") else ""
-                lines.append(f"  - {per}{mt['metric_key']} -> **{mt['raw_value']}**")
+                tag = " *(历史基线，已被新期替代)*" if mt.get("invalidated_at") else ""
+                lines.append(f"  - {per}{mt['metric_key']} -> **{mt['raw_value']}**{tag}")
         lines.append(f"- **克制口播建议**：{m['callback_hint']}")
         lines.append("")
     return "\n".join(lines)

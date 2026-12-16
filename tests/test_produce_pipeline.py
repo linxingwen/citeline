@@ -230,6 +230,7 @@ def test_cli_produce_with_mocked_render(tmp_path: Path, capsys) -> None:
                 str(out_dir),
                 "--skip-tts",
                 "--skip-live-shot",
+                "--skip-approval-check",
             ]
         )
 
@@ -333,6 +334,7 @@ def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
                 str(out_dir),
                 "--skip-tts",
                 "--skip-live-shot",
+                "--skip-approval-check",
             ]
         )
 
@@ -1515,6 +1517,194 @@ def test_sync_vo_lines_heals_poisoned_existing_bindings(tmp_path: Path) -> None:
     assert ln2.shot_type == "context_clean"
     assert ln2.highlight_quote is None
     assert ln2.evidence_item_id == it8.item_id
+
+
+def test_normalize_spoken_text_decimals_and_polyphones() -> None:
+    from citeline.produce.scriptwriter import _normalize_spoken_text
+
+    assert "九百一十七点四吨" in _normalize_spoken_text("累计发出917.4吨猪胴体")
+    assert "猪洞体" in _normalize_spoken_text("累计发出917.4吨猪胴体")
+    assert "两百一十所" in _normalize_spoken_text("全县210所中小学完成排查")
+    assert "五千四百多间" in _normalize_spoken_text("5400多间房屋院墙倒损")
+    assert "倒塌受损" in _normalize_spoken_text("5400多间房屋院墙倒损")
+    assert "互山耳光" in _normalize_spoken_text("课堂上与学生互扇耳光")
+
+
+def test_write_vo_lines_respects_explicit_tts_group_and_periods(tmp_path: Path) -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, write_vo_lines
+
+    # 1. Explicit tts_group is preserved even when claim_id matches
+    script_explicit = VideoScript(
+        topic_id="t_explicit",
+        title="显式气口测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·停课", "title": "武汉停课"}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                display_text="武汉市教育局15日通知全市中小学幼儿园停课一天后，",
+                spoken_text="武汉市教育局十五日，通知全市中小学幼儿园停课一天后。",
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1", tts_group=1,
+                display_text="下午又宣布16日继续停课。",
+                spoken_text="下午又宣布十六日继续停课。",
+            ),
+        ],
+    )
+    vo_out = write_vo_lines(script_explicit, tmp_path / "vo_explicit.txt")
+    body = [ln for ln in vo_out.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    assert len(body) == 2
+    assert script_explicit.lines[0].tts_group == 0
+    assert script_explicit.lines[1].tts_group == 1
+
+    # 2. Auto-grouping never merges across a closed sentence (。)
+    script_auto = VideoScript(
+        topic_id="t_auto",
+        title="句号断组测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·停课", "title": "武汉停课"}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=None,
+                display_text="接下来关注华中地区的冬季极端天气。",
+                spoken_text="接下来关注华中地区的冬季极端天气。",
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1", tts_group=None,
+                display_text="武汉市教育局通知全市停课。",
+                spoken_text="武汉市教育局通知全市停课。",
+            ),
+        ],
+    )
+    vo_auto = write_vo_lines(script_auto, tmp_path / "vo_auto.txt")
+    body_auto = [ln for ln in vo_auto.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
+    assert len(body_auto) == 2
+
+
+def test_highlight_script_prefers_body_over_headline_prefix() -> None:
+    from citeline.produce.evidence_shot import _highlight_live_page_script
+
+    js = _highlight_live_page_script("辛德豪瑟材料有限公司在被列单后，主动采取措施，消除危害后果，按要求作出并履行承诺。")
+    # Outer loop iterates targets (exact/inner clause first) before textNodes, and skips headline elements in Pass 1
+    assert "for (const skipHeadline of skipHeadlinePasses)" in js
+    assert "for (const t of targets)" in js
+    assert js.index("for (const t of targets)") < js.index("for (const node of textNodes)")
+    assert "skipHeadline && isHeadline(node.parentElement)" in js
+
+
+def test_script_eval_catches_midline_period_and_ungrounded_quote(tmp_path: Path) -> None:
+    from citeline.produce.script_eval import evaluate_episode_script
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+
+    brief, store = _make_sample_brief_and_store(tmp_path / "eval_arch")
+    item_id = brief.claims[0].citations[0].item_id
+    script = VideoScript(
+        topic_id="ep_eval_block",
+        title="阻断项测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·招录争议", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1",
+                display_text="转向金融监管一线。中国人民银行官网公示显示，",
+                spoken_text="转向金融监管一线。中国人民银行官网公示显示，",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1",
+                display_text="一名在场学生表示：“这段话完全不存在于原始报道正文中”",
+                spoken_text="一名在场学生表示，这段话完全不存在于原始报道正文中",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            ),
+        ],
+    )
+    report = evaluate_episode_script(script, [brief], stores=[store])
+    assert any("字幕中置句号残留" in iss for iss in report.blocking_issues)
+    assert any("直接引语未在对应原文命中" in iss for iss in report.dimensions[-1].issues)
+
+
+def test_review_pack_renders_eval_banner(tmp_path: Path) -> None:
+    from citeline.produce.script_eval import evaluate_episode_script
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, write_review_pack
+
+    brief, store = _make_sample_brief_and_store(tmp_path / "rp_arch")
+    item_id = brief.claims[0].citations[0].item_id
+    script = VideoScript(
+        topic_id="ep_rp",
+        title="审稿包测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·招录争议", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                display_text="21名师范生完成招聘流程后到岗。",
+                spoken_text="21名师范生完成招聘流程后到岗。",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            ),
+        ],
+    )
+    report = evaluate_episode_script(script, [brief], stores=[store])
+    rp = write_review_pack(script, [(brief, store)], tmp_path / "review_pack.md", eval_report=report)
+    txt = rp.read_text(encoding="utf-8")
+    assert "## 自动质检摘要" in txt
+    assert "阻断项" in txt
+
+
+def test_cli_produce_ssot_and_stage_audio(tmp_path: Path, monkeypatch) -> None:
+    import citeline.cli as cli_mod
+    import citeline.produce.evidence_shot as es_mod
+    import citeline.produce.scriptwriter as sw_mod
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+
+    brief, store = _make_sample_brief_and_store(tmp_path / "ssot_arch")
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "video"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    item_id = brief.claims[0].citations[0].item_id
+    ssot_script = VideoScript(
+        topic_id="ep_ssot",
+        title="SSOT测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·招录争议", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                display_text="21名师范生完成招聘流程后到岗。",
+                spoken_text="21名师范生完成招聘流程后到岗。",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            ),
+        ],
+    )
+    (out_dir / "script.json").write_text(ssot_script.model_dump_json(indent=2), encoding="utf-8")
+    # Put a STALE vo_lines.txt that should be ignored unless --import-vo is passed
+    (out_dir / "vo_lines.txt").write_text("旧稿子内容不应覆盖SSOT。 || 旧稿子内容不应覆盖SSOT。\n", encoding="utf-8")
+
+    # Ensure --stage audio never calls Playwright screenshot capture
+    def _forbid_shots(*args, **kwargs):
+        raise AssertionError("stage=audio must not capture evidence cards")
+
+    def _fake_tts(vo_path, out_wav, out_tl, **kwargs):
+        out_wav.write_bytes(b"RIFFfake")
+        out_tl.write_text('{"duration": 4.0, "sentences": [{"a": 0.0, "b": 4.0, "text": "21名师范生完成招聘流程后到岗。"}]}', encoding="utf-8")
+        return out_wav, out_tl
+
+    monkeypatch.setattr(es_mod, "capture_episode_evidence_cards", _forbid_shots)
+    monkeypatch.setattr(sw_mod, "synthesize_voiceover", _fake_tts)
+
+    rc = cli_mod.main([
+        "produce",
+        "--brief", str(brief_path),
+        "--data-dir", str(tmp_path / "ssot_arch"),
+        "--out-dir", str(out_dir),
+        "--reuse-script",
+        "--approve-script",
+        "--stage", "audio",
+    ])
+    assert rc == 0
+    # Verify vo_lines.txt was recompiled from script.json SSOT (stale text gone!)
+    vo_text = (out_dir / "vo_lines.txt").read_text(encoding="utf-8")
+    assert "旧稿子内容不应覆盖SSOT" not in vo_text
+    assert "21名师范生完成招聘流程后到岗" in vo_text
+    assert (out_dir / "vo.wav").is_file()
+
 
 
 

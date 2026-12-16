@@ -7,7 +7,15 @@ import html
 from pathlib import Path
 from typing import Any
 
-from citeline.produce.evidence_shot import EvidenceCardAsset, make_asset_key
+from citeline.produce.evidence_shot import (
+    EvidenceCardAsset,
+    clean_media_source_name,
+    compute_paragraph_idf,
+    make_asset_key,
+    make_clean_card_key,
+    make_photo_asset_key,
+    score_paragraph_relevance,
+)
 from citeline.produce.scriptwriter import (
     VideoScript,
     clause_quote_overlap,
@@ -27,16 +35,40 @@ def audit_script_visual_bindings(
     assets: dict[str, EvidenceCardAsset],
 ) -> list[dict[str, Any]]:
     """Inspect every ScriptLine's evidence binding and flag potential editorial/visual risks."""
+    para_clean_by_prefix: dict[str, list[EvidenceCardAsset]] = {}
+    for k, a in assets.items():
+        if k.startswith("clean_") and getattr(a, "item_id", "") and getattr(a, "quote", ""):
+            if k != make_clean_card_key(a.item_id):
+                para_clean_by_prefix.setdefault(a.item_id[:10], []).append(a)
+
     rows: list[dict[str, Any]] = []
     for ln in script.lines:
         asset = None
         if ln.evidence_item_id and ln.highlight_quote:
             asset = assets.get(make_asset_key(ln.evidence_item_id, ln.highlight_quote))
+        elif ln.evidence_item_id:
+            if ln.shot_type == "news_photo":
+                asset = assets.get(make_photo_asset_key(ln.evidence_item_id))
+            is_opener = ln.claim_id is None and ln.shot_type != "host_center"
+            if asset is None and not is_opener:
+                cands = para_clean_by_prefix.get(ln.evidence_item_id[:10], [])
+                if cands and ln.display_text:
+                    bg_idf, num_idf = compute_paragraph_idf([a.quote for a in cands]) if len(cands) >= 2 else (None, None)
+                    scored = [
+                        (score_paragraph_relevance(ln.display_text, a.quote, bigram_idf=bg_idf, num_idf=num_idf), a)
+                        for a in cands
+                    ]
+                    best_sc, best_a = max(scored, key=lambda x: x[0])
+                    if best_sc >= 0.14:
+                        asset = best_a
+            if asset is None:
+                asset = assets.get(make_clean_card_key(ln.evidence_item_id))
         overlap = clause_quote_overlap(ln.display_text, ln.highlight_quote or "")
         flags: list[str] = []
-        src_name = ln.source_name or (asset.source_name if asset else "")
+        raw_src = ln.source_name or (asset.source_name if asset else "")
+        src_name = clean_media_source_name(raw_src) if raw_src else ""
         src_url = asset.source_url if asset else ""
-        if is_low_credibility_ugc_source(src_name, src_url):
+        if is_low_credibility_ugc_source(raw_src or src_name, src_url):
             flags.append("LOW_CRED_UGC")
         if ln.claim_id and ln.highlight_quote and len(ln.display_text) >= 8 and overlap < 0.15:
             flags.append(f"LOW_OVERLAP({overlap:.2f})")
@@ -124,7 +156,7 @@ def generate_review_board_html(
   .badge {{ display: inline-block; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-right: 6px; }}
   .badge.ok {{ background: #dcfce7; color: #166534; }}
   .badge.warn {{ background: #fee2e2; color: #991b1b; }}
-  .thumb {{ width: 100%; max-width: 460px; border: 1px solid #d6d3d1; border-radius: 6px; display: block; }}
+  .thumb {{ width: 100%; max-width: 460px; border: 1px solid #d6d3d1; border-radius: 6px; display: block; background-color: #ece6dc; background-image: linear-gradient(to right, rgba(149,138,175,0.22) 1px, transparent 1px), linear-gradient(to bottom, rgba(149,138,175,0.22) 1px, transparent 1px); background-size: 16px 16px; }}
   .thumb.missing {{ height: 120px; display: flex; align-items: center; justify-content: center; background: #f3f4f6; color: #9ca3af; }}
 </style>
 </head>

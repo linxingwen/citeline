@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 import yaml
 
+from .approval_gate import require_approval
 from .subtitles import rebuild_single_line_manifest, split_semantic_clauses
 
 YEAR_DIGITS = str.maketrans("0123456789", "零一二三四五六七八九")
@@ -663,6 +664,41 @@ def _synth_speaker_batch(
     return out_map, anomalies
 
 
+def _load_external_audio_mono(external_audio_path: Path, out_wav: Path, *, target_sr: int = 24000, target_rms_db: float = -18.0, peak_ceiling_db: float = -1.0) -> tuple[int, np.ndarray]:
+    """Decode any user-recorded WAV/MP3/M4A into mono normalized float32 WAV for human-voice relay."""
+    src = Path(external_audio_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"External audio not found: {src}")
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    if src.suffix.lower() != ".wav":
+        tmp_wav = out_wav.with_suffix(".ext_tmp.wav")
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", str(target_sr), "-c:a", "pcm_s16le", str(tmp_wav)],
+            check=True,
+        )
+        wav_src = tmp_wav
+    else:
+        wav_src = src
+
+    with wave.open(str(wav_src), "rb") as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        raw = wf.readframes(wf.getnframes())
+    if wav_src != src and wav_src.is_file():
+        wav_src.unlink(missing_ok=True)
+
+    if sw == 2:
+        arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    else:
+        arr = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+    if nch > 1:
+        arr = arr.reshape(-1, nch).mean(axis=1)
+    normed = normalize_speaker_wave(arr, target_rms_db=target_rms_db, peak_ceiling_db=peak_ceiling_db)
+    write_wav_mono(out_wav, sr, normed)
+    return sr, normed
+
+
 def produce_commentary_audio(
     script_md: Path,
     out_dir: Path,
@@ -674,10 +710,14 @@ def produce_commentary_audio(
     topic: str = "",
     preview_sec: float = 60.0,
     run_whisper: bool = True,
+    align_backend: str = "auto",
+    external_audio_path: Path | None = None,
+    skip_approval_check: bool = False,
 ) -> dict[str, Any]:
-    """Run end-to-end dual-host commentary TTS, RMS normalization, stitching, Whisper alignment,
-    and strict single-line subtitle manifest rebuild.
+    """Run end-to-end dual-host commentary TTS (or human-audio relay), RMS normalization,
+    stitching, forced/Whisper alignment, and strict single-line subtitle manifest rebuild.
     """
+    require_approval(script_md.parent, stage="script", script_path=script_md, skip_check=skip_approval_check)
     profile = load_commentary_profile(profile_path)
     left_cfg = profile["hosts"]["left"]
     right_cfg = profile["hosts"]["right"]
@@ -697,99 +737,139 @@ def produce_commentary_audio(
     if not items:
         raise ValueError(f"No dual-host turns found in {script_md}")
 
-    py_exe, tts_script = _resolve_omnivoice_paths(omnivoice_python, omnivoice_tts)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = out_dir / "tts_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    host_cfgs = {str(left_cfg["id"]): left_cfg, str(right_cfg["id"]): right_cfg}
-    by_spk: dict[str, list[dict[str, Any]]] = {str(left_cfg["id"]): [], str(right_cfg["id"]): []}
-    for it in items:
-        by_spk[it["speaker"]].append(it)
-
-    wav_map: dict[str, dict[str, Any]] = {}
-    qa_anomalies: list[dict[str, Any]] = []
-    for spk, spk_items in by_spk.items():
-        if not spk_items:
-            continue
-        spk_map, spk_anoms = _synth_speaker_batch(
-            spk,
-            spk_items,
-            host_cfg=host_cfgs[spk],
-            audio_dir=out_dir,
-            cache_dir=cache_dir,
-            omnivoice_python=py_exe,
-            omnivoice_tts=tts_script,
-            peak_ceiling_db=float(aud_cfg["peak_ceiling_db"]),
-            trim_silence_db=float(aud_cfg.get("trim_silence_db", -40.0)),
-            trim_pad_ms=float(aud_cfg.get("trim_pad_ms", 22.0)),
-            edge_fade_ms=float(aud_cfg.get("edge_fade_ms", 12.0)),
-            min_cps_guard=float(aud_cfg.get("min_cps_guard", 2.1)),
-            max_cps_guard=float(aud_cfg.get("max_cps_guard", 8.5)),
-        )
-        wav_map.update(spk_map)
-        qa_anomalies.extend(spk_anoms)
-
-    sr = next(iter(wav_map.values()))["sr"]
-    stitched: list[np.ndarray] = []
-    manifest_sentences: list[dict[str, Any]] = []
-    intro_pad = float(aud_cfg["intro_pad_sec"])
-    cursor = 0.0
-    if intro_pad > 0:
-        stitched.append(np.zeros(int(sr * intro_pad), dtype=np.float32))
-        cursor += intro_pad
-
     max_clause_len = int(sub_cfg["max_clause_len"])
-    for idx, it in enumerate(items):
-        seg = wav_map[it["id"]]["wave"]
-        dur = len(seg) / sr
-        a = round(cursor, 3)
-        b = round(cursor + dur, 3)
-        stitched.append(seg)
-        cursor += dur
-
-        pause = (
-            float(aud_cfg["pause_sentence_sec"])
-            if it["display"][-1] in "。！？”’"
-            else float(aud_cfg["pause_intra_sentence_sec"])
-        )
-        if idx + 1 < len(items):
-            nxt = items[idx + 1]
-            if nxt["turn_idx"] != it["turn_idx"]:
-                pause = float(aud_cfg["pause_speaker_switch_sec"])
-            elif nxt["para_idx"] != it["para_idx"]:
-                pause = float(aud_cfg["pause_paragraph_sec"])
-        else:
-            pause = 0.60
-        stitched.append(np.zeros(int(sr * pause), dtype=np.float32))
-        cursor += pause
-
-        clauses = split_semantic_clauses(it["display"], max_len=max_clause_len)
-        weights = [max(1.0, len(c) + 0.6 * c.count("，")) for c in clauses]
-        w_sum = sum(weights)
-        c_cur = a
-        for c_idx, (cl_txt, w) in enumerate(zip(clauses, weights)):
-            c_dur = dur * (w / w_sum)
-            c_end = b if c_idx == len(clauses) - 1 else round(c_cur + c_dur, 3)
-            manifest_sentences.append(
-                {
-                    "id": f"{it['id']}_{c_idx + 1}",
-                    "tts_group": it["id"],
-                    "turn_idx": it["turn_idx"],
-                    "speaker": it["speaker"],
-                    "speaker_cn": it["speaker_cn"],
-                    "text": cl_txt,
-                    "full_sentence": it["display"],
-                    "citations": it["citations"],
-                    "a": round(c_cur, 3),
-                    "b": round(c_end, 3),
-                }
-            )
-            c_cur = c_end
-
-    full_audio = np.concatenate(stitched)
     vo_full_path = out_dir / "vo_full.wav"
-    write_wav_mono(vo_full_path, sr, full_audio)
+    qa_anomalies: list[dict[str, Any]] = []
+    manifest_sentences: list[dict[str, Any]] = []
+
+    if external_audio_path is not None:
+        # Human-recorded voice relay: skip TTS and distribute initial slots by character weight before alignment
+        sr, full_audio = _load_external_audio_mono(
+            external_audio_path,
+            vo_full_path,
+            peak_ceiling_db=float(aud_cfg["peak_ceiling_db"]),
+        )
+        total_dur = max(0.2, len(full_audio) / sr)
+        item_weights = [max(1.0, len(it["display"]) + 0.6 * it["display"].count("，")) for it in items]
+        tot_w = sum(item_weights)
+        cursor = 0.0
+        for idx, (it, iw) in enumerate(zip(items, item_weights)):
+            dur = (total_dur - cursor) if idx == len(items) - 1 else total_dur * (iw / tot_w)
+            a = round(cursor, 3)
+            b = round(cursor + dur, 3)
+            cursor += dur
+            clauses = split_semantic_clauses(it["display"], max_len=max_clause_len)
+            weights = [max(1.0, len(c) + 0.6 * c.count("，")) for c in clauses]
+            w_sum = sum(weights)
+            c_cur = a
+            for c_idx, (cl_txt, w) in enumerate(zip(clauses, weights)):
+                c_dur = dur * (w / w_sum)
+                c_end = b if c_idx == len(clauses) - 1 else round(c_cur + c_dur, 3)
+                manifest_sentences.append(
+                    {
+                        "id": f"{it['id']}_{c_idx + 1}",
+                        "tts_group": it["id"],
+                        "turn_idx": it["turn_idx"],
+                        "speaker": it["speaker"],
+                        "speaker_cn": it["speaker_cn"],
+                        "text": cl_txt,
+                        "full_sentence": it["display"],
+                        "citations": it["citations"],
+                        "a": round(c_cur, 3),
+                        "b": round(c_end, 3),
+                    }
+                )
+                c_cur = c_end
+    else:
+        py_exe, tts_script = _resolve_omnivoice_paths(omnivoice_python, omnivoice_tts)
+        cache_dir = out_dir / "tts_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        host_cfgs = {str(left_cfg["id"]): left_cfg, str(right_cfg["id"]): right_cfg}
+        by_spk: dict[str, list[dict[str, Any]]] = {str(left_cfg["id"]): [], str(right_cfg["id"]): []}
+        for it in items:
+            by_spk[it["speaker"]].append(it)
+
+        wav_map: dict[str, dict[str, Any]] = {}
+        for spk, spk_items in by_spk.items():
+            if not spk_items:
+                continue
+            spk_map, spk_anoms = _synth_speaker_batch(
+                spk,
+                spk_items,
+                host_cfg=host_cfgs[spk],
+                audio_dir=out_dir,
+                cache_dir=cache_dir,
+                omnivoice_python=py_exe,
+                omnivoice_tts=tts_script,
+                peak_ceiling_db=float(aud_cfg["peak_ceiling_db"]),
+                trim_silence_db=float(aud_cfg.get("trim_silence_db", -40.0)),
+                trim_pad_ms=float(aud_cfg.get("trim_pad_ms", 22.0)),
+                edge_fade_ms=float(aud_cfg.get("edge_fade_ms", 12.0)),
+                min_cps_guard=float(aud_cfg.get("min_cps_guard", 2.1)),
+                max_cps_guard=float(aud_cfg.get("max_cps_guard", 8.5)),
+            )
+            wav_map.update(spk_map)
+            qa_anomalies.extend(spk_anoms)
+
+        sr = next(iter(wav_map.values()))["sr"]
+        stitched: list[np.ndarray] = []
+        intro_pad = float(aud_cfg["intro_pad_sec"])
+        cursor = 0.0
+        if intro_pad > 0:
+            stitched.append(np.zeros(int(sr * intro_pad), dtype=np.float32))
+            cursor += intro_pad
+
+        for idx, it in enumerate(items):
+            seg = wav_map[it["id"]]["wave"]
+            dur = len(seg) / sr
+            a = round(cursor, 3)
+            b = round(cursor + dur, 3)
+            stitched.append(seg)
+            cursor += dur
+
+            pause = (
+                float(aud_cfg["pause_sentence_sec"])
+                if it["display"][-1] in "。！？”’"
+                else float(aud_cfg["pause_intra_sentence_sec"])
+            )
+            if idx + 1 < len(items):
+                nxt = items[idx + 1]
+                if nxt["turn_idx"] != it["turn_idx"]:
+                    pause = float(aud_cfg["pause_speaker_switch_sec"])
+                elif nxt["para_idx"] != it["para_idx"]:
+                    pause = float(aud_cfg["pause_paragraph_sec"])
+            else:
+                pause = 0.60
+            stitched.append(np.zeros(int(sr * pause), dtype=np.float32))
+            cursor += pause
+
+            clauses = split_semantic_clauses(it["display"], max_len=max_clause_len)
+            weights = [max(1.0, len(c) + 0.6 * c.count("，")) for c in clauses]
+            w_sum = sum(weights)
+            c_cur = a
+            for c_idx, (cl_txt, w) in enumerate(zip(clauses, weights)):
+                c_dur = dur * (w / w_sum)
+                c_end = b if c_idx == len(clauses) - 1 else round(c_cur + c_dur, 3)
+                manifest_sentences.append(
+                    {
+                        "id": f"{it['id']}_{c_idx + 1}",
+                        "tts_group": it["id"],
+                        "turn_idx": it["turn_idx"],
+                        "speaker": it["speaker"],
+                        "speaker_cn": it["speaker_cn"],
+                        "text": cl_txt,
+                        "full_sentence": it["display"],
+                        "citations": it["citations"],
+                        "a": round(c_cur, 3),
+                        "b": round(c_end, 3),
+                    }
+                )
+                c_cur = c_end
+
+        full_audio = np.concatenate(stitched)
+        write_wav_mono(vo_full_path, sr, full_audio)
 
     preview_path = out_dir / f"preview_{int(preview_sec)}s.wav"
     if preview_sec > 0:
@@ -810,18 +890,23 @@ def produce_commentary_audio(
     lead_sec = float(aud_cfg["whisper_onset_lead_sec"])
     if run_whisper:
         try:
-            from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
+            from citeline.produce.subtitle_align import align_manifest_subtitles
 
-            manifest, align_stats = align_manifest_subtitles_with_whisper(
+            eff_backend = align_backend or str(aud_cfg.get("align_backend", "auto"))
+            manifest, align_stats = align_manifest_subtitles(
                 manifest,
                 vo_full_path,
+                backend=eff_backend,
                 model_size=str(aud_cfg["whisper_model_size"]),
                 device="auto",
                 lead_sec=lead_sec,
             )
             manifest["whisper_align_stats"] = align_stats
+            manifest["align_stats"] = align_stats
         except Exception as exc:
-            manifest["whisper_align_stats"] = {"aligned": False, "reason": str(exc)}
+            err_stats = {"aligned": False, "reason": str(exc)}
+            manifest["whisper_align_stats"] = err_stats
+            manifest["align_stats"] = err_stats
 
     # Global onset lead for sentence-start clauses so the first spoken word never beats the subtitle
     sents = manifest["sentences"]

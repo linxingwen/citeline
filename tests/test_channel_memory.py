@@ -172,3 +172,71 @@ def test_brief_episode_ingest_and_publish_pack_related_episodes(tmp_path: Path):
     desc_txt = Path(pack["description_path"]).read_text(encoding="utf-8")
     assert "【相关往期回顾】" in desc_txt
     assert "BV1EP01XXXX" in desc_txt
+
+
+def test_memory_bitemporal_non_destructive_invalidation_and_migration(tmp_path: Path):
+    import sqlite3
+
+    db = tmp_path / "legacy_memory.db"
+    # Simulate a legacy database without invalidated_at / superseded_by_* columns
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE episodes (
+            episode_id TEXT PRIMARY KEY, show_type TEXT NOT NULL DEFAULT 'guancha',
+            episode_num INTEGER, title TEXT NOT NULL, published_at TEXT NOT NULL,
+            bvid TEXT NOT NULL DEFAULT '', duration_sec REAL NOT NULL DEFAULT 0.0,
+            summary TEXT NOT NULL DEFAULT '', chapters_json TEXT NOT NULL DEFAULT '[]',
+            source_dir TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE entities (
+            entity_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL DEFAULT 'concept', aliases_json TEXT NOT NULL DEFAULT '[]',
+            first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL
+        );
+        CREATE TABLE episode_entities (
+            episode_id TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            weight REAL NOT NULL DEFAULT 1.0, mention_count INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (episode_id, entity_id)
+        );
+        CREATE TABLE claims_predictions (
+            claim_id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'judgment', statement TEXT NOT NULL,
+            falsifiable_condition TEXT NOT NULL DEFAULT '', chapter_ts TEXT NOT NULL DEFAULT '',
+            valid_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+            resolved_by_episode_id TEXT NOT NULL DEFAULT '', resolution_note TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE metrics (
+            metric_id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL,
+            metric_key TEXT NOT NULL, entity_name TEXT NOT NULL DEFAULT '',
+            value_num REAL, raw_value TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '',
+            period_label TEXT NOT NULL DEFAULT '', source_url TEXT NOT NULL DEFAULT '',
+            valid_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.close()
+
+    store = ChannelMemoryStore(db)
+    store.upsert_episode(episode_id="ep1", show_type="guancha", title="第一期", published_at="2026-01-01")
+    store.upsert_episode(episode_id="ep2", show_type="guancha", title="第二期", published_at="2026-06-01")
+
+    c1 = store.add_claim_prediction(episode_id="ep1", statement="2026年补贴将维持不变")
+    c2 = store.add_claim_prediction(episode_id="ep2", statement="2026年下半年补贴已下调20%")
+    sup = store.supersede_claim(c1, c2, resolved_by_episode_id="ep2", resolution_note="政策转向")
+    assert sup is not None
+    assert sup["status"] == "superseded"
+    assert sup["superseded_by_claim_id"] == c2
+    assert sup["invalidated_at"] != ""
+
+    m1 = store.add_metric(episode_id="ep1", metric_key="4S店亏损面", entity_name="汽车流通", raw_value="55.7%", value_num=55.7)
+    m2 = store.add_metric(episode_id="ep2", metric_key="4S店亏损面", entity_name="汽车流通", raw_value="61.2%", value_num=61.2)
+    ep1_data = store.get_episode("ep1")
+    assert ep1_data is not None
+    assert ep1_data["metrics"][0]["superseded_by_metric_id"] == m2
+    assert ep1_data["metrics"][0]["invalidated_at"] != ""
+    st = store.stats()
+    assert st["claims_superseded"] == 1
+    assert st["metrics"] == 2
+    assert st["metrics_active"] == 1

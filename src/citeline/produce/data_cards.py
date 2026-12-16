@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 from pathlib import Path
 from typing import Any, Optional
 
@@ -10,6 +11,57 @@ from PIL import Image, ImageDraw
 
 from citeline.produce.profiles import DEEP_DIVE_PROFILE, ShowProfile
 from citeline.schema.models import VisualDataCardSpec
+
+
+def _compute_nice_y_ticks(
+    min_v: float,
+    max_v: float,
+    *,
+    include_zero: bool = True,
+    target_intervals: int = 4,
+) -> tuple[float, float, list[float]]:
+    """Compute clean human-readable Y-axis ticks (e.g. 0, 3, 6, 9, 12 for max=11.5)."""
+    lo = min(0.0, min_v) if include_zero else min_v
+    hi = max(0.0, max_v) if include_zero else max_v
+    if hi <= lo:
+        hi = lo + 1.0
+    raw_span = hi - lo
+    raw_step = raw_span / max(2, target_intervals)
+    mag = 10.0 ** math.floor(math.log10(raw_step))
+    mults = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0)
+
+    best_tuple: Optional[tuple[float, float, list[float]]] = None
+    best_rank = (999, 999.0)
+    for exp_shift in (1.0, 10.0):
+        base_mag = mag * exp_shift
+        for m in mults:
+            step = m * base_mag
+            if step <= 0:
+                continue
+            t_lo = math.floor(lo / step + 1e-9) * step
+            t_hi = math.ceil(hi / step - 1e-9) * step
+            if include_zero and min_v >= 0:
+                t_lo = 0.0
+            n_steps = int(round((t_hi - t_lo) / step))
+            if n_steps < 2 or n_steps > 7:
+                continue
+            ticks = [round(t_lo + i * step, 8) for i in range(n_steps + 1)]
+            ticks = [0.0 if abs(x) < 1e-9 else x for x in ticks]
+            in_band = 0 if (3 <= n_steps <= 6) else 1
+            rank = (in_band * 10 + abs(n_steps - target_intervals), step)
+            if rank < best_rank:
+                best_rank = rank
+                best_tuple = (t_lo, t_hi, ticks)
+
+    if best_tuple is not None:
+        return best_tuple
+    ticks = [round(lo + raw_span * (i / 4.0), 8) for i in range(5)]
+    return (lo, hi, ticks)
+
+
+def _common_series_unit(series: list[dict[str, Any]]) -> str:
+    units = {str(pt.get("unit") or "").strip() for pt in series if str(pt.get("unit") or "").strip()}
+    return html.escape(next(iter(units))) if len(units) == 1 else ""
 
 
 def make_visual_card_asset_key(card_id: str) -> str:
@@ -58,32 +110,33 @@ def _theme_tokens(profile: Optional[ShowProfile]) -> dict[str, str]:
 
 def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
     w, h = 1196, 404
-    pad_l, pad_r, pad_t, pad_b = 76, 32, 38, 80
+    vals = [float(pt.get("value", 0.0)) for pt in series]
+    min_raw = min(0.0, min(vals))
+    max_raw = max(vals)
+    y_unit = _common_series_unit(series)
+    lo, hi, ticks = _compute_nice_y_ticks(min_raw, max_raw, include_zero=True, target_intervals=4)
+    span = max(1e-6, hi - lo)
+    max_lbl_len = max(len(f"{tv:g}{y_unit}") for tv in ticks)
+
+    pad_l, pad_r, pad_t, pad_b = max(76, 28 + max_lbl_len * 11), 32, 42, 80
     plot_w = w - pad_l - pad_r
     plot_h = h - pad_t - pad_b
 
-    vals = [float(pt.get("value", 0.0)) for pt in series]
-    min_v = min(0.0, min(vals))
-    max_v = max(vals)
-    if max_v <= min_v:
-        max_v = min_v + 1.0
-    span = max_v - min_v
-
     def _y(v: float) -> float:
-        return pad_t + plot_h * (1.0 - (v - min_v) / span)
+        return pad_t + plot_h * (1.0 - (v - lo) / span)
 
     zero_y = _y(0.0)
     parts: list[str] = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">']
 
-    for step in range(5):
-        gv = min_v + span * (step / 4.0)
+    for gv in ticks:
         gy = _y(gv)
+        lbl_str = f"{gv:g}{y_unit}"
         parts.append(
             f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{tok["grid"]}" stroke-width="1"/>'
         )
         parts.append(
             f'<text x="{pad_l - 14}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" '
-            f'font-size="15" style="font-variant-numeric: tabular-nums;">{gv:g}</text>'
+            f'font-size="15" style="font-variant-numeric: tabular-nums;">{lbl_str}</text>'
         )
 
     # Crisp editorial zero baseline
@@ -121,35 +174,34 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
 
 def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
     w, h = 1196, 404
-    pad_l, pad_r, pad_t, pad_b = 76, 56, 46, 68
-    inner_pad_x = 68
-    plot_w = w - pad_l - pad_r - inner_pad_x * 2
-    plot_h = h - pad_t - pad_b
-
     vals = [float(pt.get("value", 0.0)) for pt in series]
     min_v = min(vals)
     max_v = max(vals)
-    if max_v <= min_v:
-        max_v = min_v + 1.0
-    margin = (max_v - min_v) * 0.18
-    lo, hi = min_v - margin, max_v + margin
+    y_unit = _common_series_unit(series)
+    lo, hi, ticks = _compute_nice_y_ticks(min_v, max_v, include_zero=(min_v >= 0 and max_v > 0 and min_v <= max_v * 0.45), target_intervals=4)
     span = max(1e-6, hi - lo)
+    max_lbl_len = max(len(f"{tv:g}{y_unit}") for tv in ticks)
+
+    pad_l, pad_r, pad_t, pad_b = max(76, 28 + max_lbl_len * 11), 56, 46, 68
+    inner_pad_x = 68
+    plot_w = w - pad_l - pad_r - inner_pad_x * 2
+    plot_h = h - pad_t - pad_b
 
     def _y(v: float) -> float:
         return pad_t + plot_h * (1.0 - (v - lo) / span)
 
     parts: list[str] = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">']
-    for step in range(5):
-        gv = lo + span * (step / 4.0)
+    for step_idx, gv in enumerate(ticks):
         gy = _y(gv)
-        stroke_c = tok["zero"] if step == 0 else tok["grid"]
-        sw = "1.5" if step == 0 else "1"
+        lbl_str = f"{gv:g}{y_unit}"
+        stroke_c = tok["zero"] if step_idx == 0 else tok["grid"]
+        sw = "1.5" if step_idx == 0 else "1"
         parts.append(
             f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{stroke_c}" stroke-width="{sw}"/>'
         )
         parts.append(
             f'<text x="{pad_l - 14}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" '
-            f'font-size="15" style="font-variant-numeric: tabular-nums;">{gv:.1f}</text>'
+            f'font-size="15" style="font-variant-numeric: tabular-nums;">{lbl_str}</text>'
         )
 
     n = len(series)

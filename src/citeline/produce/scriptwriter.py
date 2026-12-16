@@ -12,6 +12,7 @@ import wave
 from pathlib import Path
 from typing import Any, Literal, Optional
 
+import yaml
 from pydantic import BaseModel, Field
 
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
@@ -396,6 +397,142 @@ class VideoScript(BaseModel):
 _DIGIT_CH = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"}
 
 
+DEFAULT_TTS_PRONUNCIATION_PATH = Path("config/tts_pronunciation.yaml")
+
+_DEFAULT_TTS_PRONUNCIATION_MAP: dict[str, str] = {
+    "两重两新": "两众两新",
+    "两重项目": "两众项目",
+    "两重政策": "两众政策",
+    "两重建设": "两众建设",
+    "两重领域": "两众领域",
+    "重创": "众创",
+    "调拨": "掉拨",
+    "胴体": "洞体",
+    "倒损": "倒塌受损",
+    "互扇": "互山",
+}
+
+_PRONUNCIATION_CACHE: dict[str, tuple[str, dict[str, str]]] = {}
+
+
+def _resolve_pronunciation_dict_path(dict_path: Optional[str | Path] = None) -> Optional[Path]:
+    cand_raw = dict_path if dict_path is not None else DEFAULT_TTS_PRONUNCIATION_PATH
+    s = str(cand_raw or "").strip()
+    if not s:
+        return None
+    p = Path(s)
+    if p.is_file():
+        return p
+    if not p.is_absolute():
+        repo_cand = Path(__file__).resolve().parents[3] / p
+        if repo_cand.is_file():
+            return repo_cand
+    return None
+
+
+def load_tts_pronunciation_map(dict_path: Optional[str | Path] = None) -> dict[str, str]:
+    """Load configurable TTS polyphone/term replacement dictionary from YAML (cached by content SHA-1)."""
+    resolved = _resolve_pronunciation_dict_path(dict_path)
+    if resolved is None:
+        return dict(_DEFAULT_TTS_PRONUNCIATION_MAP)
+    cache_key = str(resolved.resolve())
+    try:
+        raw_bytes = resolved.read_bytes()
+        content_sha = hashlib.sha1(raw_bytes).hexdigest()
+    except OSError:
+        return dict(_DEFAULT_TTS_PRONUNCIATION_MAP)
+    cached = _PRONUNCIATION_CACHE.get(cache_key)
+    if cached is not None and cached[0] == content_sha:
+        return dict(cached[1])
+
+    merged = dict(_DEFAULT_TTS_PRONUNCIATION_MAP)
+    try:
+        raw = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+        entries = raw.get("replacements") if isinstance(raw, dict) and "replacements" in raw else raw
+        if isinstance(entries, dict):
+            user_keys = {str(k or "").strip() for k in entries if str(k or "").strip()}
+            if user_keys:
+                merged = {
+                    dk: dv
+                    for dk, dv in merged.items()
+                    if not any((uk in dk or dk in uk) for uk in user_keys)
+                }
+            for k, v in entries.items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if ks and vs:
+                    merged[ks] = vs
+    except Exception:
+        pass
+    _PRONUNCIATION_CACHE[cache_key] = (content_sha, merged)
+    return dict(merged)
+
+
+def apply_tts_pronunciation_map(
+    text: str,
+    *,
+    pronunciation_dict_path: Optional[str | Path] = None,
+    pronunciation_map: Optional[dict[str, str]] = None,
+) -> str:
+    """Apply longest-match-first TTS polyphone/term replacements to spoken text."""
+    s = text or ""
+    if not s:
+        return s
+    mapping = (
+        dict(pronunciation_map)
+        if pronunciation_map is not None
+        else load_tts_pronunciation_map(pronunciation_dict_path)
+    )
+    for raw_word, spoken_word in sorted(mapping.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if raw_word and raw_word in s:
+            s = s.replace(raw_word, spoken_word)
+    return s
+
+
+def _int_under_10000_to_cn(num: int, *, use_liang: bool = True) -> str:
+    """Convert 0..9999 into natural spoken Chinese (e.g., 210 -> 两百一十, 8636 -> 八千六百三十六)."""
+    if num <= 0:
+        return "零"
+    digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+    units = ["", "十", "百", "千"]
+    s = str(num)
+    n = len(s)
+    parts: list[str] = []
+    zero_pending = False
+    for idx, ch in enumerate(s):
+        d = int(ch)
+        pos = n - 1 - idx
+        if d == 0:
+            if parts:
+                zero_pending = True
+            continue
+        if zero_pending:
+            parts.append("零")
+            zero_pending = False
+        if d == 2 and pos >= 2 and use_liang and not parts:
+            parts.append("两")
+        elif d == 1 and pos == 1 and not parts:
+            parts.append("")
+        else:
+            parts.append(digits[d])
+        parts.append(units[pos])
+    return "".join(parts)
+
+
+def _int_to_cn_spoken(num: int) -> str:
+    """Convert large or trailing-zero integers (e.g. 210, 28636) into full spoken Chinese so TTS never swallows digits."""
+    if num < 10000:
+        return _int_under_10000_to_cn(num, use_liang=True)
+    wan, rem = divmod(num, 10000)
+    wan_str = "两" if wan == 2 else _int_under_10000_to_cn(wan, use_liang=True)
+    if rem == 0:
+        return f"{wan_str}万"
+    rem_str = _int_under_10000_to_cn(rem, use_liang=False)
+    if rem < 1000:
+        return f"{wan_str}万零{rem_str}"
+    return f"{wan_str}万{rem_str}"
+
+
 def _int_to_cn_wan(num: int) -> str:
     """Convert 5-8 digit integers (e.g. 416464) into clear spoken Chinese with 万 (41万6464) so TTS never misreads."""
     wan, rem = divmod(num, 10000)
@@ -406,20 +543,73 @@ def _int_to_cn_wan(num: int) -> str:
     return f"{wan}万{rem}"
 
 
-def _normalize_spoken_text(text: str) -> str:
-    """Convert symbols/punctuation/years/large numbers into natural spoken Chinese for TTS."""
+def _decimal_to_cn_spoken(int_part: str, frac_part: str) -> str:
+    """Convert multi-digit decimals (e.g. 917.4 -> 九百一十七点四) so TTS never skips tens."""
+    iv = int(int_part)
+    cn_int = _int_to_cn_spoken(iv) if iv > 0 else "零"
+    cn_frac = "".join(_DIGIT_CH.get(ch, ch) for ch in frac_part)
+    return f"{cn_int}点{cn_frac}"
+
+
+def _number_token_to_cn_spoken(num_str: str) -> str:
+    """Convert an integer or decimal numeric token into full spoken Chinese."""
+    if "." in num_str:
+        int_part, frac_part = num_str.split(".", 1)
+        return _decimal_to_cn_spoken(int_part, frac_part)
+    return _int_to_cn_spoken(int(num_str))
+
+
+def _normalize_spoken_text(
+    text: str,
+    *,
+    pronunciation_dict_path: Optional[str | Path] = None,
+    pronunciation_map: Optional[dict[str, str]] = None,
+) -> str:
+    """Convert symbols/punctuation/years/numbers into natural spoken Chinese for TTS."""
     s = text.strip()
+    # 1. Convert year ranges (e.g. "2022到2025年", "2022-2025年") and standalone years digit-by-digit first
+    s = re.sub(
+        r"(?<!\d)((?:18|19|20)\d{2})\s*(到|至|—|–|-)\s*((?:18|19|20)\d{2})年",
+        lambda m: (
+            "".join(_DIGIT_CH[ch] for ch in m.group(1))
+            + ("到" if m.group(2) == "到" else "至")
+            + "".join(_DIGIT_CH[ch] for ch in m.group(3))
+            + "年"
+        ),
+        s,
+    )
     s = re.sub(r"(\d{4})年", lambda m: "".join(_DIGIT_CH[ch] for ch in m.group(1)) + "年", s)
-    # Convert date/number ranges like "1—10月" or "1-11月" to "1至10月" before replacing em-dash
-    s = re.sub(r"(\d+)\s*[—–\-]\s*(\d+)", r"\1至\2", s)
-    # Convert 5-8 digit integers before units (e.g. 416464亿元 -> 41万6464亿元) so TTS reads them cleanly
-    s = re.sub(r"(?<!\d)(\d{5,8})(?=(?:亿元|万元|元|吨|千瓦|辆|套|家|人|名|条|件))", lambda m: _int_to_cn_wan(int(m.group(1))), s)
-    # Prevent TTS swallowing adjacent digit after counter unit (e.g. "362只7日年化" -> "362只，7日年化")
+    # 2. Prevent TTS swallowing adjacent digit after counter unit (e.g. "362只7日年化" -> "362只，7日年化")
     s = re.sub(r"(\d+[只家名辆套起件人个])(?=\d)", r"\1，", s)
-    s = re.sub(r"(\d+(?:\.\d+)?)%", r"百分之\1", s)
+    # 3. Convert numeric ranges like "1—10月" or "1-11月" to "1至10月" (never touching model names like GPT-6.3)
+    s = re.sub(r"(?<![A-Za-z0-9.])(\d+)\s*[—–\-]\s*(\d+)", r"\1至\2", s)
+    # 4. Normalize both "94.63%" and "百分之94.63" to pure Chinese spoken percentages
+    s = re.sub(
+        r"(?:百分之(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)%)",
+        lambda m: "百分之" + _number_token_to_cn_spoken(m.group(1) or m.group(2)),
+        s,
+    )
+    # 5. Convert non-model/non-version decimals (e.g. 1.26万亿, 1704.3亩) into spoken Chinese
+    s = re.sub(
+        r"(?<![A-Za-z0-9\-\.])(\d{1,8})\.(\d+)(?![A-Za-z0-9.])",
+        lambda m: _decimal_to_cn_spoken(m.group(1), m.group(2)),
+        s,
+    )
+    # 6. Convert 3-8 digit quantity integers (e.g. 2097人, 213家, 5399人, 4726家) while keeping GPT-6.3/4K/G20/3C intact
+    s = re.sub(
+        r"(?<![A-Za-z0-9\-\.])([1-9]\d{2,7})(?![A-Za-z0-9\.])",
+        lambda m: _int_to_cn_spoken(int(m.group(1))),
+        s,
+    )
+    # Strip typographic quotes before pronunciation dictionary so adjacent terms like “两重”“两新” match cleanly
     s = s.replace("《", "").replace("》", "")
     s = s.replace("“", "").replace("”", "")
     s = s.replace("‘", "").replace("’", "")
+    s = apply_tts_pronunciation_map(
+        s,
+        pronunciation_dict_path=pronunciation_dict_path,
+        pronunciation_map=pronunciation_map,
+    )
     s = s.replace('"', "").replace("—", "，").replace("–", "至")
     s = re.sub(r"\s+", " ", s).strip()
     return s
@@ -1750,26 +1940,28 @@ def build_episode_script(
                 rest_shot_type="news_photo",
             )
         else:
-            if prof.topic_transition_template == REFERENCE_PROFILE.topic_transition_template:
-                if t_idx == len(briefs_and_stores) - 1 and len(briefs_and_stores) >= 3:
-                    trans_sentence = f"最后来看，{spoken_title}。"
-                elif t_idx % 2 == 1:
-                    trans_sentence = f"接着来看，{spoken_title}。"
+            if (prof.topic_transition_template or "").strip():
+                if prof.topic_transition_template == REFERENCE_PROFILE.topic_transition_template:
+                    if t_idx == len(briefs_and_stores) - 1 and len(briefs_and_stores) >= 3:
+                        trans_sentence = f"最后来看，{spoken_title}。"
+                    elif t_idx % 2 == 1:
+                        trans_sentence = f"接着来看，{spoken_title}。"
+                    else:
+                        trans_sentence = f"再关注另一条消息，{spoken_title}。"
                 else:
-                    trans_sentence = f"再关注另一条消息，{spoken_title}。"
-            else:
-                trans_sentence = prof.topic_transition_template.format(
-                    show_name=prof.show_name,
-                    spoken_title=spoken_title,
-                )
-            _emit(
-                ch_id,
-                trans_sentence,
-                item_id=first_ln.evidence_item_id,
-                quote=first_ln.highlight_quote,
-                source_name=first_ln.source_name,
-                shot_type="news_photo",
-            )
+                    trans_sentence = prof.topic_transition_template.format(
+                        show_name=prof.show_name,
+                        spoken_title=spoken_title,
+                    )
+                if trans_sentence.strip():
+                    _emit(
+                        ch_id,
+                        trans_sentence,
+                        item_id=first_ln.evidence_item_id,
+                        quote=first_ln.highlight_quote,
+                        source_name=first_ln.source_name,
+                        shot_type="news_photo",
+                    )
 
         if prof.include_core_question and brief.core_question:
             _emit(
@@ -2005,6 +2197,7 @@ def sync_script_from_vo_lines(
     default_ch = script.chapters[0].chapter_id if script.chapters else "ep_t1"
     valid_ch_ids = {ch.chapter_id for ch in script.chapters}
     cur_ch = default_ch
+    has_chapter_markers = False
     raw_entries: list[tuple[str, str, str]] = []
     for raw in vo_lines_path.read_text(encoding="utf-8").splitlines():
         s = raw.strip()
@@ -2016,6 +2209,7 @@ def sync_script_from_vo_lines(
                 cand_ch = m_ch.group(1).strip()
                 if not valid_ch_ids or cand_ch in valid_ch_ids:
                     cur_ch = cand_ch
+                    has_chapter_markers = True
             continue
         if " || " in s:
             disp, spk = s.split(" || ", 1)
@@ -2026,6 +2220,16 @@ def sync_script_from_vo_lines(
             raw_entries.append((cur_ch, disp, spk or _normalize_spoken_text(disp)))
     if not raw_entries:
         return script
+
+    # Guard against chapter collapse: if a multi-chapter script is paired with an un-annotated
+    # vo_lines.txt whose normalized text already matches script.lines, keep script untouched.
+    if not has_chapter_markers and len(valid_ch_ids) > 1 and script.lines:
+        _strip_punct = lambda txt: re.sub(r"[\s，。、；：！？“”‘’\"'《》（）()—–\-]", "", txt or "")
+        vo_flat = _strip_punct("".join(sp for _, _, sp in raw_entries))
+        sc_flat = _strip_punct("".join(ln.spoken_text for ln in script.lines))
+        sc_disp_flat = _strip_punct("".join(ln.display_text for ln in script.lines))
+        if vo_flat and (vo_flat == sc_flat or vo_flat == sc_disp_flat):
+            return script
 
     # Map chapter_id -> (brief, store) for full brief-backed evidence re-anchoring
     chapter_brief_map: dict[str, tuple[InvestigationBrief, ArchiveStore]] = {}
@@ -2389,6 +2593,8 @@ def write_vo_lines(
     *,
     merge_sentences: bool = True,
     max_tts_chars: int = 56,
+    pronunciation_dict_path: Optional[str | Path] = None,
+    profile: Optional[Any] = None,
 ) -> Path:
     """Write dual-track `display_text || spoken_text` file for OmniVoice TTS.
 
@@ -2397,6 +2603,12 @@ def write_vo_lines(
     ``max_tts_chars``) so OmniVoice speaks in one continuous breath, while
     ``ln.tts_group`` records the exact mapping back to single-line subtitles.
     """
+    eff_dict_path = (
+        pronunciation_dict_path
+        if pronunciation_dict_path is not None
+        else (getattr(profile, "pronunciation_dict_path", None) if profile is not None else None)
+    )
+    pron_map = load_tts_pronunciation_map(eff_dict_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     buf: list[str] = [f"# topic: {script.topic_id}", f"# title: {script.title}"]
 
@@ -2407,37 +2619,66 @@ def write_vo_lines(
             if ln.chapter_id != last_ch:
                 buf.append(f"# chapter: {ln.chapter_id}")
                 last_ch = ln.chapter_id
-            buf.append(f"{ln.display_text} || {ln.spoken_text}")
+            spk_out = apply_tts_pronunciation_map(ln.spoken_text, pronunciation_map=pron_map)
+            buf.append(f"{ln.display_text} || {spk_out}")
         out_path.write_text("\n".join(buf) + "\n", encoding="utf-8")
         return out_path
 
     groups: list[list[ScriptLine]] = []
-    for ln in script.lines:
-        if groups:
-            prev = groups[-1]
-            same_scope = prev[0].chapter_id == ln.chapter_id and prev[0].claim_id == ln.claim_id
-            cur_len = sum(len(x.display_text) for x in prev) + len(prev)
-            if same_scope and (cur_len + len(ln.display_text) <= max_tts_chars):
-                prev.append(ln)
-                continue
-            # Never end a spoken TTS sentence with a hanging quote verb (e.g. "发帖称。") or dangling temporal clause ("结束后。")
-            prev_tail = prev[-1].display_text.rstrip("，。；！？：")
-            if same_scope and prev_tail.endswith(_HANGING_QUOTE_SUFFIXES):
-                if len(prev) >= 2:
-                    moved = prev.pop()
-                    groups.append([moved, ln])
-                else:
+    # Respect explicit pre-assigned tts_group boundaries (SSOT preservation for manual breath control)
+    has_explicit_groups = bool(script.lines) and all(ln.tts_group is not None for ln in script.lines)
+    if has_explicit_groups:
+        for ln in script.lines:
+            if groups and groups[-1][0].chapter_id == ln.chapter_id and groups[-1][0].tts_group == ln.tts_group:
+                groups[-1].append(ln)
+            else:
+                groups.append([ln])
+    else:
+        for ln in script.lines:
+            if groups:
+                prev = groups[-1]
+                same_scope = prev[0].chapter_id == ln.chapter_id and prev[0].claim_id == ln.claim_id
+                cur_len = sum(len(x.display_text) for x in prev) + len(prev)
+                prev_raw_end = (prev[-1].display_text or "").strip()
+                prev_sentence_closed = prev_raw_end.endswith(("。", "！", "？"))
+                if same_scope and (not prev_sentence_closed) and (cur_len + len(ln.display_text) <= max_tts_chars):
                     prev.append(ln)
+                    continue
+                # Never end a spoken TTS sentence with a hanging quote verb (e.g. "发帖称。") or dangling temporal clause ("结束后。")
+                prev_tail = prev[-1].display_text.rstrip("，。；！？：")
+                if same_scope and (not prev_sentence_closed) and prev_tail.endswith(_HANGING_QUOTE_SUFFIXES):
+                    if len(prev) >= 2:
+                        moved = prev.pop()
+                        groups.append([moved, ln])
+                    else:
+                        prev.append(ln)
+                    continue
+                if (
+                    same_scope
+                    and (not prev_sentence_closed)
+                    and len(prev) == 1
+                    and prev_tail.endswith(("结束后", "之后", "以后", "以来", "期间", "当天", "近日", "日前"))
+                    and cur_len + len(ln.display_text) <= max_tts_chars + 18
+                ):
+                    prev.append(ln)
+                    continue
+            groups.append([ln])
+
+    def _join_clauses(clauses: list[str]) -> str:
+        parts: list[str] = []
+        for idx_c, raw_c in enumerate(clauses):
+            c = (raw_c or "").strip()
+            if not c:
                 continue
-            if (
-                same_scope
-                and len(prev) == 1
-                and prev_tail.endswith(("结束后", "之后", "以后", "以来", "期间", "当天", "近日", "日前"))
-                and cur_len + len(ln.display_text) <= max_tts_chars + 18
-            ):
-                prev.append(ln)
-                continue
-        groups.append([ln])
+            if idx_c < len(clauses) - 1:
+                if c[-1] not in "，。；！？：":
+                    c += "，"
+            else:
+                c = c.rstrip("，；：")
+                if c and c[-1] not in "。！？":
+                    c += "。"
+            parts.append(c)
+        return "".join(parts)
 
     last_ch = None
     for g_idx, grp in enumerate(groups):
@@ -2447,8 +2688,10 @@ def write_vo_lines(
             last_ch = ch_id
         for ln in grp:
             ln.tts_group = g_idx
-        disp_joined = "，".join(x.display_text.rstrip("，。；！？") for x in grp) + "。"
-        spk_joined = "，".join(x.spoken_text.rstrip("，。；！？") for x in grp) + "。"
+        disp_joined = _join_clauses([x.display_text for x in grp])
+        spk_joined = _join_clauses(
+            [apply_tts_pronunciation_map(x.spoken_text, pronunciation_map=pron_map) for x in grp]
+        )
         buf.append(f"{disp_joined} || {spk_joined}")
 
     out_path.write_text("\n".join(buf) + "\n", encoding="utf-8")
@@ -2504,6 +2747,7 @@ def synthesize_voiceover(
     speed: float = 0.84,
     pause_ms: int = 260,
     cache_dir: Optional[Path] = None,
+    pronunciation_dict_path: Optional[str | Path] = None,
 ) -> tuple[Path, Path]:
     """Run local OmniVoice TTS CLI with per-utterance incremental WAV caching."""
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON")
@@ -2523,7 +2767,12 @@ def synthesize_voiceover(
     out_audio_path.parent.mkdir(parents=True, exist_ok=True)
     timeline_path.parent.mkdir(parents=True, exist_ok=True)
 
-    entries = _parse_vo_lines(vo_lines_path)
+    raw_entries = _parse_vo_lines(vo_lines_path)
+    pron_map = load_tts_pronunciation_map(pronunciation_dict_path)
+    entries = [
+        (disp, apply_tts_pronunciation_map(spk, pronunciation_map=pron_map))
+        for disp, spk in raw_entries
+    ]
     effective_cache = cache_dir if cache_dir is not None else (out_audio_path.parent / "tts_cache")
     effective_cache.mkdir(parents=True, exist_ok=True)
 
@@ -2588,12 +2837,43 @@ def synthesize_voiceover(
                 _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
                 return out_audio_path, timeline_path
 
-            for (key, _, _), sent in zip(missing_unique, sents):
+            for (key, disp_u, spk_u), sent in zip(missing_unique, sents):
                 a_idx = max(0, int(round(float(sent["a"]) * sr)))
                 b_idx = min(total_samples, int(round(float(sent["b"]) * sr)))
                 if b_idx <= a_idx:
                     b_idx = min(total_samples, a_idx + max(1, int(0.05 * sr)))
                 slice_bytes = raw_bytes[a_idx * frame_bytes : b_idx * frame_bytes]
+
+                # Guard against anomalous TTS speaking rate (swallowed words or runaway silence)
+                cn_count = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_u))
+                dur_sec = max(0.05, (b_idx - a_idx) / max(1, sr))
+                cps = cn_count / dur_sec
+                if cn_count >= 10 and (cps < 2.1 or cps > 8.5):
+                    best_bytes = slice_bytes
+                    best_err = abs(cps - 4.6)
+                    for retry_i in range(2):
+                        r_txt = tmp_root / f"retry_{key}_{retry_i}.txt"
+                        r_wav = tmp_root / f"retry_{key}_{retry_i}.wav"
+                        r_tl = tmp_root / f"retry_{key}_{retry_i}.json"
+                        r_txt.write_text(f"{disp_u} || {spk_u}\n", encoding="utf-8")
+                        try:
+                            _run_tts_cli(r_txt, r_wav, r_tl, pause=80)
+                            rpcm = _read_pcm_wav(r_wav)
+                            if rpcm is not None:
+                                rnch, rsw, rsr, rbytes = rpcm
+                                if (rnch, rsw, rsr) == (nch, sw, sr):
+                                    rdur = max(0.05, (len(rbytes) // frame_bytes) / max(1, sr))
+                                    rcps = cn_count / rdur
+                                    rerr = abs(rcps - 4.6)
+                                    if rerr < best_err:
+                                        best_err = rerr
+                                        best_bytes = rbytes
+                                    if 2.1 <= rcps <= 8.5:
+                                        break
+                        except Exception:
+                            break
+                    slice_bytes = best_bytes
+
                 _write_pcm_wav(effective_cache / f"{key}.wav", nch, sw, sr, slice_bytes)
 
     # Stitch all cached utterances in exact order with pause_ms silence
@@ -2669,3 +2949,239 @@ def audit_audio_wpm(
         "within_target": within,
         "warning": warning,
     }
+
+
+def _locate_source_excerpt(raw_text: str, spoken_segment: str, highlight_quote: Optional[str] = None) -> str:
+    """Locate the exact matching paragraph/sentence slice in raw_text for a spoken segment."""
+    clean_raw = (raw_text or "").strip()
+    if not clean_raw:
+        return ""
+    if highlight_quote:
+        q = highlight_quote.strip()
+        idx = clean_raw.find(q)
+        if idx != -1:
+            start = max(0, idx - 45)
+            end = min(len(clean_raw), idx + len(q) + 55)
+            if start > 0:
+                for sep in ("\n", "。", "！", "？"):
+                    pos = clean_raw.rfind(sep, 0, idx)
+                    if pos != -1 and pos >= start - 40:
+                        start = pos + 1
+                        break
+            if end < len(clean_raw):
+                for sep in ("\n", "。", "！", "？"):
+                    pos = clean_raw.find(sep, idx + len(q))
+                    if pos != -1 and pos <= end + 60:
+                        end = pos + 1
+                        break
+            excerpt = clean_raw[start:end].strip()
+            return excerpt.replace(q, f"**{q}**", 1)
+
+    # Split raw_text into sentence-like chunks and pick best overlap with spoken_segment
+    chunks = [c.strip() for c in re.split(r"(?<=[。！？\n])", clean_raw) if len(c.strip()) >= 8]
+    if not chunks:
+        return clean_raw[:220]
+
+    seg_nums = set(re.findall(r"\d+(?:\.\d+)?", spoken_segment))
+    seg_clean = re.sub(r"[\s，。、；：！？“”‘’《》()（）]", "", spoken_segment)
+    seg_bi = {seg_clean[i : i + 2] for i in range(max(0, len(seg_clean) - 1))}
+
+    best_idx = 0
+    best_score = -1.0
+    for i, ch in enumerate(chunks):
+        ch_nums = set(re.findall(r"\d+(?:\.\d+)?", ch))
+        num_hit = len(seg_nums & ch_nums)
+        ch_clean = re.sub(r"[\s，。、；：！？“”‘’《》()（）]", "", ch)
+        ch_bi = {ch_clean[j : j + 2] for j in range(max(0, len(ch_clean) - 1))}
+        bi_hit = len(seg_bi & ch_bi)
+        score = num_hit * 4.0 + bi_hit * 0.6
+        if score > best_score:
+            best_score = score
+            best_idx = i
+
+    if best_score <= 0:
+        return chunks[0][:220]
+    picked = chunks[best_idx]
+    if len(picked) < 55 and best_idx + 1 < len(chunks):
+        picked = picked + " " + chunks[best_idx + 1]
+    return picked[:260]
+
+
+def write_review_pack(
+    script: VideoScript,
+    briefs_and_stores: list[tuple[InvestigationBrief, ArchiveStore]],
+    out_path: Path,
+    *,
+    eval_report: Optional[Any] = None,
+) -> Path:
+    """Write a segment-by-segment Markdown review pack pairing each spoken beat with its exact source excerpt & URL."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    stores_by_ch: dict[str, ArchiveStore] = {}
+    all_stores: list[ArchiveStore] = []
+    for idx, (_brief, store) in enumerate(briefs_and_stores):
+        all_stores.append(store)
+        ch_id = script.chapters[idx].chapter_id if idx < len(script.chapters) else f"ep_t{idx + 1}"
+        stores_by_ch[ch_id] = store
+
+    def _get_item(ch_id: str, item_id: Optional[str]) -> Optional[UnifiedItem]:
+        if not item_id:
+            return None
+        st0 = stores_by_ch.get(ch_id)
+        if st0 is not None:
+            it = st0.get(item_id)
+            if it is not None:
+                return it
+        for st in all_stores:
+            it = st.get(item_id)
+            if it is not None:
+                return it
+        return None
+
+    # Group lines by chapter -> tts_group preserving order
+    ch_groups: dict[str, list[list[ScriptLine]]] = {}
+    for ln in script.lines:
+        g_list = ch_groups.setdefault(ln.chapter_id, [])
+        gid = ln.tts_group if ln.tts_group is not None else ln.line_id
+        if g_list and (g_list[-1][0].tts_group if g_list[-1][0].tts_group is not None else g_list[-1][0].line_id) == gid:
+            g_list[-1].append(ln)
+        else:
+            g_list.append([ln])
+
+    shot_labels = {
+        "host_center": "主播居中",
+        "news_photo": "定锚图/首卡",
+        "editorial_clipping": "红线证据卡",
+        "context_clean": "无红线洁净卡",
+    }
+
+    md: list[str] = [
+        f"# {script.title} 审稿稿（完整连贯正文 + 按条角标原文片段）\n",
+        "> 审稿方式：每条新闻上方为**完整不截断的连贯口播稿**（句末角标 `[1]`、`[2]` 仅用于审稿溯源，配音自动剥离）；下方紧跟该条各角标对应的**原始链接与原文精确片段**（加粗处为画面红线高亮句）。\n",
+    ]
+    if eval_report is not None:
+        blocking = list(getattr(eval_report, "blocking_issues", []) or [])
+        compliance = list(getattr(eval_report, "compliance_warnings", []) or [])
+        top_iss = list(getattr(eval_report, "top_issues", []) or [])
+        score = getattr(eval_report, "total_score", 0.0)
+        grade = getattr(eval_report, "grade", "-")
+        md.append(f"## 自动质检摘要：**{score:.1f}/100（{grade}级）**\n")
+        if blocking:
+            md.append(f"- **阻断项（{len(blocking)} 项，须修复后方可渲染）**：")
+            for b_iss in blocking:
+                md.append(f"  - `[BLOCK]` {b_iss}")
+        else:
+            md.append("- **阻断项**：0 项（结构合规，可放行）")
+        if compliance:
+            md.append(f"- **高优先级合规告警（{len(compliance)} 项）**：**存在B站高敏展示信源，不建议直接投稿**")
+            for c_iss in compliance:
+                md.append(f"  - `[COMPLIANCE]` {c_iss}")
+        non_blocking = [x for x in top_iss if x not in blocking and x not in compliance][:5]
+        if non_blocking:
+            md.append("- **建议优化项**：")
+            for w_iss in non_blocking:
+                md.append(f"  - `[WARN]` {w_iss}")
+        md.append("")
+    for ch in script.chapters:
+        md.append(f"---\n\n## {ch.label}\n")
+        groups = ch_groups.get(ch.chapter_id, [])
+        body_parts: list[str] = []
+        refs: list[str] = []
+        ref_idx = 0
+        for grp in groups:
+            first = grp[0]
+            parts: list[str] = []
+            for x in grp:
+                dt = (x.display_text or "").strip()
+                if not dt:
+                    continue
+                if parts and parts[-1][-1] not in "，。、；：！？“”‘’）》」』":
+                    parts.append("，")
+                parts.append(dt)
+            text = "".join(parts).strip()
+            if not text:
+                continue
+            if first.shot_type == "host_center":
+                body_parts.append(text)
+                continue
+
+            item = _get_item(ch.chapter_id, first.evidence_item_id)
+            if item is not None:
+                ref_idx += 1
+                tag = f"[{ref_idx}]"
+                # Insert superscript-style marker neatly before terminal punctuation or at end
+                if text[-1] in "。！？":
+                    body_parts.append(f"{text[:-1]}{tag}{text[-1]}")
+                else:
+                    body_parts.append(f"{text}{tag}。")
+                from citeline.produce.evidence_shot import clean_media_source_name
+
+                src = clean_media_source_name(item.source_name or "公开信源")
+                pub = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
+                excerpt = _locate_source_excerpt(item.raw_text or "", text, first.highlight_quote)
+                shot_note = " · 红线卡" if first.shot_type == "editorial_clipping" else ""
+                refs.append(f"- `{tag}` **[{src} · {pub}]({item.url})**{shot_note}：{excerpt}")
+            else:
+                body_parts.append(text)
+
+        md.append("".join(body_parts) + "\n")
+        if refs:
+            md.append("**本条出处与原文片段**\n")
+            md.extend(refs)
+            md.append("")
+
+    out_path.write_text("\n".join(md), encoding="utf-8")
+    return out_path
+
+
+def compute_script_approval_hash(script: VideoScript) -> str:
+    """Compute a stable SHA-256 digest of script display/spoken lines and chapter bindings."""
+    import hashlib
+
+    payload = [
+        {
+            "chapter_id": ln.chapter_id,
+            "display_text": ln.display_text,
+            "spoken_text": ln.spoken_text,
+            "evidence_item_id": ln.evidence_item_id,
+            "highlight_quote": ln.highlight_quote,
+        }
+        for ln in script.lines
+    ]
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def write_script_approval(out_dir: Path, script: VideoScript, *, reviewer: str = "user") -> Path:
+    """Persist approval.json bound to the current script's SHA-256 digest."""
+    from datetime import datetime, timezone
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    approval_path = out_dir / "approval.json"
+    record = {
+        "topic_id": script.topic_id,
+        "stage": "script",
+        "approved": True,
+        "reviewer": reviewer,
+        "script_sha256": compute_script_approval_hash(script),
+        "approved_at": datetime.now(timezone.utc).isoformat(),
+    }
+    approval_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    return approval_path
+
+
+def check_script_approval(out_dir: Path, script: VideoScript) -> tuple[bool, str]:
+    """Verify approval.json exists and matches the current script SHA-256."""
+    approval_path = out_dir / "approval.json"
+    if not approval_path.is_file():
+        return False, f"未找到文稿审批记录 ({approval_path})，请先审阅 review_pack.md 并执行 --approve-script 放行后再渲染。"
+    try:
+        data = json.loads(approval_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, f"文稿审批记录损坏 ({approval_path})，请重新执行 --approve-script。"
+    if not data.get("approved"):
+        return False, "文稿尚未审批通过，请先确认文稿并执行 --approve-script。"
+    expected = compute_script_approval_hash(script)
+    actual = str(data.get("script_sha256") or "")
+    if actual != expected:
+        return False, "文稿自上次审批后已发生修改（SHA-256 不匹配），请重新审阅 review_pack.md 并执行 --approve-script 放行。"
+    return True, "ok"

@@ -6,7 +6,12 @@ from pathlib import Path
 import httpx
 
 from citeline.investigate.factgate import FactGate
-from citeline.investigate.web_retriever import GovWebRetriever, SearchResult, extract_clean_text
+from citeline.investigate.web_retriever import (
+    GovWebRetriever,
+    SearchResult,
+    extract_clean_document,
+    extract_clean_text,
+)
 from citeline.schema.models import (
     ActorLevel,
     Channel,
@@ -80,3 +85,29 @@ def test_gov_web_retriever_filters_authority_and_decodes_gb18030() -> None:
     assert items[0].channel == Channel.GOV
     assert "一般公共预算支出28.5亿元" in items[0].raw_text
     assert extract_clean_text(b"<p>123456789012</p>") == "123456789012"
+
+
+def test_extract_clean_document_strips_nav_noise_and_supports_fallback() -> None:
+    noisy_html = (
+        "<html><head><title>2026年财政收支情况</title>"
+        "<meta name='author' content='财政部'>"
+        "<meta property='article:published_time' content='2026-04-15T08:00:00Z'></head>"
+        "<body>"
+        "<nav><ul><li>首页新闻联播滚动播报栏目导航</li><li>关于我们联系方式网站地图广告合作</li></ul></nav>"
+        "<article><h1>2026年一季度财政收支情况</h1>"
+        "<p>财政部今日公布，2026年一季度全国一般公共预算收入61230亿元，同比增长4.2%。</p>"
+        "<p>其中中央一般公共预算收入27500亿元，地方一般公共预算本级收入33730亿元，税源结构保持稳定。</p>"
+        "</article>"
+        "<footer><p>版权所有 违者必究 订阅后继续阅读更多精彩推荐</p></footer>"
+        "</body></html>"
+    ).encode("utf-8")
+
+    doc = extract_clean_document(noisy_html, url="https://www.mof.gov.cn/2026q1.html", prefer_defuddle=True)
+    assert "61230亿元" in str(doc["text"])
+    assert doc["extractor"] == "pydefuddle"
+    assert "首页新闻联播滚动播报" not in str(doc["text"])
+    assert doc["published_dt"] is not None
+
+    fb = extract_clean_document(noisy_html, url="https://www.mof.gov.cn/2026q1.html", prefer_defuddle=False)
+    assert fb["extractor"] == "regex_fallback"
+    assert "61230亿元" in str(fb["text"])

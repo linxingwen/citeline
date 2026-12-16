@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from datetime import date, datetime
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -39,6 +40,8 @@ class ScriptEvalReport(BaseModel):
     topics: list[TopicEvalSummary]
     summary: str
     top_issues: list[str] = Field(default_factory=list)
+    blocking_issues: list[str] = Field(default_factory=list)
+    compliance_warnings: list[str] = Field(default_factory=list)
     ai_cliche_hits: int = Field(default=0)
     depth_ammo_coverage: float = Field(default=1.0)
     direct_quote_ratio: float = Field(default=0.0)
@@ -55,6 +58,37 @@ _BOILERPLATE_TRANSITIONS = (
     "接下来看下一条",
     "下面来看下一条",
     "再看下一条消息",
+)
+
+_BROADCASTER_FILLER_WORDS = (
+    "先来看",
+    "再来看",
+    "最后来看",
+    "接下来看",
+    "产经市场关注",
+    "产业与资本市场关注",
+    "宏观面来看",
+    "宏观层面来看",
+    "引发热议",
+    "备受关注",
+    "最新调度",
+    "最新进展",
+    "最新审批进展",
+    "终审结果",
+)
+
+_STRICT_FILLER_PREFIX_RE = re.compile(r"^(?:先看|再看|最后看|关注.{1,14}的)")
+
+_PRAISE_TARGET_RE = re.compile(
+    r"(?:同比增长|增长|增加值|经济|消费|投资|营收|募资|市值|股价|新规|政策|通知|条例|意见稿|印发|实施|监管|获批)"
+)
+
+_COUNTER_SIDE_RE = re.compile(
+    r"(?:不过|但是|但|然而|却|回落|下降|下滑|收窄|亏损|担忧|争议|冲突|风险|警告|反对|质疑|呼吁|尚无|不得|禁止|限制|难点|代价|压力|承压|放缓|分化|未最终确定|倒退|投诉)"
+)
+
+_DISCLOSURE_TRIGGER_RE = re.compile(
+    r"(?:披露|回访|获悉|通报|公开|报道|公布|发布|近日|今日|当天|最新|终审|判决|回应)"
 )
 
 _MEDIA_PREFIX_RE = re.compile(
@@ -317,6 +351,8 @@ def _is_high_salience_claim(claim: FactClaim) -> bool:
 
 def _eval_hook_transition(
     topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    *,
+    strict_editorial: bool = False,
 ) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
     max_score = 20.0
     issues: list[str] = []
@@ -353,10 +389,18 @@ def _eval_hook_transition(
             per_topic[tid] = (max(0.0, t_score), t_issues)
             continue
 
+        filler_check_lines = list(inspect_openers)
+        if opener_lines and first_claim_lines:
+            first_c_ln = first_claim_lines[0]
+            if first_c_ln not in filler_check_lines:
+                filler_check_lines.append(first_c_ln)
+
+        filler_penalized = False
         for ol in inspect_openers:
             txt = (ol.display_text or "").strip()
             if any(bp in txt for bp in _BOILERPLATE_TRANSITIONS):
                 boilerplate_hits += 1
+                filler_penalized = True
                 t_score -= 2.5
                 msg = f"[{title[:14]}] 使用套话转场「{txt[:16]}」"
                 t_issues.append(msg)
@@ -371,6 +415,24 @@ def _eval_hook_transition(
                 msg = f"[{title[:14]}] 导语含原始双栏空格标题「{txt[:20]}」"
                 t_issues.append(msg)
                 issues.append(msg)
+
+        if not filler_penalized:
+            for fl in filler_check_lines:
+                ftxt = (fl.display_text or "").strip()
+                hit_fw = next((fw for fw in _BROADCASTER_FILLER_WORDS if fw in ftxt), None)
+                if hit_fw is None and strict_editorial:
+                    m_st = _STRICT_FILLER_PREFIX_RE.match(ftxt)
+                    if m_st:
+                        hit_fw = m_st.group(0)
+                if hit_fw:
+                    t_score -= 4.0
+                    msg = (
+                        f"[{title[:14]}] 含播音腔过渡水句「{hit_fw}」，"
+                        "建议删除过渡水句，改用硬事实直接冷切或短句软串联"
+                    )
+                    t_issues.append(msg)
+                    issues.append(msg)
+                    break
 
         # Track repeated transition opener strings across stories
         lead_txt = (inspect_openers[0].display_text or "").strip()
@@ -433,16 +495,22 @@ def _eval_hook_transition(
 
 def _eval_salience_contrast(
     topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    *,
+    strict_editorial: bool = False,
 ) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
     max_score = 20.0
     issues: list[str] = []
     per_topic: dict[str, tuple[float, list[str]]] = {}
 
+    topics_with_quote = 0
     for brief, tid, title, t_lines in topics:
         t_score = max_score
         t_issues: list[str] = []
         body_lines = [ln for ln in t_lines if ln.claim_id is not None]
         body_text = "，".join(ln.display_text for ln in body_lines)
+        full_topic_text = "，".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))
+        if _DIRECT_QUOTE_RE.search(full_topic_text):
+            topics_with_quote += 1
         blocks = _group_claim_blocks(t_lines)
 
         if not body_lines:
@@ -525,13 +593,30 @@ def _eval_salience_contrast(
                     t_issues.append(msg)
                     issues.append(msg)
 
+        if strict_editorial and _PRAISE_TARGET_RE.search(full_topic_text) and not _COUNTER_SIDE_RE.search(full_topic_text):
+            t_score -= 5.5
+            msg = (
+                f"[{title[:14]}] 存在单边报喜/纯通稿风险"
+                "（涉及经济、企业或政策但缺少转折、约束条件、代价或正反对照）"
+            )
+            t_issues.append(msg)
+            issues.append(msg)
+
         per_topic[tid] = (max(0.0, t_score), t_issues)
 
     avg_score = sum(v[0] for v in per_topic.values()) / max(1, len(per_topic))
+    ep_quote_penalty = 0.0
+    if strict_editorial and topics:
+        quote_ratio = topics_with_quote / len(topics)
+        if quote_ratio < 0.5:
+            ep_quote_penalty = round(max(2.5, min(5.0, (0.5 - quote_ratio) * 10.0)), 1)
+            issues.append(
+                f"全片原话直引覆盖率仅 {quote_ratio:.0%}（< 50%），请补充当事人、专家或一线媒体的精准原话直引"
+            )
     dim = DimensionScore(
         name="重点与数据反差",
         key="salience_contrast",
-        score=round(max(0.0, min(max_score, avg_score)), 1),
+        score=round(max(0.0, min(max_score, avg_score - ep_quote_penalty)), 1),
         max_score=max_score,
         issues=issues,
     )
@@ -541,6 +626,9 @@ def _eval_salience_contrast(
 def _eval_narrative_structure(
     script: VideoScript,
     topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    *,
+    strict_editorial: bool = False,
+    story_target_chars_min: int = 320,
 ) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
     max_score = 20.0
     issues: list[str] = []
@@ -615,6 +703,21 @@ def _eval_narrative_structure(
             msg = f"[{title[:14]}] 叙事层次过薄（仅 {len(blocks)} 条核心事实）"
             t_issues.append(msg)
             issues.append(msg)
+
+        # 4. Strict editorial depth budget (Plan A 320-480 chars per topic)
+        if strict_editorial:
+            body_chars = len(_clean_text("".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))))
+            min_chars = max(120, int(story_target_chars_min or 320))
+            if body_chars < min_chars:
+                shortfall = (min_chars - body_chars) / max(1, min_chars)
+                depth_ded = min(7.0, round(max(1.5, shortfall * 10.0), 1))
+                t_score -= depth_ded
+                msg = (
+                    f"[{title[:14]}] 正文仅 {body_chars} 字（低于 {min_chars} 字基线），"
+                    "信息密度偏薄，请按《参考信息》四件套补足多源表态与对照数据"
+                )
+                t_issues.append(msg)
+                issues.append(msg)
 
         per_topic[tid] = (max(0.0, t_score), t_issues)
 
@@ -740,21 +843,114 @@ def _eval_conciseness_dedup(
     return dim, per_topic
 
 
+def _infer_episode_reference_date(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    script: Optional[VideoScript] = None,
+) -> date:
+    """Infer deterministic reference date from script title, brief claims, or line event_times."""
+    cands: list[date] = []
+    if script is not None and getattr(script, "title", None):
+        for m in re.finditer(r"(20\d{2})年(\d{1,2})月(\d{1,2})日", script.title):
+            try:
+                cands.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            except ValueError:
+                pass
+    for brief, _tid, _title, t_lines in topics:
+        if brief is not None:
+            for c in brief.claims:
+                if getattr(c, "event_time", None) is not None:
+                    cands.append(c.event_time.date())
+        for ln in t_lines:
+            ev = (getattr(ln, "event_time", None) or "").strip()
+            m = re.match(r"^(20\d{2})-(\d{2})-(\d{2})", ev)
+            if m:
+                try:
+                    cands.append(date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
+                except ValueError:
+                    pass
+    return max(cands) if cands else date.today()
+
+
+def _extract_body_past_dates(text: str, ref_date: date) -> list[date]:
+    """Extract past dates (<= ref_date) mentioned in body text, ignoring future effective dates."""
+    out: list[date] = []
+    occupied: list[tuple[int, int]] = []
+    for m in re.finditer(r"(20\d{2})[-年](\d{1,2})[-月](\d{1,2})日?", text or ""):
+        occupied.append((m.start(), m.end()))
+        try:
+            d = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            if d <= ref_date:
+                out.append(d)
+        except ValueError:
+            pass
+    for m in re.finditer(r"(20\d{2})年(\d{1,2})月", text or ""):
+        if any(s <= m.start() < e for s, e in occupied):
+            continue
+        occupied.append((m.start(), m.end()))
+        try:
+            y, mon = int(m.group(1)), int(m.group(2))
+            d = date(y, mon, 28)
+            if y == ref_date.year and mon == ref_date.month and d > ref_date:
+                d = ref_date
+            if d <= ref_date:
+                out.append(d)
+        except ValueError:
+            pass
+    for m in re.finditer(r"(?<!\d)(\d{1,2})月(\d{1,2})日", text or ""):
+        if any(s <= m.start() < e for s, e in occupied):
+            continue
+        try:
+            mon, day = int(m.group(1)), int(m.group(2))
+            y = ref_date.year if mon <= ref_date.month else ref_date.year - 1
+            d = date(y, mon, day)
+            if d <= ref_date:
+                out.append(d)
+        except ValueError:
+            pass
+    return out
+
+
 def _eval_temporal_coherence(
     topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    *,
+    script: Optional[VideoScript] = None,
+    strict_editorial: bool = False,
 ) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
     max_score = 10.0
     issues: list[str] = []
     per_topic: dict[str, tuple[float, list[str]]] = {}
     anchored_scores: list[float] = []
+    ref_date = _infer_episode_reference_date(topics, script) if strict_editorial else date.today()
 
     for brief, tid, title, t_lines in topics:
         t_score = max_score
         t_issues: list[str] = []
+        include_in_avg = False
+
+        if strict_editorial:
+            content_lines = [ln for ln in t_lines if not _is_greeting_or_outro(ln)]
+            body_text = "，".join(ln.display_text for ln in content_lines)
+            past_dates = _extract_body_past_dates(body_text, ref_date)
+            if past_dates:
+                min_age_days = min((ref_date - d).days for d in past_dates)
+                if min_age_days > 45:
+                    lead_two = "，".join((ln.display_text or "").strip() for ln in content_lines[:2])
+                    if not _DISCLOSURE_TRIGGER_RE.search(lead_two):
+                        t_score -= 4.0
+                        include_in_avg = True
+                        msg = (
+                            f"[{title[:14]}] 核心事件时间距今超过45天（{min_age_days}天），"
+                            "且首两句缺少当日披露/回访/通报等触发节点"
+                        )
+                        t_issues.append(msg)
+                        issues.append(msg)
 
         anchor_year, anchor_month, _is_ytd = _extract_title_time_anchor(brief.title if brief else title)
         if anchor_month is None:
+            t_score = max(0.0, t_score)
             per_topic[tid] = (t_score, t_issues)
+            if include_in_avg:
+                anchored_scores.append(t_score)
             continue
 
         # Verify whether current-period claims actually exist in the brief
@@ -763,6 +959,7 @@ def _eval_temporal_coherence(
             has_current_claims = any(_is_current_period_claim(c, anchor_month) for c in brief.claims)
 
         if not has_current_claims:
+            t_score = max(0.0, t_score)
             per_topic[tid] = (t_score, t_issues)
             anchored_scores.append(t_score)
             continue
@@ -849,6 +1046,12 @@ def _eval_broadcast_factuality(
         hanging_quote_hits = 0
         rhythm_hits = 0
         norm_hits = 0
+        dunhao_hits = 0
+        source_mismatch_hits = 0
+
+        _official_disp_re = re.compile(r"(?:官方通报|政府(?:已)?通报|联合调查组|警方立案|公安部声明)")
+        _commentary_marker_re = re.compile(r"(?:[三四五六七八九十]问|锐评|社评|时评|评论文章)")
+        _named_media_re = re.compile(r"(财新|南方周末|界面新闻|澎湃新闻|新京报|第一财经)(?:报道|还原|披露|获悉|反映|指出)")
 
         for ln in t_lines:
             disp = (ln.display_text or "").strip()
@@ -888,10 +1091,41 @@ def _eval_broadcast_factuality(
                 t_issues.append(msg)
                 issues.append(msg)
 
+            # 5. Trailing dunhao (、) line break check (never split parallel phrases across subtitle lines)
+            if disp.endswith("、"):
+                dunhao_hits += 1
+                msg = f"[{title[:14]}] 顿号行尾劈行：「{disp[-16:]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
+            # 5b. Mid-line Chinese period (。) check (never leave an internal full-stop inside a single subtitle line)
+            if "。" in disp.rstrip("。！？"):
+                dunhao_hits += 1
+                msg = f"[{title[:14]}] 字幕中置句号残留：「{disp[:24]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
+            # 6. Source-tier & named-media visual binding check
+            src_str = (ln.source_name or "").strip()
+            hq_str = (ln.highlight_quote or "").strip()
+            if _official_disp_re.search(disp) and _commentary_marker_re.search(hq_str):
+                source_mismatch_hits += 1
+                msg = f"[{title[:14]}] 信源层级错配（官方通报句绑定评论稿红线）：「{disp[:22]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+            m_media = _named_media_re.search(disp)
+            if m_media and src_str and m_media.group(1) not in src_str and "新闻" not in m_media.group(1):
+                source_mismatch_hits += 1
+                msg = f"[{title[:14]}] 点名媒体与绑定信源不一致（口播提{m_media.group(1)}，绑定{src_str}）：「{disp[:22]}」"
+                t_issues.append(msg)
+                issues.append(msg)
+
         t_score -= min(10.0, 5.0 * hallucination_hits)
         t_score -= min(4.5, 1.5 * hanging_quote_hits)
         t_score -= min(3.0, 0.5 * rhythm_hits)
         t_score -= min(3.0, 1.0 * norm_hits)
+        t_score -= min(3.0, 1.5 * dunhao_hits)
+        t_score -= min(4.0, 2.0 * source_mismatch_hits)
 
         per_topic[tid] = (max(0.0, t_score), t_issues)
 
@@ -911,19 +1145,165 @@ def _eval_broadcast_factuality(
 # ---------------------------------------------------------------------------
 
 
+def _eval_visual_source_compliance(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    restricted_sources: list[str],
+    item_source_map: dict[str, str],
+) -> tuple[list[str], dict[str, tuple[float, list[str]]]]:
+    """Flag restricted external/sensitive visual sources in Bilibili display lines."""
+    clean_restricted = [str(s).strip() for s in (restricted_sources or []) if str(s).strip()]
+    if not clean_restricted:
+        return ([], {})
+
+    warnings: list[str] = []
+    topic_deductions: dict[str, tuple[float, list[str]]] = {}
+    for _brief, tid, title, t_lines in topics:
+        hits_by_src: dict[str, list[int]] = {}
+        for ln in t_lines:
+            if getattr(ln, "shot_type", None) == "host_center" or _is_greeting_or_outro(ln):
+                continue
+            candidates: list[str] = []
+            if ln.source_name:
+                candidates.append(str(ln.source_name).strip())
+            if ln.evidence_item_id and ln.evidence_item_id in item_source_map:
+                candidates.append(item_source_map[ln.evidence_item_id])
+            matched_kw: Optional[str] = None
+            for cand in candidates:
+                cand_low = cand.lower()
+                for kw in clean_restricted:
+                    if kw.lower() in cand_low:
+                        matched_kw = kw
+                        break
+                if matched_kw:
+                    break
+            if matched_kw:
+                hits_by_src.setdefault(matched_kw, []).append(int(ln.line_id))
+
+        if not hits_by_src:
+            continue
+        t_msgs: list[str] = []
+        for matched_kw, line_ids in hits_by_src.items():
+            uniq_ids = sorted(set(line_ids))
+            if len(uniq_ids) == 1:
+                line_spec = f"Line {uniq_ids[0]}"
+            else:
+                line_spec = f"Line {uniq_ids[0]}–{uniq_ids[-1]}"
+            msg = (
+                f"[合规高危告警][{title[:14]}] B站展示画面命中境外高敏信源「{matched_kw}」"
+                f"（{line_spec}，共 {len(uniq_ids)} 行）：可用于信息核验，"
+                "但B站展示卡片请替换为国内权威媒体转引源。"
+            )
+            t_msgs.append(msg)
+            warnings.append(msg)
+        deduction = min(15.0, 8.0 * len(hits_by_src))
+        topic_deductions[tid] = (deduction, t_msgs)
+
+    return (warnings, topic_deductions)
+
+
 def evaluate_episode_script(
     script: VideoScript,
     briefs: list[InvestigationBrief],
+    stores: Optional[list] = None,
+    profile: Optional[Any] = None,
 ) -> ScriptEvalReport:
     """Evaluate a multi-topic or single-topic VideoScript on a 100-point rubric."""
     topics = _group_lines_by_topic(script, briefs)
+    strict_editorial = bool(getattr(profile, "strict_editorial_eval", False)) if profile is not None else False
+    story_min_chars = int(getattr(profile, "story_target_chars_min", 320) or 320) if profile is not None else 320
 
-    dim_hook, pt_hook = _eval_hook_transition(topics)
-    dim_salience, pt_salience = _eval_salience_contrast(topics)
-    dim_struct, pt_struct = _eval_narrative_structure(script, topics)
+    dim_hook, pt_hook = _eval_hook_transition(topics, strict_editorial=strict_editorial)
+    dim_salience, pt_salience = _eval_salience_contrast(topics, strict_editorial=strict_editorial)
+    dim_struct, pt_struct = _eval_narrative_structure(
+        script,
+        topics,
+        strict_editorial=strict_editorial,
+        story_target_chars_min=story_min_chars,
+    )
     dim_concise, pt_concise = _eval_conciseness_dedup(topics)
-    dim_time, pt_time = _eval_temporal_coherence(topics)
+    dim_time, pt_time = _eval_temporal_coherence(topics, script=script, strict_editorial=strict_editorial)
     dim_fact, pt_fact = _eval_broadcast_factuality(topics)
+
+    item_source_map: dict[str, str] = {}
+    if stores:
+        for st in stores:
+            if st is None:
+                continue
+            for ln in script.lines:
+                eid = ln.evidence_item_id
+                if eid and eid not in item_source_map:
+                    try:
+                        it = st.get(eid) if hasattr(st, "get") else st.load_item(eid)
+                        if it and getattr(it, "source_name", None):
+                            item_source_map[eid] = str(it.source_name)
+                    except Exception:
+                        pass
+
+    restricted_sources = list(getattr(profile, "restricted_visual_sources", None) or []) if profile is not None else []
+    compliance_warnings, compliance_deductions = _eval_visual_source_compliance(
+        topics,
+        restricted_sources,
+        item_source_map,
+    )
+    if compliance_deductions:
+        base_fact_avg = sum(v[0] for v in pt_fact.values()) / max(1, len(pt_fact))
+        ep_compliance_penalty = min(dim_fact.max_score, sum(d for d, _ in compliance_deductions.values()))
+        for tid, (ded, msgs) in compliance_deductions.items():
+            cur_s, cur_issues = pt_fact[tid]
+            pt_fact[tid] = (max(0.0, cur_s - ded), cur_issues + msgs)
+        dim_fact.issues.extend(compliance_warnings)
+        dim_fact.score = round(
+            max(0.0, min(dim_fact.max_score, base_fact_avg - ep_compliance_penalty)),
+            1,
+        )
+
+    # Optional direct-quote grounding check against archived source raw_text
+    if stores:
+        item_texts: dict[str, str] = {}
+        all_corpus_parts: list[str] = []
+        for st in stores:
+            if st is None:
+                continue
+            for ln in script.lines:
+                eid = ln.evidence_item_id
+                if eid and eid not in item_texts:
+                    try:
+                        it = st.get(eid) if hasattr(st, "get") else st.load_item(eid)
+                        if it and getattr(it, "raw_text", None):
+                            cleaned = _clean_text(it.raw_text)
+                            item_texts[eid] = cleaned
+                            all_corpus_parts.append(cleaned)
+                    except Exception:
+                        pass
+        combined_corpus = "".join(all_corpus_parts)
+        quote_re = re.compile(r"(?:“([^”]{8,})”|「([^」]{8,})」)")
+        for _brief, tid, title, t_lines in topics:
+            for ln in t_lines:
+                disp = (ln.display_text or "").strip()
+                for qm in quote_re.finditer(disp):
+                    q_raw = (qm.group(1) or qm.group(2) or "").strip()
+                    q_clean = _clean_text(q_raw)
+                    if len(q_clean) < 8:
+                        continue
+                    target_text = item_texts.get(ln.evidence_item_id or "", "") or combined_corpus
+                    if not target_text:
+                        continue
+                    # Grounded if full clean quote or at least 70% of 6-char windows appear in source
+                    if q_clean not in target_text:
+                        win = 6
+                        chunks = [q_clean[i : i + win] for i in range(0, max(1, len(q_clean) - win + 1), 3)]
+                        hit_ratio = sum(1 for c in chunks if c in target_text) / max(1, len(chunks))
+                        if hit_ratio < 0.6:
+                            msg = f"[{title[:14]}] 直接引语未在对应原文命中：「{q_raw[:22]}」"
+                            dim_fact.issues.append(msg)
+                            pt_fact[tid][1].append(msg)
+
+    # Collect hard structural blocking issues (mid-line period, trailing dunhao, official-on-commentary mismatch)
+    blocking_markers = ("字幕中置句号残留", "顿号行尾劈行", "信源层级错配")
+    blocking_issues: list[str] = []
+    for iss in dim_fact.issues:
+        if any(m in iss for m in blocking_markers) and iss not in blocking_issues:
+            blocking_issues.append(iss)
 
     dimensions = [dim_hook, dim_salience, dim_struct, dim_concise, dim_time, dim_fact]
     total_score = round(sum(d.score for d in dimensions), 1)
@@ -956,10 +1336,16 @@ def evaluate_episode_script(
             )
         )
 
-    # Prioritize top issues from lowest-scoring ratio dimensions first
+    # Prioritize compliance warnings & top issues from lowest-scoring ratio dimensions first
     ordered_dims = sorted(dimensions, key=lambda d: (d.score / max(1.0, d.max_score)))
     top_issues: list[str] = []
     seen: set[str] = set()
+    for cw in compliance_warnings:
+        if cw not in seen:
+            seen.add(cw)
+            top_issues.append(cw)
+        if len(top_issues) >= 8:
+            break
     for d in ordered_dims:
         for iss in d.issues:
             if iss not in seen:
@@ -1015,6 +1401,8 @@ def evaluate_episode_script(
         topics=topic_summaries,
         summary=summary,
         top_issues=top_issues,
+        blocking_issues=blocking_issues,
+        compliance_warnings=compliance_warnings,
         ai_cliche_hits=ai_cliche_hits,
         depth_ammo_coverage=depth_ammo_coverage,
         direct_quote_ratio=direct_quote_ratio,
@@ -1046,6 +1434,11 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         for t in report.topics:
             t_iss = f" — {'；'.join(t.issues[:2])}" if t.issues else " — 表现良好"
             lines.append(f"- **{t.title}**（`{t.topic_id}`）：**{t.score:.1f}/100**{t_iss}")
+
+    if report.compliance_warnings:
+        lines.extend(["", "### 高优先级合规告警", ""])
+        for cw in report.compliance_warnings:
+            lines.append(f"- {cw}")
 
     if report.top_issues:
         lines.extend(["", "### 优先修复项", ""])

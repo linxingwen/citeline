@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
 import wave
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 
@@ -70,6 +77,140 @@ def detect_chapter_transition_times(manifest: dict[str, Any]) -> list[float]:
     return times
 
 
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+
+
+def measure_wav_loudness(
+    wav_path: Path,
+    *,
+    target_lufs: float = -16.0,
+    true_peak: float = -1.5,
+    lra: float = 11.0,
+) -> Optional[dict[str, float]]:
+    """Run FFmpeg EBU R128 1-pass loudness measurement and return parsed metrics (or None if silent/unavailable)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not Path(wav_path).is_file():
+        return None
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        str(wav_path),
+        "-af",
+        f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:print_format=json",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    m = _LOUDNORM_JSON_RE.search(res.stderr or "")
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        metrics = {
+            "input_i": float(data["input_i"]),
+            "input_tp": float(data["input_tp"]),
+            "input_lra": float(data["input_lra"]),
+            "input_thresh": float(data["input_thresh"]),
+            "target_offset": float(data["target_offset"]),
+        }
+        if any(math.isnan(v) or math.isinf(v) for v in metrics.values()):
+            return None
+        return metrics
+    except Exception:
+        return None
+
+
+def normalize_wav_loudness(
+    in_wav_path: Path,
+    out_wav_path: Path,
+    *,
+    target_lufs: float = -16.0,
+    true_peak: float = -1.5,
+    lra: float = 11.0,
+) -> Path:
+    """Apply 2-pass linear EBU R128 loudnorm via FFmpeg while preserving original WAV sample rate & channels."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not Path(in_wav_path).is_file():
+        return in_wav_path
+
+    try:
+        with wave.open(str(in_wav_path), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sample_rate = wf.getframerate()
+            n_frames = wf.getnframes()
+    except (wave.Error, EOFError, OSError):
+        return in_wav_path
+
+    if n_frames == 0:
+        return in_wav_path
+
+    metrics = measure_wav_loudness(
+        in_wav_path,
+        target_lufs=target_lufs,
+        true_peak=true_peak,
+        lra=lra,
+    )
+    out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    if metrics is None:
+        if in_wav_path.resolve() != out_wav_path.resolve():
+            shutil.copy2(in_wav_path, out_wav_path)
+        return out_wav_path
+
+    af_filter = (
+        f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:"
+        f"measured_I={metrics['input_i']:.4f}:"
+        f"measured_TP={metrics['input_tp']:.4f}:"
+        f"measured_LRA={metrics['input_lra']:.4f}:"
+        f"measured_thresh={metrics['input_thresh']:.4f}:"
+        f"offset={metrics['target_offset']:.4f}:linear=true:print_format=summary"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix="citeline_ln_", suffix=".wav", dir=str(out_wav_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-nostats",
+            "-i",
+            str(in_wav_path),
+            "-af",
+            af_filter,
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(n_channels),
+            "-c:a",
+            "pcm_s16le",
+            str(tmp_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+        if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 44:
+            os.replace(tmp_path, out_wav_path)
+            return out_wav_path
+    except Exception:
+        pass
+    finally:
+        if tmp_path.is_file():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    if in_wav_path.resolve() != out_wav_path.resolve():
+        shutil.copy2(in_wav_path, out_wav_path)
+    return out_wav_path
+
+
 def mix_broadcast_sfx(
     vo_wav_path: Path,
     out_wav_path: Path,
@@ -77,9 +218,21 @@ def mix_broadcast_sfx(
     *,
     enable_intro_chime: bool = True,
     enable_page_turn: bool = True,
+    enable_loudnorm: bool = False,
+    target_lufs: float = -16.0,
+    true_peak: float = -1.5,
+    lra: float = 11.0,
 ) -> Path:
     """Mix subtle intro chime and chapter page-turn SFX into a 16-bit PCM voiceover WAV."""
     if not enable_intro_chime and not enable_page_turn:
+        if enable_loudnorm:
+            return normalize_wav_loudness(
+                vo_wav_path,
+                out_wav_path,
+                target_lufs=target_lufs,
+                true_peak=true_peak,
+                lra=lra,
+            )
         return vo_wav_path
 
     try:
@@ -127,5 +280,14 @@ def mix_broadcast_sfx(
         wf_out.setsampwidth(2)
         wf_out.setframerate(sample_rate)
         wf_out.writeframes(out_i16.tobytes())
+
+    if enable_loudnorm:
+        return normalize_wav_loudness(
+            out_wav_path,
+            out_wav_path,
+            target_lufs=target_lufs,
+            true_peak=true_peak,
+            lra=lra,
+        )
 
     return out_wav_path

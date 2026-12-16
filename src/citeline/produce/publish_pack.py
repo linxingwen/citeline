@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
+from citeline.produce.evidence_shot import clean_media_source_name
 from citeline.produce.scriptwriter import VideoScript
 from citeline.schema.models import InvestigationBrief, UnifiedItem
 from citeline.storage.archive import ArchiveStore
@@ -51,7 +52,7 @@ def _fmt_mmss(seconds: float) -> str:
 
 
 def _clean_source_name(name: str) -> str:
-    return re.sub(r"^(RSSHub-|DailyHot-)", "", (name or "").strip()).strip() or "公开信源"
+    return clean_media_source_name(name)
 
 
 def _derive_article_title(item: UnifiedItem, snap: Optional[SnapshotRecord]) -> str:

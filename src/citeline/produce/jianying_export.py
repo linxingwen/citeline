@@ -66,14 +66,29 @@ def _generate_paper_bg_png(out_path: Path, manifest: dict[str, Any], width: int 
     return out_path
 
 
-def _generate_framed_card_png(src_img_path: Path, out_path: Path) -> Path:
-    """Add a clean crisp white frame + subtle drop shadow around a card PNG so it pops on the paper background."""
+def _generate_framed_card_png(
+    src_img_path: Path,
+    out_path: Path,
+    *,
+    is_transparent: Optional[bool] = None,
+) -> Path:
+    """Add a subtle drop shadow around opaque cards, or preserve clean RGBA floating cards directly."""
     im = Image.open(src_img_path).convert("RGBA")
     pad = 24
     canvas = Image.new("RGBA", (im.width + pad * 2, im.height + pad * 2), (0, 0, 0, 0))
-    # Subtle soft shadow
-    shadow = Image.new("RGBA", (im.width + 8, im.height + 8), (15, 23, 42, 42))
-    canvas.paste(shadow, (pad - 2, pad + 6), shadow)
+    if is_transparent is None:
+        w, h = im.size
+        is_transparent = (
+            w >= 16
+            and h >= 16
+            and all(
+                int(im.getpixel(pt)[3]) == 0
+                for pt in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))
+            )
+        )
+    if not is_transparent:
+        shadow = Image.new("RGBA", (im.width + 8, im.height + 8), (15, 23, 42, 42))
+        canvas.paste(shadow, (pad - 2, pad + 6), shadow)
     canvas.paste(im, (pad, pad), im)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_path, format="PNG")
@@ -247,6 +262,7 @@ def export_jianying_draft(
     drafts_dir: Optional[Path] = None,
     host_avatar_path: Optional[Path] = None,
     allow_replace: bool = True,
+    enable_ken_burns: bool = True,
 ) -> dict[str, Any]:
     """Export a Citeline `video_dir` (manifest.json + audio + cards) into a decoupled multi-track JianYing draft.
 
@@ -358,6 +374,7 @@ def export_jianying_draft(
 
     card_clip_count = 0
     framed_cache: dict[str, Path] = {}
+    transparent_set = set(manifest.get("transparent_cards") or [])
     card_segments: list[tuple[Any, bool]] = []
     for r_idx, run in enumerate(visual_runs):
         if run["st"] == "host_center" or not run["ak"]:
@@ -367,7 +384,11 @@ def export_jianying_draft(
             raw_p = _materialize_manifest_image(ak, manifest, video_dir, assets_dir)
             if raw_p is None:
                 continue
-            framed_cache[ak] = _generate_framed_card_png(raw_p, assets_dir / f"framed_{ak}.png")
+            framed_cache[ak] = _generate_framed_card_png(
+                raw_p,
+                assets_dir / f"framed_{ak}.png",
+                is_transparent=(ak in transparent_set) if transparent_set else None,
+            )
         start_us = _sec_to_us(run["a"])
         dur_us = max(_sec_to_us(0.2), _sec_to_us(run["b"]) - start_us)
         if start_us + dur_us > total_us:
@@ -383,6 +404,15 @@ def export_jianying_draft(
                 transform_y=0.07,
             ),
         )
+        # Restrained slow push-in (Ken Burns) keyframes for >= 3.0s card holds
+        if enable_ken_burns and dur_us >= _sec_to_us(3.0) and hasattr(seg, "add_keyframe"):
+            kf_prop = getattr(draft, "KeyframeProperty", None)
+            if kf_prop is not None and hasattr(kf_prop, "uniform_scale"):
+                try:
+                    seg.add_keyframe(kf_prop.uniform_scale, 0, 0.72)
+                    seg.add_keyframe(kf_prop.uniform_scale, dur_us, 0.745)
+                except Exception:
+                    pass
         # Check if next non-host visual run starts immediately and belongs to next chapter
         next_is_ch_change = False
         if r_idx + 1 < len(visual_runs) and visual_runs[r_idx + 1]["st"] != "host_center":

@@ -1,10 +1,37 @@
-"""Optional Faster-Whisper word-level subtitle timestamp alignment for millisecond precision."""
+"""Subtitle timestamp alignment with Qwen3-ForcedAligner-0.6B (preferred) and Faster-Whisper fallback."""
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+import wave
 from pathlib import Path
 from typing import Any, Optional
+
+DEFAULT_QWEN3_ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
+
+
+def _sanitize_aligned_words(
+    words: list[tuple[str, float, float]],
+    *,
+    group_start: float,
+    group_end: float,
+    min_span_sec: float = 0.02,
+) -> list[tuple[str, float, float]]:
+    """Clean zero-duration `[t, t]` spans and enforce monotonic bounds inside `[group_start, group_end]`."""
+    cleaned: list[tuple[str, float, float]] = []
+    prev_end = group_start
+    for txt, a, b in words:
+        s = max(group_start, min(group_end, float(a)))
+        e = max(group_start, min(group_end, float(b)))
+        if s < prev_end:
+            s = prev_end
+        if e <= s:
+            e = min(group_end, s + min_span_sec)
+        cleaned.append((str(txt or ""), round(s, 4), round(e, 4)))
+        prev_end = e
+    return cleaned
 
 
 def _norm_chars(text: str) -> str:
@@ -214,9 +241,193 @@ def align_manifest_subtitles_with_whisper(
     new_manifest["sentences"] = updated
     return new_manifest, {
         "aligned": True,
+        "backend": "whisper",
         "device": used_device,
         "model": model_size,
         "words_detected": len(all_words),
         "adjusted_groups": adjusted_groups,
         "lead_sec": lead_sec,
     }
+
+
+def _slice_wav_segment(audio_path: Path, start_sec: float, end_sec: float, out_wav: Path) -> bool:
+    """Slice `[start_sec, end_sec]` from a PCM WAV into `out_wav` without external audio decoders."""
+    with wave.open(str(audio_path), "rb") as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        sw = wf.getsampwidth()
+        nframes = wf.getnframes()
+        f0 = max(0, min(nframes, int(round(start_sec * sr))))
+        f1 = max(f0, min(nframes, int(round(end_sec * sr))))
+        if f1 - f0 < int(sr * 0.05):
+            return False
+        wf.setpos(f0)
+        raw = wf.readframes(f1 - f0)
+    with wave.open(str(out_wav), "wb") as out_f:
+        out_f.setnchannels(nch)
+        out_f.setsampwidth(sw)
+        out_f.setframerate(sr)
+        out_f.writeframes(raw)
+    return True
+
+
+def _align_manifest_with_qwen3(
+    manifest: dict[str, Any],
+    audio_path: Path,
+    *,
+    model_id: str = DEFAULT_QWEN3_ALIGNER_MODEL,
+    device: str = "auto",
+    lead_sec: float = 0.12,
+    aligner_model: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Align multi-clause `tts_group` items directly against known text via Qwen3-ForcedAligner-0.6B.
+
+    Each `tts_group` clip is sliced (typically 3-15s), safely staying far below the 5-minute model limit.
+    """
+    sentences: list[dict[str, Any]] = manifest.get("sentences") or []
+    if not sentences or not Path(audio_path).is_file():
+        return manifest, {"aligned": False, "backend": "qwen3", "reason": "no_sentences_or_audio"}
+
+    model = aligner_model
+    used_device = device
+    if model is None:
+        try:
+            import torch  # type: ignore[import-not-found]
+            from qwen_asr import Qwen3ForcedAligner  # type: ignore[import-not-found]
+        except ImportError:
+            return manifest, {"aligned": False, "backend": "qwen3", "reason": "qwen_asr_not_installed"}
+
+        # Guard against Windows OpenMP duplicate runtime crashes and unstable torch.compile
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+        use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
+        used_device = "cuda" if use_cuda else "cpu"
+        dtype = torch.bfloat16 if use_cuda else torch.float32
+        dev_map = "cuda:0" if use_cuda else "cpu"
+        try:
+            model = Qwen3ForcedAligner.from_pretrained(model_id, dtype=dtype, device_map=dev_map)
+        except Exception as exc:
+            return manifest, {"aligned": False, "backend": "qwen3", "reason": f"model_load_failed: {exc}"}
+
+    grouped_indices: dict[Any, list[int]] = {}
+    for idx, s in enumerate(sentences):
+        g = s.get("tts_group", idx)
+        grouped_indices.setdefault(g, []).append(idx)
+
+    updated = [dict(s) for s in sentences]
+    adjusted_groups = 0
+    total_tokens = 0
+
+    with tempfile.TemporaryDirectory(prefix="citeline_qwen3_align_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for g_key, g_idxs in grouped_indices.items():
+            if len(g_idxs) <= 1:
+                continue
+            g_start = float(updated[g_idxs[0]]["a"])
+            g_end = float(updated[g_idxs[-1]]["b"])
+            if g_end - g_start > 290.0:
+                continue  # Respect Qwen3-ForcedAligner 5-minute safety ceiling
+            seg_wav = tmp_root / f"seg_{g_key}.wav"
+            try:
+                if not _slice_wav_segment(Path(audio_path), g_start, g_end, seg_wav):
+                    continue
+                full_text = str(updated[g_idxs[0]].get("full_sentence") or "".join(str(updated[i].get("text") or "") for i in g_idxs))
+                results = model.align(audio=str(seg_wav), text=full_text, language="Chinese")
+                raw_items = results[0] if results else []
+                raw_words = [
+                    (
+                        str(getattr(it, "text", "") or ""),
+                        g_start + float(getattr(it, "start_time", 0.0)),
+                        g_start + float(getattr(it, "end_time", 0.0)),
+                    )
+                    for it in raw_items
+                ]
+                clean_words = _sanitize_aligned_words(raw_words, group_start=g_start, group_end=g_end)
+                if not clean_words:
+                    continue
+                total_tokens += len(clean_words)
+                clauses = [updated[i] for i in g_idxs]
+                aligned = _align_group_clauses_from_words(clauses, clean_words, g_start, g_end, lead_sec=lead_sec)
+                for i, new_c in zip(g_idxs, aligned):
+                    updated[i] = new_c
+                adjusted_groups += 1
+            except Exception:
+                continue
+
+    if adjusted_groups == 0 and any(len(v) > 1 for v in grouped_indices.values()):
+        return manifest, {"aligned": False, "backend": "qwen3", "reason": "no_groups_aligned"}
+
+    if lead_sec > 0.0 and len(updated) > 1:
+        for idx in range(1, len(updated)):
+            if updated[idx].get("tts_group") != updated[idx - 1].get("tts_group"):
+                prev_b = float(updated[idx - 1]["b"])
+                cur_a = float(updated[idx]["a"])
+                gap = cur_a - prev_b
+                if gap > 0.06:
+                    shift = min(lead_sec, gap * 0.65)
+                    updated[idx]["a"] = round(cur_a - shift, 3)
+
+    new_manifest = dict(manifest)
+    new_manifest["sentences"] = updated
+    return new_manifest, {
+        "aligned": True,
+        "backend": "qwen3",
+        "device": used_device,
+        "model": model_id,
+        "words_detected": total_tokens,
+        "adjusted_groups": adjusted_groups,
+        "lead_sec": lead_sec,
+    }
+
+
+def align_manifest_subtitles(
+    manifest: dict[str, Any],
+    audio_path: Path,
+    *,
+    backend: str = "auto",
+    model_size: str = "base",
+    qwen_model_id: str = DEFAULT_QWEN3_ALIGNER_MODEL,
+    device: str = "auto",
+    lead_sec: float = 0.12,
+    qwen_aligner_model: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Unified subtitle alignment dispatcher (`qwen3` -> `whisper` -> acoustic weight fallback)."""
+    choice = (backend or "auto").strip().lower()
+    if choice == "qwen3":
+        return _align_manifest_with_qwen3(
+            manifest,
+            audio_path,
+            model_id=qwen_model_id,
+            device=device,
+            lead_sec=lead_sec,
+            aligner_model=qwen_aligner_model,
+        )
+    if choice == "whisper":
+        return align_manifest_subtitles_with_whisper(
+            manifest,
+            audio_path,
+            model_size=model_size,
+            device=device,
+            lead_sec=lead_sec,
+        )
+
+    # Auto mode: prefer Qwen3-ForcedAligner if installed, else seamlessly fall back to Faster-Whisper
+    q_manifest, q_stats = _align_manifest_with_qwen3(
+        manifest,
+        audio_path,
+        model_id=qwen_model_id,
+        device=device,
+        lead_sec=lead_sec,
+        aligner_model=qwen_aligner_model,
+    )
+    if q_stats.get("aligned"):
+        return q_manifest, q_stats
+
+    w_manifest, w_stats = align_manifest_subtitles_with_whisper(
+        manifest,
+        audio_path,
+        model_size=model_size,
+        device=device,
+        lead_sec=lead_sec,
+    )
+    w_stats["fallback_from_qwen3"] = q_stats.get("reason", "")
+    return w_manifest, w_stats

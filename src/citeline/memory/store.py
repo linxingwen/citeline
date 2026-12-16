@@ -86,6 +86,8 @@ class ChannelMemoryStore:
                     status TEXT NOT NULL DEFAULT 'open',
                     resolved_by_episode_id TEXT NOT NULL DEFAULT '',
                     resolution_note TEXT NOT NULL DEFAULT '',
+                    invalidated_at TEXT NOT NULL DEFAULT '',
+                    superseded_by_claim_id INTEGER,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (episode_id) REFERENCES episodes(episode_id) ON DELETE CASCADE
@@ -102,6 +104,8 @@ class ChannelMemoryStore:
                     period_label TEXT NOT NULL DEFAULT '',
                     source_url TEXT NOT NULL DEFAULT '',
                     valid_at TEXT NOT NULL,
+                    invalidated_at TEXT NOT NULL DEFAULT '',
+                    superseded_by_metric_id INTEGER,
                     FOREIGN KEY (episode_id) REFERENCES episodes(episode_id) ON DELETE CASCADE
                 );
 
@@ -115,6 +119,22 @@ class ChannelMemoryStore:
                 );
                 """
             )
+            self._migrate_schema(conn)
+
+    @staticmethod
+    def _migrate_schema(conn: sqlite3.Connection) -> None:
+        """Idempotently add bi-temporal invalidation columns to legacy SQLite databases."""
+        claim_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(claims_predictions)").fetchall()}
+        if "invalidated_at" not in claim_cols:
+            conn.execute("ALTER TABLE claims_predictions ADD COLUMN invalidated_at TEXT NOT NULL DEFAULT ''")
+        if "superseded_by_claim_id" not in claim_cols:
+            conn.execute("ALTER TABLE claims_predictions ADD COLUMN superseded_by_claim_id INTEGER")
+
+        metric_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(metrics)").fetchall()}
+        if "invalidated_at" not in metric_cols:
+            conn.execute("ALTER TABLE metrics ADD COLUMN invalidated_at TEXT NOT NULL DEFAULT ''")
+        if "superseded_by_metric_id" not in metric_cols:
+            conn.execute("ALTER TABLE metrics ADD COLUMN superseded_by_metric_id INTEGER")
 
     def upsert_episode(
         self,
@@ -286,6 +306,61 @@ class ChannelMemoryStore:
             row = conn.execute("SELECT * FROM claims_predictions WHERE claim_id = ?", (int(claim_id),)).fetchone()
             return dict(row) if row else None
 
+    def supersede_claim(
+        self,
+        old_claim_id: int,
+        new_claim_id: int,
+        *,
+        resolved_by_episode_id: str = "",
+        resolution_note: str = "",
+    ) -> dict[str, Any] | None:
+        """Non-destructively invalidate an older claim/prediction and link it to its replacement."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE claims_predictions
+                SET status = 'superseded',
+                    invalidated_at = ?,
+                    superseded_by_claim_id = ?,
+                    resolved_by_episode_id = CASE WHEN ? != '' THEN ? ELSE resolved_by_episode_id END,
+                    resolution_note = CASE WHEN ? != '' THEN ? ELSE resolution_note END,
+                    updated_at = ?
+                WHERE claim_id = ?
+                """,
+                (
+                    now,
+                    int(new_claim_id),
+                    resolved_by_episode_id.strip(),
+                    resolved_by_episode_id.strip(),
+                    resolution_note.strip(),
+                    resolution_note.strip(),
+                    now,
+                    int(old_claim_id),
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM claims_predictions WHERE claim_id = ?", (int(old_claim_id),)).fetchone()
+            return dict(row) if row else None
+
+    def supersede_metric(self, old_metric_id: int, new_metric_id: int) -> dict[str, Any] | None:
+        """Non-destructively mark a prior metric baseline as superseded by a newer figure."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE metrics
+                SET invalidated_at = ?, superseded_by_metric_id = ?
+                WHERE metric_id = ?
+                """,
+                (now, int(new_metric_id), int(old_metric_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM metrics WHERE metric_id = ?", (int(old_metric_id),)).fetchone()
+            return dict(row) if row else None
+
     def add_metric(
         self,
         *,
@@ -298,20 +373,24 @@ class ChannelMemoryStore:
         period_label: str = "",
         source_url: str = "",
         valid_at: str | None = None,
+        supersede_previous: bool = True,
     ) -> int:
         ts = valid_at or _utc_now_iso()[:10]
+        now = _utc_now_iso()
+        clean_key = metric_key.strip()
+        clean_ent = entity_name.strip()
         with self._connect() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO metrics (
                     episode_id, metric_key, entity_name, value_num, raw_value,
-                    unit, period_label, source_url, valid_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    unit, period_label, source_url, valid_at, invalidated_at, superseded_by_metric_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL)
                 """,
                 (
                     episode_id,
-                    metric_key.strip(),
-                    entity_name.strip(),
+                    clean_key,
+                    clean_ent,
                     value_num,
                     raw_value.strip(),
                     unit.strip(),
@@ -320,7 +399,21 @@ class ChannelMemoryStore:
                     ts,
                 ),
             )
-            return int(cur.lastrowid)
+            new_id = int(cur.lastrowid)
+            if supersede_previous:
+                conn.execute(
+                    """
+                    UPDATE metrics
+                    SET invalidated_at = ?, superseded_by_metric_id = ?
+                    WHERE metric_id != ?
+                      AND episode_id != ?
+                      AND metric_key = ?
+                      AND entity_name = ?
+                      AND invalidated_at = ''
+                    """,
+                    (now, new_id, new_id, episode_id, clean_key, clean_ent),
+                )
+            return new_id
 
     def rebuild_fts_for_episode(self, episode_id: str) -> None:
         """Refresh the FTS5 index row for one episode from its live tables."""
@@ -463,5 +556,11 @@ class ChannelMemoryStore:
                 "claims_open": int(
                     conn.execute("SELECT COUNT(*) FROM claims_predictions WHERE status = 'open'").fetchone()[0]
                 ),
+                "claims_superseded": int(
+                    conn.execute("SELECT COUNT(*) FROM claims_predictions WHERE status = 'superseded'").fetchone()[0]
+                ),
                 "metrics": int(conn.execute("SELECT COUNT(*) FROM metrics").fetchone()[0]),
+                "metrics_active": int(
+                    conn.execute("SELECT COUNT(*) FROM metrics WHERE invalidated_at = ''").fetchone()[0]
+                ),
             }

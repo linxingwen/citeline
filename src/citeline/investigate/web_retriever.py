@@ -63,8 +63,8 @@ def is_authoritative_public_url(url: str) -> bool:
     return any(host == suf.lstrip(".") or host.endswith(suf) for suf in _AUTHORITATIVE_HOST_SUFFIXES)
 
 
-def extract_clean_text(raw_bytes: bytes, *, content_type: str | None = None) -> str:
-    """Decode UTF-8/GB18030 HTML safely and extract readable paragraphs & table rows."""
+def _decode_html_bytes(raw_bytes: bytes, *, content_type: str | None = None) -> str:
+    """Decode UTF-8/GB18030 HTML bytes safely."""
     encoding = "utf-8"
     if content_type and "charset=" in content_type.lower():
         encoding = content_type.lower().split("charset=", 1)[1].split(";")[0].strip()
@@ -74,10 +74,13 @@ def extract_clean_text(raw_bytes: bytes, *, content_type: str | None = None) -> 
             encoding = "gb18030"
 
     try:
-        html_text = raw_bytes.decode(encoding)
+        return raw_bytes.decode(encoding)
     except UnicodeDecodeError:
-        html_text = raw_bytes.decode("gb18030", errors="replace")
+        return raw_bytes.decode("gb18030", errors="replace")
 
+
+def _extract_regex_fallback(html_text: str) -> str:
+    """Deterministic regex extractor for <p|td|th|li> blocks when Defuddle is unavailable or too short."""
     body = re.sub(r"<script[^>]*>.*?</script>", " ", html_text, flags=re.S | re.I)
     body = re.sub(r"<style[^>]*>.*?</style>", " ", body, flags=re.S | re.I)
     blocks = re.findall(r"<(?:p|td|th|li)[^>]*>(.*?)</(?:p|td|th|li)>", body, flags=re.S | re.I)
@@ -88,6 +91,107 @@ def extract_clean_text(raw_bytes: bytes, *, content_type: str | None = None) -> 
         if len(text) >= 12:
             cleaned.append(text)
     return "\n".join(cleaned)
+
+
+def _strip_markdown_noise(md_text: str) -> str:
+    """Normalize Defuddle markdown output into clean newline-separated prose for FactGate."""
+    lines: list[str] = []
+    for raw_line in (md_text or "").splitlines():
+        line = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", raw_line)
+        line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        line = re.sub(r"^\s{0,3}#{1,6}\s+", "", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _parse_published_iso(raw_published: str | None) -> datetime | None:
+    if not raw_published:
+        return None
+    s = str(raw_published).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    m = re.search(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})", s)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
+def extract_clean_document(
+    raw_bytes: bytes,
+    *,
+    content_type: str | None = None,
+    url: str = "",
+    prefer_defuddle: bool = True,
+) -> dict[str, object]:
+    """Decode HTML and extract clean main-body text plus structured metadata.
+
+    Uses `pydefuddle` when installed to strip navigation/sidebars/ads/footers and falls back
+    deterministically to regex extraction if unavailable or if extracted text is too short.
+    """
+    html_text = _decode_html_bytes(raw_bytes, content_type=content_type)
+    regex_text = _extract_regex_fallback(html_text)
+    meta: dict[str, object] = {
+        "text": regex_text,
+        "title": "",
+        "author": "",
+        "published": "",
+        "published_dt": None,
+        "extractor": "regex_fallback",
+    }
+
+    if not prefer_defuddle:
+        return meta
+
+    try:
+        import pydefuddle  # type: ignore[import-not-found]
+
+        res = pydefuddle.defuddle(html_text, url=url, markdown=True)
+        md_raw = (getattr(res, "markdown", None) or "").strip()
+        if not md_raw:
+            content_html = (getattr(res, "content", None) or "").strip()
+            md_raw = _extract_regex_fallback(content_html) if content_html else ""
+        cleaned_md = _strip_markdown_noise(md_raw)
+        meta["title"] = str(getattr(res, "title", None) or "").strip()
+        meta["author"] = str(getattr(res, "author", None) or "").strip()
+        published_str = str(getattr(res, "published", None) or "").strip()
+        meta["published"] = published_str
+        meta["published_dt"] = _parse_published_iso(published_str)
+
+        # Accept Defuddle output when it yields substantive prose (prevents empty/stub drops on simple tables)
+        if len(cleaned_md) >= 40 or (len(cleaned_md) >= 12 and len(cleaned_md) >= len(regex_text)):
+            meta["text"] = cleaned_md
+            meta["extractor"] = "pydefuddle"
+    except Exception:  # noqa: BLE001 - optional extractor must never break retrieval
+        pass
+
+    return meta
+
+
+def extract_clean_text(
+    raw_bytes: bytes,
+    *,
+    content_type: str | None = None,
+    url: str = "",
+    prefer_defuddle: bool = True,
+) -> str:
+    """Decode UTF-8/GB18030 HTML safely and extract readable main-body text (Defuddle-first with regex fallback)."""
+    doc = extract_clean_document(
+        raw_bytes,
+        content_type=content_type,
+        url=url,
+        prefer_defuddle=prefer_defuddle,
+    )
+    return str(doc["text"] or "")
 
 
 class BingHtmlSearchProvider:
@@ -168,17 +272,25 @@ class GovWebRetriever:
                 try:
                     resp = client.get(hit.url)
                     resp.raise_for_status()
-                    text = extract_clean_text(resp.content, content_type=resp.headers.get("content-type"))
+                    final_url = str(resp.url)
+                    doc = extract_clean_document(
+                        resp.content,
+                        content_type=resp.headers.get("content-type"),
+                        url=final_url,
+                    )
+                    text = str(doc["text"] or "")
                     if len(text) < 20:
                         continue
-                    final_url = str(resp.url)
                     channel, actor_level = infer_actor_level(final_url)
                     now = datetime.now(timezone.utc)
+                    pub_dt = doc.get("published_dt")
+                    published_at = pub_dt if isinstance(pub_dt, datetime) else now
+                    source_title = str(doc.get("title") or "").strip() or hit.title
                     item = UnifiedItem.create(
                         channel=channel,
                         actor_level=actor_level,
-                        source_name=hit.title or (urlparse(final_url).hostname or "公开政务信源"),
-                        published_at=now,
+                        source_name=source_title or (urlparse(final_url).hostname or "公开政务信源"),
+                        published_at=published_at,
                         collected_at=now,
                         url=final_url,
                         raw_text=text,

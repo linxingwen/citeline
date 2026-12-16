@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
@@ -12,9 +13,12 @@ from typing import Any, Optional
 from citeline.produce.data_cards import make_visual_card_asset_key
 from citeline.produce.evidence_shot import (
     EvidenceCardAsset,
+    compute_paragraph_idf,
+    is_png_transparent_floating,
     make_asset_key,
     make_clean_card_key,
     make_photo_asset_key,
+    score_paragraph_relevance,
 )
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
 from citeline.produce.scriptwriter import VideoScript
@@ -35,6 +39,7 @@ def _stabilize_shot_dwell_times(
     *,
     min_dwell_sec: float = 4.5,
     available_assets: Optional[set[str]] = None,
+    clean_asset_resolver: Optional[Any] = None,
 ) -> list[dict[str, Any]]:
     """Merge rapid intra-chapter visual cuts shorter than `min_dwell_sec` into adjacent runs.
 
@@ -74,9 +79,18 @@ def _stabilize_shot_dwell_times(
         return True
 
     def _clean_key_for_run(start_i: int, end_i: int) -> Optional[str]:
+        q_txt = "".join(str(out[k].get("text") or "") for k in range(start_i, end_i + 1))
+        is_opener = not any(str(out[k].get("claim_id") or "").strip() for k in range(start_i, end_i + 1))
         for k in range(start_i, end_i + 1):
             iid = str(out[k].get("evidence_item_id") or "").strip()
             if iid:
+                if clean_asset_resolver is not None:
+                    try:
+                        resolved = clean_asset_resolver(iid, q_txt, prefer_lead=is_opener)
+                    except TypeError:
+                        resolved = clean_asset_resolver(iid, q_txt)
+                    if resolved and (available_assets is None or resolved in available_assets):
+                        return resolved
                 ck = make_clean_card_key(iid)
                 if available_assets is None or ck in available_assets:
                     return ck
@@ -174,10 +188,13 @@ def build_render_manifest(
     if duration <= 0.0 and raw_sentences:
         duration = float(raw_sentences[-1]["b"]) + 0.5
 
-    # Encode unique images once
+    # Encode unique images once & track transparent RGBA floating cards
     image_map: dict[str, str] = {}
+    transparent_cards: list[str] = []
     for key, asset in assets.items():
         p = Path(asset.image_path)
+        if getattr(asset, "is_transparent", False) or (p.exists() and is_png_transparent_floating(p)):
+            transparent_cards.append(key)
         if embed_base64 and p.exists():
             b64 = base64.b64encode(p.read_bytes()).decode("ascii")
             image_map[key] = f"data:image/png;base64,{b64}"
@@ -187,20 +204,138 @@ def build_render_manifest(
     lines_by_idx = {ln.line_id: ln for ln in script.lines}
     has_tts_groups = any(ln.tts_group is not None for ln in script.lines)
     grouped_lines: dict[int, list[Any]] = {}
+    group_display_by_idx: dict[int, str] = {}
     if has_tts_groups:
         for ln in script.lines:
             if ln.tts_group is not None:
                 grouped_lines.setdefault(ln.tts_group, []).append(ln)
+                group_display_by_idx[ln.tts_group] = (
+                    f"{group_display_by_idx.get(ln.tts_group, '')}{ln.display_text or ''}"
+                )
 
-    def _resolve_asset_and_shot(ln: Any) -> tuple[str, str]:
+    para_clean_by_prefix: dict[str, list[tuple[str, str]]] = {}
+    for k, asset in assets.items():
+        if k.startswith("clean_") and getattr(asset, "item_id", "") and getattr(asset, "quote", ""):
+            if k != make_clean_card_key(asset.item_id):
+                para_clean_by_prefix.setdefault(asset.item_id[:10], []).append((k, asset.quote))
+
+    # Strict chapter-level isolation index: track exact items & visual cards allowed inside each chapter_id
+    chapter_items: dict[str, list[str]] = {}
+    chapter_vcards: dict[str, list[str]] = {}
+    for ln in script.lines:
+        cid = getattr(ln, "chapter_id", "") or ""
+        if not cid:
+            continue
+        eid = getattr(ln, "evidence_item_id", None)
+        if eid and eid not in chapter_items.setdefault(cid, []):
+            chapter_items[cid].append(eid)
+        vcid = getattr(ln, "visual_card_id", None)
+        if vcid and vcid not in chapter_vcards.setdefault(cid, []):
+            chapter_vcards[cid].append(vcid)
+
+    def _is_stub_clean_asset(clean_key: str) -> bool:
+        a = assets.get(clean_key)
+        if a is None:
+            return False
+        iid = getattr(a, "item_id", "") or ""
+        if iid and para_clean_by_prefix.get(iid[:10]):
+            return False
+        txt = (getattr(a, "rendered_text", "") or getattr(a, "quote", "") or "").strip()
+        if not txt:
+            return False
+        return len(txt) < 85 or txt.rstrip().endswith(("....", "……"))
+
+    def _chapter_primary_clean_key(ch_id: str, exclude_item: str = "") -> Optional[str]:
+        candidates: list[tuple[int, str]] = []
+        for iid in chapter_items.get(ch_id, []):
+            if iid == exclude_item:
+                continue
+            ck = make_clean_card_key(iid)
+            if ck in assets:
+                quote_cnt = sum(1 for k in assets if k.startswith(f"{iid[:10]}_"))
+                richness = (
+                    len(para_clean_by_prefix.get(iid[:10], [])) * 500
+                    + quote_cnt * 200
+                    + len(getattr(assets[ck], "rendered_text", "") or "")
+                )
+                if richness >= 250:
+                    candidates.append((richness, ck))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+        return None
+
+    def _pick_chapter_fallback_asset(ch_id: str, raw_shot: str) -> tuple[str, str]:
+        """Pick fallback asset STRICTLY within the same chapter_id (never borrow from another chapter)."""
+        for iid in chapter_items.get(ch_id, []):
+            ck = make_clean_card_key(iid)
+            if ck in assets:
+                return (ck, "context_clean" if raw_shot != "host_center" else "host_center")
+        for iid in chapter_items.get(ch_id, []):
+            p_cands = para_clean_by_prefix.get(iid[:10], [])
+            if p_cands and p_cands[0][0] in assets:
+                return (p_cands[0][0], "context_clean" if raw_shot != "host_center" else "host_center")
+        for iid in chapter_items.get(ch_id, []):
+            pk = make_photo_asset_key(iid)
+            if pk in assets:
+                return (pk, "news_photo" if raw_shot != "host_center" else "host_center")
+        for vcid in chapter_vcards.get(ch_id, []):
+            vk = make_visual_card_asset_key(vcid)
+            if vk in assets:
+                return (vk, raw_shot)
+        allowed_prefixes = {iid[:10] for iid in chapter_items.get(ch_id, []) if iid}
+        for k, a in assets.items():
+            a_iid = getattr(a, "item_id", "") or ""
+            if a_iid and (a_iid in chapter_items.get(ch_id, []) or a_iid[:10] in allowed_prefixes):
+                return (k, "editorial_clipping" if _is_redline_run(k, raw_shot) else raw_shot)
+        return ("", raw_shot)
+
+    def _pick_clean_asset_key(
+        item_id: str,
+        query_text: str = "",
+        *,
+        prefer_lead: bool = False,
+    ) -> Optional[str]:
+        if not item_id:
+            return None
+        base_k = make_clean_card_key(item_id)
+        if prefer_lead and base_k in assets:
+            return base_k
+        cands = para_clean_by_prefix.get(item_id[:10], [])
+        if cands and (query_text or "").strip() and not prefer_lead:
+            bg_idf, num_idf = compute_paragraph_idf([p_txt for _, p_txt in cands]) if len(cands) >= 2 else (None, None)
+            best_k: Optional[str] = None
+            best_sc = 0.0
+            for k, para_txt in cands:
+                sc = score_paragraph_relevance(
+                    query_text,
+                    para_txt,
+                    bigram_idf=bg_idf,
+                    num_idf=num_idf,
+                )
+                if sc > best_sc:
+                    best_sc = sc
+                    best_k = k
+            if best_k is not None and best_sc >= 0.14:
+                return best_k
+        if base_k in assets:
+            return base_k
+        return cands[0][0] if cands else None
+
+    def _resolve_asset_and_shot(ln: Any, query_text: str = "") -> tuple[str, str]:
         raw_shot = getattr(ln, "shot_type", "editorial_clipping") if ln else "editorial_clipping"
+        if raw_shot == "host_center":
+            return ("", "host_center")
+        ch_id = getattr(ln, "chapter_id", "") if ln else ""
+        q_ctx = query_text or (getattr(ln, "display_text", "") if ln else "")
+        is_chapter_opener = bool(ln and getattr(ln, "claim_id", None) is None and raw_shot != "host_center")
         if ln and getattr(ln, "visual_card_id", None):
             vc_cand = make_visual_card_asset_key(ln.visual_card_id)
             if vc_cand in assets:
                 return (vc_cand, raw_shot)
         if ln and raw_shot == "context_clean" and ln.evidence_item_id:
-            clean_cand = make_clean_card_key(ln.evidence_item_id)
-            if clean_cand in assets:
+            clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=is_chapter_opener)
+            if clean_cand and clean_cand in assets:
                 return (clean_cand, "context_clean")
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:
@@ -209,22 +344,29 @@ def build_render_manifest(
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:
                 return (photo_cand, "news_photo")
-            # NEVER fall back a missing news_photo to an unrelated red-underline card!
-            clean_cand = make_clean_card_key(ln.evidence_item_id)
-            if clean_cand in assets:
+            # NEVER fall back a missing news_photo to an unrelated red-underline card or another chapter!
+            clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=is_chapter_opener)
+            if clean_cand and clean_cand in assets:
+                if _is_stub_clean_asset(clean_cand):
+                    prim_clean = _chapter_primary_clean_key(ch_id, exclude_item=ln.evidence_item_id)
+                    if prim_clean:
+                        return (prim_clean, "context_clean")
                 return (clean_cand, "context_clean")
+            prim_clean = _chapter_primary_clean_key(ch_id, exclude_item=ln.evidence_item_id)
+            if prim_clean:
+                return (prim_clean, "context_clean")
         if ln and ln.evidence_item_id and ln.highlight_quote:
             cand = make_asset_key(ln.evidence_item_id, ln.highlight_quote)
             if cand in assets:
                 return (cand, "editorial_clipping" if raw_shot == "news_photo" else raw_shot)
         if ln and ln.evidence_item_id:
-            clean_cand = make_clean_card_key(ln.evidence_item_id)
-            if clean_cand in assets:
+            clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=is_chapter_opener)
+            if clean_cand and clean_cand in assets:
                 return (clean_cand, "context_clean" if raw_shot != "host_center" else "host_center")
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:
                 return (photo_cand, "news_photo" if raw_shot != "host_center" else "host_center")
-        return (next(iter(assets.keys())) if assets else "", raw_shot)
+        return _pick_chapter_fallback_asset(ch_id, raw_shot)
 
     synced_sentences: list[dict[str, Any]] = []
     sub_idx = 0
@@ -248,7 +390,7 @@ def build_render_manifest(
             for j, ln in enumerate(grp):
                 w = weights[j] / total_weight
                 seg_end = b_ts if j == len(grp) - 1 else round(cursor + span * w, 3)
-                asset_key, eff_shot = _resolve_asset_and_shot(ln)
+                asset_key, eff_shot = _resolve_asset_and_shot(ln, group_display_by_idx.get(idx, ln.display_text))
                 synced_sentences.append(
                     {
                         "i": sub_idx,
@@ -272,7 +414,12 @@ def build_render_manifest(
             continue
 
         ln = lines_by_idx.get(idx)
-        asset_key, eff_shot = _resolve_asset_and_shot(ln)
+        q_ctx = (
+            group_display_by_idx.get(ln.tts_group, ln.display_text)
+            if (ln and ln.tts_group is not None)
+            else (ln.display_text if ln else "")
+        )
+        asset_key, eff_shot = _resolve_asset_and_shot(ln, q_ctx)
         synced_sentences.append(
             {
                 "i": sub_idx,
@@ -299,6 +446,7 @@ def build_render_manifest(
         synced_sentences,
         min_dwell_sec=4.5,
         available_assets=set(assets.keys()),
+        clean_asset_resolver=_pick_clean_asset_key,
     )
 
     prof = profile or REFERENCE_PROFILE
@@ -324,7 +472,181 @@ def build_render_manifest(
         "chapters": [ch.model_dump() for ch in script.chapters],
         "sentences": synced_sentences,
         "images": image_map,
+        "transparent_cards": sorted(set(transparent_cards)),
     }
+
+
+_AUDIT_DUP_LEAD_RE = re.compile(r"(?:^|(?<=[\n。！？]))([^\n。！？]{8,140}[。！？])\s*\1")
+_AUDIT_BYLINE_RE = re.compile(
+    r"(?:[\u4e00-\u9fff]{0,8}(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员))\s*[｜|：:]\s*[\u4e00-\u9fff·]{2,6}"
+)
+
+
+def _infer_item_id_from_asset_key(
+    asset_key: str,
+    known_items: set[str],
+    assets: Optional[dict[str, EvidenceCardAsset]] = None,
+) -> str:
+    ak = (asset_key or "").strip()
+    if not ak:
+        return ""
+    if assets and ak in assets:
+        return str(getattr(assets[ak], "item_id", "") or "")
+    if ak.startswith("vcard_"):
+        return ak[len("vcard_") :]
+    pfx = ""
+    if ak.startswith("photo_"):
+        pfx = ak[len("photo_") :].split("_", 1)[0]
+    elif ak.startswith("clean_"):
+        pfx = ak[len("clean_") :].split("_", 1)[0]
+    elif "_" in ak:
+        pfx = ak.split("_", 1)[0]
+    if pfx:
+        for iid in known_items:
+            if iid.startswith(pfx):
+                return iid
+    return pfx
+
+
+def audit_rendered_manifest(
+    manifest: dict[str, Any],
+    script: Optional[VideoScript] = None,
+    assets: Optional[dict[str, EvidenceCardAsset]] = None,
+    *,
+    card_texts: Optional[dict[str, str]] = None,
+    raise_on_critical: bool = False,
+) -> dict[str, Any]:
+    """Deterministic post-build audit for cross-chapter leakage, stuck clean cards, and dirty card text."""
+    sentences = manifest.get("sentences") or []
+    allowed_by_ch: dict[str, set[str]] = {}
+    if script is not None and getattr(script, "lines", None):
+        for ln in script.lines:
+            cid = getattr(ln, "chapter_id", "") or ""
+            if not cid:
+                continue
+            allowed = allowed_by_ch.setdefault(cid, set())
+            if getattr(ln, "evidence_item_id", None):
+                allowed.add(str(ln.evidence_item_id))
+            if getattr(ln, "visual_card_id", None):
+                allowed.add(str(ln.visual_card_id))
+    for s in sentences:
+        cid = str(s.get("chapter_id") or "")
+        eid = str(s.get("evidence_item_id") or "").strip()
+        if cid and eid:
+            allowed_by_ch.setdefault(cid, set()).add(eid)
+
+    all_known_items: set[str] = set()
+    for sset in allowed_by_ch.values():
+        all_known_items.update(sset)
+
+    # 1. Zero cross-chapter leakage check
+    cross_chapter_violations: list[dict[str, Any]] = []
+    for idx, s in enumerate(sentences):
+        if str(s.get("shot_type") or "") == "host_center":
+            continue
+        ch_id = str(s.get("chapter_id") or "")
+        ak = str(s.get("asset_key") or "")
+        if not ch_id or not ak:
+            continue
+        resolved_iid = _infer_item_id_from_asset_key(ak, all_known_items, assets)
+        if not resolved_iid:
+            continue
+        allowed = allowed_by_ch.get(ch_id, set())
+        if not allowed:
+            continue
+        in_allowed = (
+            resolved_iid in allowed
+            or any(x.startswith(resolved_iid) or resolved_iid.startswith(x) for x in allowed)
+        )
+        # Only flag as cross-chapter if it belongs to some known item in the episode outside this chapter
+        known_anywhere = (
+            resolved_iid in all_known_items
+            or any(x.startswith(resolved_iid) or resolved_iid.startswith(x) for x in all_known_items)
+        )
+        if known_anywhere and not in_allowed:
+            cross_chapter_violations.append(
+                {
+                    "sentence_idx": idx,
+                    "chapter_id": ch_id,
+                    "tts_group": s.get("tts_group"),
+                    "asset_key": ak,
+                    "asset_item_id": resolved_iid,
+                    "allowed_items": sorted(allowed),
+                }
+            )
+
+    # 2. Stuck clean-card rate check (>=3 consecutive distinct tts_groups in same chapter on same clean_* card)
+    stuck_card_warnings: list[dict[str, Any]] = []
+    ch_runs: dict[str, list[tuple[Optional[Any], str, str]]] = {}
+    for s in sentences:
+        ch_id = str(s.get("chapter_id") or "")
+        ak = str(s.get("asset_key") or "")
+        st = str(s.get("shot_type") or "")
+        grp = s.get("tts_group")
+        runs = ch_runs.setdefault(ch_id, [])
+        if not runs or runs[-1] != (grp, ak, st):
+            runs.append((grp, ak, st))
+
+    for ch_id, runs in ch_runs.items():
+        i = 0
+        while i < len(runs):
+            grp, ak, st = runs[i]
+            if not ak.startswith("clean_") or st in ("host_center", "news_photo"):
+                i += 1
+                continue
+            groups_seen: list[Any] = [grp]
+            j = i + 1
+            while j < len(runs) and runs[j][1] == ak and runs[j][2] not in ("host_center", "news_photo"):
+                if runs[j][0] not in groups_seen:
+                    groups_seen.append(runs[j][0])
+                j += 1
+            if len(groups_seen) >= 3:
+                stuck_card_warnings.append(
+                    {
+                        "chapter_id": ch_id,
+                        "asset_key": ak,
+                        "consecutive_groups": len(groups_seen),
+                        "tts_groups": groups_seen,
+                    }
+                )
+            i = j
+
+    # 3. Dirty text scan (duplicate lead sentences or reporter/editor bylines)
+    texts_to_scan: dict[str, str] = {}
+    if assets:
+        for k, a in assets.items():
+            txt = (getattr(a, "rendered_text", "") or getattr(a, "quote", "") or "").strip()
+            if txt:
+                texts_to_scan[k] = txt
+    if card_texts:
+        for k, txt in card_texts.items():
+            if txt:
+                texts_to_scan[k] = txt
+
+    dirty_text_warnings: list[dict[str, Any]] = []
+    for k, txt in texts_to_scan.items():
+        if _AUDIT_DUP_LEAD_RE.search(txt):
+            dirty_text_warnings.append({"asset_key": k, "reason": "duplicate_lead_sentence", "snippet": txt[:80]})
+        elif _AUDIT_BYLINE_RE.search(txt):
+            dirty_text_warnings.append({"asset_key": k, "reason": "editorial_byline_leak", "snippet": txt[:80]})
+
+    passed = (
+        len(cross_chapter_violations) == 0
+        and len(stuck_card_warnings) == 0
+        and len(dirty_text_warnings) == 0
+    )
+    report: dict[str, Any] = {
+        "passed": passed,
+        "critical_passed": len(cross_chapter_violations) == 0,
+        "cross_chapter_violations": cross_chapter_violations,
+        "stuck_card_warnings": stuck_card_warnings,
+        "dirty_text_warnings": dirty_text_warnings,
+    }
+    if raise_on_critical and cross_chapter_violations:
+        raise ValueError(
+            f"视觉防呆门禁拦截到 {len(cross_chapter_violations)} 处跨章节串卡: {cross_chapter_violations[:3]}"
+        )
+    return report
 
 
 def build_player_html(manifest: dict[str, Any], *, width: int = 1920, height: int = 1080) -> str:
@@ -361,6 +683,7 @@ const canvas = document.getElementById("stage");
 const ctx = canvas.getContext("2d");
 
 const imgCache = {{}};
+const TRANSPARENT_CARDS = new Set(MANIFEST.transparent_cards || []);
 const imgKeys = Object.keys(MANIFEST.images || {{}});
 let loadedCount = 0;
 window.__IMAGES_READY__ = imgKeys.length === 0;
@@ -501,6 +824,23 @@ function drawEvidenceCard(active, t) {{
   const cardY = night ? 68 : 148;
   const cardW = night ? 1660 : 1320;
   const cardH = night ? 796 : 660;
+  const key = active ? active.asset_key : "";
+  const im = imgCache[key];
+  const isTransparent = !!(key && TRANSPARENT_CARDS.has(key) && im && im.complete && im.naturalWidth > 0);
+
+  if (isTransparent) {{
+    const pad = 4;
+    const innerW = cardW - pad * 2;
+    const innerH = cardH - pad * 2;
+    const scale = Math.min(innerW / im.naturalWidth, innerH / im.naturalHeight);
+    const dw = im.naturalWidth * scale;
+    const dh = im.naturalHeight * scale;
+    const dx = cardX + (cardW - dw) / 2;
+    const dy = cardY + (cardH - dh) / 2;
+    ctx.drawImage(im, dx, dy, dw, dh);
+    return;
+  }}
+
   ctx.save();
   ctx.shadowColor = night ? "rgba(0, 0, 0, 0.45)" : "rgba(35, 28, 20, 0.14)";
   ctx.shadowBlur = night ? 34 : 26;
@@ -514,8 +854,6 @@ function drawEvidenceCard(active, t) {{
   roundRectPath(cardX, cardY, cardW, cardH, night ? 10 : 6);
   ctx.clip();
 
-  const key = active ? active.asset_key : "";
-  const im = imgCache[key];
   if (im && im.complete && im.naturalWidth > 0) {{
     const pad = 4;
     const innerW = cardW - pad * 2;

@@ -401,3 +401,70 @@ def test_commentary_publish_pack_and_shortlist_retro_loader(tmp_path: Path):
     assert len(loaded) == 1
     assert loaded[0]["title"] == "医保DRG改革新规落地"
     assert loaded[0]["date"] == "2026-12-14"
+
+
+def test_approval_gate_blocks_unapproved_and_invalidates_on_edit(tmp_path: Path):
+    import pytest
+    from citeline.commentary.approval_gate import (
+        ApprovalGateError,
+        check_approval,
+        record_approval,
+        require_approval,
+    )
+
+    ep_dir = tmp_path / "ep_gate"
+    ep_dir.mkdir()
+    sc = ep_dir / "script_final_deai.md"
+    sc.write_text("**小夏**：测试开场。\n\n**大维**：测试正文。\n", encoding="utf-8")
+
+    with pytest.raises(ApprovalGateError):
+        require_approval(ep_dir, stage="script")
+
+    rec = record_approval(ep_dir, stage="script", note="人工定稿放行")
+    assert rec["stages"]["script"]["approved"] is True
+    assert check_approval(ep_dir, stage="script")["approved"] is True
+
+    # Editing script must automatically invalidate previous approval
+    sc.write_text("**小夏**：测试开场（已修改）。\n\n**大维**：测试正文。\n", encoding="utf-8")
+    chk = check_approval(ep_dir, stage="script")
+    assert chk["approved"] is False
+    assert "changed after approval" in chk["reason"]
+
+
+def test_visual_gate_slideshow_risk_scoring_and_external_audio_relay(tmp_path: Path):
+    import numpy as np
+    from citeline.commentary.audio import produce_commentary_audio, write_wav_mono
+    from citeline.commentary.visual_gate import audit_storyboard_rhythm
+
+    # High-risk static PPT storyboard (overlong hold + repetitive text cards + stagnant chapter)
+    risky_sb = [
+        {"asset_path": "cards/c01_title.png", "a": 0.0, "b": 35.0, "chapter_id": 1},
+        {"asset_path": "cards/c01_title.png", "a": 35.0, "b": 37.0, "chapter_id": 2},
+        {"asset_path": "cards/c02_text.png", "a": 37.0, "b": 39.0, "chapter_id": 2},
+        {"asset_path": "cards/c01_title.png", "a": 39.0, "b": 41.0, "chapter_id": 2},
+    ]
+    r_high = audit_storyboard_rhythm(risky_sb)
+    assert r_high["slideshow_risk_score"] >= 40
+    assert len(r_high["findings"]) >= 2
+
+    # External human-audio relay skips TTS and builds valid vo_manifest.json
+    ep_dir = tmp_path / "ep_relay"
+    ep_dir.mkdir()
+    sc = ep_dir / "script_final.md"
+    sc.write_text("**小夏**：今天我们来看一组最新财政公开数据。\n\n**大维**：核心矛盾其实藏在基层转移支付里。\n", encoding="utf-8")
+    ext_wav = ep_dir / "human_take.wav"
+    sr = 16000
+    t = np.linspace(0, 4.0, sr * 4, dtype=np.float32)
+    write_wav_mono(ext_wav, sr, 0.15 * np.sin(2 * np.pi * 220 * t))
+
+    res = produce_commentary_audio(
+        sc,
+        ep_dir / "audio",
+        external_audio_path=ext_wav,
+        run_whisper=False,
+        skip_approval_check=True,
+    )
+    assert res["ok"] is True
+    assert Path(res["vo_full"]).is_file()
+    assert res["duration_sec"] >= 3.9
+    assert res["subtitle_clauses"] >= 2

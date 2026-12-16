@@ -25,39 +25,61 @@ description: >-
 
 ## 1. 前置检查
 1. 确认目标 `brief.json` 已通过 `FactGate` 且 `evidence_gaps` 为空（或已明确补充说明）。
-2. 确认本地 OmniVoice 引擎可用（通过 `CITELINE_TTS_PYTHON` / `CITELINE_TTS_SCRIPT` 或 `--tts-python` / `--tts-script` 指定，默认使用已锁定的 `.pt` 声纹如 `female_news_low`，禁止整期直接用 `--instruct` 逐句抽卡，按新闻播报 260–290 字/分钟标准默认 `speed=0.84`、`pause_ms=260`）。
-3. 确认本机 Microsoft Edge 可由 Playwright `channel="msedge"` 正常启动。
+2. 确认本地 OmniVoice 引擎可用（通过 `CITELINE_TTS_PYTHON` / `CITELINE_TTS_SCRIPT` 或 `--tts-python` / `--tts-script` 指定，默认使用已锁定的 `.pt` 声纹如 `female_news_low`，禁止整期直接用 `--instruct` 逐句抽卡，方案 A 默认 `speed=0.86`、`pause_ms=200` 并控制实际语速在 `260–300` 字/分钟舒适区间；配音词典通过 `config/tts_pronunciation.yaml` 维护，混音默认开启 `-16.0 LUFS` EBU R128 响度标准化）。
+3. 确认本机 Microsoft Edge 可由 Playwright `channel="msedge"` 正常启动（日常文字卡默认走离线 `editorial_html` 报刊剪报引擎，仅需为少数 `news_photo` 提取非商业图库实景图）。
+4. **出片与改代码严格解耦**：日常执行「制作新一期《引线简报》」时，**严禁顺手修改 `src/citeline/` 引擎源码**；发现任何流水线缺陷或视觉/语音瑕疵，统一登记待办、单独开启工程迭代工单处理。
 
-## 2. 推荐生产路径（方向 B：Agent 总编导一键接手标准流程，极省 Token）
+## 2. 推荐生产路径（方向 B：Agent 总编导一键接手标准流程，方案 A 标准）
 
-当用户在新对话中说「开始制作新一期《引线简报》」或给出选好的期次目录 / `brief.json` 列表时，**优先走方向 B**（主 Agent 担任总编导 + Citeline 负责确定性取证、TTS、Whisper 对齐与 NVENC 渲染），无需额外上下文即可一次成片：
+当用户在新对话中说「开始制作新一期《引线简报》」或给出选好的期次目录 / `brief.json` 列表时，**优先走方向 B**（主 Agent 担任总编导 + Citeline 负责确定性取证、TTS、Whisper 对齐与 NVENC 渲染）。本期整体按 **方案 A（单期 `5–6` 条、单条 `320–480` 字、总长 `6–9` 分钟；极简开场、纯干声无 BGM、静态右侧看板娘、干脆收尾）** 执行：
 
-### Step 1：确认环境与输入素材（极简上下文）
-- **Python 解释器**：优先使用项目隔离虚拟环境 `.venv/Scripts/python.exe`（已预装 `faster-whisper`、`pyJianYingDraft` 与核心依赖；严禁向全局 Anaconda `base` 安装包）。
-- **读取选题与简报**：
-  - 若尚未选品：先执行 `python -m citeline shortlist --sources config/sources.editorial.example.yaml --data-dir data/brief_live --track reference --llm-judge`，精选 **5–7 条**跨题材新闻并跑 `investigate`。
-  - 若已有 `data/studio_episodes/<ep>/briefs/t*_brief.json`：直接读取各 `brief.json` 的核验 `claims` 与 `raw_text`（**严格闭卷**，严禁自行联网编造库外事实；发现同一简报混入 2 条无关独立新闻时，自动拆分为独立章节）。
+### Step 1：确认环境与输入素材（零外部云端 LLM，全程由当前主模型完成）
+- **严禁调用云端 DeepSeek API**：《引线简报》全流程（选品终审、一手原文阅读与事实核验、出稿、分镜）统一由**当前对话主模型**直接完成，不调 `citeline investigate` 的外部 DeepSeek API，也不依赖本地 8080 引擎。
+- **Python 解释器**：优先使用项目隔离虚拟环境 `.venv/Scripts/python.exe`（已预装 `faster-whisper`、`pyJianYingDraft`、`zhconv` 与核心依赖；严禁向全局 Anaconda `base` 安装包）。
+- **读取选题与一手全文（严格闭卷 + 时效/跨境双轨合规）**：
+  - 若尚未选品：先执行免 LLM 规则采集 `python -m citeline shortlist --sources config/sources.editorial.example.yaml --data-dir data/brief_live --track reference --no-auto-start`，由主模型亲自精选 **5–6 条（最多 7 条）**跨题材新闻；对归档 `raw_text` 不足 150 字的免费权威网页直接补抓正文入库，随后由主模型直接通读一手全文并落盘 `t*_brief.json`（零外部 API 调用）。
+  - **72 小时时效红线**：核心事件发生超过 `72` 小时的旧闻，仅在当日有新披露、官方通报、司法判决或深度回访时方可选入，且**口播前两句必须交代当日触发点**。
+  - **跨境信源双轨制**：允许用 `BBC中文`、`NYT中文`、`Bloomberg` 等境外源交叉核验事实，但**B 站展示卡片必须优先绑定或补采国内权威转引源**，严禁 `restricted_visual_sources`（`BBC中文`/`NYT中文`/`纽约时报`/`VOA`/`美国之音`/`自由亚洲`）露出在 B 站画面或右下角信源标中。
+  - 若已有 `data/studio_episodes/<ep>/briefs/t*_brief.json`：直接读取各 `brief.json` 与对应归档 `raw_text`（**严格闭卷**，严禁自行联网编造库外事实；发现同一简报混入 2 条无关独立新闻时，自动拆分为独立章节）。
 
-### Step 2：总编导直出结构化分镜（零事后猜词误差）
-由主 Agent 一次性统筹全片，直接生成结构化 `VideoScript` + `vo_lines.txt`：
-1. **单条单章与完整短标**：严格 **1 条新闻 = 1 个底部章节**；每章手写完整语义短标（`5–7` 个汉字，如 `跨省医保结算`、`CAR-T进医保`、`四川民生预算`），严禁正则截断或残留 `【独家】` 方括号。
-2. **克制标红与声画严格一致**：
-   - 每条新闻仅挑 **2–3 处**最具数字/结论反差的原文金句做 `highlight_quote`（必须**逐字拷贝自 `raw_text`**），切为红下划线证据卡；
-   - 其余过渡/背景/归因句统一绑定无红线洁净原文卡（`clean_{item_id[:10]}`）或实景照（`news_photo`），严禁出现「画面划红线 A、口播讲 B」。
-3. **整句视觉原子性（0 半句切卡）**：每个完整自然句（`tts_group`）锁定单一画面，所有切镜 100% 落在句号停顿处；每张卡片驻留 ≥ 4.5 秒，全片平均镜头时长（ASL）控制在 7–11 秒。
-4. **三段式纵深、原话直引与去 AI 评价腔（对标 100 期《参考信息》正文基准）**：
-   - 每条打破 250 字短平快均等模板，按素材丰度展开为 **450–720 字**（素材偏简则 260–480 字不注水）的**三段式纵深**：① 领域锚点/相邻条软串联 + 核心事实与关键数字 → ② 制度规则/历史同类“合订本”对照/权威媒体评论或微观算账（纯事实并置白描） → ③ 1–2 处原话直引（中文双引号）与冷峻事实收尾（不留悬空、不上价值）。
+### Step 2：单真相源（SSOT）写作、方案 A「四件套」与人工审稿硬闸门
+1. **极简首尾 + 去播音腔软串联 + 纯干声无 BGM**：
+   - 开场仅留 1 句简短报幕（`"欢迎收看本期引线简报。"`，居中 `host_center`），紧接直接进入第一条正文；结尾仅留干脆结语（`"好的，本期引线简报就是这些，我们下期再见。"`），不加“一键三连/评论区聊聊”等套话；正文全程纯干声无 BGM。
+   - **严禁使用播音腔过渡水句**（如 `先来看…的最新调度`、`再看…引发热议`、`产经市场关注`、`宏观面来看`、`最后来看`、`备受关注`、`最新进展`）。
+   - 相邻两条存在主题、地域或逻辑关联时，可用 **5–15 字极短自然句**顺滑衔接（如“小电驴新国标落地第二天，外卖新国标也来了”“结婚率要救，白酒也要救了”）；无关联时**直接抛具体数字或强反差硬事实冷切**。
+2. **单条 `320–480` 字「参考信息四件套」写作骨架（多源拼图）**：
+   - **多源拼图**：每条优先聚合 **2–3 个不同归档信源**（部委/公告原文 + 权威媒体调查/采访 + 利益相关方/专家表态），告别 180 字单源压缩通稿，单条控制在 **`320–480` 字**（`5–6` 条总长 `6–9` 分钟）。
+   - **四件套密度要求**（对齐 `data/benchmark/reference_corpus_profile.json` 基准）：
+     1. **硬事实与关键条款**：直奔核心数字、生效时间点与决定现实行为的关键约束（不漏掉国标生效日、可否随时赎回、投票票数等关键细节）；
+     2. **高比例原话直引 & 借嘴立意**：全片力争 **≥70% 章节**包含至少 1 处精准直引原话（一线从业者、当事人、专家或权威评论的犀利原话），靠事实与原话立观点，严禁 AI 评价腔；
+     3. **纵向/横向正反对照**：凡涉及宏观经济数据、企业动作、地方政策，必须补充历史时间线、同类案例对照，或一手材料中的另一面/冷热温差，严禁单边报喜通稿；
+     4. **微观切口 + 克制收尾**：尽量用具体算账、口径拆解或个体体感落地抽象议题，结尾 1 句冷静点出制度边界、执行难点或后续观察锚点。
+3. **结构化分镜与 `data_cards.py` 静态数据图卡**：
+   - **单条单章与完整短标**：严格 **1 条新闻 = 1 个底部章节**；每章手写完整语义短标（`5–7` 个汉字），严禁正则截断或残留 `【独家】` 方括号。
+   - **克制标红与首卡/续卡机制**：每条新闻仅挑 **2–3 处**逐字拷贝自 `raw_text` 的 `highlight_quote` 做红下划线证据卡，其余用 `context_clean`（或开场 `news_photo`）；同章节同信源首张文字卡保留完整报头，后续同源续卡自动切为透明底自适应浮卡（露出纸感网格）；**严禁把官方处置通报挂在媒体评论稿标题卡下**，口播点名某媒体时绑定信源须与该媒体一致。
+   - **开场实景图选源规范**：为章节开场绑定 `news_photo` 时，优先选用正文充实、配图规范的同题主信源，避免绑定仅有几十字标题的短讯聚合条目。
+   - **启用现成 `data_cards.py` 结构化图卡（不接 `motion_cards.py`）**：凡涉及宏观多项指标对照、企业募资/资金用途拆解、多地标准/排名对比的章节，编导须在 `brief.visual_cards` 中构造 1 张 `VisualDataCardSpec`（支持 `comparison_table` / `bar_chart` / `line_chart`），并在对应 `ScriptLine` 绑定 `visual_card_id`（单期推荐配置 **1–2 张**，打破纯文字审美疲劳）。
+   - **整句视觉原子性与顿号禁劈行**：每个完整自然句（`tts_group`）锁定单一画面，严禁在顿号（`、`）后劈开并列短语或保留中置句号（`。`）；每张卡片驻留 ≥ 4.5 秒，全片 ASL 7–11 秒。
+4. **SSOT 质检与人工审稿硬闸门（`strict_editorial_eval: true`）**：
+   - 基于一手归档全文撰写完整连贯的中文口播稿并写入 `script.json`；执行 `citeline produce --stage script --reuse-script` 自动单向编译 `vo_lines.txt` 并运行 `script_eval.py` 输出带顶部自动质检摘要的 **`review_pack.md`**（开启严格编导标尺后，过渡水句、单条不足 320 字、单边报喜通稿、原话直引占比偏低、旧闻缺当日触发词与 `BBC中文` 等高敏展示源均会显式扣分与告警）。
+   - **代码级硬审批 + 阻断门禁**：在用户明确确认“文稿通过 / 可以渲染”前，**严禁启动全片 TTS 配音或视频渲染**；用户放行后加 `--approve-script` 写入绑定当前文稿 SHA-256 的 `approval.json`；若存在 `blocking_issues`，程序将自动阻断 `--stage audio` / `--stage all`（测试可用 `--skip-approval-check`）。
+   - **反向同步须显式声明**：默认禁止旧 `vo_lines.txt` 覆盖 `script.json`；仅当确实手工编辑了 `vo_lines.txt` 并显式传入 `--import-vo` 时才反向同步。
+5. **去 AI 评价腔红线与口语防错**：
    - **去 AI 评价腔红线**：严禁使用`颇具讽刺意味的是`、`讽刺的是`、`堪称魔幻`、`值得深思`、`令人深思`、`不难看出`、`总而言之`、`综上所述`、`不可否认`、`……的边界正进一步收紧`；全片严控`值得注意的是`出现频次（≤1 次）。
-   - 四位年份转汉字（`2026年` → `二零二六年`），量词后紧接数字补逗号（`362只，7日`），英文缩写按播报习惯确认读音。
+   - **TTS 口语正则化与单句语速重试**：`_normalize_spoken_text` 自动加载 `config/tts_pronunciation.yaml`（如 `两重`、`调拨`、`胴体`、`倒损`），处理四位年份汉字化、3–8 位小数/整数量词及量词后数字停顿；`synthesize_voiceover` 对 `[2.1, 8.5]` 字/秒区间外的异常切片自动重试最多 2 次。
+   - **多音字与生僻读音台账**：日常出片发现新的多音字或生僻读音时，先记录待办，期后统一维护 `config/tts_pronunciation.yaml`（出片期不直接改动词典或源码）。
 
-### Step 3：确定性取证、TTS、Faster-Whisper 精对齐与 NVENC 渲染
-调用 Citeline 确定性引擎完成以下 4 步（CLI `produce` 已自动串联）：
-1. **Playwright 2× 真实网页 DOM 隔离精裁**：`capture_episode_evidence_cards()` 自动生成红线卡、无红线 `clean_*` 卡与去商用水印实景照（自动抑制内嵌乱版图表/图注噪点）。
-2. **OmniVoice GPU 增量配音**：`synthesize_voiceover()` 锁定 `.pt` 声纹（默认 `female_news_low`，`speed=0.84`、`pause_ms=260`），`tts_cache/` 单句级缓存。
-3. **Faster-Whisper 毫秒级字幕精对齐**：`manifest, stats = align_manifest_subtitles_with_whisper()`（必须显式解包元组）基于真实 WAV 词级时间戳重写组内分句切点，并默认施加 **`lead_sec=0.12`** 广电字幕提前量（消除逗号/数字处滞后），未安装 `faster-whisper` 时自动优雅回退字重比例切分。
-4. **1080p30 NVENC 渲染 + 封面 + B 站发布包**：`mix_broadcast_sfx()` + `render_video()` 输出成片、`cover_*.png` 与 1:1 时间戳 `bilibili_description.txt`。
+### Step 3：音频预检闸门（`--stage audio`）→ 确定性出图、精对齐与 NVENC 渲染
+1. **先过 `--stage audio` 音频预检（推荐，15 秒定位全部读音/断句问题）**：
+   - 执行 `citeline produce --stage audio --reuse-script --approve-script ...` 仅合成 `vo.wav` 并输出 `wpm_audit`（不启 Playwright 与 FFmpeg 编码）；可用 `read_file` 先实听关键句，确认无多音字或气口误断后再进终版渲染。
+2. **全量渲染（`--stage all`）**：
+   - **离线报刊 HTML 引擎 + 续卡透明浮卡 + 公告防裁字**：`capture_episode_evidence_cards()` 默认使用 `editorial_html` 离线生成 2× 高清剪报卡（消费侧繁转简、段落 IDF 精准锚定 `context_clean`、同章同源续卡输出透明底 RGBA 浮卡、`news_photo` 文档公告类自动 `contain` 衬底防裁字、商业图库拦截）；全部卡片命中磁盘缓存且透明度状态一致时自动零启动 Edge。
+   - **OmniVoice GPU 增量配音**：`synthesize_voiceover()` 锁定 `.pt` 声纹（默认 `female_news_low`，`speed=0.86`、`pause_ms=200`），`tts_cache/` 单句级缓存。
+   - **中文精准强制对齐（`Qwen3-ForcedAligner` 优先 + `Faster-Whisper` 兜底）**：`manifest, stats = align_manifest_subtitles(..., backend="auto")`（必须显式解包元组），优先调用 `Qwen3-ForcedAligner-0.6B` 按 `tts_group` 切片对齐已知原文并清洗 `[t, t]` 零时长，未安装或失败时自动回退本地 `Faster-Whisper` → 字重比例切分，全程默认施加 **`lead_sec=0.12`** 广电字幕提前量。
+   - **1080p30 NVENC 渲染 + EBU R128 响度标准化 + 封面 + B 站发布包**：`mix_broadcast_sfx(..., enable_loudnorm=True, target_lufs=-16.0)` + `render_video()` 输出成片（`data_cards.py` 静态图卡直出不走 `motion_cards.py`）、`cover_*.png` 与 1:1 时间戳 `bilibili_description.txt`。
 
 ### Step 4：原生直读成片自审闭环（95% 日常期次直接定稿）
+- **渲染后置防呆门禁前置核查**：渲染完成后必须先核查 `manifest.json["visual_audit"]`，确认 `passed == true`（`cross_chapter_violations`、`stuck_card_warnings`、`dirty_text_warnings` 全部为空）才允许进入交付，不得仅凭多模态肉眼扫片放行。
 - **必须直接调用 `read_file` 原生多模态读取最终 `.mp4`**，逐段核查：语速（`240–300` 字/分）、字幕与口播逐字对齐、红线卡与口播 1:1 匹配、底部章节高亮与换章时机、跨条翻报转场音效。
 - 发现任何文案/红线/字幕问题时，直接改分镜并增量重跑（`tts_cache/` + 证据卡缓存复用，几十秒内出新版），**无需经过外部剪辑软件中转**。
 
@@ -68,7 +90,7 @@ description: >-
   --out-dir data/studio_episodes/<ep>/video `
   --draft-name citeline_<ep>
 ```
-导出 7 条完全独立轨道（背景纸面 / 独立新闻证据卡+转场 / 主持人头像 / 底部章节栏 / 原生可编辑单行字幕 / 口播人声 / 独立广播音效），打开剪映专业版首页即可直接看到。
+导出 7 条完全独立轨道（背景纸面 / 独立新闻证据卡+转场+≥3s 缓慢推镜关键帧 / 主持人头像 / 底部章节栏 / 原生可编辑单行字幕 / 口播人声 / 独立广播音效），打开剪映专业版首页即可直接看到。
 
 ### Step 6：B 站直连投稿与后台数据回流（`citeline ops`）
 1. **首次扫码 / 会话巡检**（单进程直连，不碰系统代理）：
@@ -136,16 +158,17 @@ python -m citeline produce `
   --voice female_news_low `
   --fps 30
 ```
-- **微调提速**：修改 `vo_lines.txt` 中某 1 句后重跑，`tts_cache/` 仅增量合成修改句（~2 秒）并毫秒级拼接 `vo.wav`；渲染器仅截唯一静态底图并直喂 `h264_nvenc`（3 分钟 1080p30 热跑约 40–50 秒）。
-- **热重渲注意**：若仅重截了 `evidence_cards/*.png` 并复用旧 `manifest.json` 渲染，必须同步刷新 `manifest["images"]` 中的 base64 图像缓存，否则渲染器仍会输出旧图。
+- **微调提速**：修改 `vo_lines.txt` 中某 1 句后重跑，`tts_cache/` 仅增量合成修改句（~2 秒）并毫秒级拼接 `vo.wav`；渲染器仅截唯一静态底图并直喂 `h264_nvenc`（热跑约 40–50 秒）。
+- **热重渲注意**：运行 `.venv\Scripts\python.exe -m citeline rerender --out-dir <video_dir>` 会自动同步刷新 `manifest["images"]` 与 `manifest["transparent_cards"]` 并重建合成视频。
 
 ## 3. 成片与指标核验
-1. **检查 CLI 输出的 `wpm_audit`**：确认 `within_target == true`（`reference` 目标区间 `240–300` 字/分，`deep_dive` 目标区间 `205–270` 字/分）。
-2. **原生直读成片审片（严禁仅看抽帧或用 `ffmpeg` 切片代看）**：
-   - **直接调用 `read_file` 原生读取生成的成片 `.mp4`**，同步核验音画同步、配音语速、2s 开/闭场 `host_center` 居中镜、3–5s 非商业图库 `news_photo` 实景照、2× 真实网页隔离精裁/纵向拼接卡、跨条 0.40s 翻报转场音效与条内 0.17s 柔化过渡。
+1. **核查视觉防呆门禁输出**：渲染完成后必须先核查 `manifest.json["visual_audit"]`，确认 `passed == true`（`cross_chapter_violations`、`stuck_card_warnings`、`dirty_text_warnings` 全部为空）才允许进入交付，不得仅凭多模态肉眼扫片放行。
+2. **检查 CLI 输出的 `wpm_audit`**：确认 `within_target == true`（`reference` 目标区间 `240–300` 字/分，`deep_dive` 目标区间 `205–270` 字/分）。
+3. **原生直读成片审片（严禁仅看抽帧或用 `ffmpeg` 切片代看）**：
+   - **直接调用 `read_file` 原生读取生成的成片 `.mp4`**，同步核验音画同步、配音语速、2s 开/闭场 `host_center` 居中镜、非商业图库 `news_photo` 实景照（公告文档不裁字）、首卡带题+同源续卡透明底自适应浮卡（紫纸网格透出无白框遮挡）、`data_cards.py` 数据图卡、跨条 0.40s 翻报转场音效与条内 0.17s 柔化过渡。
    - 同步核验封面 PNG：B 站 **4:3 + 16:9 双安全区**（居中 `x=240..1680`）内主/副标题与贴纸不被裁切、无 `【独` 等残缺方括号短标、无单字孤行换行。
-   - 核验 UI 洁净度与对位：无杂乱顶栏、无广告/侧栏/半截文字/付费墙尾注，全卡右下角清晰标注 `信源`，**每句口播数字与红下划线 1:1 精准对位**、无量词+数字吞字误读，右侧保留 `ShowProfile.palette` 定制光晕/圆徽章与悬浮栏目名，底部 **5–7 格自适应字号章节栏**与进度条 1:1 对齐。
-3. **核验成片流信息**：
+   - 核验 UI 洁净度与对位：无杂乱顶栏、无广告/侧栏/半截文字/付费墙尾注，全卡右下角清晰标注 `信源`（不含 `BBC中文` 等高敏展示源），**每句口播数字与红下划线 1:1 精准对位**、无量词+数字吞字误读，右侧保留 `ShowProfile.palette` 定制光晕/圆徽章与悬浮栏目名，底部 **5–6 格自适应字号章节栏**与进度条 1:1 对齐。
+4. **核验成片流信息**：
    ```powershell
    ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_type,codec_name,width,height,r_frame_rate -of json data/<topic>/video/<topic>.mp4
    ```
@@ -153,9 +176,9 @@ python -m citeline produce `
 
 ## 4. 双节目形态视觉与叙事速查对照（直读原片基准）
 
-| 维度 | `reference`（快讯读报，如《参考信息》） | `deep_dive`（深度评述，如《睡前消息》） |
+| 维度 | `reference`（快讯读报，如《引线简报》方案 A） | `deep_dive`（深度评述，如《引线观察》） |
 | :--- | :--- | :--- |
-| **开场/结构** | ~2s `host_center` 居中镜开/闭场，第 2 句即切 `news_photo`（3–5s），多条新闻按事实顺叙 + 跨条 0.40s 翻报转场音效 | 片头后 30s 客观事实定锚抛核心问题 → 明确核心论点 → 历史纵深与量化证据层层展开 |
-| **底图与构图** | 纸感网格 + 35%+ 呼吸留白，配色由 `ShowProfile.palette` 动态驱动，左侧 `1320×660` 卡片 + 右侧圆形主播徽章 | 深蓝星空底图，放弃右侧大人物框，居中最大化图表/地图/对比表格可读面积，右下角极简角标 |
-| **卡片节奏** | 4–8s 高频轮换：非商业图库现场照（`news_photo`）/ 2× 真实网页 DOM 隔离精裁与纵向拼接卡（全卡右下角标 `信源`）/ B 站留 UP 主头像洁净截图 | 空间地图、多届趋势柱状图、量化对照表、历史事件对照为主 |
-| **底部导航** | 底部深色章节栏（当前章深红/酒红高亮），与进度条 1:1 对齐 | 单一深度议题不设底部章节栏，底部仅留居中白字黑描边字幕 |
+| **体量与开场** | 5–6 条/期、单条 320–480 字（6–9 分钟），~2s `host_center` 极简报幕开/闭场 + 零水句冷切/短句软串联 + 跨条 0.40s 翻报转场音效（全程纯干声无 BGM） | 片头后 30s 客观事实定锚抛核心问题 → 明确核心论点 → 历史纵深与量化证据层层展开 |
+| **底图与构图** | 纸感网格 + 35%+ 呼吸留白，配色由 `ShowProfile.palette` 动态驱动，左侧 `1320×660` 卡片 + 右侧静态圆形主播徽章 | 深蓝星空底图，放弃右侧大人物框，居中最大化图表/地图/对比表格可读面积，右下角极简角标 |
+| **卡片节奏** | 高频轮换：非商业图库实景照/防裁字公告图（`news_photo`）/ 离线报刊剪报首卡（`editorial_clipping`/`context_clean`）/ 透明底自适应续卡 / 1–2 张 `data_cards.py` 图卡（全卡右下角标 `信源`） | 空间地图、多届趋势柱状图、量化对照表、历史事件对照为主 |
+| **底部导航** | 底部深色章节栏（当前章深红/紫蓝高亮），与进度条 1:1 对齐 | 单一深度议题不设底部章节栏，底部仅留居中白字黑描边字幕 |

@@ -290,3 +290,53 @@ def test_cli_rerender_refreshes_manifest_base64(tmp_path: Path) -> None:
     updated = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     expected_uri = "data:image/png;base64," + base64.b64encode(new_png_bytes).decode("ascii")
     assert updated["images"]["card_1"] == expected_uri
+
+
+def test_clean_media_source_name_general_rules() -> None:
+    from datetime import datetime, timezone
+    from citeline.produce.evidence_shot import _format_source_footer, clean_media_source_name
+    from citeline.schema.models import UnifiedItem
+
+    cases = [
+        ("财政部财政新闻直连", "财政部"),
+        ("财政部政策发布直连", "财政部"),
+        ("中国政府网最新政策直连", "中国政府网"),
+        ("最高法新闻直连", "最高法"),
+        ("最高检权威发布直连", "最高检"),
+        ("新京报国内直连", "新京报"),
+        ("中新网社会RSS", "中新网"),
+        ("中新网财经RSS", "中新网"),
+        ("中新网法治RSS", "中新网"),
+        ("BBC中文RSS", "BBC中文"),
+        ("FT中文网RSS", "FT中文网"),
+        ("RSSHub-界面新闻中国", "界面新闻"),
+        ("RSSHub-第一财经新闻", "第一财经"),
+        ("RSSHub-第一财经快讯", "第一财经"),
+        ("RSSHub-第一财经头条", "第一财经"),
+        ("DailyHot-澎湃新闻", "澎湃新闻"),
+        ("RSSHub-澎湃新闻精选", "澎湃新闻"),
+        ("DailyHot-今日头条热榜", "今日头条"),
+        ("今日头条", "今日头条"),
+        ("中国新闻周刊直连", "中国新闻周刊"),
+        ("Bloomberg-Markets", "Bloomberg"),
+        ("SCMP-China", "SCMP"),
+    ]
+    for raw, expected in cases:
+        assert clean_media_source_name(raw) == expected, f"failed on {raw!r}"
+
+    item = UnifiedItem(
+        item_id="mof_demo_item_0001",
+        title="Demo",
+        url="https://www.mof.gov.cn/demo.htm",
+        source_name="财政部财政新闻直连",
+        channel="gov",
+        actor_level="central_gov",
+        published_at=datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 16, 8, 0, tzinfo=timezone.utc),
+        raw_text="财政部、应急管理部当天拨付1.4亿元。",
+    )
+    footer = _format_source_footer(item)
+    assert footer == "信源：财政部 · 2026-12-14"
+    assert "直连" not in footer
+    assert "RSS" not in footer
+

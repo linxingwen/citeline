@@ -601,9 +601,9 @@ def test_cloud_speedup_label_cleanup_tts_pause_and_channel_continuity(tmp_path: 
     assert "【" not in lbl and "】" not in lbl and "独" not in lbl
     assert "隧道火灾" in lbl
 
-    # 2. TTS pause between counter unit and adjacent digit
+    # 2. TTS pause between counter unit and adjacent digit (+ 3-digit CN spoken conversion)
     spk = _normalize_spoken_text("全市场974只货币基金中已有362只7日年化收益率低于1%")
-    assert "362只，7日" in spk
+    assert "三百六十二只，7日" in spk
 
     # 3. inspect_vo_lines ignores '#' metadata comments
     vo_f = tmp_path / "vo_lines.txt"
