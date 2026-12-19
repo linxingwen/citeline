@@ -367,6 +367,24 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--start-sec", type=float, default=0.0, help="Clip start timestamp in seconds (for preview render)")
     p_comm.add_argument("--duration-sec", type=float, default=None, help="Clip duration in seconds (omit for full episode)")
 
+    p_gzh = sub.add_parser(
+        "gzh",
+        help="WeChat Official Account (公众号) workflow: pack (export cloud-agent source pack), render (Markdown -> WeChat inline HTML + charts), draft (push to MP draft box)",
+    )
+    p_gzh.add_argument("gzh_action", choices=("pack", "render", "draft"), help="WeChat Official Account action")
+    p_gzh.add_argument("--data-dir", type=Path, default=Path("data/brief_live"), help="Archive directory (for pack)")
+    p_gzh.add_argument("--brief", type=Path, action="append", default=None, help="Optional brief JSON(s) to pack cited items (for pack)")
+    p_gzh.add_argument("--limit", type=int, default=15, help="Max archived articles to export (for pack)")
+    p_gzh.add_argument("--min-chars", type=int, default=180, help="Min article body chars (for pack)")
+    p_gzh.add_argument("--out", type=Path, default=None, help="Output Markdown pack file path (for pack)")
+    p_gzh.add_argument("--date", type=str, default=None, help="Optional date label YYYY-MM-DD (for pack)")
+    p_gzh.add_argument("--md", type=Path, default=None, help="Cloud-agent Markdown article path (for render)")
+    p_gzh.add_argument("--out-dir", type=Path, default=None, help="Output directory for WeChat HTML & charts (for render / draft)")
+    p_gzh.add_argument("--column", choices=("brief", "guancha"), default="brief", help="Column style preset (for render)")
+    p_gzh.add_argument("--no-playwright", action="store_true", help="Use Pillow fallback instead of Edge for chart PNGs (for render)")
+    p_gzh.add_argument("--thumb", type=Path, default=None, help="Cover image path for WeChat Draft Box API (for draft)")
+    p_gzh.add_argument("--dry-run", action="store_true", help="Validate draft payload without calling WeChat API (for draft)")
+
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
     cfg = CitelineConfig.from_env(env_file=env_file)
@@ -1289,6 +1307,62 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
                 return 3
             print(json.dumps({"ok": True, "output_video": str(out_p)}, ensure_ascii=False, indent=2))
+            return 0
+
+    if args.command == "gzh":
+        from citeline.ops.wechat_mp import push_wechat_draft
+        from citeline.produce.wechat_gzh import export_gzh_source_pack, render_gzh_article
+
+        if args.gzh_action == "pack":
+            out_file = args.out or (Path("data/gzh_episodes") / f"gzh_source_pack_{args.date or 'latest'}.md")
+            res = export_gzh_source_pack(
+                data_dir=args.data_dir,
+                out_path=out_file,
+                limit=args.limit,
+                min_chars=args.min_chars,
+                brief_paths=args.brief,
+                date_label=args.date,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.gzh_action == "render":
+            if args.md is None or not args.md.exists():
+                print(json.dumps({"ok": False, "error": "render 需要提供有效的 --md 文章路径"}, ensure_ascii=False))
+                return 2
+            out_dir = args.out_dir or args.md.parent / f"{args.md.stem}_wechat"
+            res = render_gzh_article(
+                md_path=args.md,
+                out_dir=out_dir,
+                column=args.column,
+                use_playwright=not args.no_playwright,
+            )
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "title": res.title,
+                        "digest": res.digest,
+                        "column": res.column,
+                        "body_html": str(res.body_html_path),
+                        "preview_html": str(res.preview_html_path),
+                        "meta": str(res.meta_path),
+                        "charts": [str(p) for p in res.chart_paths],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if args.gzh_action == "draft":
+            if args.out_dir is None:
+                print(json.dumps({"ok": False, "error": "draft 需要提供 --out-dir（render 输出目录）"}, ensure_ascii=False))
+                return 2
+            res = push_wechat_draft(
+                out_dir=args.out_dir,
+                thumb_path=args.thumb,
+                dry_run=args.dry_run,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
     if args.command == "ops":
