@@ -592,4 +592,16 @@ def render_commentary_episode(
 
     if ret != 0:
         raise RuntimeError(f"FFmpeg render failed (exit {ret}), see {log_path}")
+    try:
+        from citeline.produce.audio_sfx import measure_ebur128_loudness
+
+        loud = measure_ebur128_loudness(target_out)
+        if loud is not None:
+            audit_p = target_out.parent / "render_audit.json"
+            audit_p.write_text(
+                json.dumps({"video": str(target_out), "loudness_audit": loud}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+    except Exception:
+        pass
     return target_out

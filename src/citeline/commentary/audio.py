@@ -86,15 +86,39 @@ def load_commentary_profile(profile_path: Path | None = None) -> dict[str, Any]:
     return merged
 
 
+DEFAULT_GLOBAL_PRON_DICT = Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
+
+
 def load_pronunciation_dict(path: Path | None) -> dict[str, str]:
-    """Load optional episode-specific pronunciation overrides from JSON or YAML."""
+    """Load optional pronunciation overrides from JSON or YAML (supports ``replacements`` wrapper)."""
     if path is None or not path.is_file():
         return {}
     raw = path.read_text(encoding="utf-8")
     data = json.loads(raw) if path.suffix.lower() == ".json" else (yaml.safe_load(raw) or {})
     if not isinstance(data, dict):
         raise ValueError(f"Pronunciation dictionary must be a key-value mapping: {path}")
-    return {str(k): str(v) for k, v in data.items()}
+    if "replacements" in data and isinstance(data["replacements"], dict):
+        data = data["replacements"]
+    return {str(k): str(v) for k, v in data.items() if isinstance(v, (str, int, float))}
+
+
+def load_merged_pronunciation_dict(
+    episode_pron_path: Path | None = None,
+    *,
+    global_pron_path: Path | None = DEFAULT_GLOBAL_PRON_DICT,
+) -> dict[str, str]:
+    """Load global ``config/tts_pronunciation.yaml`` and layer episode overrides on top."""
+    merged: dict[str, str] = {}
+    if global_pron_path is not None and global_pron_path.is_file():
+        merged.update(load_pronunciation_dict(global_pron_path))
+    if episode_pron_path is not None and episode_pron_path.is_file():
+        merged.update(load_pronunciation_dict(episode_pron_path))
+    return merged
+
+
+def _float_wave_to_pcm16(wave: np.ndarray) -> bytes:
+    clipped = np.clip(np.asarray(wave, dtype=np.float32), -1.0, 1.0)
+    return (clipped * 32767.0).astype("<i2").tobytes()
 
 
 _ZH_DIGITS = "零一二三四五六七八九"
@@ -724,7 +748,7 @@ def produce_commentary_audio(
     aud_cfg = profile["audio"]
     sub_cfg = profile["subtitles"]
 
-    extra_pron = load_pronunciation_dict(pron_dict_path)
+    extra_pron = load_merged_pronunciation_dict(pron_dict_path)
     items = parse_dual_host_script(
         script_md,
         left_name=str(left_cfg["name"]),
@@ -821,6 +845,9 @@ def produce_commentary_audio(
             stitched.append(np.zeros(int(sr * intro_pad), dtype=np.float32))
             cursor += intro_pad
 
+        from citeline.produce.audio_audit import detect_audio_dropout
+
+        audio_audit_items: list[dict[str, Any]] = []
         for idx, it in enumerate(items):
             seg = wav_map[it["id"]]["wave"]
             dur = len(seg) / sr
@@ -828,6 +855,32 @@ def produce_commentary_audio(
             b = round(cursor + dur, 3)
             stitched.append(seg)
             cursor += dur
+
+            try:
+                pcm_bytes = _float_wave_to_pcm16(seg)
+                drop = detect_audio_dropout((1, 2, sr, pcm_bytes), it["pron"])
+            except Exception:
+                drop = {"flagged": False, "reason": ""}
+            n_chars = count_spoken_chars(it["pron"])
+            cps = round(n_chars / max(0.05, dur), 2)
+            cps_bad = n_chars >= 10 and (
+                cps < float(aud_cfg.get("min_cps_guard", 2.1))
+                or cps > float(aud_cfg.get("max_cps_guard", 8.5))
+            )
+            if drop.get("flagged") or cps_bad:
+                audio_audit_items.append(
+                    {
+                        "key": it["id"],
+                        "speaker": it["speaker"],
+                        "speaker_cn": it["speaker_cn"],
+                        "text": it["display"][:60],
+                        "full_sentence": it["display"],
+                        "cps": cps,
+                        "dropout": drop,
+                        "a": a,
+                        "b": b,
+                    }
+                )
 
             pause = (
                 float(aud_cfg["pause_sentence_sec"])
@@ -870,6 +923,21 @@ def produce_commentary_audio(
 
         full_audio = np.concatenate(stitched)
         write_wav_mono(vo_full_path, sr, full_audio)
+        try:
+            audit_path = out_dir / "audio_audit.json"
+            audit_path.write_text(
+                json.dumps(
+                    {
+                        "flagged_count": len(audio_audit_items),
+                        "items": audio_audit_items,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     preview_path = out_dir / f"preview_{int(preview_sec)}s.wav"
     if preview_sec > 0:
@@ -917,6 +985,15 @@ def produce_commentary_audio(
             s["a"] = round(max(min_allowed, s["a"] - lead_sec), 3)
 
     manifest_path = out_dir / "vo_manifest.json"
+    loudness_audit = None
+    try:
+        from citeline.produce.audio_sfx import measure_ebur128_loudness
+
+        loudness_audit = measure_ebur128_loudness(vo_full_path)
+    except Exception:
+        loudness_audit = None
+    if loudness_audit is not None:
+        manifest["loudness_audit"] = loudness_audit
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # Apply strict single-line broadcast subtitle polish immediately
