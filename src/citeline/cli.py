@@ -335,9 +335,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render"),
+        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff"),
         help="Commentary pipeline action",
     )
+    p_comm.add_argument("--handoff-stage", choices=("script", "video"), default="script", help="Handoff sheet stage (for handoff)")
+    p_comm.add_argument("--handoff-dir", type=Path, default=None, help="Optional output dir for commentary handoff sheets")
     p_comm.add_argument("--approval-stage", choices=("script", "review"), default="script", help="Approval gate stage (for approve)")
     p_comm.add_argument("--note", type=str, default="", help="Human approval note (for approve)")
     p_comm.add_argument("--skip-approval-check", action="store_true", help="Bypass approval.json gate (for automated tests / previews)")
@@ -1382,6 +1384,39 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
                 return 3
             print(json.dumps({"ok": True, "output_video": str(out_p)}, ensure_ascii=False, indent=2))
+            if args.duration_sec is None:
+                try:
+                    from citeline.commentary.handoff import init_commentary_engine_retro, write_commentary_video_handoff
+
+                    write_commentary_video_handoff(episode_dir=args.episode_dir)
+                    init_commentary_engine_retro(handoff_dir=args.episode_dir / "handoff", episode_id=args.episode_dir.name)
+                except Exception:
+                    pass
+            return 0
+
+        if args.commentary_action == "handoff":
+            from citeline.commentary.handoff import (
+                init_commentary_engine_retro,
+                write_commentary_script_handoff,
+                write_commentary_video_handoff,
+            )
+
+            ep_dir = args.episode_dir or (args.out_dir if args.out_dir is not None else None)
+            if ep_dir is None or not ep_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "handoff 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            hdir = args.handoff_dir or (ep_dir / "handoff")
+            if args.handoff_stage == "script":
+                out_p, round_num = write_commentary_script_handoff(
+                    episode_dir=ep_dir,
+                    handoff_dir=hdir,
+                    script_path=args.script,
+                )
+                print(json.dumps({"ok": True, "stage": "script", "handoff": str(out_p), "round": round_num}, ensure_ascii=False, indent=2))
+                return 0
+            out_v = write_commentary_video_handoff(episode_dir=ep_dir, handoff_dir=hdir)
+            out_r = init_commentary_engine_retro(handoff_dir=hdir, episode_id=ep_dir.name)
+            print(json.dumps({"ok": True, "stage": "video", "video_handoff": str(out_v), "engine_retro": str(out_r)}, ensure_ascii=False, indent=2))
             return 0
 
     if args.command == "gzh":

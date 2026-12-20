@@ -1,0 +1,442 @@
+"""Dual-loop handoff protocol generators for 《引线观察》 (commentary line).
+
+Uses dedicated templates under ``config/handoff_templates/commentary/`` and
+reuses formatting/locking helpers from ``citeline.produce.handoff``.
+Always supports read-only inspection via an explicit ``handoff_dir`` so frozen
+historical episodes (e.g. ``ep01_consumption_tax``) are never mutated.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+from citeline.produce.handoff import (
+    _render_template,
+    format_mm_ss,
+    load_locked_items_summary,
+)
+
+DEFAULT_COMMENTARY_TEMPLATE_DIR = (
+    Path(__file__).resolve().parents[3] / "config" / "handoff_templates" / "commentary"
+)
+DEFAULT_GLOBAL_PRON_YAML = (
+    Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
+)
+
+
+def _load_tpl(name: str, template_dir: Optional[Path] = None) -> str:
+    return ((template_dir or DEFAULT_COMMENTARY_TEMPLATE_DIR) / name).read_text(encoding="utf-8")
+
+
+def _load_watchwords(pron_yaml_path: Optional[Path] = None) -> list[str]:
+    p = pron_yaml_path or DEFAULT_GLOBAL_PRON_YAML
+    if not p.is_file():
+        return []
+    try:
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return []
+    words = data.get("watchwords") or []
+    return [str(w).strip() for w in words if str(w).strip()]
+
+
+def _resolve_script_file(episode_dir: Path, script_path: Optional[Path] = None) -> Optional[Path]:
+    if script_path is not None and Path(script_path).is_file():
+        return Path(script_path)
+    for name in ("script_final_deai.md", "script_final.md", "script.md"):
+        cand = episode_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def ensure_commentary_decisions_file(
+    handoff_dir: Path,
+    episode_id: str,
+    *,
+    template_dir: Optional[Path] = None,
+) -> Path:
+    """Create ``decisions.md`` only if missing so manual edits are never overwritten."""
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    path = handoff_dir / "decisions.md"
+    if not path.exists():
+        path.write_text(
+            _render_template(_load_tpl("decisions.md", template_dir), {"episode_id": episode_id}),
+            encoding="utf-8",
+        )
+    return path
+
+
+def _scan_watchwords_in_text(text: str, watchwords: list[str], *, max_rows: int = 20) -> str:
+    if not text or not watchwords:
+        return "（未检出全局高危观察词）"
+    hits: list[str] = []
+    for w in watchwords:
+        cnt = text.count(w)
+        if cnt > 0:
+            hits.append(f"| `{w}` | {cnt} | 配音后人耳核对声调与连读 |")
+    if not hits:
+        return "（未检出全局高危观察词）"
+    header = "| 观察词 | 出现次数 | 建议 |\n| --- | --- | --- |"
+    return "\n".join([header] + hits[:max_rows])
+
+
+def _summarize_verified_facts(episode_dir: Path, *, max_items: int = 16) -> tuple[int, str]:
+    fp = episode_dir / "verified_facts.json"
+    if not fp.is_file():
+        return 0, "（未找到 `verified_facts.json`）"
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return 0, "（`verified_facts.json` 读取失败）"
+    facts = raw.get("facts") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    if not facts:
+        return 0, "（`verified_facts.json` 暂无条目）"
+    lines: list[str] = []
+    for f in facts[:max_items]:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or "-")
+        src = str(f.get("source") or f.get("title") or "").strip()[:48]
+        url = str(f.get("url") or "").strip()
+        quotes = f.get("exact_quotes") or []
+        q_snip = str(quotes[0]).strip()[:56] if quotes else str(f.get("claim") or f.get("summary") or "").strip()[:56]
+        src_part = f"[{src}]({url})" if (src and url) else (src or url or "未知来源")
+        q_part = f"｜摘录：「{q_snip}」" if q_snip else ""
+        lines.append(f"- `{fid}` {src_part}{q_part}")
+    if len(facts) > max_items:
+        lines.append(f"- ……另有 {len(facts) - max_items} 条（详见 `verified_facts.json`）")
+    return len(facts), "\n".join(lines)
+
+
+def _compute_md_diff_summary(prev_lines: list[str], curr_lines: list[str]) -> str:
+    diffs: list[str] = []
+    max_len = max(len(prev_lines), len(curr_lines))
+    for i in range(max_len):
+        old_l = prev_lines[i] if i < len(prev_lines) else None
+        new_l = curr_lines[i] if i < len(curr_lines) else None
+        if old_l != new_l:
+            if old_l is None:
+                diffs.append(f">   - [新增行 #{i + 1}] {str(new_l)[:44]}")
+            elif new_l is None:
+                diffs.append(f">   - [删除行 #{i + 1}] {str(old_l)[:44]}")
+            else:
+                diffs.append(f">   - [修改行 #{i + 1}] {str(new_l)[:44]}")
+    if not diffs:
+        return ">   - （内容与上一轮相同，无实质改动）"
+    if len(diffs) > 8:
+        rest = len(diffs) - 8
+        diffs = diffs[:8] + [f">   - ……另有 {rest} 处行变动"]
+    return "\n".join(diffs)
+
+
+def write_commentary_script_handoff(
+    *,
+    episode_dir: Path,
+    handoff_dir: Optional[Path] = None,
+    episode_id: Optional[str] = None,
+    script_path: Optional[Path] = None,
+    date_str: Optional[str] = None,
+    template_dir: Optional[Path] = None,
+    pron_yaml_path: Optional[Path] = None,
+) -> tuple[Path, int]:
+    """Generate ``01_script_review.md`` for a commentary episode without mutating source files."""
+    ep_dir = Path(episode_dir)
+    ep_id = (episode_id or ep_dir.name).strip()
+    hdir = Path(handoff_dir) if handoff_dir is not None else (ep_dir / "handoff")
+    hdir.mkdir(parents=True, exist_ok=True)
+
+    decisions_path = ensure_commentary_decisions_file(hdir, ep_id, template_dir=template_dir)
+    locked_items = load_locked_items_summary(decisions_path)
+
+    sp = _resolve_script_file(ep_dir, script_path)
+    script_name = sp.name if sp is not None else "script_final.md"
+    script_body = sp.read_text(encoding="utf-8", errors="replace") if sp is not None else "（未找到文稿文件）"
+    curr_lines = [ln.strip() for ln in script_body.splitlines() if ln.strip()]
+    digest = hashlib.sha256(script_body.encode("utf-8")).hexdigest()[:16]
+
+    state_path = hdir / ".script_handoff_state.json"
+    prev_state: dict[str, Any] = {}
+    if state_path.is_file():
+        try:
+            prev_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_state = {}
+
+    if not prev_state:
+        round_num = 1
+        diff_summary = ">   - 首轮初稿生成（暂无上一轮对照）。"
+    elif prev_state.get("hash") == digest:
+        round_num = int(prev_state.get("round") or 1)
+        diff_summary = str(prev_state.get("last_diff_summary") or ">   - （内容与上一轮相同，无实质改动）")
+    else:
+        round_num = int(prev_state.get("round") or 1) + 1
+        diff_summary = _compute_md_diff_summary(list(prev_state.get("lines") or []), curr_lines)
+
+    state_path.write_text(
+        json.dumps(
+            {
+                "round": round_num,
+                "hash": digest,
+                "script_file": script_name,
+                "lines": curr_lines,
+                "last_diff_summary": diff_summary,
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    watchwords = _load_watchwords(pron_yaml_path)
+    watch_table = _scan_watchwords_in_text(script_body, watchwords)
+    facts_count, facts_summary = _summarize_verified_facts(ep_dir)
+
+    rendered = _render_template(
+        _load_tpl("01_script_review.md", template_dir),
+        {
+            "round": round_num,
+            "episode_id": ep_id,
+            "date": date_str or datetime.now().strftime("%Y-%m-%d"),
+            "facts_count": facts_count,
+            "round_diff_summary": diff_summary,
+            "locked_items": locked_items,
+            "pronunciation_watch_table": watch_table,
+            "facts_summary": facts_summary,
+            "script_name": script_name,
+            "script_body": script_body.strip(),
+        },
+    )
+    out_path = hdir / "01_script_review.md"
+    out_path.write_text(rendered, encoding="utf-8")
+    return out_path, round_num
+
+
+def _collect_commentary_listen_rows(
+    *,
+    ep_dir: Path,
+    manifest: dict[str, Any],
+    watchwords: list[str],
+    max_rows: int = 24,
+) -> str:
+    rows: list[str] = []
+    seen: set[tuple[str, str, str]] = set()
+    sents = list(manifest.get("sentences") or [])
+
+    def _add(ts: str, speaker: str, snippet: str, kind: str, focus: str, slice_ref: str) -> None:
+        key = (ts, speaker, kind)
+        if key in seen or len(rows) >= max_rows:
+            return
+        seen.add(key)
+        safe_snip = snippet.replace("|", "\\|").replace("\n", " ")[:40]
+        safe_focus = focus.replace("|", "\\|").replace("\n", " ")
+        rows.append(f"| `{ts}` | {speaker} | {safe_snip} | {kind} | {safe_focus} | `{slice_ref}` |")
+
+    def _speaker_label(raw_cn: Any, raw_id: Any) -> str:
+        s = str(raw_cn or "").strip()
+        if s:
+            return s
+        rid = str(raw_id or "").strip().lower()
+        if "xiaoxia" in rid:
+            return "小夏"
+        if "dawei" in rid:
+            return "大维"
+        return rid or "未知"
+
+    # 1. audio_audit.json (graceful skip if missing)
+    audit_path = ep_dir / "audio" / "audio_audit.json"
+    if not audit_path.is_file():
+        audit_path = ep_dir / "audio_audit.json"
+    if audit_path.is_file():
+        try:
+            audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
+        except Exception:
+            audit_data = {}
+        for item in audit_data.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            a = item.get("a")
+            ts = format_mm_ss(float(a)) if isinstance(a, (int, float)) else "--:--"
+            spk = _speaker_label(item.get("speaker_cn"), item.get("speaker"))
+            txt = str(item.get("text") or item.get("full_sentence") or "")
+            drop = item.get("dropout") or {}
+            cps = item.get("cps")
+            key_ref = str(item.get("key") or "-")
+            if drop.get("flagged"):
+                reason = str(drop.get("reason") or "RMS 断拍")
+                _add(ts, spk, txt, "RMS 断拍", f"疑似断拍（{reason}）", key_ref)
+            elif isinstance(cps, (int, float)) and (cps < 2.1 or cps > 8.5):
+                _add(ts, spk, txt, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", key_ref)
+            asr = item.get("asr")
+            if isinstance(asr, dict) and asr.get("flagged"):
+                _add(ts, spk, txt, "拼音 ASR 提示", str(asr.get("reason") or "拼音差异"), key_ref)
+
+    # 2. Legacy audio_qa_report anomalies inside vo_manifest.json
+    qa = manifest.get("audio_qa_report") or {}
+    for anom in qa.get("anomalies") or []:
+        if not isinstance(anom, dict):
+            continue
+        gid = str(anom.get("id") or anom.get("tts_group") or "")
+        match_s = next((s for s in sents if str(s.get("tts_group") or "") == gid or str(s.get("id") or "") == gid), None)
+        ts = format_mm_ss(float(match_s["a"])) if (match_s and isinstance(match_s.get("a"), (int, float))) else "--:--"
+        spk = _speaker_label((match_s or {}).get("speaker_cn") or anom.get("speaker_cn"), (match_s or {}).get("speaker") or anom.get("speaker"))
+        txt = str((match_s or {}).get("full_sentence") or anom.get("text") or gid)
+        reason = str(anom.get("reason") or anom.get("issue") or "语速/时长异常")
+        _add(ts, spk, txt, "音频 QA 告警", reason, gid or "-")
+
+    # 3. High-risk watchwords matched on vo_manifest sentences
+    if watchwords:
+        seen_groups: set[tuple[str, str]] = set()
+        for s in sents:
+            if len(rows) >= max_rows:
+                break
+            text = str(s.get("text") or "")
+            if not text:
+                continue
+            gid = str(s.get("tts_group") or s.get("id") or "")
+            for w in watchwords:
+                if w in text and (gid, w) not in seen_groups:
+                    seen_groups.add((gid, w))
+                    a = s.get("a")
+                    ts = format_mm_ss(float(a)) if isinstance(a, (int, float)) else "--:--"
+                    spk = _speaker_label(s.get("speaker_cn"), s.get("speaker"))
+                    _add(ts, spk, f"「{w}」{text}", "高危多音词", "人耳核对纯声调与咬字", gid or "-")
+
+    if not rows:
+        rows.append("| `--:--` | 大维 / 小夏 | （未检出异常或观察词，建议抽听开场/收尾及关键数字句） | 常规抽听 | 核对气口与数字读法 | `-` |")
+    return "\n".join(rows)
+
+
+def write_commentary_video_handoff(
+    *,
+    episode_dir: Path,
+    handoff_dir: Optional[Path] = None,
+    episode_id: Optional[str] = None,
+    audio_lock_note: str = "默认复用本期现有 audio/tts_cache",
+    template_dir: Optional[Path] = None,
+    pron_yaml_path: Optional[Path] = None,
+) -> Path:
+    """Generate ``02_video_review.md`` for a commentary episode (read-only on episode_dir)."""
+    ep_dir = Path(episode_dir)
+    ep_id = (episode_id or ep_dir.name).strip()
+    hdir = Path(handoff_dir) if handoff_dir is not None else (ep_dir / "handoff")
+    hdir.mkdir(parents=True, exist_ok=True)
+
+    decisions_path = ensure_commentary_decisions_file(hdir, ep_id, template_dir=template_dir)
+    locked_items = load_locked_items_summary(decisions_path)
+
+    manifest: dict[str, Any] = {}
+    mp = ep_dir / "audio" / "vo_manifest.json"
+    if mp.is_file():
+        try:
+            manifest = json.loads(mp.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+
+    dur = manifest.get("duration_sec")
+    dur_str = f"{dur}s ({format_mm_ss(float(dur))})" if isinstance(dur, (int, float)) else "N/A"
+
+    # Loudness audit: check render_audit.json first, then vo_manifest.json
+    lufs_str = "N/A"
+    for cand in (ep_dir / "render_audit.json", ep_dir / "audio" / "render_audit.json"):
+        if cand.is_file():
+            try:
+                ra = json.loads(cand.read_text(encoding="utf-8"))
+                la = ra.get("loudness_audit") or {}
+                if "integrated_lufs" in la:
+                    lufs_str = f"{la['integrated_lufs']} LUFS"
+                    break
+            except Exception:
+                pass
+    if lufs_str == "N/A":
+        la = manifest.get("loudness_audit") or {}
+        if "integrated_lufs" in la:
+            lufs_str = f"{la['integrated_lufs']} LUFS"
+
+    # Visual gate report summary
+    vg_str = "（未找到 `visual_gate_report.json`）"
+    vg_path = ep_dir / "visual_gate_report.json"
+    if vg_path.is_file():
+        try:
+            vg = json.loads(vg_path.read_text(encoding="utf-8"))
+            vg_str = (
+                f"{vg.get('passed_count', 0)}/{vg.get('total_cards', 0)} 卡通过"
+                f"（失败 {vg.get('fail_count', 0)}，最低对比度 {vg.get('min_contrast', 'N/A')}）"
+            )
+        except Exception:
+            vg_str = "（`visual_gate_report.json` 读取失败）"
+
+    mp4s = sorted(ep_dir.glob("*.mp4"), key=lambda p: p.stat().st_size, reverse=True)
+    mp4_name = mp4s[0].name if mp4s else f"{ep_id}.mp4"
+    covers = [p.name for p in sorted(ep_dir.glob("cover*.png")) if "bg" not in p.name.lower()]
+    cover_hint = " / ".join(covers[:2]) if covers else "16:9 / 4:3 封面图"
+
+    watchwords = _load_watchwords(pron_yaml_path)
+    human_rows = _collect_commentary_listen_rows(
+        ep_dir=ep_dir,
+        manifest=manifest,
+        watchwords=watchwords,
+    )
+
+    rendered = _render_template(
+        _load_tpl("02_video_review.md", template_dir),
+        {
+            "episode_id": ep_id,
+            "duration": dur_str,
+            "integrated_lufs": lufs_str,
+            "mp4_name": mp4_name,
+            "cover_hint": cover_hint,
+            "audio_lock_note": audio_lock_note,
+            "visual_gate_summary": vg_str,
+            "locked_items": locked_items,
+            "human_listen_rows": human_rows,
+        },
+    )
+    out_path = hdir / "02_video_review.md"
+    out_path.write_text(rendered, encoding="utf-8")
+    return out_path
+
+
+def init_commentary_engine_retro(
+    *,
+    handoff_dir: Path,
+    episode_id: str,
+    bugs_todo_path: str = "data/bugs_todo.md",
+    video_rounds: int = 1,
+    template_dir: Optional[Path] = None,
+) -> Path:
+    """Create ``03_engine_retro.md`` only if missing so manual retro notes are never overwritten."""
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    out_path = handoff_dir / "03_engine_retro.md"
+    if out_path.exists():
+        return out_path
+
+    state_path = handoff_dir / ".script_handoff_state.json"
+    script_rounds = 1
+    if state_path.is_file():
+        try:
+            script_rounds = int(json.loads(state_path.read_text(encoding="utf-8")).get("round") or 1)
+        except Exception:
+            script_rounds = 1
+
+    out_path.write_text(
+        _render_template(
+            _load_tpl("03_engine_retro.md", template_dir),
+            {
+                "episode_id": episode_id,
+                "script_rounds": script_rounds,
+                "video_rounds": video_rounds,
+                "bugs_todo_path": bugs_todo_path,
+            },
+        ),
+        encoding="utf-8",
+    )
+    return out_path
