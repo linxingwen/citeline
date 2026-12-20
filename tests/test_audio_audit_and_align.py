@@ -170,29 +170,62 @@ def test_subtitle_align_ultra_short_group_never_inverts_and_maps_spoken_to_displ
 def test_detect_intraword_prosody_splits_catches_midword_and_filters_noise() -> None:
     from citeline.produce.subtitle_align import detect_intraword_prosody_splits
 
-    # Simulate Qwen3 character-level timestamps with:
-    # - mid-word split inside "病害猪" (病->害 gap=0.24s)
-    # - normal punctuation pause after comma (0.35s) -> MUST be skipped
-    # - moderate gap next to function char "的" (0.21s) -> MUST be filtered for noise reduction
-    # - mid-word split between "付" and "直" (0.26s)
-    text = "归病害猪，转移支付直达的办法。"
+    # With jieba + custom pronunciation dict:
+    # - intra-word split inside "病害" (病->害 gap=0.24s) -> HIT
+    # - intra-word split inside custom-dict "飞行检查" (行->检 gap=0.20s) -> HIT
+    # - intra-word split inside "屠宰" (屠->宰 gap=0.22s) -> HIT
+    # - punctuation pause after comma (0.35s) -> SKIP
+    # - inter-word phrasing pauses ("支付|直达", "企业|发出了", "国务院令|第74")
+    #   even at 0.32s -> SKIP (0 false positives)
+    text = "归病害猪，转移支付直达。飞行检查三家企业发出了通知，国务院令第742号，每头600元到960元屠宰。"
     aligned = [
         ("归", 0.00, 0.15),
         ("病", 0.15, 0.30),
-        ("害", 0.54, 0.70),  # gap=0.24s inside 病害猪 -> HIT
+        ("害", 0.54, 0.70),  # gap=0.24s inside 病害 -> HIT
         ("猪", 0.70, 0.85),
         ("转", 1.20, 1.35),  # gap=0.35s after comma -> SKIP
         ("移", 1.35, 1.50),
         ("支", 1.50, 1.65),
         ("付", 1.65, 1.80),
-        ("直", 2.06, 2.20),  # gap=0.26s -> HIT
-        ("达", 2.20, 2.35),
-        ("的", 2.56, 2.70),  # gap=0.21s next to 的 -> SKIP
-        ("办", 2.70, 2.85),
-        ("法", 2.85, 3.00),
+        ("直", 2.12, 2.25),  # gap=0.32s inter-word 支付|直达 -> SKIP
+        ("达", 2.25, 2.40),
+        ("飞", 2.60, 2.75),
+        ("行", 2.75, 2.90),
+        ("检", 3.10, 3.25),  # gap=0.20s inside custom-dict 飞行检查 -> HIT
+        ("查", 3.25, 3.40),
+        ("三", 3.50, 3.65),
+        ("家", 3.65, 3.80),
+        ("企", 3.80, 3.95),
+        ("业", 3.95, 4.10),
+        ("发", 4.42, 4.55),  # gap=0.32s inter-word 企业|发出 -> SKIP
+        ("出", 4.55, 4.70),
+        ("了", 4.70, 4.85),
+        ("通", 4.85, 5.00),
+        ("知", 5.00, 5.15),
+        ("国", 5.30, 5.45),
+        ("务", 5.45, 5.60),
+        ("院", 5.60, 5.75),
+        ("令", 5.75, 5.90),
+        ("第", 6.22, 6.35),  # gap=0.32s inter-word 国务院令|第 -> SKIP
+        ("742", 6.35, 6.65),
+        ("号", 6.65, 6.80),
+        ("每", 7.00, 7.15),
+        ("头", 7.15, 7.30),
+        ("600", 7.30, 7.60),
+        ("元", 7.60, 7.75),
+        ("到", 7.76, 7.90),
+        ("960", 7.90, 8.20),
+        ("元", 8.20, 8.35),
+        ("屠", 8.35, 8.50),
+        ("宰", 8.72, 8.85),  # gap=0.22s inside 屠宰 -> HIT
     ]
     alerts = detect_intraword_prosody_splits(text, aligned)
+    words = [a["word"] for a in alerts]
     snips = [a["snippet"] for a in alerts]
-    assert len(alerts) == 2, alerts
-    assert any("病|害" in s for s in snips)
-    assert any("付|直" in s for s in snips)
+    assert words == ["病害", "飞行检查", "屠宰"], alerts
+    assert any("病|害" in s for s in snips), alerts
+    assert any("行|检" in s for s in snips), alerts
+    assert any("屠|宰" in s for s in snips), alerts
+    assert not any("付|直" in s for s in snips), alerts
+    assert not any("业|发" in s for s in snips), alerts
+    assert not any("令|第" in s for s in snips), alerts

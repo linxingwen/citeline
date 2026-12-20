@@ -15,6 +15,7 @@ dependencies = [
     "pyyaml>=6.0",
     "zhconv>=1.4.3",
     "pypinyin>=0.51.0",
+    "jieba>=0.42.1",
 ]
 
 [project.optional-dependencies]

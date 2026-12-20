@@ -163,7 +163,7 @@ def _clean_for_ngram(text: str) -> str:
         "",
         body,
     )
-    return re.sub(r"[^\u4e00-\u9fff]", "", body)
+    return re.sub(r"[^\u4e00-\u9fff]+", "\n", body).strip()
 
 
 def _scan_cross_episode_cliches(
@@ -181,7 +181,7 @@ def _scan_cross_episode_cliches(
         return "（暂无跨期高频套语告警）"
 
     curr_clean = _clean_for_ngram(current_body)
-    if len(curr_clean) < 10:
+    if len(curr_clean.replace("\n", "")) < 10:
         return "（暂无跨期高频套语告警）"
 
     siblings: list[tuple[float, str, str]] = []
@@ -206,12 +206,15 @@ def _scan_cross_episode_cliches(
 
     def _ngram_counter(s: str) -> Counter[str]:
         c: Counter[str] = Counter()
-        for n in (6, 5, 4):
-            for i in range(0, max(0, len(s) - n + 1)):
-                g = s[i : i + n]
-                if any(ig in g for ig in _CLICHE_IGNORE_SUBSTRINGS):
-                    continue
-                c[g] += 1
+        for seg in s.split("\n"):
+            if len(seg) < 4:
+                continue
+            for n in (6, 5, 4):
+                for i in range(0, max(0, len(seg) - n + 1)):
+                    g = seg[i : i + n]
+                    if any(ig in g for ig in _CLICHE_IGNORE_SUBSTRINGS):
+                        continue
+                    c[g] += 1
         return c
 
     curr_counts = _ngram_counter(curr_clean)
