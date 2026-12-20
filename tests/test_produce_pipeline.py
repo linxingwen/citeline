@@ -2074,6 +2074,62 @@ def test_p1_1_normalize_spoken_text_and_audio_high_risk_wavs(tmp_path: Path, mon
     assert "tts_cache" in wavs[0]["wav_path"]
 
 
+def test_p1_3_editorial_css_quote_split_clean_budget_and_neighbor_filter() -> None:
+    from citeline.produce.evidence_shot import (
+        _is_related_neighbor_paragraph,
+        _short_context_excerpt,
+        build_clean_card_html,
+        build_evidence_card_html,
+    )
+
+    # 1. _short_context_excerpt must keep closing quotes attached (no orphan leading ”)
+    p = "前一句他说：“这里绝对安全。”下一句开始说明监管要求。"
+    ex_tail = _short_context_excerpt(p, from_end=True, max_chars=40)
+    assert not ex_tail.startswith("”")
+
+    # 2. _is_related_neighbor_paragraph blocks unrelated subtopics (幽灵外卖, subheadings) while keeping real continuations
+    focus_pig = "国务院食安办约谈哈尔滨市政府，福润食品向山东三家企业供应900余吨猪胴体。"
+    assert _is_related_neighbor_paragraph(focus_pig, "同场发布会还通报了对快手平台“幽灵外卖”的行政处罚案。") is False
+    assert _is_related_neighbor_paragraph(focus_pig, "小标题一：后续进展") is False
+    assert _is_related_neighbor_paragraph(focus_pig, "三地调查组查明福润食品供应的900余吨猪胴体流向山东临沂。") is True
+
+    focus_maextro = "江淮汽车就尊界制动踏板支架设计缺陷召回25321辆并公开致歉。"
+    assert _is_related_neighbor_paragraph(focus_maextro, "此前报道，某测评机构发布的榜单引发网友热议。") is False
+
+    # 3. build_clean_card_html uses full start-to-max_focus budget (no wasted left margin when hl_start=0)
+    long_focus = (
+        "第一句介绍了某项目背景与核心数据，总金额达到150亿元。"
+        "第二句补充了地方政府配套措施以及各部门分工，确保在明年一季度完成验收。"
+        "第三句进一步说明监督考核指标，包括资金使用效率和群众满意度。"
+        "第四句记录了企业代表在座谈会上的反馈意见，建议简化审批流程。"
+        "第五句则是尾巴内容远远超出两百一十字预算限制，应当在完整句末被优雅截断而不浪费前段空间。"
+        "第六句继续延展说明后续工作计划。"
+    )
+    item = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="新京报",
+        published_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        url="https://example.com/p13",
+        title="排版测试标题",
+        raw_text=long_focus,
+    )
+    clean_html = build_clean_card_html(item, focus_paragraph=long_focus)
+    assert "text-wrap: pretty;" in clean_html
+    assert "line-break: strict;" in clean_html
+    assert "justify-content: safe center;" in clean_html
+    assert "第二句补充了地方政府配套措施" in clean_html
+    assert "第三句进一步说明监督考核指标" in clean_html
+    assert "第四句记录了企业代表" in clean_html
+
+    ev_html = build_evidence_card_html(item, "第一句介绍了某项目背景与核心数据", "L1_timeline")
+    assert "text-wrap: pretty;" in ev_html
+    assert "line-break: strict;" in ev_html
+    assert "justify-content: safe center;" in ev_html
+
+
+
 
 
 
