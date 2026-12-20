@@ -254,3 +254,190 @@ def test_code_audit_handoff_populates_git_metadata_and_todos(tmp_path: Path) -> 
     assert "tests/test_new.py" in txt
     assert "TODO" in txt
     assert "未触碰（安全）" in txt
+
+
+def test_cli_stage_script_and_all_emit_handoff_sheets(tmp_path: Path, monkeypatch, capsys) -> None:
+    import citeline.cli as cli_mod
+    import citeline.produce.audio_sfx as sfx_mod
+    import citeline.produce.evidence_shot as es_mod
+    import citeline.produce.publish_pack as pp_mod
+    import citeline.produce.renderer as rend_mod
+    import citeline.produce.review_board as rb_mod
+    import citeline.produce.scriptwriter as sw_mod
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+    from tests.test_produce_pipeline import _make_sample_brief_and_store
+
+    brief, _store = _make_sample_brief_and_store(tmp_path / "arch")
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "ep_cli" / "video"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    handoff_dir = out_dir.parent / "handoff"
+
+    item_id = brief.claims[0].citations[0].item_id
+    ssot_script = VideoScript(
+        topic_id="ep_cli",
+        title="CLI交接单测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·招录争议", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0,
+                chapter_id="ep_t1",
+                claim_id="C1",
+                tts_group=0,
+                display_text="21名师范生完成招聘流程后到岗。",
+                spoken_text="21名师范生完成招聘流程后到岗。",
+                evidence_item_id=item_id,
+                source_name="澎湃新闻",
+            ),
+        ],
+    )
+    (out_dir / "script.json").write_text(ssot_script.model_dump_json(indent=2), encoding="utf-8")
+
+    # 1. --stage script must generate 01_script_review.md and decisions.md
+    rc_script = cli_mod.main([
+        "produce",
+        "--brief", str(brief_path),
+        "--data-dir", str(tmp_path / "arch"),
+        "--out-dir", str(out_dir),
+        "--reuse-script",
+        "--stage", "script",
+    ])
+    assert rc_script == 0
+    script_payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    s_handoff = handoff_dir / "01_script_review.md"
+    decisions = handoff_dir / "decisions.md"
+    assert s_handoff.is_file()
+    assert decisions.is_file()
+    assert script_payload["script_handoff"] == str(s_handoff)
+    assert script_payload["script_round"] == 1
+    assert script_payload["decisions"] == str(decisions)
+
+    # Hand-edit decisions.md and verify echo into BOTH 01 and 02
+    decisions.write_text(
+        decisions.read_text(encoding="utf-8")
+        + "| D-09 | 稿件 | 保留原招聘人数口径 | 以通报原文为准 | 收到新通报 |\n",
+        encoding="utf-8",
+    )
+
+    # Re-run --stage script (no script changes -> round stays 1, decisions echoed)
+    rc_script2 = cli_mod.main([
+        "produce",
+        "--brief", str(brief_path),
+        "--data-dir", str(tmp_path / "arch"),
+        "--out-dir", str(out_dir),
+        "--reuse-script",
+        "--stage", "script",
+    ])
+    assert rc_script2 == 0
+    script_payload2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert script_payload2["script_round"] == 1
+    assert "D-09" in s_handoff.read_text(encoding="utf-8")
+
+    # 2. --stage all with NO audio_audit.json must still emit 02_video_review.md & 03_engine_retro.md
+    def _fake_cards(briefs_and_stores, evidence_dir, **kwargs):
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        return {}
+
+    def _fake_board(script, assets, out_html, **kwargs):
+        out_html.write_text("<html></html>", encoding="utf-8")
+        return out_html, {"flagged_lines": 0}
+
+    def _fake_tts(vo_path, out_wav, out_tl, **kwargs):
+        out_wav.write_bytes(b"RIFFfake")
+        out_tl.write_text(
+            json.dumps(
+                {"duration": 4.0, "sentences": [{"i": 0, "a": 0.0, "b": 4.0, "text": "21名师范生完成招聘流程后到岗。"}]},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return out_wav, out_tl
+
+    def _fake_manifest(script, timeline, assets, **kwargs):
+        return {
+            "duration": 4.0,
+            "sentences": [{"a": 0.0, "b": 4.0, "text": "21名师范生完成招聘流程后到岗。", "tts_group": 0}],
+            "chapters": [],
+            "images": {},
+        }
+
+    def _fake_audit(manifest, **kwargs):
+        return {
+            "passed": True,
+            "critical_passed": True,
+            "cross_chapter_violations": [],
+            "stuck_card_warnings": [],
+            "dirty_text_warnings": [],
+            "overflow_warnings": [],
+            "missing_highlight_warnings": [],
+            "orphan_line_warnings": [],
+            "empty_card_warnings": [],
+        }
+
+    def _fake_mix(vo_wav, out_mixed, manifest, **kwargs):
+        out_mixed.write_bytes(b"RIFFmixed")
+        return out_mixed
+
+    def _fake_render(manifest, out_mp4, audio, **kwargs):
+        out_mp4.write_bytes(b"mp4fake")
+        return out_mp4
+
+    def _fake_pack(**kwargs):
+        pdir = kwargs["out_dir"] / "publish_pack"
+        pdir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(publish_dir=str(pdir), description_path=str(pdir / "bilibili_description.txt"))
+
+    monkeypatch.setattr(es_mod, "capture_episode_evidence_cards", _fake_cards)
+    monkeypatch.setattr(rb_mod, "generate_review_board_html", _fake_board)
+    monkeypatch.setattr(sw_mod, "synthesize_voiceover", _fake_tts)
+    monkeypatch.setattr(rend_mod, "build_render_manifest", _fake_manifest)
+    monkeypatch.setattr(rend_mod, "stabilize_manifest_dwell_times", lambda m, **kw: m)
+    monkeypatch.setattr(rend_mod, "audit_rendered_manifest", _fake_audit)
+    monkeypatch.setattr(sfx_mod, "mix_broadcast_sfx", _fake_mix)
+    monkeypatch.setattr(sfx_mod, "measure_ebur128_loudness", lambda *a, **kw: {"integrated_lufs": -16.0, "lra_lu": 2.0, "true_peak_dbfs": -1.5, "target_lufs": -16.0, "within_1lu": True})
+    monkeypatch.setattr(rend_mod, "render_video", _fake_render)
+    monkeypatch.setattr(pp_mod, "generate_publish_pack", _fake_pack)
+
+    assert not (out_dir / "audio_audit.json").exists()
+    rc_all = cli_mod.main([
+        "produce",
+        "--brief", str(brief_path),
+        "--data-dir", str(tmp_path / "arch"),
+        "--out-dir", str(out_dir),
+        "--reuse-script",
+        "--approve-script",
+        "--skip-live-shot",
+        "--no-align-whisper",
+        "--stage", "all",
+    ])
+    assert rc_all == 0
+    all_payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    v_handoff = handoff_dir / "02_video_review.md"
+    retro = handoff_dir / "03_engine_retro.md"
+    assert v_handoff.is_file()
+    assert retro.is_file()
+    assert all_payload["video_handoff"] == str(v_handoff)
+    assert all_payload["engine_retro"] == str(retro)
+    v_txt = v_handoff.read_text(encoding="utf-8")
+    assert "D-09" in v_txt
+    assert "保留原招聘人数口径" in v_txt
+
+    # Re-run --stage all and confirm manual notes in 03_engine_retro.md survive
+    sentinel = "\n- 手工复盘备注：本轮未触碰引擎。\n"
+    retro.write_text(retro.read_text(encoding="utf-8") + sentinel, encoding="utf-8")
+    rc_all2 = cli_mod.main([
+        "produce",
+        "--brief", str(brief_path),
+        "--data-dir", str(tmp_path / "arch"),
+        "--out-dir", str(out_dir),
+        "--reuse-script",
+        "--approve-script",
+        "--skip-live-shot",
+        "--no-align-whisper",
+        "--stage", "all",
+    ])
+    assert rc_all2 == 0
+    capsys.readouterr()
+    assert sentinel in retro.read_text(encoding="utf-8")
+
