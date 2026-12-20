@@ -2189,6 +2189,92 @@ def test_p1_4_vcard_dwell_protection_dirty_mask_fix_and_dom_audit() -> None:
     assert report["passed"] is False
 
 
+def test_p2_3_story_max_chars_cross_chapter_tts_group_and_episode_flags(tmp_path: Path, monkeypatch) -> None:
+    import citeline.cli as cli_mod
+    from citeline.produce.profiles import load_show_profile
+    from citeline.produce.renderer import build_render_manifest
+    from citeline.produce.script_eval import _scan_high_risk_pronunciations, evaluate_episode_script
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+
+    # 1. story_target_chars_max fires warning in strict_editorial mode
+    prof = load_show_profile("profiles/yinxian_brief.yaml").model_copy(
+        update={"story_target_chars_min": 120, "story_target_chars_max": 180}
+    )
+    b, st = _make_sample_brief_and_store(tmp_path / "p23_arch")
+    long_txt = "这是一段用来测试单条正文超过上限字符预算的新闻内容。" * 10
+    sc_long = VideoScript(
+        topic_id="p23_max",
+        title="上限测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一", "title": b.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                display_text=long_txt, spoken_text=long_txt,
+                evidence_item_id=b.claims[0].citations[0].item_id, source_name="澎湃新闻",
+            )
+        ],
+    )
+    rep = evaluate_episode_script(sc_long, [b], stores=[st], profile=prof)
+    assert any("超过 180 字上限" in iss for iss in rep.all_issues)
+
+    # 2. Cross-chapter identical tts_group=0 stays isolated in script_eval & renderer
+    sc_coll = VideoScript(
+        topic_id="p23_coll",
+        title="跨章分组隔离",
+        chapters=[
+            {"chapter_id": "ep_t1", "label": "一", "title": "章一"},
+            {"chapter_id": "ep_t2", "label": "二", "title": "章二"},
+        ],
+        lines=[
+            ScriptLine(line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0, display_text="猪胴体查处。", spoken_text="猪胴体查处。"),
+            ScriptLine(line_id=1, chapter_id="ep_t2", claim_id="C2", tts_group=0, display_text="要求CCC认证。", spoken_text="要求CCC认证。"),
+        ],
+    )
+    pron_hits = _scan_high_risk_pronunciations(sc_coll)
+    assert len(pron_hits) == 2
+    assert "胴体" in pron_hits[0] and "CCC" not in pron_hits[0]
+    assert "CCC" in pron_hits[1] and "胴体" not in pron_hits[1]
+
+    mf = build_render_manifest(
+        sc_coll,
+        {
+            "duration": 4.0,
+            "sentences": [
+                {"i": 0, "a": 0.0, "b": 2.0, "text": "猪胴体查处。"},
+                {"i": 1, "a": 2.0, "b": 4.0, "text": "要求CCC认证。"},
+            ],
+        },
+        {},
+    )
+    assert mf["sentences"][0]["chapter_id"] == "ep_t1"
+    assert mf["sentences"][1]["chapter_id"] == "ep_t2"
+
+    # 3. citeline episode forwards --reuse-script / --approve-script / --skip-tts / --skip-live-shot / --no-align-whisper / --whisper-model
+    captured: list[list[str]] = []
+    real_main = cli_mod.main
+
+    def _spy_main(argv=None):
+        if argv and argv[0] == "produce":
+            captured.append(list(argv))
+            return 0
+        return real_main(argv)
+
+    spec = tmp_path / "ep.yaml"
+    spec.write_text(f"briefs:\n  - {tmp_path / 'b.json'}\nsnapshots: false\n", encoding="utf-8")
+    monkeypatch.setattr(cli_mod, "main", _spy_main)
+    rc = real_main([
+        "episode", "--spec", str(spec), "--no-snapshots",
+        "--reuse-script", "--approve-script", "--skip-tts",
+        "--skip-live-shot", "--no-align-whisper", "--whisper-model", "small",
+    ])
+    assert rc == 0 and len(captured) == 1
+    fwd = captured[0]
+    for flag in ("--reuse-script", "--approve-script", "--skip-tts", "--skip-live-shot", "--no-align-whisper", "--whisper-model"):
+        assert flag in fwd
+    assert "small" in fwd
+
+
+
 
 
 

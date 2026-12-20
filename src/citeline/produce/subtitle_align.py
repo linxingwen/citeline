@@ -224,7 +224,7 @@ def align_manifest_subtitles_with_whisper(
     # Group sentences by tts_group and align each multi-clause group independently
     grouped_indices: dict[Any, list[int]] = {}
     for idx, s in enumerate(sentences):
-        g = s.get("tts_group", idx)
+        g = (str(s.get("chapter_id") or ""), s.get("tts_group", idx))
         grouped_indices.setdefault(g, []).append(idx)
 
     updated = [dict(s) for s in sentences]
@@ -327,7 +327,7 @@ def _align_manifest_with_qwen3(
 
     grouped_indices: dict[Any, list[int]] = {}
     for idx, s in enumerate(sentences):
-        g = s.get("tts_group", idx)
+        g = (str(s.get("chapter_id") or ""), s.get("tts_group", idx))
         grouped_indices.setdefault(g, []).append(idx)
 
     updated = [dict(s) for s in sentences]

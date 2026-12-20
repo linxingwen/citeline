@@ -182,6 +182,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ep.add_argument("--stage", choices=("script", "review", "audio", "all"), default="all", help="Execution gate passed to produce")
     p_ep.add_argument("--no-snapshots", action="store_true", help="Skip the pre-produce webpage snapshot step")
     p_ep.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama when polish_llm is enabled")
+    p_ep.add_argument("--reuse-script", action="store_true", help="Reuse existing script.json (SSOT) in out_dir")
+    p_ep.add_argument("--import-vo", action="store_true", help="With --reuse-script, sync manual edits from vo_lines.txt")
+    p_ep.add_argument("--approve-script", action="store_true", help="Record approval.json v2 for current script.json")
+    p_ep.add_argument("--skip-approval-check", action="store_true", help="Bypass approval.json check (tests/CI only)")
+    p_ep.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav/timeline.json")
+    p_ep.add_argument("--skip-live-shot", action="store_true", help="Force editorial_html cards without live webpage fetch")
+    p_ep.add_argument("--no-align-whisper", action="store_true", help="Skip post-TTS subtitle alignment")
+    p_ep.add_argument("--whisper-model", default=None, help="Override Whisper alignment model size")
 
     p_studio = sub.add_parser("studio", help="Launch Citeline Studio all-in-one local web workbench")
     p_studio.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -415,12 +423,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (svc_res.all_ready and llm_res.ready) else 1
 
     if args.command == "episode":
+        ep_extra: dict[str, Any] = {
+            "reuse_script": bool(getattr(args, "reuse_script", False)),
+            "import_vo": bool(getattr(args, "import_vo", False)),
+            "approve_script": bool(getattr(args, "approve_script", False)),
+            "skip_approval_check": bool(getattr(args, "skip_approval_check", False)),
+            "skip_tts": bool(getattr(args, "skip_tts", False)),
+            "skip_live_shot": bool(getattr(args, "skip_live_shot", False)),
+            "no_align_whisper": bool(getattr(args, "no_align_whisper", False)),
+            "whisper_model": getattr(args, "whisper_model", None),
+        }
         return run_episode_command(
             cfg,
             args.spec,
             stage=args.stage,
             snapshots=not args.no_snapshots,
             auto_start=not args.no_auto_start,
+            cli_overrides=ep_extra,
         )
 
     if args.command == "studio":
@@ -2357,6 +2376,7 @@ def run_episode_command(
     stage: str = "all",
     snapshots: bool = True,
     auto_start: bool = True,
+    cli_overrides: Optional[dict[str, Any]] = None,
 ) -> int:
     """Orchestrate snapshot -> produce (incl. publish pack) for one episode described by a YAML spec."""
     import yaml
@@ -2415,19 +2435,27 @@ def run_episode_command(
         ("fps", "--fps"),
         ("max_claims", "--max-claims"),
         ("out_mp4", "--out-mp4"),
+        ("whisper_model", "--whisper-model"),
     ):
-        if spec.get(key) not in (None, ""):
-            argv += [flag, str(spec[key])]
+        val = (cli_overrides or {}).get(key) or spec.get(key)
+        if val not in (None, ""):
+            argv += [flag, str(val)]
     for key, flag in (
         ("cover", "--cover"),
         ("polish_llm", "--polish-llm"),
         ("prefer_snapshot", "--prefer-snapshot"),
         ("force_recapture", "--force-recapture"),
+        ("reuse_script", "--reuse-script"),
+        ("import_vo", "--import-vo"),
+        ("approve_script", "--approve-script"),
+        ("skip_approval_check", "--skip-approval-check"),
         ("skip_tts", "--skip-tts"),
+        ("skip_live_shot", "--skip-live-shot"),
+        ("no_align_whisper", "--no-align-whisper"),
         ("allow_archive_topic", "--allow-archive-topic"),
         ("allow_ugc_sources", "--allow-ugc-sources"),
     ):
-        if spec.get(key):
+        if (cli_overrides or {}).get(key) or spec.get(key):
             argv.append(flag)
     return main(argv)
 

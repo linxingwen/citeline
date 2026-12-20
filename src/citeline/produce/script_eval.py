@@ -632,6 +632,7 @@ def _eval_narrative_structure(
     *,
     strict_editorial: bool = False,
     story_target_chars_min: int = 320,
+    story_target_chars_max: int = 480,
 ) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
     max_score = 20.0
     issues: list[str] = []
@@ -719,6 +720,14 @@ def _eval_narrative_structure(
                     f"[{title[:14]}] 正文仅 {body_chars} 字（低于 {min_chars} 字基线），"
                     "信息密度偏薄，请按《参考信息》四件套补足多源表态与对照数据"
                 )
+                t_issues.append(msg)
+                issues.append(msg)
+            max_chars = max(min_chars + 40, int(story_target_chars_max or 480))
+            if body_chars > max_chars:
+                over_ratio = (body_chars - max_chars) / max(1, max_chars)
+                over_ded = min(3.0, round(max(1.0, over_ratio * 8.0), 1))
+                t_score -= over_ded
+                msg = f"[{title[:14]}] 正文达 {body_chars} 字（超过 {max_chars} 字上限），建议精简以控制成片节奏"
                 t_issues.append(msg)
                 issues.append(msg)
 
@@ -1268,26 +1277,28 @@ def _scan_high_risk_pronunciations(
     from citeline.produce.scriptwriter import load_tts_watchwords
 
     watchwords = load_tts_watchwords(pronunciation_dict_path)
-    grouped_spk: dict[int, list[str]] = {}
-    grouped_disp: dict[int, list[str]] = {}
-    order: list[int] = []
+    grouped_spk: dict[tuple[str, int], list[str]] = {}
+    grouped_disp: dict[tuple[str, int], list[str]] = {}
+    order: list[tuple[str, int]] = []
     for ln in script.lines:
         gid = ln.tts_group if ln.tts_group is not None else ln.line_id
-        if gid not in grouped_spk:
-            grouped_spk[gid] = []
-            grouped_disp[gid] = []
-            order.append(gid)
+        gkey = (ln.chapter_id, gid)
+        if gkey not in grouped_spk:
+            grouped_spk[gkey] = []
+            grouped_disp[gkey] = []
+            order.append(gkey)
         spk_txt = (ln.spoken_text or ln.display_text or "").strip()
         disp_txt = (ln.display_text or "").strip()
         if spk_txt:
-            grouped_spk[gid].append(spk_txt)
+            grouped_spk[gkey].append(spk_txt)
         if disp_txt:
-            grouped_disp[gid].append(disp_txt)
+            grouped_disp[gkey].append(disp_txt)
 
     findings: list[str] = []
-    for gid in order:
-        joined_spk = "".join(grouped_spk[gid])
-        joined_disp = "".join(grouped_disp[gid])
+    for gkey in order:
+        _ch_id, gid = gkey
+        joined_spk = "".join(grouped_spk[gkey])
+        joined_disp = "".join(grouped_disp[gkey])
         if not joined_spk and not joined_disp:
             continue
         tags: list[str] = []
@@ -1318,6 +1329,7 @@ def evaluate_episode_script(
     topics = _group_lines_by_topic(script, briefs)
     strict_editorial = bool(getattr(profile, "strict_editorial_eval", False)) if profile is not None else False
     story_min_chars = int(getattr(profile, "story_target_chars_min", 320) or 320) if profile is not None else 320
+    story_max_chars = int(getattr(profile, "story_target_chars_max", 480) or 480) if profile is not None else 480
 
     dim_hook, pt_hook = _eval_hook_transition(topics, strict_editorial=strict_editorial)
     dim_salience, pt_salience = _eval_salience_contrast(topics, strict_editorial=strict_editorial)
@@ -1326,6 +1338,7 @@ def evaluate_episode_script(
         topics,
         strict_editorial=strict_editorial,
         story_target_chars_min=story_min_chars,
+        story_target_chars_max=story_max_chars,
     )
     dim_concise, pt_concise = _eval_conciseness_dedup(topics)
     dim_time, pt_time = _eval_temporal_coherence(topics, script=script, strict_editorial=strict_editorial)

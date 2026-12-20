@@ -227,12 +227,38 @@ def build_render_manifest(
     grouped_lines: dict[int, list[Any]] = {}
     group_display_by_idx: dict[int, str] = {}
     if has_tts_groups:
+        # Detect cross-chapter tts_group ID collisions; when unique keep exact gid keys, otherwise index sequentially by (chapter_id, tts_group)
+        seen_gid_to_ch: dict[int, str] = {}
+        has_gid_collision = False
         for ln in script.lines:
-            if ln.tts_group is not None:
-                grouped_lines.setdefault(ln.tts_group, []).append(ln)
-                group_display_by_idx[ln.tts_group] = (
-                    f"{group_display_by_idx.get(ln.tts_group, '')}{ln.display_text or ''}"
+            if ln.tts_group is None:
+                continue
+            prev_ch = seen_gid_to_ch.get(ln.tts_group)
+            if prev_ch is not None and prev_ch != ln.chapter_id:
+                has_gid_collision = True
+                break
+            seen_gid_to_ch[ln.tts_group] = ln.chapter_id
+        if has_gid_collision:
+            seq_idx = -1
+            last_pair: Optional[tuple[str, int]] = None
+            for ln in script.lines:
+                if ln.tts_group is None:
+                    continue
+                pair = (ln.chapter_id, ln.tts_group)
+                if pair != last_pair:
+                    seq_idx += 1
+                    last_pair = pair
+                grouped_lines.setdefault(seq_idx, []).append(ln)
+                group_display_by_idx[seq_idx] = (
+                    f"{group_display_by_idx.get(seq_idx, '')}{ln.display_text or ''}"
                 )
+        else:
+            for ln in script.lines:
+                if ln.tts_group is not None:
+                    grouped_lines.setdefault(ln.tts_group, []).append(ln)
+                    group_display_by_idx[ln.tts_group] = (
+                        f"{group_display_by_idx.get(ln.tts_group, '')}{ln.display_text or ''}"
+                    )
 
     para_clean_by_prefix: dict[str, list[tuple[str, str]]] = {}
     for k, asset in assets.items():
