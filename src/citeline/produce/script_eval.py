@@ -42,6 +42,8 @@ class ScriptEvalReport(BaseModel):
     top_issues: list[str] = Field(default_factory=list)
     blocking_issues: list[str] = Field(default_factory=list)
     compliance_warnings: list[str] = Field(default_factory=list)
+    news_photo_warnings: list[str] = Field(default_factory=list)
+    high_risk_pronunciations: list[str] = Field(default_factory=list)
     ai_cliche_hits: int = Field(default=0)
     depth_ammo_coverage: float = Field(default=1.0)
     direct_quote_ratio: float = Field(default=0.0)
@@ -1201,6 +1203,87 @@ def _eval_visual_source_compliance(
     return (warnings, topic_deductions)
 
 
+_HIGH_RISK_LATIN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9._-]{1,}|[0-9]+[A-Za-z][A-Za-z0-9._-]*)(?![A-Za-z0-9])"
+)
+_HIGH_RISK_BARE_NUM_RE = re.compile(r"(?<![A-Za-z0-9.])\d{3,}(?:\.\d+)?(?![A-Za-z0-9.])|(?<![A-Za-z0-9.])\d+\.\d+(?![A-Za-z0-9.])")
+_HIGH_RISK_POLYPHONES = ("重创", "调拨", "行长", "单于", "胴体", "倒损", "互扇", "秘鲁", "两重")
+
+
+def _eval_news_photo_sources(
+    script: VideoScript,
+    stores: Optional[list],
+    *,
+    min_chars: int = 300,
+) -> list[str]:
+    """Flag news_photo opener lines bound to short-stub archive items (< min_chars)."""
+    if not stores:
+        return []
+    warnings: list[str] = []
+    checked: set[tuple[str, str]] = set()
+    for ln in script.lines:
+        if ln.shot_type != "news_photo" or not ln.evidence_item_id:
+            continue
+        key = (ln.chapter_id, ln.evidence_item_id)
+        if key in checked:
+            continue
+        checked.add(key)
+        raw_text = ""
+        found = False
+        for st in stores:
+            if st is None:
+                continue
+            try:
+                it = st.get(ln.evidence_item_id) if hasattr(st, "get") else st.load_item(ln.evidence_item_id)
+            except Exception:
+                it = None
+            if it is not None:
+                found = True
+                raw_text = _clean_text(getattr(it, "raw_text", None) or getattr(it, "summary", None) or "")
+                break
+        if found and len(raw_text) < min_chars:
+            warnings.append(
+                f"章节 {ln.chapter_id}（Line {ln.line_id}）的 news_photo 绑定信源正文仅 {len(raw_text)} 字"
+                f"（低于 {min_chars} 字门槛），易退化为短讯聚合，请改绑同题主报道源"
+            )
+    return warnings
+
+
+def _scan_high_risk_pronunciations(script: VideoScript) -> list[str]:
+    """Scan spoken_text by tts_group for acronyms/models, bare multi-digit numbers, and polyphone watchwords."""
+    grouped: dict[int, list[str]] = {}
+    order: list[int] = []
+    for ln in script.lines:
+        gid = ln.tts_group if ln.tts_group is not None else ln.line_id
+        if gid not in grouped:
+            grouped[gid] = []
+            order.append(gid)
+        txt = (ln.spoken_text or ln.display_text or "").strip()
+        if txt:
+            grouped[gid].append(txt)
+
+    findings: list[str] = []
+    for gid in order:
+        joined = "".join(grouped[gid])
+        if not joined:
+            continue
+        tags: list[str] = []
+        latin_hits = list(dict.fromkeys(_HIGH_RISK_LATIN_RE.findall(joined)))
+        if latin_hits:
+            tags.append("英文/代号: " + ", ".join(latin_hits[:6]))
+        # Strip latin tokens first so model versions like GPT-6.3 aren't double-flagged as bare decimals
+        no_latin = _HIGH_RISK_LATIN_RE.sub(" ", joined)
+        num_hits = list(dict.fromkeys(_HIGH_RISK_BARE_NUM_RE.findall(no_latin)))
+        if num_hits:
+            tags.append("裸数字: " + ", ".join(num_hits[:6]))
+        poly_hits = [w for w in _HIGH_RISK_POLYPHONES if w in joined]
+        if poly_hits:
+            tags.append("易错多音词: " + ", ".join(poly_hits))
+        if tags:
+            findings.append(f"[g={gid}] " + " | ".join(tags))
+    return findings
+
+
 def evaluate_episode_script(
     script: VideoScript,
     briefs: list[InvestigationBrief],
@@ -1336,11 +1419,14 @@ def evaluate_episode_script(
             )
         )
 
+    news_photo_warnings = _eval_news_photo_sources(script, stores, min_chars=300)
+    high_risk_pronunciations = _scan_high_risk_pronunciations(script)
+
     # Prioritize compliance warnings & top issues from lowest-scoring ratio dimensions first
     ordered_dims = sorted(dimensions, key=lambda d: (d.score / max(1.0, d.max_score)))
     top_issues: list[str] = []
     seen: set[str] = set()
-    for cw in compliance_warnings:
+    for cw in compliance_warnings + news_photo_warnings:
         if cw not in seen:
             seen.add(cw)
             top_issues.append(cw)
@@ -1403,6 +1489,8 @@ def evaluate_episode_script(
         top_issues=top_issues,
         blocking_issues=blocking_issues,
         compliance_warnings=compliance_warnings,
+        news_photo_warnings=news_photo_warnings,
+        high_risk_pronunciations=high_risk_pronunciations,
         ai_cliche_hits=ai_cliche_hits,
         depth_ammo_coverage=depth_ammo_coverage,
         direct_quote_ratio=direct_quote_ratio,

@@ -1,0 +1,38 @@
+{
+  "topic_id": "yinxian_demo",
+  "title": "引线简报 2026年12月20日",
+  "chapters": [
+    { "chapter_id": "ep_t1", "label": "IPO逆周期收紧", "title": "下半年IPO受理骤降94.63%" }
+  ],
+  "lines": [
+    {
+      "line_id": 1, "chapter_id": "ep_t1", "tts_group": 0, "shot_type": "host_center",
+      "display_text": "欢迎收看本期引线简报。", "spoken_text": "欢迎收看本期引线简报。"
+    },
+    {
+      "line_id": 2, "chapter_id": "ep_t1", "tts_group": 1, "shot_type": "news_photo",
+      "evidence_item_id": "<正文>=300字的主报道item_id>", "source_name": "第一财经",
+      "display_text": "上半年新增受理242单IPO，下半年却只受理13单。",
+      "spoken_text": "上半年新增受理两百四十二单IPO，下半年却只受理十三单。"
+    },
+    {
+      "line_id": 3, "chapter_id": "ep_t1", "tts_group": 2, "shot_type": "context_clean",
+      "claim_id": "t1_c1", "evidence_item_id": "<主报道item_id>", "source_name": "第一财经",
+      "visual_card_id": "t1_ipo_trend",
+      "display_text": "上半年242单中有198单落在6月，同期下半年终止审核升至57单。",
+      "spoken_text": "上半年两百四十二单中有一百九十八单落在6月，同期下半年终止审核升至五十七单。"
+    },
+    {
+      "line_id": 4, "chapter_id": "ep_t1", "tts_group": 3, "shot_type": "editorial_clipping",
+      "claim_id": "t1_c2", "evidence_item_id": "<主报道item_id>", "source_name": "第一财经",
+      "highlight_quote": "截至目前，沪深北交易所还有363家企业处于待审核/注册阶段",
+      "display_text": "待审中的363家企业冷热分化明显，北交所占189家。",
+      "spoken_text": "待审中的三百六十三家企业冷热分化明显，北交所占一百八十九家。"
+    },
+    {
+      "line_id": 5, "chapter_id": "ep_t1", "tts_group": 4, "shot_type": "host_center",
+      "display_text": "好的，本期引线简报就是这些，我们下期再见。",
+      "spoken_text": "好的，本期引线简报就是这些，我们下期再见。"
+    }
+  ]
+}
