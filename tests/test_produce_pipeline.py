@@ -194,16 +194,18 @@ def test_cli_produce_with_mocked_render(tmp_path: Path, capsys) -> None:
     out_dir = tmp_path / "out_video"
     out_dir.mkdir(parents=True, exist_ok=True)
     script = build_video_script(brief, store)
+    vo_tmp = write_vo_lines(script, tmp_path / "mock_vo_single.txt")
+    vo_entries = [ln for ln in vo_tmp.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     (out_dir / "vo.wav").write_bytes(b"RIFFdemo")
     (out_dir / "timeline.json").write_text(
         json.dumps(
             {
                 "voice": "male_young_low",
                 "sampling_rate": 24000,
-                "duration": len(script.lines) * 1.2,
+                "duration": len(vo_entries) * 1.2,
                 "sentences": [
-                    {"i": ln.line_id, "text": ln.display_text, "a": ln.line_id * 1.2, "b": (ln.line_id + 1) * 1.2}
-                    for ln in script.lines
+                    {"i": idx, "text": txt.split(" || ")[0], "a": idx * 1.2, "b": (idx + 1) * 1.2}
+                    for idx, txt in enumerate(vo_entries)
                 ],
             },
             ensure_ascii=False,
@@ -300,16 +302,18 @@ def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
 
     out_dir = tmp_path / "ep_out"
     out_dir.mkdir(parents=True, exist_ok=True)
+    vo_ep_tmp = write_vo_lines(ep_script, tmp_path / "mock_vo_ep.txt")
+    vo_ep_entries = [ln for ln in vo_ep_tmp.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
     (out_dir / "vo.wav").write_bytes(b"RIFFep")
     (out_dir / "timeline.json").write_text(
         json.dumps(
             {
                 "voice": "male_young_low",
                 "sampling_rate": 24000,
-                "duration": len(ep_script.lines) * 1.0,
+                "duration": len(vo_ep_entries) * 1.0,
                 "sentences": [
-                    {"i": ln.line_id, "text": ln.display_text, "a": float(ln.line_id), "b": float(ln.line_id + 1)}
-                    for ln in ep_script.lines
+                    {"i": idx, "text": txt.split(" || ")[0], "a": float(idx), "b": float(idx + 1)}
+                    for idx, txt in enumerate(vo_ep_entries)
                 ],
             },
             ensure_ascii=False,
@@ -332,6 +336,8 @@ def test_multi_brief_episode_script_and_cli(tmp_path: Path, capsys) -> None:
                 str(tmp_path / "t1" / "archive"),
                 "--out-dir",
                 str(out_dir),
+                "--max-claims",
+                "2",
                 "--skip-tts",
                 "--skip-live-shot",
                 "--skip-approval-check",
@@ -1704,6 +1710,216 @@ def test_cli_produce_ssot_and_stage_audio(tmp_path: Path, monkeypatch) -> None:
     assert "旧稿子内容不应覆盖SSOT" not in vo_text
     assert "21名师范生完成招聘流程后到岗" in vo_text
     assert (out_dir / "vo.wav").is_file()
+
+
+def test_p0_5_approval_v2_hash_and_v1_compat_hint(tmp_path: Path) -> None:
+    from citeline.produce.scriptwriter import (
+        APPROVAL_HASH_VERSION,
+        ScriptLine,
+        VideoScript,
+        check_script_approval,
+        compute_script_approval_hash,
+        write_script_approval,
+    )
+
+    sc = VideoScript(
+        topic_id="ep_v2",
+        title="审批v2测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·测试", "title": "原标题"}],
+        lines=[
+            ScriptLine(
+                line_id=0,
+                chapter_id="ep_t1",
+                claim_id="C1",
+                tts_group=0,
+                shot_type="context_clean",
+                display_text="测试内容。",
+                spoken_text="测试内容。",
+                evidence_item_id="item_1",
+                source_name="央视新闻",
+                visual_card_id="card_a",
+            )
+        ],
+    )
+    out_dir = tmp_path / "appr"
+    ap_path = write_script_approval(out_dir, sc)
+    rec = json.loads(ap_path.read_text(encoding="utf-8"))
+    assert rec["hash_version"] == APPROVAL_HASH_VERSION == 2
+    ok, msg = check_script_approval(out_dir, sc)
+    assert ok and msg == "ok"
+
+    # Mutating shot_type, visual_card_id, source_name, or chapter.title invalidates v2 hash
+    base_h = compute_script_approval_hash(sc)
+    assert compute_script_approval_hash(sc.model_copy(update={"lines": [sc.lines[0].model_copy(update={"shot_type": "news_photo"})]})) != base_h
+    assert compute_script_approval_hash(sc.model_copy(update={"lines": [sc.lines[0].model_copy(update={"visual_card_id": "card_b"})]})) != base_h
+    assert compute_script_approval_hash(sc.model_copy(update={"lines": [sc.lines[0].model_copy(update={"source_name": "新华社"})]})) != base_h
+    assert compute_script_approval_hash(sc.model_copy(update={"chapters": [sc.chapters[0].model_copy(update={"title": "新标题"})]})) != base_h
+
+    # Legacy v1 approval.json (no hash_version) returns clear upgrade hint
+    v1_rec = {"topic_id": "ep_v2", "stage": "script", "approved": True, "script_sha256": "legacy"}
+    ap_path.write_text(json.dumps(v1_rec, ensure_ascii=False), encoding="utf-8")
+    ok_v1, msg_v1 = check_script_approval(out_dir, sc)
+    assert not ok_v1
+    assert "v1 → v2" in msg_v1
+
+
+def test_p0_5_reuse_script_fail_fast_never_overwrites(tmp_path: Path, capsys) -> None:
+    brief, _ = _make_sample_brief_and_store(tmp_path / "rf_arch")
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "rf_out"
+    out_dir.mkdir(parents=True)
+
+    # 1. Missing script.json -> return 2
+    rc_missing = cli_main([
+        "produce", "--brief", str(brief_path), "--data-dir", str(tmp_path / "rf_arch"),
+        "--out-dir", str(out_dir), "--reuse-script", "--stage", "script",
+    ])
+    assert rc_missing == 2
+    err_missing = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert err_missing["error"] == "reuse_script_not_found"
+
+    # 2. Corrupt script.json -> return 2 and keep original bytes untouched
+    corrupt_bytes = "{broken json!!!"
+    sc_path = out_dir / "script.json"
+    sc_path.write_text(corrupt_bytes, encoding="utf-8")
+    rc_bad = cli_main([
+        "produce", "--brief", str(brief_path), "--data-dir", str(tmp_path / "rf_arch"),
+        "--out-dir", str(out_dir), "--reuse-script", "--stage", "script",
+    ])
+    assert rc_bad == 2
+    err_bad = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert err_bad["error"] == "reuse_script_invalid"
+    assert sc_path.read_text(encoding="utf-8") == corrupt_bytes
+
+
+def test_p0_5_import_vo_preserves_explicit_spoken_text(tmp_path: Path) -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript, sync_script_from_vo_lines
+
+    orig = VideoScript(
+        topic_id="spk_ep",
+        title="口播覆写测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·反倾销", "title": "反倾销复审"}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                display_text="应国内产业申请启动复审。", spoken_text="应国内产业申请启动复审。",
+                evidence_item_id="item_1", shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1", tts_group=1,
+                display_text="第一句展示", spoken_text="第一句展示",
+                evidence_item_id="item_1", shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=2, chapter_id="ep_t1", claim_id="C1", tts_group=1,
+                display_text="税率高达222.0%", spoken_text="税率高达222.0%",
+                evidence_item_id="item_1", shot_type="context_clean",
+            ),
+        ],
+    )
+    vo_path = tmp_path / "vo_lines.txt"
+    vo_path.write_text(
+        "# chapter: ep_t1\n"
+        "应国内产业申请启动复审。 || 根据国内产业申请启动复审。\n"
+        "第一句展示，税率高达222.0%。 || 第一句念法，税率高达百分之二百二十二。\n",
+        encoding="utf-8",
+    )
+    synced = sync_script_from_vo_lines(orig, vo_path)
+    assert synced.lines[0].display_text == "应国内产业申请启动复审。"
+    assert synced.lines[0].spoken_text == "根据国内产业申请启动复审。"
+    assert synced.lines[1].spoken_text == "第一句念法"
+    assert synced.lines[2].spoken_text == "税率高达百分之二百二十二。"
+
+
+def test_p0_5_skip_tts_timeline_mismatch_guard(tmp_path: Path, capsys) -> None:
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+
+    brief, store = _make_sample_brief_and_store(tmp_path / "st_arch")
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "st_out"
+    out_dir.mkdir(parents=True)
+    item_id = brief.claims[0].citations[0].item_id
+    sc = VideoScript(
+        topic_id="st_ep",
+        title="skip_tts守卫",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·测试", "title": brief.title}],
+        lines=[
+            ScriptLine(line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0, display_text="第一句。", spoken_text="第一句。", evidence_item_id=item_id),
+            ScriptLine(line_id=1, chapter_id="ep_t1", claim_id="C1", tts_group=1, display_text="第二句。", spoken_text="第二句。", evidence_item_id=item_id),
+        ],
+    )
+    (out_dir / "script.json").write_text(sc.model_dump_json(indent=2), encoding="utf-8")
+    (out_dir / "vo.wav").write_bytes(b"RIFFfake")
+    (out_dir / "timeline.json").write_text(
+        json.dumps({"duration": 2.0, "sentences": [{"a": 0.0, "b": 2.0, "text": "第一句。"}]}),
+        encoding="utf-8",
+    )
+    rc = cli_main([
+        "produce", "--brief", str(brief_path), "--data-dir", str(tmp_path / "st_arch"),
+        "--out-dir", str(out_dir), "--reuse-script", "--skip-approval-check",
+        "--skip-tts", "--stage", "audio",
+    ])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["error"] == "skip_tts_timeline_mismatch"
+    assert payload["vo_lines_count"] == 2
+    assert payload["timeline_sentences_count"] == 1
+
+
+def test_p0_5_rerender_passes_card_texts_remixes_stale_and_deterministic_mp4(tmp_path: Path) -> None:
+    import os
+    import time
+
+    out_dir = tmp_path / "rr_ep"
+    cards_dir = out_dir / "evidence_cards"
+    cards_dir.mkdir(parents=True)
+    (cards_dir / "c1.png").write_bytes(b"\x89PNG\r\n\x1a\nDEMO")
+    vo_mixed = out_dir / "vo_mixed.wav"
+    vo_raw = out_dir / "vo.wav"
+    vo_mixed.write_bytes(b"RIFFold")
+    vo_raw.write_bytes(b"RIFFnew")
+    now = time.time()
+    os.utime(vo_mixed, (now - 10, now - 10))
+    os.utime(vo_raw, (now, now))
+    # Alphabetically earlier mp4 must NOT be hijacked as default target
+    (out_dir / "aaa_backup.mp4").write_bytes(b"old")
+
+    manifest = {
+        "topic_id": "ep_target",
+        "images": {"c1": "data:image/png;base64,OLD"},
+        "card_texts": {"c1": "责任编辑：张三"},
+        "sentences": [],
+        "chapters": [],
+        "duration": 1.0,
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    seen: dict[str, Any] = {}
+
+    def _fake_mix(src_wav, dst_wav, mf, **kw):
+        seen["remixed"] = True
+        dst_wav.write_bytes(b"RIFFremixed")
+        return dst_wav
+
+    def _fake_render(mf, mp4_p, audio_p, **kw):
+        seen["mp4"] = Path(mp4_p).name
+        seen["audio"] = Path(audio_p).name
+        return mp4_p
+
+    with patch("citeline.produce.audio_sfx.mix_broadcast_sfx", side_effect=_fake_mix), patch(
+        "citeline.produce.renderer.render_video", side_effect=_fake_render
+    ):
+        rc = cli_main(["rerender", "--out-dir", str(out_dir)])
+    assert rc == 0
+    assert seen["remixed"] is True
+    assert seen["mp4"] == "ep_target.mp4"
+    assert seen["audio"] == "vo_mixed.wav"
+    updated = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert len(updated["visual_audit"]["dirty_text_warnings"]) == 1
+    assert updated["visual_audit"]["passed"] is False
+
 
 
 

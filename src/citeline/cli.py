@@ -545,7 +545,12 @@ def main(argv: list[str] | None = None) -> int:
             if script_path.is_file()
             else None
         )
-        visual_audit = audit_rendered_manifest(manifest_obj, script=script_obj, raise_on_critical=True)
+        visual_audit = audit_rendered_manifest(
+            manifest_obj,
+            script=script_obj,
+            card_texts=manifest_obj.get("card_texts"),
+            raise_on_critical=True,
+        )
         manifest_obj["visual_audit"] = visual_audit
         print(
             f"[rerender] 视觉防呆审计：passed={visual_audit['passed']} | "
@@ -557,11 +562,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        audio_wav = out_dir / "vo_mixed.wav"
-        if not audio_wav.is_file():
-            audio_wav = out_dir / "vo.wav"
-        existing_mp4s = sorted(out_dir.glob("*.mp4"))
-        target_mp4 = args.out_mp4 or (existing_mp4s[0] if existing_mp4s else (out_dir / f"{manifest_obj.get('topic_id', 'episode')}.mp4"))
+        vo_raw = out_dir / "vo.wav"
+        vo_mixed = out_dir / "vo_mixed.wav"
+        if vo_raw.is_file() and (not vo_mixed.is_file() or vo_raw.stat().st_mtime > vo_mixed.stat().st_mtime + 0.5):
+            from citeline.produce.audio_sfx import mix_broadcast_sfx
+
+            print("[rerender][WARN] 检测到 vo_mixed.wav 缺失或早于 vo.wav，正在重新混音...", file=sys.stderr, flush=True)
+            audio_wav = mix_broadcast_sfx(vo_raw, vo_mixed, manifest_obj)
+        elif vo_mixed.is_file():
+            audio_wav = vo_mixed
+        else:
+            audio_wav = vo_raw
+        target_mp4 = args.out_mp4 or (out_dir / f"{manifest_obj.get('topic_id', 'episode')}.mp4")
         render_video(
             manifest_obj,
             target_mp4,
@@ -1631,7 +1643,19 @@ def main(argv: list[str] | None = None) -> int:
         script_json_path = out_dir / "script.json"
         existing_vo_path = out_dir / "vo_lines.txt"
         reused_existing = False
-        if getattr(args, "reuse_script", False) and script_json_path.is_file():
+        if getattr(args, "reuse_script", False):
+            if not script_json_path.is_file():
+                print(
+                    json.dumps(
+                        {
+                            "error": "reuse_script_not_found",
+                            "path": str(script_json_path),
+                            "message": "已指定 --reuse-script，但未找到已有 script.json，已拒绝静默重生成。",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
             try:
                 from citeline.produce.scriptwriter import VideoScript, sync_script_from_vo_lines
 
@@ -1646,8 +1670,19 @@ def main(argv: list[str] | None = None) -> int:
                     print("[produce] 已按 --import-vo 将 vo_lines.txt 反向同步至 script.json。", file=sys.stderr, flush=True)
                 reused_existing = True
                 print("[produce] 复用已有编导口播稿 script.json（SSOT，跳过重复 LLM 编导）。", file=sys.stderr, flush=True)
-            except Exception:
-                reused_existing = False
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "error": "reuse_script_invalid",
+                            "path": str(script_json_path),
+                            "detail": str(exc),
+                            "message": "读取或同步已有 script.json 失败，已终止以防覆盖手改文稿。",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
 
         if not reused_existing:
             if len(briefs_and_stores) == 1:
@@ -1794,6 +1829,38 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 2
 
+        def _validate_skip_tts_artifacts(vp: Path, wav_p: Path, tl_p: Path) -> Optional[dict[str, Any]]:
+            if not wav_p.is_file():
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"已指定 --skip-tts，但音频文件不存在：{wav_p}",
+                }
+            if not tl_p.is_file():
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"已指定 --skip-tts，但时间轴文件不存在：{tl_p}",
+                }
+            try:
+                tl_obj = json.loads(tl_p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"时间轴文件解析失败：{tl_p}",
+                    "detail": str(exc),
+                }
+            tl_count = len(tl_obj.get("sentences") or [])
+            vo_count = len(
+                [ln for ln in vp.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            )
+            if tl_count != vo_count:
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"vo_lines.txt 非空句数（{vo_count}）与 timeline.json 句数（{tl_count}）不一致，已阻止复用过期配音。",
+                    "vo_lines_count": vo_count,
+                    "timeline_sentences_count": tl_count,
+                }
+            return None
+
         if args.stage == "audio":
             vo_wav = out_dir / "vo.wav"
             timeline_path = out_dir / "timeline.json"
@@ -1811,6 +1878,11 @@ def main(argv: list[str] | None = None) -> int:
                     pronunciation_dict_path=profile.pronunciation_dict_path,
                 )
                 print("[produce] (audio) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
+            else:
+                bad_tts = _validate_skip_tts_artifacts(vo_lines_path, vo_wav, timeline_path)
+                if bad_tts is not None:
+                    print(json.dumps(bad_tts, ensure_ascii=False))
+                    return 2
             wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
             print(
                 json.dumps(
@@ -1882,6 +1954,11 @@ def main(argv: list[str] | None = None) -> int:
                 pronunciation_dict_path=profile.pronunciation_dict_path,
             )
             print("[produce] (2/5) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
+        else:
+            bad_tts = _validate_skip_tts_artifacts(vo_lines_path, vo_wav, timeline_path)
+            if bad_tts is not None:
+                print(json.dumps(bad_tts, ensure_ascii=False))
+                return 2
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
         wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
 
@@ -1920,10 +1997,16 @@ def main(argv: list[str] | None = None) -> int:
 
         from citeline.produce.renderer import audit_rendered_manifest
 
+        manifest["card_texts"] = {
+            k: (a.rendered_text or a.quote or "")
+            for k, a in assets.items()
+            if (a.rendered_text or a.quote)
+        }
         visual_audit = audit_rendered_manifest(
             manifest,
             script=script,
             assets=assets,
+            card_texts=manifest["card_texts"],
             raise_on_critical=True,
         )
         manifest["visual_audit"] = visual_audit

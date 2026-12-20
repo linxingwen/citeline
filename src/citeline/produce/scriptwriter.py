@@ -2188,7 +2188,7 @@ def sync_script_from_vo_lines(
     valid_ch_ids = {ch.chapter_id for ch in script.chapters}
     cur_ch = default_ch
     has_chapter_markers = False
-    raw_entries: list[tuple[str, str, str]] = []
+    raw_entries: list[tuple[str, str, str, bool]] = []
     for raw in vo_lines_path.read_text(encoding="utf-8").splitlines():
         s = raw.strip()
         if not s:
@@ -2201,13 +2201,14 @@ def sync_script_from_vo_lines(
                     cur_ch = cand_ch
                     has_chapter_markers = True
             continue
-        if " || " in s:
+        has_explicit_spk = " || " in s
+        if has_explicit_spk:
             disp, spk = s.split(" || ", 1)
         else:
             disp, spk = s, _normalize_spoken_text(s)
         disp, spk = disp.strip(), spk.strip()
         if disp:
-            raw_entries.append((cur_ch, disp, spk or _normalize_spoken_text(disp)))
+            raw_entries.append((cur_ch, disp, spk or _normalize_spoken_text(disp), has_explicit_spk and bool(spk)))
     if not raw_entries:
         return script
 
@@ -2215,7 +2216,7 @@ def sync_script_from_vo_lines(
     # vo_lines.txt whose normalized text already matches script.lines, keep script untouched.
     if not has_chapter_markers and len(valid_ch_ids) > 1 and script.lines:
         _strip_punct = lambda txt: re.sub(r"[\s，。、；：！？“”‘’\"'《》（）()—–\-]", "", txt or "")
-        vo_flat = _strip_punct("".join(sp for _, _, sp in raw_entries))
+        vo_flat = _strip_punct("".join(sp for _, _, sp, _ in raw_entries))
         sc_flat = _strip_punct("".join(ln.spoken_text for ln in script.lines))
         sc_disp_flat = _strip_punct("".join(ln.display_text for ln in script.lines))
         if vo_flat and (vo_flat == sc_flat or vo_flat == sc_disp_flat):
@@ -2512,7 +2513,44 @@ def sync_script_from_vo_lines(
                 return True
         return False
 
-    for entry_idx, (ch_id, disp, spk) in enumerate(raw_entries):
+    def _split_spoken_to_clauses(spk: str, clauses: list[str]) -> list[str]:
+        n = len(clauses)
+        s_txt = spk.strip()
+        if n <= 1:
+            return [s_txt] if n == 1 else []
+        parts = [p.strip() for p in re.split(r"[，,；;]+", s_txt) if p.strip()]
+        if len(parts) == n:
+            return parts
+        parts2 = [p.strip() for p in _split_subtitle_clauses(s_txt) if p.strip()]
+        if len(parts2) == n:
+            return parts2
+        if len(s_txt) < n:
+            return [s_txt] + [""] * (n - 1)
+        weights = [max(1, len(c)) for c in clauses]
+        total_w = sum(weights)
+        cuts: list[int] = [0]
+        acc = 0
+        for i in range(n - 1):
+            acc += weights[i]
+            target = int(round(len(s_txt) * (acc / total_w)))
+            lo = cuts[-1] + 1
+            hi = len(s_txt) - (n - 1 - i)
+            target = max(lo, min(hi, target))
+            best = target
+            for d in range(1, 5):
+                for cand in (target + d, target - d):
+                    if lo <= cand <= hi and s_txt[cand - 1] in "，,；;、。！？：: ":
+                        best = cand
+                        break
+                if best != target:
+                    break
+            cuts.append(best)
+        cuts.append(len(s_txt))
+        return [s_txt[cuts[i] : cuts[i + 1]].strip() or s_txt[cuts[i] : cuts[i] + 1] for i in range(n)]
+
+    _norm_flat = lambda txt: re.sub(r"[\s，。、；：！？“”‘’\"'（）()]+", "", txt or "")
+
+    for entry_idx, (ch_id, disp, spk, has_explicit_spk) in enumerate(raw_entries):
         is_first = entry_idx == 0
         is_last = entry_idx == total_entries - 1
 
@@ -2523,12 +2561,20 @@ def sync_script_from_vo_lines(
             if disp.rstrip("。") == orig_disp and orig_grp[0].chapter_id == ch_id:
                 matched_grp = orig_grp
 
+        norm_disp_flat = _norm_flat(_normalize_spoken_text(disp))
+        spk_flat = _norm_flat(spk)
         if matched_grp is not None and not _has_awkward_split(matched_grp):
             clauses = [ln.display_text for ln in matched_grp]
             spokens = [ln.spoken_text for ln in matched_grp]
+            orig_spk_flat = _norm_flat("".join(spokens))
+            if has_explicit_spk and spk_flat and spk_flat != norm_disp_flat and spk_flat != orig_spk_flat:
+                spokens = _split_spoken_to_clauses(spk, clauses)
         else:
             clauses = _split_subtitle_clauses(disp)
-            spokens = [_normalize_spoken_text(c) for c in clauses]
+            if has_explicit_spk and spk_flat and spk_flat != norm_disp_flat:
+                spokens = _split_spoken_to_clauses(spk, clauses)
+            else:
+                spokens = [_normalize_spoken_text(c) for c in clauses]
 
         sentence_tmpl = _resolve_sentence_template(ch_id, disp, orig_grp=matched_grp)
         is_chapter_first = not updated_lines or updated_lines[-1].chapter_id != ch_id
@@ -3207,31 +3253,51 @@ def write_review_pack(
     return out_path
 
 
+APPROVAL_HASH_VERSION = 2
+
+
 def compute_script_approval_hash(script: VideoScript) -> str:
-    """Compute a stable SHA-256 digest of script display/spoken lines and chapter bindings."""
+    """Compute a stable SHA-256 digest (v2) covering chapters, lines, shot types, and card/source bindings."""
     import hashlib
 
-    payload = [
-        {
-            "chapter_id": ln.chapter_id,
-            "display_text": ln.display_text,
-            "spoken_text": ln.spoken_text,
-            "evidence_item_id": ln.evidence_item_id,
-            "highlight_quote": ln.highlight_quote,
-        }
-        for ln in script.lines
-    ]
+    payload = {
+        "hash_version": APPROVAL_HASH_VERSION,
+        "chapters": [
+            {
+                "chapter_id": ch.chapter_id,
+                "label": ch.label,
+                "title": ch.title,
+            }
+            for ch in script.chapters
+        ],
+        "lines": [
+            {
+                "chapter_id": ln.chapter_id,
+                "tts_group": ln.tts_group,
+                "shot_type": ln.shot_type,
+                "claim_id": ln.claim_id,
+                "evidence_item_id": ln.evidence_item_id,
+                "source_name": ln.source_name,
+                "visual_card_id": ln.visual_card_id,
+                "highlight_quote": ln.highlight_quote,
+                "display_text": ln.display_text,
+                "spoken_text": ln.spoken_text,
+            }
+            for ln in script.lines
+        ],
+    }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
 def write_script_approval(out_dir: Path, script: VideoScript, *, reviewer: str = "user") -> Path:
-    """Persist approval.json bound to the current script's SHA-256 digest."""
+    """Persist approval.json (v2) bound to the current script's SHA-256 digest."""
     from datetime import datetime, timezone
 
     out_dir.mkdir(parents=True, exist_ok=True)
     approval_path = out_dir / "approval.json"
     record = {
+        "hash_version": APPROVAL_HASH_VERSION,
         "topic_id": script.topic_id,
         "stage": "script",
         "approved": True,
@@ -3244,7 +3310,7 @@ def write_script_approval(out_dir: Path, script: VideoScript, *, reviewer: str =
 
 
 def check_script_approval(out_dir: Path, script: VideoScript) -> tuple[bool, str]:
-    """Verify approval.json exists and matches the current script SHA-256."""
+    """Verify approval.json exists, uses current hash_version, and matches the current script SHA-256."""
     approval_path = out_dir / "approval.json"
     if not approval_path.is_file():
         return False, f"未找到文稿审批记录 ({approval_path})，请先审阅 review_pack.md 并执行 --approve-script 放行后再渲染。"
@@ -3254,6 +3320,11 @@ def check_script_approval(out_dir: Path, script: VideoScript) -> tuple[bool, str
         return False, f"文稿审批记录损坏 ({approval_path})，请重新执行 --approve-script。"
     if not data.get("approved"):
         return False, "文稿尚未审批通过，请先确认文稿并执行 --approve-script。"
+    if int(data.get("hash_version") or 1) < APPROVAL_HASH_VERSION:
+        return (
+            False,
+            "文稿审批记录版本过旧（v1 → v2，已纳入分镜与图卡绑定校验），请重新审阅 review_pack.md 并执行 --approve-script 升级放行。",
+        )
     expected = compute_script_approval_hash(script)
     actual = str(data.get("script_sha256") or "")
     if actual != expected:
