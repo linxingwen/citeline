@@ -335,11 +335,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff"),
+        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets"),
         help="Commentary pipeline action",
     )
     p_comm.add_argument("--handoff-stage", choices=("script", "video"), default="script", help="Handoff sheet stage (for handoff)")
     p_comm.add_argument("--handoff-dir", type=Path, default=None, help="Optional output dir for commentary handoff sheets")
+    p_comm.add_argument("--spec", type=Path, default=None, help="Declarative cards_spec.yaml/json path (for build-assets)")
+    p_comm.add_argument("--force", action="store_true", help="Force re-capturing existing official_redline cards (for build-assets)")
+    p_comm.add_argument("--only", type=str, default=None, help="Rebuild only a single card_id (for build-assets)")
     p_comm.add_argument("--approval-stage", choices=("script", "review"), default="script", help="Approval gate stage (for approve)")
     p_comm.add_argument("--note", type=str, default="", help="Human approval note (for approve)")
     p_comm.add_argument("--skip-approval-check", action="store_true", help="Bypass approval.json gate (for automated tests / previews)")
@@ -1418,6 +1421,57 @@ def main(argv: list[str] | None = None) -> int:
             out_r = init_commentary_engine_retro(handoff_dir=hdir, episode_id=ep_dir.name)
             print(json.dumps({"ok": True, "stage": "video", "video_handoff": str(out_v), "engine_retro": str(out_r)}, ensure_ascii=False, indent=2))
             return 0
+
+        if args.commentary_action == "build-assets":
+            from citeline.commentary.spec_builder import (
+                build_cards_from_spec,
+                compile_storyboard_from_script,
+                load_cards_spec,
+            )
+
+            ep_dir = args.episode_dir
+            if ep_dir is None or not ep_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "build-assets 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            spec_p = args.spec or (ep_dir / "cards_spec.yaml")
+            if not spec_p.is_file():
+                spec_p = ep_dir / "cards_spec.json"
+            if not spec_p.is_file():
+                print(json.dumps({"ok": False, "error": f"未找到 cards_spec 文件: {spec_p}"}, ensure_ascii=False))
+                return 2
+            out_dir = args.out_dir or ep_dir
+            spec = load_cards_spec(spec_p)
+            sb_warnings: list[str] = []
+            sb_out: Optional[Path] = None
+            script_p = args.script
+            if script_p is None:
+                for cand in ("script_final_deai.md", "script_final.md", "script.md"):
+                    if (ep_dir / cand).is_file():
+                        script_p = ep_dir / cand
+                        break
+            if script_p is not None and script_p.is_file():
+                sb_out = args.storyboard or (out_dir / "storyboard.json")
+                _, sb_warnings = compile_storyboard_from_script(
+                    script_p,
+                    spec,
+                    out_storyboard=sb_out,
+                )
+            card_res = build_cards_from_spec(
+                spec,
+                out_dir=out_dir,
+                source_root=ep_dir,
+                force=bool(getattr(args, "force", False)),
+                only_id=getattr(args, "only", None),
+                run_gate=True,
+            )
+            payload = {
+                "ok": card_res["ok"],
+                "storyboard": str(sb_out) if sb_out else None,
+                "storyboard_warnings": sb_warnings,
+                **card_res,
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if payload["ok"] else 1
 
     if args.command == "gzh":
         from citeline.ops.wechat_mp import push_wechat_draft

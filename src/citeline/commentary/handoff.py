@@ -110,20 +110,23 @@ def _scan_watchwords_in_text(
 ) -> str:
     if not text:
         return "（未检出高危读音或英文代号）"
+    from citeline.commentary.audio import strip_script_anchors
+
+    scan_text = strip_script_anchors(text)
     hits: list[str] = []
     seen: set[str] = set()
     for w in watchwords:
-        cnt = text.count(w)
+        cnt = scan_text.count(w)
         if cnt > 0 and w not in seen:
             seen.add(w)
             hits.append(f"| `{w}` | {cnt} | 高危多音词 · 核对声调与连读 |")
     for rk in replacement_keys or []:
-        cnt = text.count(rk)
+        cnt = scan_text.count(rk)
         if cnt > 0 and rk not in seen:
             seen.add(rk)
             hits.append(f"| `{rk}` | {cnt} | 词典替字 · 核对替换自然度 |")
     code_counts: dict[str, int] = {}
-    for m in _ASCII_CODE_RE.finditer(text):
+    for m in _ASCII_CODE_RE.finditer(scan_text):
         tok = m.group(0)
         if tok in seen:
             continue
