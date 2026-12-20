@@ -549,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest_obj,
             script=script_obj,
             card_texts=manifest_obj.get("card_texts"),
+            card_dom_audits=manifest_obj.get("card_dom_audits"),
             raise_on_critical=True,
         )
         manifest_obj["visual_audit"] = visual_audit
@@ -2057,6 +2058,7 @@ def main(argv: list[str] | None = None) -> int:
             assets,
             profile=profile,
             host_avatar_path=eff_host_avatar,
+            skip_dwell_stabilize=True,
         )
         if not getattr(args, "no_align_whisper", False):
             try:
@@ -2077,18 +2079,30 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 print(f"[produce] Faster-Whisper 字幕精对齐跳过（{exc}），沿用字重比例切分。", file=sys.stderr, flush=True)
 
-        from citeline.produce.renderer import audit_rendered_manifest
+        from citeline.produce.renderer import audit_rendered_manifest, stabilize_manifest_dwell_times
+
+        # Stabilize shot dwell times AFTER subtitle alignment so final cut boundaries reflect real speech
+        manifest = stabilize_manifest_dwell_times(
+            manifest,
+            available_assets=set(assets.keys()),
+        )
 
         manifest["card_texts"] = {
             k: (a.rendered_text or a.quote or "")
             for k, a in assets.items()
             if (a.rendered_text or a.quote)
         }
+        manifest["card_dom_audits"] = {
+            k: a.dom_audit
+            for k, a in assets.items()
+            if getattr(a, "dom_audit", None)
+        }
         visual_audit = audit_rendered_manifest(
             manifest,
             script=script,
             assets=assets,
             card_texts=manifest["card_texts"],
+            card_dom_audits=manifest["card_dom_audits"],
             raise_on_critical=True,
         )
         manifest["visual_audit"] = visual_audit

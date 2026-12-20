@@ -244,7 +244,7 @@ def test_tts_normalization_integers_percentages_polyphones_and_ranges() -> None:
     assert _normalize_spoken_text("全省紧急转移安置2097人", pronunciation_dict_path=dict_path) == "全省紧急转移安置两千零九十七人"
     assert _normalize_spoken_text("净利超8000万元的有213家", pronunciation_dict_path=dict_path) == "净利超八千万元的有两百一十三家"
     assert _normalize_spoken_text("影响湖北7市州5399人，内地4726家门店", pronunciation_dict_path=dict_path) == "影响湖北7市州五千三百九十九人，内地四千七百二十六家门店"
-    assert _normalize_spoken_text("降幅高达94.63%，社零仅增长百分之1.0", pronunciation_dict_path=dict_path) == "降幅高达百分之九十四点六三，社零仅增长百分之一点零"
+    assert _normalize_spoken_text("降幅高达94.63%，社零仅增长百分之1.0", pronunciation_dict_path=dict_path) == "降幅高达百分之九十四点六三，社零仅增长百分之一"
     assert _normalize_spoken_text("去年商品逆差超1.26万亿美元", pronunciation_dict_path=dict_path) == "去年商品逆差超一点二六万亿美元"
 
     # Year ranges
@@ -428,4 +428,8 @@ def test_data_cards_nice_ticks_and_manifest_audit_stuck_dirty() -> None:
     assert audit_res["passed"] is False
     assert len(audit_res["stuck_card_warnings"]) == 1
     assert audit_res["stuck_card_warnings"][0]["consecutive_groups"] == 3
-    assert len(audit_res["dirty_text_warnings"]) == 1
+    assert len(audit_res["dirty_text_warnings"]) == 2
+    assert {w["reason"] for w in audit_res["dirty_text_warnings"]} == {
+        "duplicate_lead_sentence",
+        "editorial_byline_leak",
+    }

@@ -2129,6 +2129,65 @@ def test_p1_3_editorial_css_quote_split_clean_budget_and_neighbor_filter() -> No
     assert "justify-content: safe center;" in ev_html
 
 
+def test_p1_4_vcard_dwell_protection_dirty_mask_fix_and_dom_audit() -> None:
+    from citeline.produce.evidence_shot import _card_audit_text_for_clean
+    from citeline.produce.renderer import (
+        _stabilize_shot_dwell_times,
+        audit_rendered_manifest,
+        stabilize_manifest_dwell_times,
+    )
+
+    # 1. vcard_* runs must never be swallowed by adjacent text runs (even if < 4.5s)
+    sents = [
+        {"i": 0, "chapter_id": "ep_t1", "claim_id": "C1", "tts_group": 0, "a": 0.0, "b": 6.0, "asset_key": "clean_a", "shot_type": "context_clean", "text": "前句"},
+        {"i": 1, "chapter_id": "ep_t1", "claim_id": "C1", "tts_group": 1, "a": 6.0, "b": 8.0, "asset_key": "vcard_chart1", "shot_type": "context_clean", "text": "图卡句"},
+        {"i": 2, "chapter_id": "ep_t1", "claim_id": "C1", "tts_group": 2, "a": 8.0, "b": 10.0, "asset_key": "clean_a", "shot_type": "context_clean", "text": "短尾句"},
+    ]
+    stab = _stabilize_shot_dwell_times(sents, min_dwell_sec=4.5, available_assets={"clean_a", "vcard_chart1"})
+    assert stab[1]["asset_key"] == "vcard_chart1"
+    # Short adjacent line must NOT be absorbed INTO vcard_chart1 either
+    assert stab[2]["asset_key"] == "clean_a"
+
+    mf = stabilize_manifest_dwell_times({"images": {"clean_a": "", "vcard_chart1": ""}, "sentences": sents})
+    assert mf["sentences"][1]["asset_key"] == "vcard_chart1"
+
+    # 2. _card_audit_text_for_clean includes filtered neighbor context for dirty-text scanning
+    item = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.CENTRAL_MEDIA,
+        source_name="新京报",
+        published_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        url="https://example.com/p14",
+        title="测试标题",
+        raw_text="核心段落提到尊界制动踏板支架召回25321辆。\n后续段落继续说明尊界制动踏板支架召回25321辆进展 责任编辑：王五。",
+    )
+    audit_txt = _card_audit_text_for_clean(item, "核心段落提到尊界制动踏板支架召回25321辆。")
+    assert "后续段落继续说明尊界制动踏板支架召回25321辆进展" in audit_txt
+
+    # 3. Duplicate lead AND byline leak must BOTH be reported (no elif masking) + DOM audit fields aggregated
+    dup_byline = "这是完全重复的导语测试内容。这是完全重复的导语测试内容。 责任编辑：张三"
+    report = audit_rendered_manifest(
+        {"sentences": [], "chapters": []},
+        card_texts={"card_dirty": dup_byline},
+        card_dom_audits={
+            "card_ov": {"overflow": True, "final_font_size": 18},
+            "card_hl": {"missing_highlight": True},
+            "card_or": {"orphan_last_line": True, "final_font_size": 24},
+            "card_em": {"empty_card": True},
+        },
+    )
+    reasons = {d["reason"] for d in report["dirty_text_warnings"]}
+    assert "duplicate_lead_sentence" in reasons
+    assert "editorial_byline_leak" in reasons
+    assert len(report["overflow_warnings"]) == 1
+    assert len(report["missing_highlight_warnings"]) == 1
+    assert len(report["orphan_line_warnings"]) == 1
+    assert len(report["empty_card_warnings"]) == 1
+    assert report["passed"] is False
+
+
+
 
 
 

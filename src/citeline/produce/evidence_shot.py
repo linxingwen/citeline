@@ -6,12 +6,13 @@ import base64
 import hashlib
 import html
 import io
+import json
 import math
 import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from citeline.schema.models import InvestigationBrief, UnifiedItem
 from citeline.storage.archive import ArchiveStore
@@ -31,6 +32,19 @@ class EvidenceCardAsset(BaseModel):
     capture_mode: Literal["live_webpage", "rendered_card"] = "rendered_card"
     is_transparent: bool = False
     rendered_text: str = ""
+    dom_audit: dict[str, Any] = Field(default_factory=dict)
+
+
+def _load_card_dom_audit(png_path: Path) -> dict[str, Any]:
+    """Load persisted `<png>.audit.json` DOM audit sidecar if present."""
+    sidecar = png_path.with_suffix(".png.audit.json")
+    if not sidecar.is_file():
+        return {}
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def is_png_transparent_floating(png_path: Path) -> bool:
@@ -2535,14 +2549,32 @@ def _card_audit_text_for_clean(
     *,
     normalize_to_simplified: bool = True,
 ) -> str:
-    """Return the cleaned consumer-side text that actually appears on a clean contextual card."""
+    """Return the cleaned consumer-side text (focus + filtered prev/next neighbor ctx) appearing on a clean card."""
     if item is None:
         return _clean_editorial_text(focus_paragraph or "")
-    if focus_paragraph:
-        return _clean_editorial_text(_to_simplified_zh(focus_paragraph, enabled=normalize_to_simplified))
     title = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
     paras = _split_article_paragraphs(_to_simplified_zh(item.raw_text or "", enabled=normalize_to_simplified), title)
-    return paras[0] if paras else _clean_editorial_text(item.raw_text or "")
+    focus_raw = _to_simplified_zh(focus_paragraph or "", enabled=normalize_to_simplified).strip()
+    prev_ctx = ""
+    next_ctx = ""
+    if focus_raw:
+        lead_raw = _clean_editorial_text(focus_raw)
+        p_idx: Optional[int] = None
+        norm_focus = _RELAXED_STRIP_RE.sub("", focus_raw)
+        for idx, p in enumerate(paras):
+            if p == focus_raw or _RELAXED_STRIP_RE.sub("", p) == norm_focus:
+                p_idx = idx
+                break
+        if p_idx is not None and len(lead_raw) < 135:
+            if p_idx > 0 and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1]):
+                prev_ctx = _short_context_excerpt(paras[p_idx - 1], from_end=True, max_chars=56)
+            if len(lead_raw) + len(prev_ctx) < 160 and p_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1]):
+                next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=56)
+        return " ".join(x for x in (prev_ctx, lead_raw, next_ctx) if x).strip()
+    lead_raw = paras[0] if paras else _clean_editorial_text(item.raw_text or "")
+    if len(lead_raw) < 135 and len(paras) >= 2 and _is_related_neighbor_paragraph(lead_raw, paras[1]):
+        next_ctx = _short_context_excerpt(paras[1], from_end=False, max_chars=56)
+    return " ".join(x for x in (lead_raw, next_ctx) if x).strip()
 
 
 def _compute_continuation_card_keys(
@@ -3026,6 +3058,7 @@ def capture_evidence_cards(
                 capture_mode=default_cached_mode,
                 is_transparent=is_png_transparent_floating(p),
                 rendered_text=_card_audit_text_for_quote(item, quote, normalize_to_simplified=eff_simp),
+                dom_audit=_load_card_dom_audit(p),
             )
         for ck, (item_id, matched_para, depth_level) in clean_targets.items():
             item = store.get(item_id)
@@ -3041,6 +3074,7 @@ def capture_evidence_cards(
                 capture_mode=default_cached_mode,
                 is_transparent=is_png_transparent_floating(c_png),
                 rendered_text=_card_audit_text_for_clean(item, matched_para, normalize_to_simplified=eff_simp),
+                dom_audit=_load_card_dom_audit(c_png),
             )
         for item_id, depth_level in base_item_depths.items():
             item = store.get(item_id)
@@ -3186,18 +3220,21 @@ def capture_evidence_cards(
                         normalize_to_simplified=eff_simp,
                         continuation=is_cont,
                     )
+                dom_audit: dict[str, Any] = {}
                 if not already_done and (
                     force_recapture
                     or key in overrides
                     or not is_editorial_card_cache_fresh(png_path, card_html, transparent=is_cont)
                 ):
-                    _render_html_2x_png(
+                    dom_audit = _render_html_2x_png(
                         card_page,
                         card_html,
                         png_path,
                         transparent=is_cont,
                         expect_highlight=bool((quote or "").strip()),
                     )
+                else:
+                    dom_audit = _load_card_dom_audit(png_path)
                 if _rendered_keys is not None:
                     _rendered_keys.add(key)
                 assets[key] = EvidenceCardAsset(
@@ -3211,6 +3248,7 @@ def capture_evidence_cards(
                     capture_mode="rendered_card",
                     is_transparent=is_cont,
                     rendered_text=_card_audit_text_for_quote(item, quote, normalize_to_simplified=eff_simp),
+                    dom_audit=dom_audit,
                 )
 
             for ck, (item_id, matched_para, depth_level) in clean_targets.items():
@@ -3229,11 +3267,14 @@ def capture_evidence_cards(
                         normalize_to_simplified=eff_simp,
                         continuation=is_cont,
                     )
+                c_dom_audit: dict[str, Any] = {}
                 if not already_done and (
                     force_recapture
                     or not is_editorial_card_cache_fresh(c_png, clean_html, transparent=is_cont)
                 ):
-                    _render_html_2x_png(card_page, clean_html, c_png, transparent=is_cont)
+                    c_dom_audit = _render_html_2x_png(card_page, clean_html, c_png, transparent=is_cont)
+                else:
+                    c_dom_audit = _load_card_dom_audit(c_png)
                 if _rendered_keys is not None:
                     _rendered_keys.add(ck)
                 assets[ck] = EvidenceCardAsset(
@@ -3247,6 +3288,7 @@ def capture_evidence_cards(
                     capture_mode="rendered_card",
                     is_transparent=is_cont,
                     rendered_text=_card_audit_text_for_clean(item, matched_para, normalize_to_simplified=eff_simp),
+                    dom_audit=c_dom_audit,
                 )
 
             if brief.visual_cards:
