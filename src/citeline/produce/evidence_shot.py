@@ -2751,11 +2751,11 @@ def capture_evidence_cards(
                 need_browser = True
                 break
     if not need_browser and brief.visual_cards:
-        from citeline.produce.data_cards import make_visual_card_asset_key
+        from citeline.produce.data_cards import is_visual_card_cache_fresh, make_visual_card_asset_key
 
         for vspec in brief.visual_cards:
             vpng = out_dir / f"{make_visual_card_asset_key(vspec.card_id)}.png"
-            if not vpng.is_file() or vpng.stat().st_size <= 1024:
+            if not is_visual_card_cache_fresh(vpng, vspec, profile=profile):
                 need_browser = True
                 break
 
@@ -2997,12 +2997,16 @@ def capture_evidence_cards(
                 )
 
             if brief.visual_cards:
-                from citeline.produce.data_cards import make_visual_card_asset_key, render_data_card_png
+                from citeline.produce.data_cards import (
+                    is_visual_card_cache_fresh,
+                    make_visual_card_asset_key,
+                    render_data_card_png,
+                )
 
                 for vspec in brief.visual_cards:
                     vkey = make_visual_card_asset_key(vspec.card_id)
                     vpng = out_dir / f"{vkey}.png"
-                    if force_recapture or not vpng.is_file() or vpng.stat().st_size <= 1024:
+                    if force_recapture or not is_visual_card_cache_fresh(vpng, vspec, profile=profile):
                         render_data_card_png(vspec, vpng, profile=profile, card_page=card_page)
                     assets[vkey] = EvidenceCardAsset(
                         asset_key=vkey,
@@ -3337,12 +3341,16 @@ def capture_evidence_cards(
                         pass
 
         if brief.visual_cards:
-            from citeline.produce.data_cards import make_visual_card_asset_key, render_data_card_png
+            from citeline.produce.data_cards import (
+                is_visual_card_cache_fresh,
+                make_visual_card_asset_key,
+                render_data_card_png,
+            )
 
             for vspec in brief.visual_cards:
                 vkey = make_visual_card_asset_key(vspec.card_id)
                 vpng = out_dir / f"{vkey}.png"
-                if force_recapture or not vpng.is_file() or vpng.stat().st_size <= 1024:
+                if force_recapture or not is_visual_card_cache_fresh(vpng, vspec, profile=profile):
                     render_data_card_png(vspec, vpng, profile=profile, card_page=card_page)
                 assets[vkey] = EvidenceCardAsset(
                     asset_key=vkey,

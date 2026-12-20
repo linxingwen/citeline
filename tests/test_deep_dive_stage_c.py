@@ -320,3 +320,60 @@ def test_deep_dive_end_to_end_inquiry_script_and_manifest_binding(tmp_path: Path
     manifest = build_render_manifest(script, fake_timeline, assets, profile=DEEP_DIVE_PROFILE)
     assert vkey in manifest["images"]
     assert any(s["asset_key"] == vkey for s in manifest["sentences"])
+
+
+def test_visual_card_sha1_sidecar_invalidates_stale_cache(tmp_path: Path) -> None:
+    from citeline.produce.data_cards import (
+        compute_visual_card_spec_hash,
+        is_visual_card_cache_fresh,
+    )
+
+    spec = VisualDataCardSpec(
+        card_id="tariff_refund",
+        card_type="bar_chart",
+        title="美国关税退款账本",
+        subtitle="单位：亿美元（不含利息）",
+        source_attribution="信源：联合早报",
+        supporting_claim_ids=["C1"],
+        series=[
+            {"label": "总征收", "value": 1660.0, "unit": "亿美元"},
+            {"label": "已退还", "value": 1380.0, "unit": "亿美元"},
+        ],
+    )
+    key = make_visual_card_asset_key(spec.card_id)
+    assert key == "vcard_tariff_refund"
+    png = tmp_path / f"{key}.png"
+    sidecar = png.with_suffix(".png.sha1")
+
+    assert not is_visual_card_cache_fresh(png, spec, profile=REFERENCE_PROFILE)
+    render_data_card_png(spec, png, profile=REFERENCE_PROFILE, card_page=None)
+    assert png.is_file()
+    assert sidecar.is_file()
+    assert sidecar.read_text(encoding="utf-8").strip() == compute_visual_card_spec_hash(spec, profile=REFERENCE_PROFILE)
+    assert is_visual_card_cache_fresh(png, spec, profile=REFERENCE_PROFILE)
+
+    # Theme change invalidates cache
+    assert not is_visual_card_cache_fresh(png, spec, profile=DEEP_DIVE_PROFILE)
+
+    # Subtitle edit invalidates cache
+    spec_sub = spec.model_copy(update={"subtitle": "单位：亿美元（是否含息待明确）"})
+    assert not is_visual_card_cache_fresh(png, spec_sub, profile=REFERENCE_PROFILE)
+
+    # Series value edit invalidates cache
+    spec_val = spec.model_copy(
+        update={
+            "series": [
+                {"label": "总征收", "value": 1660.0, "unit": "亿美元"},
+                {"label": "已退还", "value": 1400.0, "unit": "亿美元"},
+            ]
+        }
+    )
+    assert not is_visual_card_cache_fresh(png, spec_val, profile=REFERENCE_PROFILE)
+
+    # Re-render refreshes sidecar
+    render_data_card_png(spec_sub, png, profile=REFERENCE_PROFILE, card_page=None)
+    assert is_visual_card_cache_fresh(png, spec_sub, profile=REFERENCE_PROFILE)
+
+    # Missing sidecar (legacy PNG) invalidates cache
+    sidecar.unlink()
+    assert not is_visual_card_cache_fresh(png, spec_sub, profile=REFERENCE_PROFILE)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import json
 import math
 from pathlib import Path
 from typing import Any, Optional
@@ -67,6 +69,37 @@ def _common_series_unit(series: list[dict[str, Any]]) -> str:
 def make_visual_card_asset_key(card_id: str) -> str:
     """Stable asset key for a rendered VisualDataCardSpec PNG."""
     return f"vcard_{card_id}"
+
+
+def compute_visual_card_spec_hash(
+    spec: VisualDataCardSpec,
+    profile: Optional[ShowProfile] = None,
+) -> str:
+    """Compute a stable SHA-1 digest of a VisualDataCardSpec and visual theme."""
+    payload = {
+        "spec": spec.model_dump(mode="json"),
+        "visual_theme": profile.visual_theme if profile else "deep_dive_night",
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha1(raw).hexdigest()
+
+
+def is_visual_card_cache_fresh(
+    png_path: Path,
+    spec: VisualDataCardSpec,
+    profile: Optional[ShowProfile] = None,
+) -> bool:
+    """Return True iff png_path exists, is non-trivial, and matches the .png.sha1 sidecar."""
+    if not png_path.is_file() or png_path.stat().st_size <= 1024:
+        return False
+    sidecar = png_path.with_suffix(".png.sha1")
+    if not sidecar.is_file():
+        return False
+    try:
+        recorded = sidecar.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return recorded == compute_visual_card_spec_hash(spec, profile=profile)
 
 
 def _theme_tokens(profile: Optional[ShowProfile]) -> dict[str, str]:
@@ -440,5 +473,8 @@ def render_data_card_png(
         html_str = build_data_card_html(spec, profile=profile)
         card_page.set_content(html_str, wait_until="load")
         card_page.screenshot(path=str(png_path))
-        return png_path
-    return _render_pillow_fallback(spec, png_path, profile)
+    else:
+        _render_pillow_fallback(spec, png_path, profile)
+    sidecar = png_path.with_suffix(".png.sha1")
+    sidecar.write_text(compute_visual_card_spec_hash(spec, profile=profile), encoding="utf-8")
+    return png_path
