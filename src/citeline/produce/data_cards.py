@@ -66,6 +66,9 @@ def _common_series_unit(series: list[dict[str, Any]]) -> str:
     return html.escape(next(iter(units))) if len(units) == 1 else ""
 
 
+DATA_CARD_RENDER_VERSION = 2
+
+
 def make_visual_card_asset_key(card_id: str) -> str:
     """Stable asset key for a rendered VisualDataCardSpec PNG."""
     return f"vcard_{card_id}"
@@ -75,8 +78,9 @@ def compute_visual_card_spec_hash(
     spec: VisualDataCardSpec,
     profile: Optional[ShowProfile] = None,
 ) -> str:
-    """Compute a stable SHA-1 digest of a VisualDataCardSpec and visual theme."""
+    """Compute a stable SHA-1 digest of a VisualDataCardSpec, visual theme, and render version."""
     payload = {
+        "render_version": DATA_CARD_RENDER_VERSION,
         "spec": spec.model_dump(mode="json"),
         "visual_theme": profile.visual_theme if profile else "deep_dive_night",
     }

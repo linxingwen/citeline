@@ -377,3 +377,38 @@ def test_visual_card_sha1_sidecar_invalidates_stale_cache(tmp_path: Path) -> Non
     # Missing sidecar (legacy PNG) invalidates cache
     sidecar.unlink()
     assert not is_visual_card_cache_fresh(png, spec_sub, profile=REFERENCE_PROFILE)
+
+
+def test_render_version_constants_invalidate_data_and_editorial_caches(tmp_path: Path, monkeypatch) -> None:
+    import citeline.produce.data_cards as dc_mod
+    import citeline.produce.evidence_shot as es_mod
+
+    spec = VisualDataCardSpec(
+        card_id="ver_card",
+        card_type="bar_chart",
+        title="版本校验",
+        subtitle="单位：%",
+        source_attribution="信源：国家统计局",
+        supporting_claim_ids=["C1"],
+        series=[{"label": "A", "value": 10.0, "unit": "%"}],
+    )
+    h_v1 = dc_mod.compute_visual_card_spec_hash(spec, profile=REFERENCE_PROFILE)
+    monkeypatch.setattr(dc_mod, "DATA_CARD_RENDER_VERSION", dc_mod.DATA_CARD_RENDER_VERSION + 1)
+    h_v2 = dc_mod.compute_visual_card_spec_hash(spec, profile=REFERENCE_PROFILE)
+    assert h_v1 != h_v2
+
+    # Editorial HTML cache sidecar check (fake PNG > 1024 bytes, non-transparent RGB)
+    ed_png = tmp_path / "ed_card.png"
+    img = Image.new("RGB", (64, 64), (255, 255, 255))
+    img.save(ed_png, format="PNG")
+    # Pad PNG comment bytes? Just create 128x128 noisy RGB PNG > 1024 bytes
+    ed_png.write_bytes(ed_png.read_bytes() + b"\x00" * 1200)
+    html_v1 = "<html><style>.x{font-size:24px}</style><body>hi</body></html>"
+    html_v2 = "<html><style>.x{font-size:22px}</style><body>hi</body></html>"
+    eh1 = es_mod.compute_editorial_card_hash(html_v1, transparent=False)
+    ed_png.with_suffix(".png.sha1").write_text(eh1, encoding="utf-8")
+    assert es_mod.is_editorial_card_cache_fresh(ed_png, html_v1, transparent=False) is True
+    assert es_mod.is_editorial_card_cache_fresh(ed_png, html_v2, transparent=False) is False
+    monkeypatch.setattr(es_mod, "EDITORIAL_CARD_RENDER_VERSION", es_mod.EDITORIAL_CARD_RENDER_VERSION + 1)
+    assert es_mod.is_editorial_card_cache_fresh(ed_png, html_v1, transparent=False) is False
+

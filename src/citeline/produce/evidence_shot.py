@@ -2234,6 +2234,36 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
+EDITORIAL_CARD_RENDER_VERSION = 2
+
+
+def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:
+    """Compute a stable SHA-1 digest over render version, transparency mode, and HTML payload."""
+    payload = f"v{EDITORIAL_CARD_RENDER_VERSION}|t={int(bool(transparent))}|{html_str}".encode("utf-8")
+    return hashlib.sha1(payload).hexdigest()
+
+
+def is_editorial_card_cache_fresh(
+    png_path: Path,
+    html_str: str,
+    *,
+    transparent: bool = False,
+) -> bool:
+    """Return True iff png_path exists, matches transparency mode, and matches its .png.sha1 sidecar."""
+    if not png_path.is_file() or png_path.stat().st_size <= 1024:
+        return False
+    if is_png_transparent_floating(png_path) != bool(transparent):
+        return False
+    sidecar = png_path.with_suffix(".png.sha1")
+    if not sidecar.is_file():
+        return False
+    try:
+        recorded = sidecar.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return recorded == compute_editorial_card_hash(html_str, transparent=transparent)
+
+
 def _render_html_2x_png(
     card_page_2x: Any,
     html_str: str,
@@ -2251,6 +2281,10 @@ def _render_html_2x_png(
         im = im.resize((1320, 660), Image.Resampling.LANCZOS)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     im.save(out_png, format="PNG")
+    out_png.with_suffix(".png.sha1").write_text(
+        compute_editorial_card_hash(html_str, transparent=transparent),
+        encoding="utf-8",
+    )
 
 
 def _chapter_primary_item_map(
@@ -2716,26 +2750,54 @@ def capture_evidence_cards(
         by_item.setdefault(it_id, [])
 
     # Fast-path: if every required evidence card, clean card, and visual card is already cached on disk
-    # AND its transparency state matches continuation_keys, skip launching Playwright/msedge completely.
+    # AND its sidecar SHA-1 + transparency state match, skip launching Playwright/msedge completely.
+    pre_target_html: dict[str, str] = {}
+    pre_clean_html: dict[str, str] = {}
     need_browser = force_recapture or bool(overrides)
     if not need_browser:
-        for k in targets:
+        for k, (item_id, quote, depth_level, statement) in targets.items():
             p = out_dir / f"{k}.png"
-            if not p.is_file() or p.stat().st_size <= 1024:
-                need_browser = True
-                break
-            if eff_mode == "editorial_html" and is_png_transparent_floating(p) != (k in continuation_keys):
-                need_browser = True
-                break
+            if eff_mode == "editorial_html":
+                is_cont = k in continuation_keys
+                item = store.get(item_id)
+                card_html = build_evidence_card_html(
+                    item,
+                    quote,
+                    depth_level,
+                    claim_statement=statement,
+                    normalize_to_simplified=eff_simp,
+                    continuation=is_cont,
+                )
+                pre_target_html[k] = card_html
+                if not is_editorial_card_cache_fresh(p, card_html, transparent=is_cont):
+                    need_browser = True
+                    break
+            else:
+                if not p.is_file() or p.stat().st_size <= 1024:
+                    need_browser = True
+                    break
     if not need_browser:
-        for ck in clean_targets:
+        for ck, (item_id, matched_para, _depth_level) in clean_targets.items():
             c_png = out_dir / f"{ck}.png"
-            if not c_png.is_file() or c_png.stat().st_size <= 1024:
-                need_browser = True
-                break
-            if eff_mode == "editorial_html" and is_png_transparent_floating(c_png) != (ck in continuation_keys):
-                need_browser = True
-                break
+            if eff_mode == "editorial_html":
+                is_cont = ck in continuation_keys
+                item = store.get(item_id)
+                src_name = item.source_name if item else "公开信源"
+                clean_html = build_clean_card_html(
+                    item,
+                    source_name=src_name,
+                    focus_paragraph=matched_para,
+                    normalize_to_simplified=eff_simp,
+                    continuation=is_cont,
+                )
+                pre_clean_html[ck] = clean_html
+                if not is_editorial_card_cache_fresh(c_png, clean_html, transparent=is_cont):
+                    need_browser = True
+                    break
+            else:
+                if not c_png.is_file() or c_png.stat().st_size <= 1024:
+                    need_browser = True
+                    break
     if not need_browser and eff_fetch_photos:
         for item_id in news_photo_item_ids:
             item = store.get(item_id)
@@ -2929,13 +2991,8 @@ def capture_evidence_cards(
                 png_path = out_dir / f"{key}.png"
                 is_cont = key in eff_continuation_keys
                 already_done = _rendered_keys is not None and key in _rendered_keys
-                if not already_done and (
-                    force_recapture
-                    or key in overrides
-                    or not png_path.is_file()
-                    or png_path.stat().st_size <= 1024
-                    or is_png_transparent_floating(png_path) != is_cont
-                ):
+                card_html = pre_target_html.get(key) if is_cont == (key in continuation_keys) else None
+                if card_html is None:
                     card_html = build_evidence_card_html(
                         item,
                         quote,
@@ -2944,6 +3001,11 @@ def capture_evidence_cards(
                         normalize_to_simplified=eff_simp,
                         continuation=is_cont,
                     )
+                if not already_done and (
+                    force_recapture
+                    or key in overrides
+                    or not is_editorial_card_cache_fresh(png_path, card_html, transparent=is_cont)
+                ):
                     _render_html_2x_png(card_page, card_html, png_path, transparent=is_cont)
                 if _rendered_keys is not None:
                     _rendered_keys.add(key)
@@ -2967,12 +3029,8 @@ def capture_evidence_cards(
                 c_png = out_dir / f"{ck}.png"
                 is_cont = ck in eff_continuation_keys
                 already_done = _rendered_keys is not None and ck in _rendered_keys
-                if not already_done and (
-                    force_recapture
-                    or not c_png.is_file()
-                    or c_png.stat().st_size <= 1024
-                    or is_png_transparent_floating(c_png) != is_cont
-                ):
+                clean_html = pre_clean_html.get(ck) if is_cont == (ck in continuation_keys) else None
+                if clean_html is None:
                     clean_html = build_clean_card_html(
                         item,
                         source_name=source_name,
@@ -2980,6 +3038,10 @@ def capture_evidence_cards(
                         normalize_to_simplified=eff_simp,
                         continuation=is_cont,
                     )
+                if not already_done and (
+                    force_recapture
+                    or not is_editorial_card_cache_fresh(c_png, clean_html, transparent=is_cont)
+                ):
                     _render_html_2x_png(card_page, clean_html, c_png, transparent=is_cont)
                 if _rendered_keys is not None:
                     _rendered_keys.add(ck)
