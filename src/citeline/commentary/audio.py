@@ -368,6 +368,36 @@ def split_prosodic_chunks(paragraph: str, max_tts_len: int = 72) -> list[tuple[s
     return out
 
 
+_ANCHOR_LINE_RE = re.compile(r"^\s*<!--\s*(CARD|CHAPTER)\s*:\s*(.*?)\s*-->\s*$", re.IGNORECASE)
+_ANCHOR_FOCUS_RE = re.compile(r"\bfocus\s*=\s*(true|false)\b", re.IGNORECASE)
+
+
+def parse_anchor_line(line: str) -> tuple[str, str, bool | None] | None:
+    """Parse ``<!-- CARD: id [focus=true|false] -->`` or ``<!-- CHAPTER: label -->``."""
+    m = _ANCHOR_LINE_RE.match(line or "")
+    if not m:
+        return None
+    kind = m.group(1).upper()
+    payload = m.group(2).strip()
+    if kind == "CHAPTER":
+        return ("CHAPTER", payload, None)
+    focus_override: bool | None = None
+    fm = _ANCHOR_FOCUS_RE.search(payload)
+    if fm:
+        focus_override = fm.group(1).lower() == "true"
+        payload = _ANCHOR_FOCUS_RE.sub("", payload).strip()
+    card_id = payload.split()[0].strip() if payload else ""
+    if not card_id:
+        return None
+    return ("CARD", card_id, focus_override)
+
+
+def strip_script_anchors(text: str) -> str:
+    """Remove standalone ``<!-- CARD/CHAPTER: ... -->`` anchor lines while keeping body text intact."""
+    kept = [ln for ln in (text or "").splitlines() if not _ANCHOR_LINE_RE.match(ln)]
+    return "\n".join(kept)
+
+
 def parse_dual_host_script(
     script_md: Path,
     *,
@@ -378,30 +408,108 @@ def parse_dual_host_script(
     max_tts_len: int = 72,
     extra_replacements: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse a Markdown dual-host script (`**大维**：...` / `**小夏**：...`) into TTS chunks."""
+    """Parse a Markdown dual-host script (`**大维**：...` / `**小夏**：...`) into TTS chunks.
+
+    Standalone HTML anchor comments (``<!-- CARD: id [focus=true|false] -->`` and
+    ``<!-- CHAPTER: label -->``) are stripped cleanly before TTS/subtitle/char-count
+    processing, while preserving the active speaker across mid-monologue card switches.
+    """
     raw = script_md.read_text(encoding="utf-8").split("## 参考文献")[0]
-    pat = rf"\*\*({re.escape(right_name)}|{re.escape(left_name)})\*\*：(.*?)(?=\n\*\*(?:{re.escape(right_name)}|{re.escape(left_name)})\*\*：|\n---|\Z)"
-    turns = re.findall(pat, raw, re.S)
+    turn_header_re = re.compile(rf"^\*\*({re.escape(right_name)}|{re.escape(left_name)})\*\*：(.*)$")
+
     items: list[dict[str, Any]] = []
     sent_global_idx = 0
-    for turn_idx, (spk_cn, content) in enumerate(turns, start=1):
-        speaker = right_id if spk_cn == right_name else left_id
-        paras = [p.strip() for p in content.strip().split("\n\n") if p.strip()]
-        for p_idx, p in enumerate(paras):
-            for disp, cites in split_prosodic_chunks(p, max_tts_len=max_tts_len):
-                sent_global_idx += 1
-                items.append(
-                    {
-                        "id": f"S{sent_global_idx:03d}",
-                        "turn_idx": turn_idx,
-                        "speaker": speaker,
-                        "speaker_cn": spk_cn,
-                        "para_idx": p_idx,
-                        "display": disp,
-                        "pron": to_pronunciation(disp, extra_replacements=extra_replacements),
-                        "citations": cites,
-                    }
-                )
+    turn_idx = 0
+    cur_spk_cn = ""
+    cur_speaker = ""
+    para_idx = -1
+    buf_lines: list[str] = []
+
+    active_card = ""
+    active_focus: bool | None = None
+    active_chapter = ""
+    # Pending anchors inside a blank-line paragraph break apply to the next chunk
+    pending_card: str | None = None
+    pending_focus: bool | None = None
+    pending_chapter: str | None = None
+
+    def _flush_paragraph() -> None:
+        nonlocal buf_lines, sent_global_idx, para_idx
+        nonlocal active_card, active_focus, active_chapter
+        nonlocal pending_card, pending_focus, pending_chapter
+        text = "\n".join(buf_lines).strip()
+        buf_lines = []
+        if not text or not cur_spk_cn:
+            return
+        para_idx += 1
+        for disp, cites in split_prosodic_chunks(text, max_tts_len=max_tts_len):
+            sent_global_idx += 1
+            items.append(
+                {
+                    "id": f"S{sent_global_idx:03d}",
+                    "turn_idx": turn_idx,
+                    "speaker": cur_speaker,
+                    "speaker_cn": cur_spk_cn,
+                    "para_idx": para_idx,
+                    "display": disp,
+                    "pron": to_pronunciation(disp, extra_replacements=extra_replacements),
+                    "citations": cites,
+                    "card_id": active_card,
+                    "card_focus": active_focus,
+                    "chapter_label": active_chapter,
+                }
+            )
+        if pending_chapter is not None:
+            active_chapter = pending_chapter
+            pending_chapter = None
+        if pending_card is not None:
+            active_card = pending_card
+            active_focus = pending_focus
+            pending_card = None
+            pending_focus = None
+
+    for raw_ln in raw.splitlines():
+        stripped = raw_ln.strip()
+        if stripped == "---":
+            _flush_paragraph()
+            continue
+
+        anc = parse_anchor_line(raw_ln)
+        if anc is not None:
+            kind, val, f_ovr = anc
+            # Flush preceding spoken lines so the anchor cleanly starts on the NEXT sentence
+            if buf_lines:
+                _flush_paragraph()
+            if kind == "CHAPTER":
+                active_chapter = val
+                pending_chapter = None
+            else:
+                active_card = val
+                active_focus = f_ovr
+                pending_card = None
+                pending_focus = None
+            continue
+
+        tm = turn_header_re.match(raw_ln)
+        if tm:
+            _flush_paragraph()
+            turn_idx += 1
+            cur_spk_cn = tm.group(1)
+            cur_speaker = right_id if cur_spk_cn == right_name else left_id
+            para_idx = -1
+            rest = tm.group(2).strip()
+            if rest:
+                buf_lines.append(rest)
+            continue
+
+        if not stripped:
+            _flush_paragraph()
+            continue
+
+        if cur_spk_cn:
+            buf_lines.append(stripped)
+
+    _flush_paragraph()
     return items
 
 

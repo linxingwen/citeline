@@ -1,0 +1,329 @@
+"""Declarative card specs and anchor-driven storyboard compiler for 《引线观察》.
+
+Eliminates manual ``from_s``/``to_s`` sentence counting and repetitive 400-line
+per-episode Pillow scripts while remaining 100% backwards-compatible with
+existing ``renderer.py`` storyboards and ``visual_gate.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+from citeline.commentary.audio import parse_dual_host_script
+from citeline.commentary.cards import (
+    render_dark_chapter_card,
+    render_horizontal_bar_chart,
+    render_two_col_contrast,
+)
+from citeline.commentary.evidence import capture_official_redline_card
+from citeline.commentary.visual_gate import run_visual_gate
+
+
+def load_cards_spec(spec_path: Path) -> dict[str, Any]:
+    """Load ``cards_spec.yaml`` / ``cards_spec.json`` into a normalized dict."""
+    p = Path(spec_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"cards_spec file not found: {p}")
+    raw_text = p.read_text(encoding="utf-8")
+    data = json.loads(raw_text) if p.suffix.lower() == ".json" else (yaml.safe_load(raw_text) or {})
+    if not isinstance(data, dict) or not isinstance(data.get("cards"), list):
+        raise ValueError(f"cards_spec must be a mapping containing a 'cards' list: {p}")
+    return data
+
+
+def _card_asset_relpath(spec_entry: dict[str, Any]) -> str:
+    ctype = str(spec_entry.get("type") or "").strip().lower()
+    cid = str(spec_entry.get("id") or "").strip()
+    if ctype == "custom_png":
+        src = str(spec_entry.get("src") or "").strip()
+        return src.replace("\\", "/")
+    if ctype == "bar_chart":
+        return str(spec_entry.get("out") or f"charts/{cid}.png").replace("\\", "/")
+    return str(spec_entry.get("out") or f"cards/{cid}.png").replace("\\", "/")
+
+
+def _resolve_card_map(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    card_map: dict[str, dict[str, Any]] = {}
+    for entry in spec.get("cards") or []:
+        if not isinstance(entry, dict):
+            continue
+        cid = str(entry.get("id") or "").strip()
+        if not cid:
+            raise ValueError(f"Card entry missing 'id': {entry!r}")
+        if cid in card_map:
+            raise ValueError(f"Duplicate card id in cards_spec: '{cid}'")
+        card_map[cid] = entry
+    return card_map
+
+
+def compile_storyboard_from_script(
+    script_md: Path,
+    cards_spec: dict[str, Any],
+    *,
+    out_storyboard: Optional[Path] = None,
+    episode_meta: Optional[dict[str, Any]] = None,
+    max_tts_len: int = 72,
+    extra_replacements: Optional[dict[str, str]] = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Compile ``<!-- CARD/CHAPTER -->`` anchors in ``script_md`` into ``storyboard.json``.
+
+    Guardrails:
+    - Raises ``ValueError`` if ``S001`` has no active card anchor.
+    - Raises ``ValueError`` if any anchor references an undefined ``card_id``.
+    - ``focus`` precedence: explicit anchor ``focus=true|false`` overrides spec;
+      omitting ``focus`` in anchor inherits ``cards_spec`` (default ``False``).
+    - Emits gentle warnings for cards defined in ``cards_spec`` but never referenced.
+    """
+    card_map = _resolve_card_map(cards_spec)
+    chunks = parse_dual_host_script(
+        Path(script_md),
+        max_tts_len=max_tts_len,
+        extra_replacements=extra_replacements,
+    )
+    if not chunks:
+        raise ValueError(f"No spoken turns parsed from commentary script: {script_md}")
+
+    first_card = str(chunks[0].get("card_id") or "").strip()
+    if not first_card:
+        raise ValueError(
+            "首句 S001 前缺少任何卡片锚点（请添加 `<!-- CARD: <card_id> -->`）"
+        )
+
+    shots: list[dict[str, Any]] = []
+    referenced_ids: set[str] = set()
+    chapters_seen: list[str] = []
+    chapter_turns: dict[str, list[int]] = {}
+
+    cur_card = ""
+    cur_focus = False
+    cur_from = 0
+
+    for idx, ch in enumerate(chunks, start=1):
+        cid = str(ch.get("card_id") or "").strip()
+        if cid not in card_map:
+            raise ValueError(f"锚点引用了未在 cards_spec 中定义的 card_id: '{cid}' (at S{idx:03d})")
+        referenced_ids.add(cid)
+
+        # Single precedence rule: explicit anchor override wins, else inherit cards_spec
+        anc_focus = ch.get("card_focus")
+        spec_focus = bool(card_map[cid].get("focus", False))
+        eff_focus = anc_focus if anc_focus is not None else spec_focus
+
+        ch_label = str(ch.get("chapter_label") or "").strip()
+        if ch_label:
+            if ch_label not in chapter_turns:
+                chapters_seen.append(ch_label)
+                chapter_turns[ch_label] = []
+            t_idx = int(ch.get("turn_idx") or 0)
+            if t_idx > 0 and t_idx not in chapter_turns[ch_label]:
+                chapter_turns[ch_label].append(t_idx)
+
+        if idx == 1:
+            cur_card = cid
+            cur_focus = eff_focus
+            cur_from = idx
+        elif cid != cur_card or eff_focus != cur_focus:
+            shots.append(
+                {
+                    "from_s": cur_from,
+                    "to_s": idx - 1,
+                    "asset": _card_asset_relpath(card_map[cur_card]),
+                    "focus": cur_focus,
+                }
+            )
+            cur_card = cid
+            cur_focus = eff_focus
+            cur_from = idx
+
+    shots.append(
+        {
+            "from_s": cur_from,
+            "to_s": len(chunks),
+            "asset": _card_asset_relpath(card_map[cur_card]),
+            "focus": cur_focus,
+        }
+    )
+
+    warnings: list[str] = []
+    for defined_id in card_map:
+        if defined_id not in referenced_ids:
+            warnings.append(f"[WARN] cards_spec 中定义的卡片 '{defined_id}' 未被文稿锚点引用")
+
+    chapters = [
+        {"id": i + 1, "label": lbl, "turns": chapter_turns[lbl]}
+        for i, lbl in enumerate(chapters_seen)
+    ]
+    if not chapters:
+        all_turns = sorted({int(c.get("turn_idx") or 1) for c in chunks})
+        chapters = [{"id": 1, "label": "01 正文", "turns": all_turns}]
+
+    meta = episode_meta or {}
+    storyboard: dict[str, Any] = {
+        "show_name": str(meta.get("show_name") or cards_spec.get("show_name") or "引线观察"),
+        "header_subtitle": str(meta.get("header_subtitle") or cards_spec.get("header_subtitle") or "CITELINE · 深度观察"),
+        "episode_tag": str(meta.get("episode_tag") or cards_spec.get("episode_tag") or Path(script_md).parent.name),
+        "manifest": str(meta.get("manifest") or cards_spec.get("manifest") or "audio/vo_manifest.json"),
+        "audio": str(meta.get("audio") or cards_spec.get("audio") or "audio/vo_full.wav"),
+        "output_video": str(meta.get("output_video") or cards_spec.get("output_video") or f"{Path(script_md).parent.name}.mp4"),
+        "chapters": chapters,
+        "shots": shots,
+    }
+
+    if out_storyboard is not None:
+        out_storyboard.parent.mkdir(parents=True, exist_ok=True)
+        out_storyboard.write_text(
+            json.dumps(storyboard, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    return storyboard, warnings
+
+
+def build_cards_from_spec(
+    cards_spec: dict[str, Any],
+    *,
+    out_dir: Path,
+    source_root: Optional[Path] = None,
+    force: bool = False,
+    only_id: Optional[str] = None,
+    run_gate: bool = True,
+) -> dict[str, Any]:
+    """Render declarative commentary cards into ``out_dir`` and validate ``custom_png`` escape hatches.
+
+    By default, existing ``official_redline`` PNGs are skipped to avoid redundant
+    live webpage captures unless ``force=True`` or ``only_id=<card_id>``.
+    """
+    out_root = Path(out_dir)
+    src_root = Path(source_root) if source_root is not None else out_root
+    card_map = _resolve_card_map(cards_spec)
+
+    if only_id and only_id not in card_map:
+        raise ValueError(f"--only 指定的 card_id 不存在: '{only_id}'")
+
+    generated: list[str] = []
+    skipped: list[str] = []
+    custom_checked: list[str] = []
+    warnings: list[str] = []
+
+    for cid, entry in card_map.items():
+        if only_id and cid != only_id:
+            continue
+        ctype = str(entry.get("type") or "").strip().lower()
+        rel_path = _card_asset_relpath(entry)
+        target_path = out_root / rel_path
+
+        if ctype == "custom_png":
+            cand = Path(rel_path) if Path(rel_path).is_absolute() else (src_root / rel_path)
+            if not cand.is_file():
+                cand_out = out_root / rel_path
+                if cand_out.is_file():
+                    cand = cand_out
+                else:
+                    raise FileNotFoundError(f"custom_png 源文件缺失（card_id='{cid}'）: {cand}")
+            custom_checked.append(str(cand))
+            continue
+
+        if ctype == "official_redline":
+            should_skip = target_path.is_file() and (not force) and (only_id != cid)
+            if should_skip:
+                skipped.append(cid)
+                continue
+            url = str(entry.get("url") or "").strip()
+            quotes = entry.get("quotes") or entry.get("highlight_quote") or []
+            if isinstance(quotes, str):
+                quotes = [quotes]
+            footer = str(entry.get("source_footer") or entry.get("source") or "").strip()
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            ok = capture_official_redline_card(url, quotes, footer, target_path)
+            if not ok:
+                raise RuntimeError(f"official_redline 抓拍失败（card_id='{cid}'）: {url}")
+            generated.append(cid)
+            continue
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        if ctype == "dark_chapter":
+            im = render_dark_chapter_card(
+                num=str(entry.get("num") or ""),
+                kicker=str(entry.get("kicker") or ""),
+                headline=str(entry.get("headline") or entry.get("title") or ""),
+                gold_lines=list(entry.get("gold_lines") or []),
+                sub_note=str(entry.get("sub_note") or entry.get("subtitle") or ""),
+            )
+            im.save(target_path)
+            generated.append(cid)
+        elif ctype == "two_col_contrast":
+            left_raw = entry.get("left") or {}
+            right_raw = entry.get("right") or {}
+            left_tup = (
+                str(left_raw.get("tag") or ""),
+                str(left_raw.get("title") or ""),
+                list(left_raw.get("bullets") or left_raw.get("items") or []),
+                str(left_raw.get("color") or "indigo"),
+            )
+            right_tup = (
+                str(right_raw.get("tag") or ""),
+                str(right_raw.get("title") or ""),
+                list(right_raw.get("bullets") or right_raw.get("items") or []),
+                str(right_raw.get("color") or "crimson"),
+            )
+            im = render_two_col_contrast(
+                kicker=str(entry.get("kicker") or ""),
+                headline=str(entry.get("headline") or entry.get("title") or ""),
+                left=left_tup,
+                right=right_tup,
+                source=str(entry.get("source") or ""),
+            )
+            im.save(target_path)
+            generated.append(cid)
+        elif ctype == "bar_chart":
+            raw_items = entry.get("items") or entry.get("bars") or []
+            norm_items = [
+                (
+                    str(it.get("label") or ""),
+                    str(it.get("sub") or ""),
+                    float(it.get("value") or 0.0),
+                    str(it.get("color") or "indigo"),
+                )
+                for it in raw_items
+            ]
+            max_val = float(entry.get("max_val") or max((v for _, _, v, _ in norm_items), default=100.0) * 1.15)
+            im = render_horizontal_bar_chart(
+                kicker=str(entry.get("kicker") or ""),
+                title=str(entry.get("title") or ""),
+                items=norm_items,
+                max_val=max_val,
+                unit=str(entry.get("unit") or ""),
+                source=str(entry.get("source") or ""),
+            )
+            im.save(target_path)
+            generated.append(cid)
+        else:
+            raise ValueError(f"Unsupported card type '{ctype}' for card_id='{cid}'")
+
+    gate_report: Optional[dict[str, Any]] = None
+    if run_gate:
+        cards_dir = out_root / "cards"
+        charts_dir = out_root / "charts"
+        report_path = out_root / "visual_gate_report.json"
+        if cards_dir.is_dir() or charts_dir.is_dir():
+            gate_report = run_visual_gate(
+                cards_dir=cards_dir,
+                charts_dir=charts_dir,
+                report_path=report_path,
+            )
+
+    for w in warnings:
+        print(w, file=sys.stderr, flush=True)
+
+    return {
+        "ok": True if (gate_report is None or gate_report.get("fail_count", 0) == 0) else False,
+        "generated": generated,
+        "skipped_redlines": skipped,
+        "custom_checked": custom_checked,
+        "warnings": warnings,
+        "visual_gate": gate_report,
+    }
