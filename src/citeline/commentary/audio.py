@@ -299,9 +299,19 @@ def to_pronunciation(text: str, extra_replacements: dict[str, str] | None = None
     return s.strip()
 
 
+_TTS_LEADING_CONJUNCTIONS = ("但", "而", "而且", "以及", "不过", "或者")
+_TTS_MERGE_CONJUNCTIONS = ("但", "而", "而且", "以及", "不过")
+
+
+def _starts_with_tts_conjunction(text: str, conj_tuple: tuple[str, ...]) -> bool:
+    s = (text or "").strip().lstrip("“‘\"'（(")
+    return any(s.startswith(c) for c in conj_tuple)
+
+
 def _balanced_comma_split(text: str, max_len: int) -> list[str]:
     """Split an overly long clause at the comma closest to its midpoint (recursively)
-    so zero-shot TTS never receives an imbalanced 50+6 stub.
+    so zero-shot TTS never receives an imbalanced 50+6 stub. Penalizes splits right
+    before conjunctions (`但/而/而且/以及/不过/或者`) to keep prosodic flow intact.
     """
     text = text.strip()
     if len(text) <= max_len:
@@ -310,7 +320,13 @@ def _balanced_comma_split(text: str, max_len: int) -> list[str]:
     if not comma_positions:
         return [text]
     mid = len(text) / 2.0
-    best_pos = min(comma_positions, key=lambda p: abs(p - mid))
+
+    def _score(pos: int) -> float:
+        right_seg = text[pos:].strip()
+        penalty = 18.0 if _starts_with_tts_conjunction(right_seg, _TTS_LEADING_CONJUNCTIONS) else 0.0
+        return abs(pos - mid) + penalty
+
+    best_pos = min(comma_positions, key=_score)
     left = text[:best_pos].strip()
     right = text[best_pos:].strip()
     if not left or not right:
@@ -324,8 +340,11 @@ def split_prosodic_chunks(paragraph: str, max_tts_len: int = 72) -> list[tuple[s
     Key rules:
     - Never hard-split on colon `：` (keeps lead-in + payload in one natural breath).
     - Prefer keeping full sentences intact when <= max_tts_len.
-    - When splitting long sentences, split on `；` first, then balanced midpoint commas.
-    - Merge short trailing fragments (<= 12 chars) into their neighbor to avoid zero-shot speed spikes.
+    - When splitting long sentences, split on `；` first, then balanced midpoint commas
+      avoiding conjunction boundaries (`但/而/而且/以及/不过/或者`).
+    - Absorb short leading/trailing fragments (<= 12 chars) and conjunction-led chunks
+      within the same paragraph (never across speaker/paragraph/card anchors, which are
+      already flushed upstream by `parse_dual_host_script`).
     """
     raw_chunks = re.findall(r"[^。！？]+[。！？]+(?:[”’])?(?:\[\d+\])*", paragraph)
     if not raw_chunks:
@@ -360,12 +379,45 @@ def split_prosodic_chunks(paragraph: str, max_tts_len: int = 72) -> list[tuple[s
                 merged_subs.append(sp)
 
         for sp in merged_subs:
-            if out and len(sp) <= 12:
-                prev_txt, prev_cites = out[-1]
-                out[-1] = (prev_txt + sp, sorted(set(prev_cites + cites)))
-            else:
-                out.append((sp, sorted(set(cites))))
-    return out
+            out.append((sp, sorted(set(cites))))
+
+    # Intra-paragraph trailing short-fragment merge (legacy safeguard)
+    back_merged: list[tuple[str, list[int]]] = []
+    for txt, cs in out:
+        if back_merged and len(txt) <= 12:
+            prev_txt, prev_cites = back_merged[-1]
+            back_merged[-1] = (prev_txt + txt, sorted(set(prev_cites + cs)))
+        else:
+            back_merged.append((txt, cs))
+
+    lead_cap = (max_tts_len + 12) if max_tts_len >= 60 else (max_tts_len + 4)
+    conj_cap = (max_tts_len + 13) if max_tts_len >= 60 else (max_tts_len + 4)
+
+    # Forward-absorb short leading signpost chunks (<= 12 chars) into next chunk
+    i = 0
+    while i < len(back_merged) - 1:
+        cur_txt, cur_cites = back_merged[i]
+        nxt_txt, nxt_cites = back_merged[i + 1]
+        if len(cur_txt) <= 12 and (len(cur_txt) + len(nxt_txt) <= lead_cap):
+            back_merged[i] = (cur_txt + nxt_txt, sorted(set(cur_cites + nxt_cites)))
+            back_merged.pop(i + 1)
+            continue
+        i += 1
+
+    # Absorb conjunction-led chunks backward when within prosodic ceiling
+    final_out: list[tuple[str, list[int]]] = []
+    for txt, cs in back_merged:
+        if (
+            final_out
+            and _starts_with_tts_conjunction(txt, _TTS_MERGE_CONJUNCTIONS)
+            and (len(final_out[-1][0]) + len(txt) <= conj_cap)
+        ):
+            prev_txt, prev_cites = final_out[-1]
+            final_out[-1] = (prev_txt + txt, sorted(set(prev_cites + cs)))
+        else:
+            final_out.append((txt, cs))
+
+    return final_out
 
 
 _ANCHOR_LINE_RE = re.compile(r"^\s*<!--\s*(CARD|CHAPTER)\s*:\s*(.*?)\s*-->\s*$", re.IGNORECASE)
@@ -667,7 +719,11 @@ def _synth_speaker_batch(
     max_cps_guard: float = 8.5,
     batch_tag: str = "",
     allow_retry: bool = True,
+    max_retries: int = 2,
+    dead_air_retry_sec: float = 0.7,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    from citeline.produce.audio_audit import detect_audio_dropout
+
     suffix = f"_{batch_tag}" if batch_tag else ""
     txt_path = audio_dir / f"batch_{speaker}{suffix}.txt"
     wav_path = audio_dir / f"batch_{speaker}{suffix}.wav"
@@ -717,7 +773,9 @@ def _synth_speaker_batch(
     )
     out_map: dict[str, dict[str, Any]] = {}
     anomalies: list[dict[str, Any]] = []
-    retry_items: list[dict[str, Any]] = []
+    pending_retries: list[dict[str, Any]] = []
+    item_by_id: dict[str, dict[str, Any]] = {it["id"]: it for it in speaker_items}
+    anom_by_id: dict[str, dict[str, Any]] = {}
 
     for it, ent in zip(speaker_items, entries):
         a = float(ent.get("start", ent.get("a", 0.0)))
@@ -732,66 +790,132 @@ def _synth_speaker_batch(
         )
         seg = apply_edge_fade(seg, sr, fade_ms=edge_fade_ms)
         dur = len(seg) / sr
-        is_bad, cps, reason = check_chunk_speech_rate(
+        is_cps_bad, cps, reason = check_chunk_speech_rate(
             it["pron"],
             dur,
             min_cps=min_cps_guard,
             max_cps=max_cps_guard,
         )
-        out_map[it["id"]] = {"sr": sr, "wave": seg, "dur": dur, "cps": cps}
-        if is_bad:
-            anomalies.append(
-                {
-                    "id": it["id"],
-                    "speaker": speaker,
-                    "cps": cps,
-                    "dur_sec": round(dur, 3),
-                    "reason": reason,
-                    "pron": it["pron"],
-                    "retried": False,
-                }
-            )
-            if allow_retry:
-                retry_it = dict(it)
-                # Slightly adjust trailing punctuation to bust stale cache & nudge prosody
-                pron_clean = it["pron"].rstrip("。！？，")
-                retry_it["pron"] = pron_clean + "。"
-                retry_items.append(retry_it)
+        try:
+            drop = detect_audio_dropout((1, 2, sr, _float_wave_to_pcm16(seg)), it["pron"])
+        except Exception:
+            drop = {"flagged": False, "max_dead_air_sec": 0.0, "reason": ""}
+        max_dead_air = float(drop.get("max_dead_air_sec", 0.0) or 0.0)
+        is_dead_air_bad = max_dead_air >= dead_air_retry_sec
 
-    # Auto-retry flagged chunks once in an isolated cache dir and keep whichever is closer to ~4.6 cps
-    if allow_retry and retry_items:
-        retry_cache = cache_dir / "_retry"
-        retry_cache.mkdir(parents=True, exist_ok=True)
-        retry_map, _ = _synth_speaker_batch(
-            speaker,
-            retry_items,
-            host_cfg=host_cfg,
-            audio_dir=audio_dir,
-            cache_dir=retry_cache,
-            omnivoice_python=omnivoice_python,
-            omnivoice_tts=omnivoice_tts,
-            peak_ceiling_db=peak_ceiling_db,
-            trim_silence_db=trim_silence_db,
-            trim_pad_ms=trim_pad_ms,
-            edge_fade_ms=edge_fade_ms,
-            min_cps_guard=min_cps_guard,
-            max_cps_guard=max_cps_guard,
-            batch_tag="retry",
-            allow_retry=False,
-        )
+        out_map[it["id"]] = {
+            "sr": sr,
+            "wave": seg,
+            "dur": dur,
+            "cps": cps,
+            "max_dead_air_sec": max_dead_air,
+            "dropout": drop,
+        }
+        if is_cps_bad or is_dead_air_bad:
+            full_reason = (
+                f"dead_air={max_dead_air:.2f}s>={dead_air_retry_sec:.2f}s"
+                if is_dead_air_bad and not is_cps_bad
+                else (
+                    f"{reason}; dead_air={max_dead_air:.2f}s"
+                    if is_dead_air_bad and is_cps_bad
+                    else reason
+                )
+            )
+            anom = {
+                "id": it["id"],
+                "speaker": speaker,
+                "cps": cps,
+                "dur_sec": round(dur, 3),
+                "max_dead_air_sec": round(max_dead_air, 3),
+                "trigger": "dead_air" if is_dead_air_bad else "cps",
+                "reason": full_reason,
+                "pron": it["pron"],
+                "retried": False,
+                "retry_attempts": 0,
+            }
+            anomalies.append(anom)
+            anom_by_id[it["id"]] = anom
+            if allow_retry and max_retries > 0:
+                pending_retries.append(dict(it))
+
+    # Bounded auto-retry (at most max_retries=2 rounds) in isolated cache dirs.
+    # Dead-air triggers pick the candidate with the smallest max_dead_air_sec;
+    # CPS triggers pick the candidate closest to ~4.6 cps.
+    if allow_retry and max_retries > 0 and pending_retries:
         target_cps = 4.6
-        for anom in anomalies:
-            cid = anom["id"]
-            if cid in retry_map:
+        for attempt in range(1, max_retries + 1):
+            if not pending_retries:
+                break
+            retry_batch: list[dict[str, Any]] = []
+            for base_it in pending_retries:
+                r_it = dict(base_it)
+                pron_clean = base_it["pron"].rstrip("。！？，")
+                # Gently vary trailing punctuation across attempts to bust cache & nudge prosody
+                r_it["pron"] = pron_clean + ("。" if attempt == 1 else "！")
+                retry_batch.append(r_it)
+
+            retry_cache = cache_dir / f"_retry_{attempt}"
+            retry_cache.mkdir(parents=True, exist_ok=True)
+            retry_map, _ = _synth_speaker_batch(
+                speaker,
+                retry_batch,
+                host_cfg=host_cfg,
+                audio_dir=audio_dir,
+                cache_dir=retry_cache,
+                omnivoice_python=omnivoice_python,
+                omnivoice_tts=omnivoice_tts,
+                peak_ceiling_db=peak_ceiling_db,
+                trim_silence_db=trim_silence_db,
+                trim_pad_ms=trim_pad_ms,
+                edge_fade_ms=edge_fade_ms,
+                min_cps_guard=min_cps_guard,
+                max_cps_guard=max_cps_guard,
+                batch_tag=f"retry_{attempt}",
+                allow_retry=False,
+                max_retries=0,
+                dead_air_retry_sec=dead_air_retry_sec,
+            )
+
+            next_pending: list[dict[str, Any]] = []
+            for base_it in pending_retries:
+                cid = base_it["id"]
+                anom = anom_by_id[cid]
+                if cid not in retry_map:
+                    continue
                 orig = out_map[cid]
                 cand = retry_map[cid]
                 anom["retried"] = True
+                anom["retry_attempts"] = attempt
                 anom["retry_cps"] = cand["cps"]
-                if abs(cand["cps"] - target_cps) < abs(orig["cps"] - target_cps):
-                    out_map[cid] = cand
-                    anom["adopted_retry"] = True
+                anom["retry_max_dead_air_sec"] = round(float(cand.get("max_dead_air_sec", 0.0)), 3)
+
+                if anom.get("trigger") == "dead_air":
+                    orig_gap = float(orig.get("max_dead_air_sec", 0.0))
+                    cand_gap = float(cand.get("max_dead_air_sec", 0.0))
+                    if cand_gap < orig_gap:
+                        out_map[cid] = cand
+                        anom["adopted_retry"] = True
+                    else:
+                        anom.setdefault("adopted_retry", False)
                 else:
-                    anom["adopted_retry"] = False
+                    if abs(cand["cps"] - target_cps) < abs(orig["cps"] - target_cps):
+                        out_map[cid] = cand
+                        anom["adopted_retry"] = True
+                    else:
+                        anom.setdefault("adopted_retry", False)
+
+                # Check if best-so-far is now clean; if not, allow another retry up to max_retries
+                best = out_map[cid]
+                best_cps_bad = check_chunk_speech_rate(
+                    item_by_id[cid]["pron"],
+                    float(best["dur"]),
+                    min_cps=min_cps_guard,
+                    max_cps=max_cps_guard,
+                )[0]
+                best_gap_bad = float(best.get("max_dead_air_sec", 0.0)) >= dead_air_retry_sec
+                if best_cps_bad or best_gap_bad:
+                    next_pending.append(base_it)
+            pending_retries = next_pending
 
     return out_map, anomalies
 
@@ -1031,6 +1155,21 @@ def produce_commentary_audio(
 
         full_audio = np.concatenate(stitched)
         write_wav_mono(vo_full_path, sr, full_audio)
+        # Apply 2-pass linear EBU R128 loudness normalization so vo_full.wav and final MP4 match -16 LUFS
+        try:
+            from citeline.produce.audio_sfx import normalize_wav_loudness
+
+            norm_out = normalize_wav_loudness(
+                vo_full_path,
+                vo_full_path,
+                target_lufs=-16.0,
+                true_peak=-1.5,
+                lra=7.0,
+            )
+            if norm_out.is_file():
+                sr, full_audio = read_wav_mono(vo_full_path)
+        except Exception:
+            pass
         try:
             audit_path = out_dir / "audio_audit.json"
             audit_path.write_text(
@@ -1038,6 +1177,7 @@ def produce_commentary_audio(
                     {
                         "flagged_count": len(audio_audit_items),
                         "items": audio_audit_items,
+                        "prosody_splits": [],
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -1091,6 +1231,24 @@ def produce_commentary_audio(
         if is_group_start and lead_sec > 0:
             min_allowed = 0.0 if idx == 0 else sents[idx - 1]["b"] + 0.02
             s["a"] = round(max(min_allowed, s["a"] - lead_sec), 3)
+
+    # Merge Qwen3 character-level intra-word prosody split alerts into audio_audit.json
+    align_prosody = list((manifest.get("align_stats") or {}).get("prosody_splits") or [])
+    if align_prosody:
+        audit_path = out_dir / "audio_audit.json"
+        try:
+            existing_audit = (
+                json.loads(audit_path.read_text(encoding="utf-8"))
+                if audit_path.is_file()
+                else {"flagged_count": 0, "items": []}
+            )
+            existing_audit["prosody_splits"] = align_prosody
+            audit_path.write_text(
+                json.dumps(existing_audit, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     manifest_path = out_dir / "vo_manifest.json"
     loudness_audit = None

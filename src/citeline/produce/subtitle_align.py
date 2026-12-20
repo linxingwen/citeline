@@ -268,6 +268,92 @@ def align_manifest_subtitles_with_whisper(
     }
 
 
+_PROSODY_PUNCT_RE = re.compile(r"[，。；：？！、（）()“”‘’《》【】「」『』—\-,.!?;:\s]")
+_FUNCTION_BOUNDARY_CHARS = set("的了是在但而且却就也都还并被把对向给为着过呢吗吧和与或这那其于之以")
+
+
+def detect_intraword_prosody_splits(
+    full_text: str,
+    aligned_words: list[tuple[str, float, float]],
+    *,
+    gap_threshold_sec: float = 0.18,
+    high_gap_sec: float = 0.30,
+) -> list[dict[str, Any]]:
+    """Detect abnormal mid-word silences from Qwen3 character-level timestamps (pure stdlib).
+
+    Rules to suppress false positives:
+    - Any pair separated by punctuation in `full_text` is skipped.
+    - For moderate gaps (`gap_threshold_sec < gap < high_gap_sec`), skip pairs where
+      either side is a common function/clause-boundary character so B-column alerts stay
+      focused on high-confidence intra-word breaks (e.g. `归病|害猪`, `转移支付|直达`).
+    - Gaps `>= high_gap_sec` with no punctuation are always reported.
+    """
+    src = str(full_text or "")
+    if not src or len(aligned_words) < 2:
+        return []
+
+    # Flatten aligned tokens into single characters with timestamps
+    char_items: list[tuple[str, float, float]] = []
+    for txt, a, b in aligned_words:
+        norm = _norm_chars(txt)
+        if not norm:
+            continue
+        span = max(0.01, float(b) - float(a))
+        step = span / len(norm)
+        for idx, ch in enumerate(norm):
+            char_items.append((ch, float(a) + idx * step, float(a) + (idx + 1) * step))
+
+    if len(char_items) < 2:
+        return []
+
+    # Map character timestamps sequentially back onto positions in `src`
+    src_pos: list[int] = []
+    cursor = 0
+    for ch, _, _ in char_items:
+        found = -1
+        win_end = min(len(src), cursor + 8)
+        for j in range(cursor, win_end):
+            if src[j].lower() == ch:
+                found = j
+                break
+        if found != -1:
+            src_pos.append(found)
+            cursor = found + 1
+        else:
+            src_pos.append(-1)
+
+    alerts: list[dict[str, Any]] = []
+    for i in range(len(char_items) - 1):
+        ch1, _, e1 = char_items[i]
+        ch2, s2, _ = char_items[i + 1]
+        gap = s2 - e1
+        if gap <= gap_threshold_sec:
+            continue
+        # Require both characters to be CJK for intra-word Chinese split checks
+        if not ("\u4e00" <= ch1 <= "\u9fff" and "\u4e00" <= ch2 <= "\u9fff"):
+            continue
+        p1, p2 = src_pos[i], src_pos[i + 1]
+        if p1 == -1 or p2 == -1 or p2 <= p1:
+            continue
+        between = src[p1 + 1 : p2]
+        if _PROSODY_PUNCT_RE.search(between):
+            continue
+        if gap < high_gap_sec and (ch1 in _FUNCTION_BOUNDARY_CHARS or ch2 in _FUNCTION_BOUNDARY_CHARS):
+            continue
+        left = "".join(c[0] for c in char_items[max(0, i - 2) : i + 1])
+        right = "".join(c[0] for c in char_items[i + 1 : min(len(char_items), i + 4)])
+        alerts.append(
+            {
+                "left": left,
+                "right": right,
+                "snippet": f"{left}|{right}",
+                "gap_sec": round(gap, 3),
+                "t": round(e1, 3),
+            }
+        )
+    return alerts
+
+
 def _slice_wav_segment(audio_path: Path, start_sec: float, end_sec: float, out_wav: Path) -> bool:
     """Slice `[start_sec, end_sec]` from a PCM WAV into `out_wav` without external audio decoders."""
     with wave.open(str(audio_path), "rb") as wf:
@@ -333,6 +419,7 @@ def _align_manifest_with_qwen3(
     updated = [dict(s) for s in sentences]
     adjusted_groups = 0
     total_tokens = 0
+    prosody_splits: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="citeline_qwen3_align_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -365,6 +452,18 @@ def _align_manifest_with_qwen3(
                 if not clean_words:
                     continue
                 total_tokens += len(clean_words)
+                gid_str = str(updated[g_idxs[0]].get("tts_group") or g_key)
+                spk_str = str(updated[g_idxs[0]].get("speaker") or "")
+                spk_cn = str(updated[g_idxs[0]].get("speaker_cn") or spk_str)
+                for sp_alert in detect_intraword_prosody_splits(full_text, clean_words):
+                    prosody_splits.append(
+                        {
+                            "tts_group": gid_str,
+                            "speaker": spk_str,
+                            "speaker_cn": spk_cn,
+                            **sp_alert,
+                        }
+                    )
                 clauses = [updated[i] for i in g_idxs]
                 aligned = _align_group_clauses_from_words(clauses, clean_words, g_start, g_end, lead_sec=lead_sec)
                 for i, new_c in zip(g_idxs, aligned):
@@ -396,6 +495,7 @@ def _align_manifest_with_qwen3(
         "words_detected": total_tokens,
         "adjusted_groups": adjusted_groups,
         "lead_sec": lead_sec,
+        "prosody_splits": prosody_splits,
     }
 
 

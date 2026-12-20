@@ -42,6 +42,24 @@ def _char_weight(ch: str) -> float:
     return 1.0
 
 
+_SOLO_CONJ_PREFIX_RE = re.compile(r"^(?:和|但(?!是)|而(?!且|是|言|后|已|外|下|上))")
+
+
+def _is_bare_short_clause(p: str) -> bool:
+    return len(re.sub(r"[\s，。；：？！、“”《》（）]", "", p)) < 6
+
+
+def _starts_with_solo_conj(p: str) -> bool:
+    s = p.strip().lstrip("“‘\"'《（(")
+    if not _SOLO_CONJ_PREFIX_RE.match(s):
+        return False
+    # Exclude common lexical words starting with 和/但/而
+    for safe_word in ("和谐", "和平", "和解", "和尚", "和睦", "而立", "尔后", "但凡"):
+        if s.startswith(safe_word):
+            return False
+    return True
+
+
 def split_semantic_clauses(full_sent: str, max_len: int = 29) -> list[str]:
     """Split a full sentence into clean single-line semantic units without breaking nouns/ranges."""
     s = full_sent.strip()
@@ -51,22 +69,46 @@ def split_semantic_clauses(full_sent: str, max_len: int = 29) -> list[str]:
     raw_parts = re.split(r"(?<=[，。；：？！])", s)
     parts = [p.strip() for p in raw_parts if p.strip()]
 
+    # Forward-absorb short leading fragments (<6 chars, non-sentence-final) such as
+    # `第一条，`, `第二，`, `当然，`, `人员上，`, `而对猪，` into the following clause.
+    i = 0
+    while i < len(parts) - 1:
+        cur = parts[i]
+        if _is_bare_short_clause(cur) and not cur.endswith(("。", "？", "！")):
+            parts[i] = cur + parts[i + 1]
+            parts.pop(i + 1)
+            continue
+        i += 1
+
     merged: list[str] = []
     for p in parts:
         clean_len = len(re.sub(r"[\s，。；：？！、“”《》（）]", "", p))
         if merged and (
-            clean_len <= 6
+            clean_len < 6
             or (len(merged[-1]) + len(p) <= 23 and not merged[-1].endswith(("。", "？", "！")))
         ):
             merged[-1] = merged[-1] + p
         else:
             merged.append(p)
-    if len(merged) >= 2 and len(re.sub(r"[\s，。；：？！、“”《》（）]", "", merged[-1])) <= 6:
+    if len(merged) >= 2 and _is_bare_short_clause(merged[-1]):
         merged[-2] = merged[-2] + merged[-1]
         merged.pop()
 
-    final_parts: list[str] = []
+    # Prevent bare single-char conjunctions (`和/但/而`) from stranding at the start of a clause
+    no_conj_merged: list[str] = []
     for chunk in merged:
+        if (
+            no_conj_merged
+            and _starts_with_solo_conj(chunk)
+            and not no_conj_merged[-1].endswith(("。", "？", "！"))
+            and (len(re.sub(r"\s+", "", no_conj_merged[-1] + chunk)) <= max_len + 2)
+        ):
+            no_conj_merged[-1] = no_conj_merged[-1] + chunk
+        else:
+            no_conj_merged.append(chunk)
+
+    final_parts: list[str] = []
+    for chunk in no_conj_merged:
         c_compact = re.sub(r"\s+", "", chunk)
         if len(c_compact) <= max_len:
             final_parts.append(chunk)
@@ -91,7 +133,13 @@ def split_semantic_clauses(full_sent: str, max_len: int = 29) -> list[str]:
                     candidates.append(pos)
 
         if candidates:
-            best = min(candidates, key=lambda idx: abs(idx - mid))
+            # Prefer candidates that don't strand bare 和/但/而 at the start of the right half
+            def _cand_score(idx: int) -> float:
+                rhs = chunk[idx:].strip()
+                pen = 20.0 if _starts_with_solo_conj(rhs) else 0.0
+                return abs(idx - mid) + pen
+
+            best = min(candidates, key=_cand_score)
             p1, p2 = chunk[:best].strip(), chunk[best:].strip()
             if p1 and p2:
                 final_parts.extend([p1, p2])
