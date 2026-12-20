@@ -297,6 +297,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ops.add_argument("--allow-high-risk", action="store_true", help="Override high-risk compliance warning")
     p_ops.add_argument("--timeout", type=int, default=180, help="QR login wait timeout in seconds (default: 180)")
 
+    p_handoff = sub.add_parser(
+        "handoff",
+        help="Generate structured dual-loop handoff sheets (04_code_audit.md for outer-loop review)",
+    )
+    p_handoff.add_argument("handoff_action", choices=("audit",), help="Handoff sheet action")
+    p_handoff.add_argument("--base", default="main", help="Base git ref for diff/log (default: main)")
+    p_handoff.add_argument("--head", default="HEAD", help="Head git ref for diff/log (default: HEAD)")
+    p_handoff.add_argument("--out", type=Path, required=True, help="Output markdown path for 04_code_audit.md")
+
     p_mem = sub.add_parser(
         "memory",
         help="Bi-temporal cross-episode memory & prediction ledger: ingest, recall, ledger, resolve, set-bvid, stats",
@@ -1431,6 +1440,19 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
+    if args.command == "handoff":
+        from citeline.produce.handoff import write_code_audit_handoff
+
+        if args.handoff_action == "audit":
+            out_p = write_code_audit_handoff(
+                out_path=args.out,
+                base_ref=args.base,
+                head_ref=args.head,
+            )
+            print(json.dumps({"ok": True, "action": "audit", "out": str(out_p)}, ensure_ascii=False, indent=2))
+            return 0
+        return 2
+
     if args.command == "ops":
         from citeline.ops.bilibili import (
             bilibili_check_session,
@@ -1784,6 +1806,21 @@ def main(argv: list[str] | None = None) -> int:
             out_dir / "review_pack.md",
             eval_report=eval_report,
         )
+        from citeline.produce.handoff import (
+            init_engine_retro,
+            resolve_handoff_dir,
+            write_script_handoff,
+            write_video_handoff,
+        )
+
+        handoff_dir = resolve_handoff_dir(out_dir)
+        script_handoff_path, script_round_num = write_script_handoff(
+            handoff_dir=handoff_dir,
+            episode_id=script.topic_id,
+            script=script,
+            review_pack_path=review_pack_path,
+            eval_report=eval_report,
+        )
         if getattr(args, "approve_script", False):
             approval_path = write_script_approval(out_dir, script)
             print(f"[produce] 已写入文稿审批放行记录：{approval_path}", file=sys.stderr, flush=True)
@@ -1801,6 +1838,9 @@ def main(argv: list[str] | None = None) -> int:
                         "script": str(out_dir / "script.json"),
                         "vo_lines": str(vo_lines_path),
                         "review_pack": str(review_pack_path),
+                        "script_handoff": str(script_handoff_path),
+                        "script_round": script_round_num,
+                        "decisions": str(handoff_dir / "decisions.md"),
                         "approved": bool(getattr(args, "approve_script", False)),
                         "lines": len(script.lines),
                         "eval_score": eval_report.total_score,
@@ -2209,6 +2249,20 @@ def main(argv: list[str] | None = None) -> int:
             mp4_path=out_mp4,
             cover_path=cover_path,
         )
+        video_handoff_path = write_video_handoff(
+            handoff_dir=handoff_dir,
+            video_dir=out_dir,
+            episode_id=script.topic_id,
+            manifest=manifest,
+            mp4_path=out_mp4,
+            cover_path=cover_path,
+            cover_4x3_path=cover_4x3_path,
+            high_risk_findings=eval_report.high_risk_pronunciations,
+        )
+        engine_retro_path = init_engine_retro(
+            handoff_dir=handoff_dir,
+            episode_id=script.topic_id,
+        )
 
         print(
             json.dumps(
@@ -2219,6 +2273,8 @@ def main(argv: list[str] | None = None) -> int:
                     "cover": str(cover_path) if cover_path else None,
                     "cover_4x3": str(cover_4x3_path) if cover_4x3_path else None,
                     "review_board": str(review_board_path),
+                    "video_handoff": str(video_handoff_path),
+                    "engine_retro": str(engine_retro_path),
                     "publish_pack": pack.publish_dir,
                     "description": pack.description_path,
                     "flagged_lines": review_summary["flagged_lines"],
