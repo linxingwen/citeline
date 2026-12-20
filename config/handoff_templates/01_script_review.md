@@ -14,4 +14,6 @@
 
 ---
 
+{continuity_notes}
+
 {review_pack_body}
