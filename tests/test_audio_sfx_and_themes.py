@@ -150,3 +150,87 @@ def test_real_webpage_splice_and_stock_guard(tmp_path: Path) -> None:
     assert "border-bottom: 6px solid #e11d48" in fb_html
 
 
+def test_p2_2_review_board_vcard_sfx_clamp_ebur128_and_cover_safe_zone(tmp_path: Path, capsys) -> None:
+    from citeline.produce.audio_sfx import (
+        detect_chapter_transition_spans,
+        normalize_wav_loudness,
+        parse_ebur128_summary,
+    )
+    from citeline.produce.cover import build_cover_html
+    from citeline.produce.evidence_shot import EvidenceCardAsset
+    from citeline.produce.review_board import audit_script_visual_bindings
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+
+    # 1. review_board resolves visual_card_id FIRST and marks host_center cleanly
+    sc = VideoScript(
+        topic_id="rb_vc",
+        title="审片板测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一", "title": "测试"}],
+        lines=[
+            ScriptLine(line_id=0, chapter_id="ep_t1", display_text="欢迎收看。", spoken_text="欢迎收看。", shot_type="host_center"),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1",
+                display_text="查看图卡数据。", spoken_text="查看图卡数据。",
+                evidence_item_id="it_1", visual_card_id="t5_refund", shot_type="context_clean",
+            ),
+        ],
+    )
+    vc_png = tmp_path / "vcard_t5_refund.png"
+    vc_png.write_bytes(b"png")
+    assets = {
+        "vcard_t5_refund": EvidenceCardAsset(
+            asset_key="vcard_t5_refund", item_id="t5_refund", source_name="联合早报",
+            source_url="", depth_level="L3_public_data", quote="退款账本", image_path=str(vc_png),
+        )
+    }
+    rows = audit_script_visual_bindings(sc, assets)
+    assert rows[0]["capture_mode"] == "host_center"
+    assert rows[1]["image_path"] == str(vc_png)
+
+    # 2. SFX chapter transition spans return (prev_b, next_a)
+    mf = {
+        "sentences": [
+            {"chapter_id": "ep_t1", "a": 0.0, "b": 4.0},
+            {"chapter_id": "ep_t2", "a": 4.20, "b": 8.0},
+        ]
+    }
+    assert detect_chapter_transition_spans(mf) == [(4.0, 4.20)]
+
+    # 3. EBU R128 parser matches ffmpeg summary accurately + loudnorm failure logs warning (not silent)
+    sample_stderr = (
+        "Summary:\n\n"
+        "  Integrated loudness:\n"
+        "    I:         -16.0 LUFS\n"
+        "    Threshold: -26.5 LUFS\n\n"
+        "  Loudness range:\n"
+        "    LRA:         2.3 LU\n\n"
+        "  True peak:\n"
+        "    Peak:       -1.4 dBFS\n"
+    )
+    parsed = parse_ebur128_summary(sample_stderr, target_lufs=-16.0)
+    assert parsed == {
+        "integrated_lufs": -16.0,
+        "lra_lu": 2.3,
+        "true_peak_dbfs": -1.4,
+        "target_lufs": -16.0,
+        "within_1lu": True,
+    }
+    missing_wav = tmp_path / "nope.wav"
+    normalize_wav_loudness(missing_wav, tmp_path / "out.wav")
+    assert "[audio_sfx][WARN]" in capsys.readouterr().err
+
+    # 4. cover.py caps long headline width inside right safe zone when host sticker is present
+    from PIL import Image
+
+    sticker = tmp_path / "host.png"
+    Image.new("RGBA", (200, 200), (255, 255, 255, 0)).save(sticker, format="PNG")
+    c_html = build_cover_html(
+        "这是一行非常非常长必须缩字防撞的超级新闻标题测试",
+        "第二行同样特别长用于确认安全区不会压住右下角贴纸",
+        host_sticker_path=sticker,
+        aspect_ratio="16:9",
+    )
+    assert "lengthAdjust=\"spacingAndGlyphs\"" in c_html or "font-size=\"68\"" in c_html or "font-size=\"7" in c_html
+
+
+

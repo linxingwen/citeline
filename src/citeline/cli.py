@@ -574,6 +574,12 @@ def main(argv: list[str] | None = None) -> int:
             audio_wav = vo_mixed
         else:
             audio_wav = vo_raw
+        from citeline.produce.audio_sfx import measure_ebur128_loudness
+
+        loudness_audit = measure_ebur128_loudness(audio_wav)
+        if loudness_audit is not None:
+            manifest_obj["loudness_audit"] = loudness_audit
+            m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
         target_mp4 = args.out_mp4 or (out_dir / f"{manifest_obj.get('topic_id', 'episode')}.mp4")
         render_video(
             manifest_obj,
@@ -590,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
                     "refreshed_images": refreshed,
                     "audio": str(audio_wav),
                     "visual_audit": visual_audit,
+                    "loudness_audit": loudness_audit,
                 },
                 ensure_ascii=False,
             )
@@ -2118,7 +2125,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[produce][WARN] 视觉防呆告警明细：{json.dumps(visual_audit, ensure_ascii=False)}", file=sys.stderr, flush=True)
         (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        from citeline.produce.audio_sfx import mix_broadcast_sfx
+        from citeline.produce.audio_sfx import measure_ebur128_loudness, mix_broadcast_sfx
 
         final_audio = mix_broadcast_sfx(
             vo_wav,
@@ -2129,6 +2136,10 @@ def main(argv: list[str] | None = None) -> int:
             enable_loudnorm=profile.enable_audio_loudnorm,
             target_lufs=profile.target_lufs,
         )
+        loudness_audit = measure_ebur128_loudness(final_audio, target_lufs=profile.target_lufs)
+        if loudness_audit is not None:
+            manifest["loudness_audit"] = loudness_audit
+            (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         print(f"[produce] (4/5) 正在渲染 1080p{args.fps} 成片：{out_mp4.name} ...", file=sys.stderr, flush=True)
         render_video(
@@ -2196,6 +2207,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sentences": len(manifest["sentences"]),
                     "evidence_cards": len(assets),
                     "wpm_audit": wpm_audit,
+                    "loudness_audit": loudness_audit,
                     "visual_audit": visual_audit,
                 },
                 ensure_ascii=False,

@@ -123,6 +123,8 @@ def build_cover_html(
         pill_left, pill_top, pill_font = 48, 80, 56
         sticker_right, sticker_bottom, sticker_h = 30, 14, 595
         stroke1, stroke2 = 24, 22
+        min_font = 68
+        sticker_reserve = (sticker_right + int(sticker_h * 0.80) + 24) if sticker_uri else 160
     else:
         fx, fy, fw, fh = 84, 82, 1272, 916
         hl1_size = 122 if n1 <= 7 else (110 if n1 == 8 else (98 if n1 <= 10 else 84))
@@ -133,6 +135,26 @@ def build_cover_html(
         pill_left, pill_top, pill_font = 36, 68, 48
         sticker_right, sticker_bottom, sticker_h = 18, 12, 470
         stroke1, stroke2 = 20, 18
+        min_font = 56
+        sticker_reserve = (sticker_right + int(sticker_h * 0.78) + 20) if sticker_uri else 120
+
+    # Cap headline font size & SVG textLength inside right safe zone so long titles never collide with host sticker
+    max_text_w = max(320, width - tx - sticker_reserve)
+
+    def _fit_headline_svg_attrs(txt: str, font_sz: int) -> tuple[int, str]:
+        vis_chars = sum(1.0 if ord(ch) > 127 else 0.58 for ch in (txt or ""))
+        if vis_chars <= 0:
+            return font_sz, ""
+        est_w = vis_chars * (font_sz + 2.0)
+        if est_w > max_text_w:
+            scaled = max(min_font, int(font_sz * (max_text_w / est_w)))
+            if vis_chars * (scaled + 2.0) > max_text_w:
+                return scaled, f' textLength="{max_text_w}" lengthAdjust="spacingAndGlyphs"'
+            return scaled, ""
+        return font_sz, ""
+
+    hl1_size, hl1_fit_attr = _fit_headline_svg_attrs(hl1, hl1_size)
+    hl2_size, hl2_fit_attr = _fit_headline_svg_attrs(hl2, hl2_size)
 
     p1, p2, p3 = _smooth_marker_frame_paths(fx, fy, fw, fh, r=36.0)
 
@@ -143,7 +165,7 @@ def build_cover_html(
           font-family="'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei', sans-serif"
           fill="#ffffff" stroke="#07070c" stroke-width="{stroke2}"
           stroke-linejoin="round" stroke-linecap="round" paint-order="stroke fill"
-          filter="url(#text-shadow)">{html.escape(hl2)}</text>"""
+          filter="url(#text-shadow)"{hl2_fit_attr}>{html.escape(hl2)}</text>"""
         if hl2
         else ""
     )
@@ -188,7 +210,7 @@ def build_cover_html(
           font-family="'Noto Sans SC', 'Source Han Sans SC', 'Microsoft YaHei', sans-serif"
           fill="url(#gold-grad)" stroke="#07070c" stroke-width="{stroke1}"
           stroke-linejoin="round" stroke-linecap="round" paint-order="stroke fill"
-          filter="url(#text-shadow)">{html.escape(hl1)}</text>
+          filter="url(#text-shadow)"{hl1_fit_attr}>{html.escape(hl1)}</text>
     {text2_svg}
   </svg>"""
 
