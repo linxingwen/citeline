@@ -1921,6 +1921,78 @@ def test_p0_5_rerender_passes_card_texts_remixes_stale_and_deterministic_mp4(tmp
     assert updated["visual_audit"]["passed"] is False
 
 
+def test_p0_followup_skip_approval_still_blocks_and_skip_tts_text_fingerprint(tmp_path: Path, capsys, monkeypatch) -> None:
+    import citeline.produce.scriptwriter as sw_mod
+    from citeline.produce.scriptwriter import ScriptLine, VideoScript
+
+    def _forbid_tts(*args, **kwargs):
+        raise AssertionError("Blocking/mismatch gate must prevent invoking TTS")
+
+    monkeypatch.setattr(sw_mod, "synthesize_voiceover", _forbid_tts)
+
+    brief, _ = _make_sample_brief_and_store(tmp_path / "pf_arch")
+    arch_dir = tmp_path / "pf_arch" / "archive"
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "pf_out"
+    out_dir.mkdir(parents=True)
+    item_id = brief.claims[0].citations[0].item_id
+
+    # 1. --skip-approval-check must STILL block on hard blocking_issues (unmatched direct quote)
+    bad_sc = VideoScript(
+        topic_id="pf_block",
+        title="阻断解耦测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·测试", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0, shot_type="editorial_clipping",
+                display_text="记者称“这段直接引语完全不存在于原始信源归档文本中”。",
+                spoken_text="记者称这段直接引语完全不存在于原始信源归档文本中。",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            ),
+        ],
+    )
+    (out_dir / "script.json").write_text(bad_sc.model_dump_json(indent=2), encoding="utf-8")
+    rc_blk = cli_main([
+        "produce", "--brief", str(brief_path), "--data-dir", str(arch_dir),
+        "--out-dir", str(out_dir), "--reuse-script", "--skip-approval-check", "--stage", "audio",
+    ])
+    assert rc_blk == 2
+    p_blk = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert p_blk["error"] == "script_blocking_issues"
+
+    # 2. --skip-tts must catch same line count with edited number/text
+    good_sc = VideoScript(
+        topic_id="pf_fp",
+        title="指纹测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一·测试", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0, shot_type="context_clean",
+                display_text="市场监管总局通报18起地方保护典型案例。",
+                spoken_text="市场监管总局通报18起地方保护典型案例。",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            ),
+        ],
+    )
+    (out_dir / "script.json").write_text(good_sc.model_dump_json(indent=2), encoding="utf-8")
+    (out_dir / "vo.wav").write_bytes(b"RIFFfake")
+    (out_dir / "timeline.json").write_text(
+        json.dumps({"duration": 3.0, "sentences": [{"a": 0.0, "b": 3.0, "text": "市场监管总局通报19起地方保护典型案例。"}]}),
+        encoding="utf-8",
+    )
+    rc_fp = cli_main([
+        "produce", "--brief", str(brief_path), "--data-dir", str(arch_dir),
+        "--out-dir", str(out_dir), "--reuse-script", "--skip-approval-check",
+        "--skip-tts", "--stage", "audio",
+    ])
+    assert rc_fp == 2
+    p_fp = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert p_fp["error"] == "skip_tts_timeline_mismatch"
+    assert p_fp["mismatch_indices"] == [0]
+
+
+
 
 
 

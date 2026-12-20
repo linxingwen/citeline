@@ -1848,16 +1848,64 @@ def main(argv: list[str] | None = None) -> int:
                     "message": f"时间轴文件解析失败：{tl_p}",
                     "detail": str(exc),
                 }
-            tl_count = len(tl_obj.get("sentences") or [])
-            vo_count = len(
-                [ln for ln in vp.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("#")]
-            )
+            tl_sents = tl_obj.get("sentences") or []
+            tl_count = len(tl_sents)
+            vo_raw_lines = [
+                ln.strip()
+                for ln in vp.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            vo_count = len(vo_raw_lines)
             if tl_count != vo_count:
                 return {
                     "error": "skip_tts_timeline_mismatch",
                     "message": f"vo_lines.txt 非空句数（{vo_count}）与 timeline.json 句数（{tl_count}）不一致，已阻止复用过期配音。",
                     "vo_lines_count": vo_count,
                     "timeline_sentences_count": tl_count,
+                }
+            # Content fingerprint check: prevent reusing stale audio when text/numbers changed at same line count
+            import re as _re
+
+            _strip_p = lambda t: _re.sub(r"[\s，。、；：！？“”‘’\"'《》（）()—–\-「」『』]", "", t or "")
+
+            def _line_matches_tl(vo_ln: str, tl_txt: str) -> bool:
+                if " || " in vo_ln:
+                    d_part, s_part = vo_ln.split(" || ", 1)
+                else:
+                    d_part, s_part = vo_ln, vo_ln
+                tl_c = _strip_p(tl_txt)
+                d_c = _strip_p(d_part)
+                s_c = _strip_p(s_part)
+                if not tl_c:
+                    return True
+                if tl_c == d_c or tl_c == s_c:
+                    return True
+                tl_nums = _re.findall(r"\d+(?:\.\d+)?", tl_txt or "")
+                d_nums = _re.findall(r"\d+(?:\.\d+)?", d_part)
+                s_nums = _re.findall(r"\d+(?:\.\d+)?", s_part)
+                if tl_nums and tl_nums != d_nums and tl_nums != s_nums:
+                    return False
+                tl_bi = {tl_c[k : k + 2] for k in range(max(0, len(tl_c) - 1))}
+                for cand in (d_c, s_c):
+                    c_bi = {cand[k : k + 2] for k in range(max(0, len(cand) - 1))}
+                    if tl_bi and c_bi:
+                        jacc = len(tl_bi & c_bi) / max(1, len(tl_bi | c_bi))
+                        if jacc >= 0.85:
+                            return True
+                return False
+
+            mismatch_indices = [
+                idx
+                for idx, (v_ln, tl_s) in enumerate(zip(vo_raw_lines, tl_sents))
+                if not _line_matches_tl(v_ln, str(tl_s.get("text") or ""))
+            ]
+            if mismatch_indices:
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"vo_lines.txt 与 timeline.json 同句数但文本内容指纹不一致（共 {len(mismatch_indices)} 句变更），已阻止静默复用过期配音。",
+                    "vo_lines_count": vo_count,
+                    "timeline_sentences_count": tl_count,
+                    "mismatch_indices": mismatch_indices[:10],
                 }
             return None
 

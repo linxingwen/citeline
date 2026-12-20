@@ -1414,15 +1414,33 @@ def evaluate_episode_script(
         for _brief, tid, title, t_lines in topics:
             for ln in t_lines:
                 disp = (ln.display_text or "").strip()
-                # Qualifier-hardening check (conservative: only when highlight_quote itself has a qualifier missing from disp)
+                # Qualifier-hardening check (sentence-level window inside highlight_quote to prevent cross-sentence false positives)
                 hq = (ln.highlight_quote or "").strip()
                 if hq and disp:
-                    for qual in _cautious_qualifiers:
-                        if qual in hq and qual not in disp:
-                            msg = f"[{title[:14]}] 口径复核提示（原文含谨慎限定词“{qual}”，正文未保留）：「{disp[:22]}」"
-                            dim_fact.issues.append(msg)
-                            pt_fact[tid][1].append(msg)
-                            break
+                    hq_sents = [s.strip() for s in re.split(r"(?<=[。！？；])(?![”’）」』》】\"'])", hq) if s.strip()] or [hq]
+                    disp_c = _clean_text(disp)
+                    disp_bi = {disp_c[i : i + 2] for i in range(max(0, len(disp_c) - 1))}
+                    best_hq_sent = ""
+                    best_ov = 0.0
+                    has_anchor = False
+                    for hs in hq_sents:
+                        hs_c = _clean_text(hs)
+                        if not hs_c:
+                            continue
+                        hs_bi = {hs_c[i : i + 2] for i in range(max(0, len(hs_c) - 1))}
+                        ov = len(disp_bi & hs_bi) / max(1, min(len(disp_bi), len(hs_bi))) if (disp_bi and hs_bi) else 0.0
+                        anchor4 = any(disp_c[i : i + 4] in hs_c for i in range(0, max(0, len(disp_c) - 3)))
+                        if (ov, int(anchor4)) > (best_ov, int(has_anchor)):
+                            best_ov = ov
+                            has_anchor = anchor4
+                            best_hq_sent = hs
+                    if best_hq_sent and (best_ov >= 0.25 or has_anchor):
+                        for qual in _cautious_qualifiers:
+                            if qual in best_hq_sent and qual not in disp:
+                                msg = f"[{title[:14]}] 口径复核提示（原文含谨慎限定词“{qual}”，正文未保留）：「{disp[:22]}」"
+                                dim_fact.issues.append(msg)
+                                pt_fact[tid][1].append(msg)
+                                break
                 for qm in quote_re.finditer(disp):
                     q_raw = (qm.group(1) or qm.group(2) or "").strip()
                     q_clean = _clean_text(q_raw)

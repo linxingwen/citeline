@@ -3163,9 +3163,26 @@ def write_review_pack(
         full_iss = list(getattr(eval_report, "all_issues", None) or top_iss or [])
         non_blocking = [x for x in full_iss if x not in blocking and x not in compliance and x not in photo_warns]
         if non_blocking:
-            md.append(f"- **建议优化项（共 {len(non_blocking)} 项，全章完整列出）**：")
-            for w_iss in non_blocking:
-                md.append(f"  - `[WARN]` {w_iss}")
+            _high_re = re.compile(r"疑似未锚定|点名媒体|弱信源|口径复核|直接引语|news_photo")
+            high_iss = [x for x in non_blocking if _high_re.search(x)]
+            rhythm_iss = [x for x in non_blocking if "分句节奏异常" in x and x not in high_iss]
+            med_iss = [x for x in non_blocking if x not in high_iss and x not in rhythm_iss]
+            md.append(
+                f"- **建议优化项（共 {len(non_blocking)} 项，分层全量列出：高优 {len(high_iss)} / 中优 {len(med_iss)} / 低优节奏 {len(rhythm_iss)}）**："
+            )
+            if high_iss:
+                md.append(f"  - **高优先级核查（事实/信源/口径，{len(high_iss)} 项）**：")
+                for w_iss in high_iss:
+                    md.append(f"    - `[HIGH]` {w_iss}")
+            if med_iss:
+                md.append(f"  - **中优先级结构提示（导语/纵深/平衡/字数，{len(med_iss)} 项）**：")
+                for w_iss in med_iss:
+                    md.append(f"    - `[WARN]` {w_iss}")
+            if rhythm_iss:
+                md.append(f"\n<details>\n<summary>低优先级节奏提示（分句字数，共 {len(rhythm_iss)} 项，点击展开）</summary>\n")
+                for w_iss in rhythm_iss:
+                    md.append(f"- `[RHYTHM]` {w_iss}")
+                md.append("\n</details>")
         md.append("")
     for ch in script.chapters:
         md.append(f"---\n\n## {ch.label}\n")

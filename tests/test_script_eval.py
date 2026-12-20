@@ -468,7 +468,8 @@ def test_eval_all_issues_and_review_pack_never_truncate_later_chapters(tmp_path)
         eval_report=rep,
     )
     txt = rp.read_text(encoding="utf-8")
-    assert "全章完整列出" in txt
+    assert "分层全量列出" in txt
+    assert "<details>" in txt
     assert txt.count("第二章主题乙") >= 3
     assert "CCC" in txt
 
@@ -520,8 +521,15 @@ def test_eval_blocking_gates_and_non_blocking_review_warnings(tmp_path) -> None:
         ScriptLine(
             line_id=2, chapter_id="ep_t1", claim_id="C1", tts_group=1, shot_type="news_photo",
             evidence_item_id="dead0000000000000000000000000000", source_name="新京报",
-            display_text="该配图绑定了一个根本不存在的归档编号。",
-            spoken_text="该配图绑定了一个根本不存在的归档编号。",
+            display_text="澎湃新闻报道，该配图绑定了一个根本不存在的归档编号。",
+            spoken_text="澎湃新闻报道，该配图绑定了一个根本不存在的归档编号。",
+        ),
+        ScriptLine(
+            line_id=3, chapter_id="ep_t1", claim_id="C1", tts_group=2, shot_type="editorial_clipping",
+            evidence_item_id=it1.item_id, source_name="新京报",
+            highlight_quote="河南鹤壁规定获投企业迁出须承担违约责任。专家认为这应该是全国首例基金限制外迁案。",
+            display_text="河南鹤壁规定获投企业迁出须承担违约责任。",
+            spoken_text="河南鹤壁规定获投企业迁出须承担违约责任。",
         ),
     ]
     script = VideoScript(
@@ -531,16 +539,19 @@ def test_eval_blocking_gates_and_non_blocking_review_warnings(tmp_path) -> None:
         lines=lines,
     )
     rep = evaluate_episode_script(script, [brief], stores=[store])
-    # 1. Dead code fixed: 界面新闻 vs 新京报 mismatch must be caught
-    assert any("点名媒体与绑定信源不一致" in iss for iss in rep.all_issues)
+    # 1. Dead code fixed: both 界面新闻 and 澎湃新闻 vs 新京报 mismatch must be caught
+    assert any("口播提界面新闻" in iss for iss in rep.all_issues)
+    assert any("口播提澎湃新闻" in iss for iss in rep.all_issues)
     # 2. Hard blocking gates
     assert any("同组混绑多信源" in iss for iss in rep.blocking_issues)
     assert any("直接引语未在对应原文命中" in iss for iss in rep.blocking_issues)
     assert any("news_photo绑定信源失联" in iss for iss in rep.blocking_issues)
-    # 3. Non-blocking review hints (UGC + qualifier hardening must NOT be in blocking_issues)
+    # 3. Non-blocking review hints (UGC + sentence-level qualifier hardening; cross-sentence Henan Hebi must NOT false-trigger)
     assert any("弱信源复核提示" in iss for iss in rep.all_issues)
     assert not any("弱信源复核提示" in iss for iss in rep.blocking_issues)
-    assert any("口径复核提示" in iss for iss in rep.all_issues)
+    qual_hits = [iss for iss in rep.all_issues if "口径复核提示" in iss]
+    assert len(qual_hits) == 1 and "全国首例" in qual_hits[0]
+    assert not any("河南鹤壁" in iss for iss in qual_hits)
     assert not any("口径复核提示" in iss for iss in rep.blocking_issues)
 
 
