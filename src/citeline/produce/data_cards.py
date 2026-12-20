@@ -66,7 +66,7 @@ def _common_series_unit(series: list[dict[str, Any]]) -> str:
     return html.escape(next(iter(units))) if len(units) == 1 else ""
 
 
-DATA_CARD_RENDER_VERSION = 2
+DATA_CARD_RENDER_VERSION = 3
 
 
 def make_visual_card_asset_key(card_id: str) -> str:
@@ -123,6 +123,8 @@ def _theme_tokens(profile: Optional[ShowProfile]) -> dict[str, str]:
             "series_primary": "#4f83a8",
             "series_lead": "#d63638",
             "series_neg": "#c96a2b",
+            "series_muted": "#6b7280",
+            "series_dashed_fill": "rgba(214, 54, 56, 0.16)",
             "area_fill": "rgba(79, 131, 168, 0.10)",
             "footer": "#8c95a3",
         }
@@ -140,23 +142,83 @@ def _theme_tokens(profile: Optional[ShowProfile]) -> dict[str, str]:
         "series_primary": "#2c5d7c",
         "series_lead": "#c8102e",
         "series_neg": "#b4532a",
+        "series_muted": "#9aa3af",
+        "series_dashed_fill": "rgba(200, 16, 46, 0.10)",
         "area_fill": "rgba(44, 93, 124, 0.09)",
         "footer": "#5c646d",
     }
 
 
+def _visual_text_units(text: str) -> float:
+    """Estimate visual glyph width units (CJK/fullwidth=2.0, ASCII=1.0)."""
+    return sum(2.0 if ord(ch) > 127 else 1.0 for ch in (text or ""))
+
+
+def _wrap_x_label(label: str, max_units: float) -> list[str]:
+    """Wrap a long X-axis label cleanly onto at most 2 lines without ugly mid-word splits."""
+    lbl = (label or "").strip()
+    if not lbl or _visual_text_units(lbl) <= max_units:
+        return [lbl] if lbl else [""]
+    # Prefer natural break characters near the middle
+    break_cands: list[int] = []
+    for i, ch in enumerate(lbl):
+        if i == 0 or i >= len(lbl) - 1:
+            continue
+        if ch in ("(", "（", "/", "·", " ", "-"):
+            break_cands.append(i if ch in ("(", "（") else i + 1)
+    mid_units = _visual_text_units(lbl) / 2.0
+    if break_cands:
+        best_i = min(break_cands, key=lambda idx: abs(_visual_text_units(lbl[:idx]) - mid_units))
+        l1, l2 = lbl[:best_i].strip(), lbl[best_i:].strip()
+        if l1 and l2 and _visual_text_units(l1) <= max_units * 1.15 and _visual_text_units(l2) <= max_units * 1.15:
+            return [l1, l2]
+    # Fallback: split near visual midpoint (avoiding cutting inside ASCII word if possible)
+    acc = 0.0
+    split_idx = max(1, len(lbl) // 2)
+    for i, ch in enumerate(lbl):
+        acc += 2.0 if ord(ch) > 127 else 1.0
+        if acc >= mid_units:
+            split_idx = i + 1
+            break
+    # Keep ASCII run intact if slightly off midpoint
+    orig_s = split_idx
+    while split_idx < len(lbl) - 1 and lbl[split_idx].isascii() and lbl[split_idx].isalnum() and lbl[split_idx - 1].isascii() and lbl[split_idx - 1].isalnum():
+        split_idx += 1
+    if split_idx >= len(lbl) - 1:
+        split_idx = orig_s
+    return [lbl[:split_idx].strip(), lbl[split_idx:].strip()]
+
+
+def _empty_chart_svg(tok: dict[str, str], w: int = 1196, h: int = 384) -> str:
+    return (
+        f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">'
+        f'<text x="{w/2:.1f}" y="{h/2:.1f}" text-anchor="middle" fill="{tok["sub"]}" font-size="20">暂无结构化数据</text>'
+        f"</svg>"
+    )
+
+
 def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
-    w, h = 1196, 404
+    w, h = 1196, 384
+    if not series:
+        return _empty_chart_svg(tok, w, h)
     vals = [float(pt.get("value", 0.0)) for pt in series]
     min_raw = min(0.0, min(vals))
     max_raw = max(vals)
     y_unit = _common_series_unit(series)
     lo, hi, ticks = _compute_nice_y_ticks(min_raw, max_raw, include_zero=True, target_intervals=4)
     span = max(1e-6, hi - lo)
-    max_lbl_len = max(len(f"{tv:g}{y_unit}") for tv in ticks)
+    max_lbl_units = max(_visual_text_units(f"{tv:g}{y_unit}") for tv in ticks)
 
-    pad_l, pad_r, pad_t, pad_b = max(76, 28 + max_lbl_len * 11), 32, 42, 80
+    n = max(1, len(series))
+    lbl_font = 15 if n >= 6 else (16 if n == 5 else 18)
+    pad_l = max(84, int(30 + max_lbl_units * 8.6))
+    pad_r, pad_t = 32, 42
     plot_w = w - pad_l - pad_r
+    slot = plot_w / n
+    max_lbl_chars_units = max(8.0, (slot * 0.90) / (lbl_font * 0.52))
+    wrapped_labels = [_wrap_x_label(str(pt.get("label") or ""), max_lbl_chars_units) for pt in series]
+    has_two_lines = any(len(wl) >= 2 for wl in wrapped_labels)
+    pad_b = 92 if has_two_lines else 68
     plot_h = h - pad_t - pad_b
 
     def _y(v: float) -> float:
@@ -181,45 +243,74 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
         f'<line x1="{pad_l}" y1="{zero_y:.1f}" x2="{w - pad_r}" y2="{zero_y:.1f}" stroke="{tok["zero"]}" stroke-width="1.5"/>'
     )
 
-    n = max(1, len(series))
-    slot = plot_w / n
-    bar_w = min(84.0, slot * 0.48)
+    has_explicit_style = any(str(pt.get("style") or "").strip().lower() in ("lead", "primary", "muted", "dashed") for pt in series)
+    bar_w = min(84.0, slot * (0.56 if n >= 6 else 0.48))
+    val_font = 17 if n >= 7 else 19
     for idx, pt in enumerate(series):
         v = float(pt.get("value", 0.0))
         unit = html.escape(str(pt.get("unit") or ""))
-        lbl = html.escape(str(pt.get("label") or ""))
+        style_tag = str(pt.get("style") or "").strip().lower()
         cx = pad_l + slot * (idx + 0.5)
         bx = cx - bar_w / 2.0
         yv = _y(v)
         by = min(yv, zero_y)
         bh = max(3.0, abs(zero_y - yv))
-        fill = tok["series_neg"] if v < 0 else (tok["series_lead"] if idx == 0 else tok["series_primary"])
-        # Sharp architectural corners (rx=0), zero toy rounded pills
-        parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" fill="{fill}"/>')
+        if has_explicit_style:
+            if style_tag == "dashed":
+                rect_attrs = (
+                    f'fill="{tok["series_dashed_fill"]}" stroke="{tok["series_lead"]}" '
+                    f'stroke-width="2.5" stroke-dasharray="8 5"'
+                )
+            elif style_tag == "lead":
+                rect_attrs = f'fill="{tok["series_lead"]}"'
+            elif style_tag == "muted":
+                rect_attrs = f'fill="{tok["series_muted"]}"'
+            else:
+                rect_attrs = f'fill="{tok["series_neg"] if v < 0 else tok["series_primary"]}"'
+        else:
+            fill = tok["series_neg"] if v < 0 else (tok["series_lead"] if idx == 0 else tok["series_primary"])
+            rect_attrs = f'fill="{fill}"'
+        # Sharp architectural corners (rx=0)
+        parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" {rect_attrs}/>')
         val_y = by - 10 if v >= 0 else by + bh + 22
+        val_fill = tok["sub"] if (has_explicit_style and style_tag == "muted") else tok["title"]
         parts.append(
-            f'<text x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{tok["title"]}" '
-            f'font-size="19" font-weight="700" style="font-variant-numeric: tabular-nums;">{v:g}{unit}</text>'
+            f'<text x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{val_fill}" '
+            f'font-size="{val_font}" font-weight="700" style="font-variant-numeric: tabular-nums;">{v:g}{unit}</text>'
         )
-        parts.append(
-            f'<text x="{cx:.1f}" y="{h - 14}" text-anchor="middle" fill="{tok["text"]}" font-size="18">{lbl}</text>'
-        )
+        lines = wrapped_labels[idx]
+        base_lbl_y = (h - 36) if has_two_lines else (h - 18)
+        if len(lines) == 1:
+            parts.append(
+                f'<text x="{cx:.1f}" y="{base_lbl_y}" text-anchor="middle" fill="{tok["text"]}" font-size="{lbl_font}">{html.escape(lines[0])}</text>'
+            )
+        else:
+            parts.append(
+                f'<text x="{cx:.1f}" y="{base_lbl_y}" text-anchor="middle" fill="{tok["text"]}" font-size="{lbl_font}">'
+                f'<tspan x="{cx:.1f}" dy="0">{html.escape(lines[0])}</tspan>'
+                f'<tspan x="{cx:.1f}" dy="{lbl_font + 5}">{html.escape(lines[1])}</tspan>'
+                f"</text>"
+            )
 
     parts.append("</svg>")
     return "\n".join(parts)
 
 
 def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
-    w, h = 1196, 404
+    w, h = 1196, 384
+    if not series:
+        return _empty_chart_svg(tok, w, h)
     vals = [float(pt.get("value", 0.0)) for pt in series]
     min_v = min(vals)
     max_v = max(vals)
     y_unit = _common_series_unit(series)
-    lo, hi, ticks = _compute_nice_y_ticks(min_v, max_v, include_zero=(min_v >= 0 and max_v > 0 and min_v <= max_v * 0.45), target_intervals=4)
+    include_zero = (min_v >= 0 and max_v > 0 and min_v <= max_v * 0.45) or (min_v < 0 < max_v)
+    lo, hi, ticks = _compute_nice_y_ticks(min_v, max_v, include_zero=include_zero, target_intervals=4)
     span = max(1e-6, hi - lo)
-    max_lbl_len = max(len(f"{tv:g}{y_unit}") for tv in ticks)
+    max_lbl_units = max(_visual_text_units(f"{tv:g}{y_unit}") for tv in ticks)
 
-    pad_l, pad_r, pad_t, pad_b = max(76, 28 + max_lbl_len * 11), 56, 46, 68
+    pad_l = max(84, int(30 + max_lbl_units * 8.6))
+    pad_r, pad_t, pad_b = 56, 46, 68
     inner_pad_x = 68
     plot_w = w - pad_l - pad_r - inner_pad_x * 2
     plot_h = h - pad_t - pad_b
@@ -228,17 +319,24 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
         return pad_t + plot_h * (1.0 - (v - lo) / span)
 
     parts: list[str] = [f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" xmlns="http://www.w3.org/2000/svg">']
-    for step_idx, gv in enumerate(ticks):
+    has_zero_tick = any(abs(gv) < 1e-9 for gv in ticks)
+    for gv in ticks:
         gy = _y(gv)
         lbl_str = f"{gv:g}{y_unit}"
-        stroke_c = tok["zero"] if step_idx == 0 else tok["grid"]
-        sw = "1.5" if step_idx == 0 else "1"
+        is_zero = abs(gv) < 1e-9
+        stroke_c = tok["zero"] if is_zero else tok["grid"]
+        sw = "1.5" if is_zero else "1"
         parts.append(
             f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w - pad_r}" y2="{gy:.1f}" stroke="{stroke_c}" stroke-width="{sw}"/>'
         )
         parts.append(
             f'<text x="{pad_l - 14}" y="{gy + 5:.1f}" text-anchor="end" fill="{tok["sub"]}" '
             f'font-size="15" style="font-variant-numeric: tabular-nums;">{lbl_str}</text>'
+        )
+    if not has_zero_tick and lo <= 0.0 <= hi:
+        zy = _y(0.0)
+        parts.append(
+            f'<line x1="{pad_l}" y1="{zy:.1f}" x2="{w - pad_r}" y2="{zy:.1f}" stroke="{tok["zero"]}" stroke-width="1.5"/>'
         )
 
     n = len(series)
@@ -322,6 +420,8 @@ def build_data_card_html(
         body_inner = _render_table_html(spec)
 
     sub_html = f'<div class="sub">{html.escape(spec.subtitle)}</div>' if spec.subtitle else ""
+    note_txt = (getattr(spec, "note", "") or "").strip()
+    note_html = f'<div class="card-note">{html.escape(note_txt)}</div>' if note_txt else ""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -416,6 +516,12 @@ def build_data_card_html(
     color: {tok["title"]};
     width: 22%;
   }}
+  .card-note {{
+    font-size: 14px;
+    color: {tok["sub"]};
+    line-height: 1.35;
+    padding: 4px 0 8px 0;
+  }}
   .footer-bar {{
     border-top: 1px solid {tok["rule"]};
     padding-top: 12px;
@@ -442,6 +548,7 @@ def build_data_card_html(
     {sub_html}
   </div>
   <div class="viz">{body_inner}</div>
+  {note_html}
   <div class="footer-bar">
     <span class="brand-mark">CITELINE DATA</span>
     <span>{html.escape(spec.source_attribution)}</span>
@@ -464,6 +571,12 @@ def _render_pillow_fallback(spec: VisualDataCardSpec, png_path: Path, profile: O
     return png_path
 
 
+def _target_png_size_for_theme(profile: Optional[ShowProfile]) -> tuple[int, int]:
+    """Match the 1080p Canvas display slot so cards stay sharp without 2x base64 bloat."""
+    is_night = (profile.visual_theme if profile else "deep_dive_night") == "deep_dive_night"
+    return (1660, 830) if is_night else (1320, 660)
+
+
 def render_data_card_png(
     spec: VisualDataCardSpec,
     png_path: Path,
@@ -471,12 +584,20 @@ def render_data_card_png(
     profile: Optional[ShowProfile] = None,
     card_page: Optional[Any] = None,
 ) -> Path:
-    """Render a VisualDataCardSpec into a 1320x660 PNG using Playwright card_page (or Pillow fallback)."""
+    """Render a VisualDataCardSpec PNG using Playwright card_page (downsampled to theme display size) or Pillow fallback."""
+    import io
+
     png_path.parent.mkdir(parents=True, exist_ok=True)
     if card_page is not None:
         html_str = build_data_card_html(spec, profile=profile)
         card_page.set_content(html_str, wait_until="load")
-        card_page.screenshot(path=str(png_path))
+        raw = card_page.screenshot(type="png")
+        tgt_size = _target_png_size_for_theme(profile)
+        with Image.open(io.BytesIO(raw)) as im:
+            im_rgb = im.convert("RGB")
+            if im_rgb.size != tgt_size:
+                im_rgb = im_rgb.resize(tgt_size, Image.Resampling.LANCZOS)
+            im_rgb.save(png_path, format="PNG")
     else:
         _render_pillow_fallback(spec, png_path, profile)
     sidecar = png_path.with_suffix(".png.sha1")

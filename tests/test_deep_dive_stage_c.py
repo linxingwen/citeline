@@ -412,3 +412,67 @@ def test_render_version_constants_invalidate_data_and_editorial_caches(tmp_path:
     monkeypatch.setattr(es_mod, "EDITORIAL_CARD_RENDER_VERSION", es_mod.EDITORIAL_CARD_RENDER_VERSION + 1)
     assert es_mod.is_editorial_card_cache_fresh(ed_png, html_v1, transparent=False) is False
 
+
+def test_p2_1_data_cards_note_styles_wrapping_empty_and_theme_sizing(tmp_path: Path) -> None:
+    import io
+    from citeline.produce.data_cards import (
+        _render_bar_chart_svg,
+        _render_line_chart_svg,
+        _target_png_size_for_theme,
+        _theme_tokens,
+    )
+
+    # 1. Empty series protection
+    tok = _theme_tokens(REFERENCE_PROFILE)
+    assert "暂无结构化数据" in _render_bar_chart_svg([], tok)
+    assert "暂无结构化数据" in _render_line_chart_svg([], tok)
+
+    # 2. Per-bar styles (lead / muted / dashed) + note footnote + 7-bar X-label 2-line wrap + CJK Y unit padding
+    spec = VisualDataCardSpec(
+        card_id="t5_style",
+        card_type="bar_chart",
+        title="七柱反倾销与虚线样式测试",
+        subtitle="单位：亿美元",
+        source_attribution="信源：商务部公告",
+        note="注：已退金额据称含息，潜在上限待官方细则明确。",
+        series=[
+            {"label": "陶氏/其他美企", "value": 222.0, "unit": "%", "style": "lead"},
+            {"label": "阿朗新科(美)", "value": 219.8, "unit": "%", "style": "lead"},
+            {"label": "埃克森美孚(美)", "value": 214.9, "unit": "%", "style": "lead"},
+            {"label": "其他欧盟公司", "value": 31.7, "unit": "%", "style": "muted"},
+            {"label": "其他韩国公司", "value": 24.5, "unit": "%", "style": "muted"},
+            {"label": "埃克森美孚(法)", "value": 14.7, "unit": "%", "style": "muted"},
+            {"label": "锦湖POLYCHEM株式会社", "value": 12.5, "unit": "%", "style": "dashed"},
+        ],
+    )
+    html_out = build_data_card_html(spec, profile=REFERENCE_PROFILE)
+    assert "card-note" in html_out and "已退金额据称含息" in html_out
+    assert "stroke-dasharray=\"8 5\"" in html_out
+    assert "<tspan" in html_out  # long 7-bar label wrapped onto 2 lines
+
+    # 3. Line chart draws zero line when spanning negative to positive (not hardcoded step_idx==0)
+    line_svg = _render_line_chart_svg(
+        [{"label": "Q1", "value": -10.0, "unit": "亿元"}, {"label": "Q2", "value": 20.0, "unit": "亿元"}],
+        tok,
+    )
+    assert tok["zero"] in line_svg
+
+    # 4. Theme-aware Playwright downsampling sizes match 1080p Canvas display slots
+    assert _target_png_size_for_theme(REFERENCE_PROFILE) == (1320, 660)
+    assert _target_png_size_for_theme(DEEP_DIVE_PROFILE) == (1660, 830)
+
+    class _FakePage:
+        def set_content(self, html_str, wait_until="load"):
+            pass
+
+        def screenshot(self, type="png"):
+            buf = io.BytesIO()
+            Image.new("RGB", (2640, 1320), (247, 244, 238)).save(buf, format="PNG")
+            return buf.getvalue()
+
+    p_paper = render_data_card_png(spec, tmp_path / "paper.png", profile=REFERENCE_PROFILE, card_page=_FakePage())
+    assert Image.open(p_paper).size == (1320, 660)
+    p_night = render_data_card_png(spec, tmp_path / "night.png", profile=DEEP_DIVE_PROFILE, card_page=_FakePage())
+    assert Image.open(p_night).size == (1660, 830)
+
+
