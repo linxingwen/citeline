@@ -533,16 +533,6 @@ def _int_to_cn_spoken(num: int) -> str:
     return f"{wan_str}万{rem_str}"
 
 
-def _int_to_cn_wan(num: int) -> str:
-    """Convert 5-8 digit integers (e.g. 416464) into clear spoken Chinese with 万 (41万6464) so TTS never misreads."""
-    wan, rem = divmod(num, 10000)
-    if rem == 0:
-        return f"{wan}万"
-    if rem < 1000:
-        return f"{wan}万零{rem}"
-    return f"{wan}万{rem}"
-
-
 def _decimal_to_cn_spoken(int_part: str, frac_part: str) -> str:
     """Convert multi-digit decimals (e.g. 917.4 -> 九百一十七点四) so TTS never skips tens."""
     iv = int(int_part)
@@ -3061,6 +3051,8 @@ def write_review_pack(
     if eval_report is not None:
         blocking = list(getattr(eval_report, "blocking_issues", []) or [])
         compliance = list(getattr(eval_report, "compliance_warnings", []) or [])
+        photo_warns = list(getattr(eval_report, "news_photo_warnings", []) or [])
+        pron_risks = list(getattr(eval_report, "high_risk_pronunciations", []) or [])
         top_iss = list(getattr(eval_report, "top_issues", []) or [])
         score = getattr(eval_report, "total_score", 0.0)
         grade = getattr(eval_report, "grade", "-")
@@ -3075,7 +3067,15 @@ def write_review_pack(
             md.append(f"- **高优先级合规告警（{len(compliance)} 项）**：**存在B站高敏展示信源，不建议直接投稿**")
             for c_iss in compliance:
                 md.append(f"  - `[COMPLIANCE]` {c_iss}")
-        non_blocking = [x for x in top_iss if x not in blocking and x not in compliance][:5]
+        if photo_warns:
+            md.append(f"- **开场实景图选源告警（{len(photo_warns)} 项）**：")
+            for p_iss in photo_warns:
+                md.append(f"  - `[PHOTO]` {p_iss}")
+        if pron_risks:
+            md.append(f"- **高危读音抽听清单（{len(pron_risks)} 组，配音后优先抽听对应 tts_cache 切片）**：")
+            for pr in pron_risks:
+                md.append(f"  - `{pr}`")
+        non_blocking = [x for x in top_iss if x not in blocking and x not in compliance and x not in photo_warns][:5]
         if non_blocking:
             md.append("- **建议优化项**：")
             for w_iss in non_blocking:

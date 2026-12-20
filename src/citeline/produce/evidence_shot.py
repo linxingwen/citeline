@@ -121,21 +121,6 @@ def _is_bilibili_video(url: str) -> bool:
     return "bilibili.com/video/" in (url or "").lower()
 
 
-def _is_official_gov_page(url: str) -> bool:
-    """Return True for official government/judicial/regulatory websites (.gov.cn, etc.)."""
-    low = (url or "").lower()
-    return any(
-        dom in low
-        for dom in (
-            ".gov.cn/",
-            ".court.gov.cn/",
-            ".spp.gov.cn/",
-            ".npc.gov.cn/",
-            ".gov.cn?",
-        )
-    ) or low.endswith(".gov.cn")
-
-
 def _extract_lead_photo_url_script() -> str:
     """JS helper that picks the best clean editorial lead photo STRICTLY inside the article body (never sidebars/related feeds)."""
     return """() => {
