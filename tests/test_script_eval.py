@@ -527,9 +527,16 @@ def test_eval_blocking_gates_and_non_blocking_review_warnings(tmp_path) -> None:
         ScriptLine(
             line_id=3, chapter_id="ep_t1", claim_id="C1", tts_group=2, shot_type="editorial_clipping",
             evidence_item_id=it1.item_id, source_name="新京报",
-            highlight_quote="河南鹤壁规定获投企业迁出须承担违约责任。专家认为这应该是全国首例基金限制外迁案。",
+            highlight_quote="河南鹤壁这个案件应该是全国首例涉及地方政府管理产业投资基金的案件。",
             display_text="河南鹤壁规定获投企业迁出须承担违约责任。",
             spoken_text="河南鹤壁规定获投企业迁出须承担违约责任。",
+        ),
+        ScriptLine(
+            line_id=4, chapter_id="ep_t1", claim_id="C1", tts_group=2, shot_type="editorial_clipping",
+            evidence_item_id=it1.item_id, source_name="新京报",
+            highlight_quote="河南鹤壁这个案件应该是全国首例涉及地方政府管理产业投资基金的案件。",
+            display_text="清华研究员刘旭认为，这应该是全国首例涉及地方政府管理产业投资基金的案件。",
+            spoken_text="清华研究员刘旭认为，这应该是全国首例涉及地方政府管理产业投资基金的案件。",
         ),
     ]
     script = VideoScript(

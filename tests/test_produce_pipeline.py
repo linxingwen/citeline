@@ -2004,8 +2004,10 @@ def test_p1_1_normalize_spoken_text_and_audio_high_risk_wavs(tmp_path: Path, mon
         load_tts_pronunciation_map,
     )
 
-    # 1. Trailing zero, thousands comma, negative/range, SI units, >=9-digit 亿, quote strip
+    # 1. Trailing zero (only percentages/quantities, NEVER version strings), thousands comma, negative/range, SI units, >=9-digit 亿, quote strip
     assert _normalize_spoken_text("税率222.0%") == "税率百分之两百二十二"
+    assert _normalize_spoken_text("工业4.0战略与医保钱包2.0上线，发布3.0版本") == "工业四点零战略与医保钱包二点零上线，发布三点零版本"
+    assert _normalize_spoken_text("金额5.0亿元，上涨2.0个百分点") == "金额五亿元，上涨二个百分点"
     assert _normalize_spoken_text("共1,234家企业") == "共一千二百三十四家企业"
     assert _normalize_spoken_text("增速-5%，气温-3.2℃") == "增速负百分之五，气温负三点二摄氏度"
     assert _normalize_spoken_text("区间8%-10%") == "区间百分之八至百分之十"

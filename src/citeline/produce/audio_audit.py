@@ -56,8 +56,14 @@ def detect_audio_dropout(
 ) -> dict[str, Any]:
     """Detect abnormal interior dead-air dropouts inside a synthesized TTS utterance.
 
-    Default thresholds are calibrated against 28 normal yinxian7 slices (where interior
+    Default thresholds are calibrated against all 28 normal yinxian7 slices (where interior
     punctuation-adjusted excess dead-air max=0.090s and overall max=0.320s).
+
+    Known boundary: when a sentence contains commas whose real pauses are shorter than
+    ``0.11s`` dead-air AND ``n_punct >= 1``, a single mid-word ``0.25s`` dropout could fall
+    into a punctuation slot. The comma-only outlier heuristic catches the common case where
+    ``excess_gap >= 0.11s`` and ``max_gap >= 0.22s`` (0/28 false positives on yinxian7), while
+    keeping the rule lightweight without running forced alignment on every slice.
     """
     decoded = _decode_pcm_mono_float(wav_or_pcm)
     if decoded is None:
@@ -112,14 +118,24 @@ def detect_audio_dropout(
 
     trimmed_text = (spoken_text or "").strip().rstrip("。！？!?")
     n_punct = len(_INTERNAL_PUNCT_RE.findall(trimmed_text))
+    n_major_punct = len(re.findall(r"[。；！？：]", trimmed_text))
     max_gap = runs[0] if runs else 0.0
     excess_gap = runs[n_punct] if len(runs) > n_punct else 0.0
-    flagged = (excess_gap >= excess_gap_sec) or (max_gap >= max_gap_sec)
+    comma_slot_outlier = (
+        n_major_punct == 0
+        and n_punct >= 1
+        and len(runs) > n_punct
+        and max_gap >= 0.22
+        and excess_gap >= 0.11
+    )
+    flagged = (excess_gap >= excess_gap_sec) or (max_gap >= max_gap_sec) or comma_slot_outlier
     reason = ""
     if excess_gap >= excess_gap_sec:
         reason = f"excess_dead_air={excess_gap:.2f}s>={excess_gap_sec:.2f}s"
     elif max_gap >= max_gap_sec:
         reason = f"max_dead_air={max_gap:.2f}s>={max_gap_sec:.2f}s"
+    elif comma_slot_outlier:
+        reason = f"comma_slot_outlier(max={max_gap:.2f}s,excess={excess_gap:.2f}s)"
 
     return {
         "ok": True,
@@ -154,7 +170,12 @@ def text_to_pinyin_tokens(text: str, *, normalize_numbers: bool = True) -> list[
 
 
 def diff_pinyin_sequences(expected_text: str, asr_text: str) -> dict[str, Any]:
-    """Compare expected text and ASR transcript by toneless pinyin (avoids homophone false positives)."""
+    """Compare expected text and ASR transcript by toneless pinyin (avoids homophone false positives).
+
+    IMPORTANT LIMITATION: toneless pinyin (``Style.NORMAL``) cannot detect pure tone misreads
+    with identical syllables (e.g. 还 hái/huán, 行 xíng/háng, 差 chā/chà, 没 méi/mò, 应 yīng/yìng).
+    Human spot-checking of ``high_risk_pronunciations`` remains mandatory.
+    """
     exp_toks = text_to_pinyin_tokens(expected_text, normalize_numbers=True)
     asr_toks = text_to_pinyin_tokens(asr_text, normalize_numbers=True)
     exp_py = [t[1] for t in exp_toks]
@@ -195,7 +216,11 @@ def audit_utterance_asr_pinyin(
     model_size: str = "base",
     device: str = "auto",
 ) -> dict[str, Any]:
-    """Transcribe a single PCM WAV with Faster-Whisper and compare against expected text by toneless pinyin."""
+    """Transcribe a single PCM WAV with Faster-Whisper and compare against expected text by toneless pinyin.
+
+    Note: toneless pinyin diff catches syllable/word drops and vowel/consonant misreads (e.g. 应→因),
+    NOT same-syllable tone flips; keep the human ``high_risk_pronunciations`` checklist mandatory.
+    """
     decoded = _decode_pcm_mono_float(wav_path)
     if decoded is None:
         return {"ok": False, "flagged": False, "reason": "unreadable_audio", "level": "定向抽听提示", "mismatches": []}

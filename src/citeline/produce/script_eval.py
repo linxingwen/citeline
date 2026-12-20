@@ -1426,9 +1426,19 @@ def evaluate_episode_script(
         quote_re = re.compile(r"(?:“([^”]{8,})”|「([^」]{8,})」)")
         unmatched_quote_deduct = 0.0
         for _brief, tid, title, t_lines in topics:
+            # Build group-level display text so co-group clauses sharing a single-sentence highlight_quote
+            # (e.g. Henan Hebi + Liu Xu's "应该" in the same tts_group) do not trigger false positives.
+            group_disp_map: dict[tuple[str, int], str] = {}
+            for _ln in t_lines:
+                _gid = _ln.tts_group if _ln.tts_group is not None else _ln.line_id
+                _gk = (_ln.chapter_id, _gid)
+                group_disp_map[_gk] = f"{group_disp_map.get(_gk, '')}{(_ln.display_text or '').strip()}"
+            seen_qual_keys: set[tuple[str, int, str]] = set()
             for ln in t_lines:
                 disp = (ln.display_text or "").strip()
-                # Qualifier-hardening check (sentence-level window inside highlight_quote to prevent cross-sentence false positives)
+                gid_cur = ln.tts_group if ln.tts_group is not None else ln.line_id
+                group_disp = group_disp_map.get((ln.chapter_id, gid_cur), disp)
+                # Qualifier-hardening check (sentence-level window inside highlight_quote, checked against whole tts_group)
                 hq = (ln.highlight_quote or "").strip()
                 if hq and disp:
                     hq_sents = [s.strip() for s in re.split(r"(?<=[。！？；])(?![”’）」』》】\"'])", hq) if s.strip()] or [hq]
@@ -1450,7 +1460,11 @@ def evaluate_episode_script(
                             best_hq_sent = hs
                     if best_hq_sent and (best_ov >= 0.25 or has_anchor):
                         for qual in _cautious_qualifiers:
-                            if qual in best_hq_sent and qual not in disp:
+                            if qual in best_hq_sent and qual not in group_disp:
+                                qkey = (tid, gid_cur, qual)
+                                if qkey in seen_qual_keys:
+                                    break
+                                seen_qual_keys.add(qkey)
                                 msg = f"[{title[:14]}] 口径复核提示（原文含谨慎限定词“{qual}”，正文未保留）：「{disp[:22]}」"
                                 dim_fact.issues.append(msg)
                                 pt_fact[tid][1].append(msg)

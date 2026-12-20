@@ -581,24 +581,28 @@ def _int_to_cn_spoken(num: int) -> str:
     return f"{yi_str}亿{rem_str}"
 
 
-def _decimal_to_cn_spoken(int_part: str, frac_part: str) -> str:
-    """Convert multi-digit decimals (e.g. 917.4 -> 九百一十七点四) and drop pure trailing zeros (222.0 -> 二百二十二)."""
+def _decimal_to_cn_spoken(int_part: str, frac_part: str, *, strip_zero_frac: bool = False) -> str:
+    """Convert multi-digit decimals (e.g. 917.4 -> 九百一十七点四).
+
+    Only strips pure trailing zeros (e.g. 222.0 -> 二百二十二) when ``strip_zero_frac=True``
+    (percentages and measured quantities), preserving version strings like ``工业4.0`` / ``2.0版本``.
+    """
     iv = int(int_part)
     cn_int = _int_to_cn_spoken(iv) if iv > 0 else "零"
-    if not frac_part or set(frac_part) == {"0"}:
+    if strip_zero_frac and (not frac_part or set(frac_part) == {"0"}):
         return cn_int
     cn_frac = "".join(_DIGIT_CH.get(ch, ch) for ch in frac_part)
     return f"{cn_int}点{cn_frac}"
 
 
-def _number_token_to_cn_spoken(num_str: str) -> str:
+def _number_token_to_cn_spoken(num_str: str, *, strip_zero_frac: bool = False) -> str:
     """Convert an integer or decimal numeric token (optional leading -) into full spoken Chinese."""
     ns = (num_str or "").strip().replace(",", "")
     if ns.startswith("-"):
-        return f"负{_number_token_to_cn_spoken(ns[1:])}"
+        return f"负{_number_token_to_cn_spoken(ns[1:], strip_zero_frac=strip_zero_frac)}"
     if "." in ns:
         int_part, frac_part = ns.split(".", 1)
-        return _decimal_to_cn_spoken(int_part, frac_part)
+        return _decimal_to_cn_spoken(int_part, frac_part, strip_zero_frac=strip_zero_frac)
     return _int_to_cn_spoken(int(ns))
 
 
@@ -648,14 +652,17 @@ def _normalize_spoken_text(
     # 3a. Convert percentage ranges ("8%-10%", "12.5%—24.5%") before single percentages
     s = re.sub(
         r"(-?\d+(?:\.\d+)?)%\s*(?:到|至|—|–|-|~|～)\s*(-?\d+(?:\.\d+)?)%",
-        lambda m: f"百分之{_number_token_to_cn_spoken(m.group(1))}至百分之{_number_token_to_cn_spoken(m.group(2))}",
+        lambda m: (
+            f"百分之{_number_token_to_cn_spoken(m.group(1), strip_zero_frac=True)}"
+            f"至百分之{_number_token_to_cn_spoken(m.group(2), strip_zero_frac=True)}"
+        ),
         s,
     )
     # 3b. Convert numeric ranges like "1—10月" or "1-11月" to "1至10月" (never touching model names like GPT-6.3 or negative numbers)
     s = re.sub(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*[—–\-]\s*(\d+(?:\.\d+)?)", r"\1至\2", s)
     # 4a. Convert common SI / physical units attached to numbers (e.g. "3000N" -> "三千牛顿", "-3.2℃" -> "负三点二摄氏度")
     s = _SI_UNIT_RE.sub(
-        lambda m: f"{_number_token_to_cn_spoken(m.group(1))}{_SI_UNIT_LOOKUP[m.group(2)]}",
+        lambda m: f"{_number_token_to_cn_spoken(m.group(1), strip_zero_frac=True)}{_SI_UNIT_LOOKUP[m.group(2)]}",
         s,
     )
     # 4b. Normalize negative/positive percentages ("-5%", "94.63%", "百分之94.63", "222.0%") to pure Chinese
@@ -663,9 +670,9 @@ def _normalize_spoken_text(
         r"(?:百分之(-?\d+(?:\.\d+)?)|(-?\d+(?:\.\d+)?)%)",
         lambda m: (
             (
-                "负百分之" + _number_token_to_cn_spoken((m.group(1) or m.group(2))[1:])
+                "负百分之" + _number_token_to_cn_spoken((m.group(1) or m.group(2))[1:], strip_zero_frac=True)
                 if (m.group(1) or m.group(2)).startswith("-")
-                else "百分之" + _number_token_to_cn_spoken(m.group(1) or m.group(2))
+                else "百分之" + _number_token_to_cn_spoken(m.group(1) or m.group(2), strip_zero_frac=True)
             )
         ),
         s,
@@ -676,10 +683,16 @@ def _normalize_spoken_text(
         lambda m: "负" + _number_token_to_cn_spoken(m.group(1)),
         s,
     )
-    # 5b. Convert non-model/non-version decimals (e.g. 1.26万亿, 1704.3亩) into spoken Chinese
+    # 5b. Convert non-model/non-version decimals; strip pure .0 ONLY before explicit quantity/currency/measurement units
+    _qty_unit_re = r"(?=(?:万亿|亿|万)?(?:元|美元|新元|吨|人次|人|辆|件|家|起|套|倍|个百分点|百分点|分|米|公里|公斤|千瓦时|千瓦|兆瓦|牛顿|摄氏度|亩|盒|次))"
+    s = re.sub(
+        r"(?<![A-Za-z0-9\-\.])(\d{1,12})\.(\d+)" + _qty_unit_re,
+        lambda m: _decimal_to_cn_spoken(m.group(1), m.group(2), strip_zero_frac=True),
+        s,
+    )
     s = re.sub(
         r"(?<![A-Za-z0-9\-\.])(\d{1,12})\.(\d+)(?![A-Za-z0-9.])",
-        lambda m: _decimal_to_cn_spoken(m.group(1), m.group(2)),
+        lambda m: _decimal_to_cn_spoken(m.group(1), m.group(2), strip_zero_frac=False),
         s,
     )
     # 6. Convert 3+ digit quantity integers (incl. >=9 digits / 亿+) while keeping GPT-6.3/4K/G20/3C/V800 intact

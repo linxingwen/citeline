@@ -55,6 +55,15 @@ def test_rms_dropout_detects_synthetic_gap_and_ignores_normal_pause(tmp_path: Pa
     assert res_bad["flagged"] is True
     assert res_bad["excess_dead_air_sec"] >= 0.24
 
+    # 3 short comma pauses (0.12s) + 1 mid-word 0.25s dropout -> caught by comma_slot_outlier heuristic
+    comma_drop_wav = _write_tone_wav(
+        tmp_path / "comma_drop.wav",
+        [(0.5, 0.25), (0.12, 0.0), (0.5, 0.25), (0.12, 0.0), (0.4, 0.25), (0.25, 0.0), (0.4, 0.25), (0.12, 0.0), (0.5, 0.25)],
+    )
+    res_cd = detect_audio_dropout(comma_drop_wav, "第一句，第二句，第三句词中停顿了，第四句。")
+    assert res_cd["flagged"] is True
+    assert "comma_slot_outlier" in res_cd["reason"]
+
 
 def test_pinyin_diff_catches_misread_and_ignores_homophones() -> None:
     # 应(ying) vs 因(yin) MUST be flagged
@@ -142,3 +151,17 @@ def test_subtitle_align_ultra_short_group_never_inverts_and_maps_spoken_to_displ
     assert out_dual[1]["text"] == "税率达222%"
     assert 2.4 <= out_dual[0]["b"] <= 2.8
     assert out_dual[0]["b"] == out_dual[1]["a"]
+
+    # 3. Large spoken-vs-display length shift (8%到10% <-> 百分之八至百分之十)
+    clauses_pct = [
+        {"i": 0, "text": "信用评分占比8%到10%", "spoken_text": "信用评分占比百分之八至百分之十", "a": 0.0, "b": 2.2},
+        {"i": 1, "text": "明显偏向本地企业", "spoken_text": "明显偏向本地企业", "a": 2.2, "b": 4.2},
+    ]
+    words_pct = [
+        ("信用评分占比百分之八至百分之十", 0.0, 2.75),
+        ("明显偏向本地企业", 2.90, 4.2),
+    ]
+    out_pct = _align_group_clauses_from_words(clauses_pct, words_pct, 0.0, 4.2, lead_sec=0.10)
+    assert out_pct[0]["text"] == "信用评分占比8%到10%"
+    assert 2.60 <= out_pct[0]["b"] <= 2.90
+    assert out_pct[0]["b"] == out_pct[1]["a"]
