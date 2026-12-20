@@ -1,6 +1,6 @@
 > **【成片复核交接单 · 《引线观察》`{episode_id}`｜时长 `{duration}`｜响度 `{integrated_lufs}`】**
 > - **建议上传附件清单**：必传成片 `{mp4_name}`；若需核查封面防撞贴纸，请一并附上 `{cover_hint}`。
-> - **音频锁定状态**：{audio_lock_note}（默认复用现有 `audio/tts_cache`，除非 B 栏确认误读/错字，否则只改图/卡重渲染）。
+> - **音频锁定状态**：{audio_lock_note}（除非 B 栏确认误读/错字，否则只改图/卡重渲染）。
 > - **视觉门禁摘要（`visual_gate_report.json`）**：{visual_gate_summary}
 > - **已锁定（请勿重复挑刺，详见 `decisions.md`）**：
 {locked_items}

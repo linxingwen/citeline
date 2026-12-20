@@ -232,3 +232,122 @@ def test_cli_commentary_handoff_subcommand(tmp_path: Path, capsys) -> None:
     assert payload2["ok"] is True
     assert (hdir / "02_video_review.md").is_file()
     assert (hdir / "03_engine_retro.md").is_file()
+
+
+def test_commentary_audio_writes_audio_audit_and_loudness(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+    import citeline.commentary.audio as ca_mod
+    import citeline.produce.audio_sfx as sfx_mod
+
+    script_md = tmp_path / "script_final.md"
+    script_md.write_text(
+        "**小夏**：欢迎收看本期没有逗号的测试台词。\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "audio"
+
+    def _fake_synth_batch(speaker, speaker_items, **kwargs):
+        sr = 24000
+        t = np.linspace(0, 0.8, int(sr * 0.8), endpoint=False, dtype=np.float32)
+        tone = 0.25 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+        gap = np.zeros(int(sr * 0.30), dtype=np.float32)
+        wave = np.concatenate([tone, gap, tone])
+        wav_map = {it["id"]: {"sr": sr, "wave": wave} for it in speaker_items}
+        return wav_map, []
+
+    monkeypatch.setattr(ca_mod, "_synth_speaker_batch", _fake_synth_batch)
+    monkeypatch.setattr(
+        sfx_mod,
+        "measure_ebur128_loudness",
+        lambda *a, **kw: {"integrated_lufs": -16.2, "lra_lu": 2.4, "true_peak_dbfs": -1.3, "target_lufs": -16.0, "within_1lu": True},
+    )
+
+    res = ca_mod.produce_commentary_audio(
+        script_md=script_md,
+        out_dir=out_dir,
+        omnivoice_python="fake_py",
+        omnivoice_tts="fake_tts.py",
+        run_whisper=False,
+        preview_sec=0.0,
+        skip_approval_check=True,
+    )
+    assert res["ok"] is True
+    audit_path = out_dir / "audio_audit.json"
+    assert audit_path.is_file()
+    audit_data = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert "flagged_count" in audit_data and isinstance(audit_data["items"], list)
+    assert audit_data["flagged_count"] >= 1
+    assert audit_data["items"][0]["dropout"]["flagged"] is True
+
+    manifest = json.loads((out_dir / "vo_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["loudness_audit"]["integrated_lufs"] == -16.2
+
+
+def test_commentary_renderer_writes_render_audit_json(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from PIL import Image
+    import citeline.commentary.renderer as cr_mod
+    import citeline.produce.audio_sfx as sfx_mod
+
+    ep_dir = tmp_path / "ep_r"
+    (ep_dir / "audio").mkdir(parents=True)
+    (ep_dir / "cards").mkdir(parents=True)
+    Image.new("RGB", (1260, 708), (30, 35, 50)).save(ep_dir / "cards" / "c1.png")
+
+    (ep_dir / "storyboard.json").write_text(
+        json.dumps(
+            {
+                "show_name": "引线观察",
+                "chapters": [{"id": 1, "label": "01 开场", "turns": [1]}],
+                "shots": [{"from_s": 1, "to_s": 1, "asset": "cards/c1.png", "focus": False}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ep_dir / "audio" / "vo_manifest.json").write_text(
+        json.dumps(
+            {
+                "duration_sec": 0.2,
+                "sentences": [
+                    {"id": "S001_1", "tts_group": "S001", "turn_idx": 1, "speaker": "dawei", "speaker_cn": "大维", "text": "测试。", "a": 0.0, "b": 0.2}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ep_dir / "audio" / "vo_full.wav").write_bytes(b"RIFFfake")
+
+    class _FakeStdin:
+        def write(self, data):
+            return len(data)
+        def close(self):
+            pass
+
+    class _FakeProc:
+        def __init__(self, *args, **kwargs):
+            self.stdin = _FakeStdin()
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _FakeProc)
+    monkeypatch.setattr(
+        sfx_mod,
+        "measure_ebur128_loudness",
+        lambda *a, **kw: {"integrated_lufs": -15.9, "lra_lu": 2.1, "true_peak_dbfs": -1.4, "target_lufs": -16.0, "within_1lu": True},
+    )
+
+    out_mp4 = ep_dir / "out.mp4"
+    cr_mod.render_commentary_episode(
+        episode_dir=ep_dir,
+        out_video=out_mp4,
+        duration_sec=0.1,
+        skip_approval_check=True,
+    )
+    ra_path = ep_dir / "render_audit.json"
+    assert ra_path.is_file()
+    ra = json.loads(ra_path.read_text(encoding="utf-8"))
+    assert ra["video"] == str(out_mp4)
+    assert ra["loudness_audit"]["integrated_lufs"] == -15.9
+

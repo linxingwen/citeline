@@ -35,16 +35,43 @@ def _load_tpl(name: str, template_dir: Optional[Path] = None) -> str:
     return ((template_dir or DEFAULT_COMMENTARY_TEMPLATE_DIR) / name).read_text(encoding="utf-8")
 
 
-def _load_watchwords(pron_yaml_path: Optional[Path] = None) -> list[str]:
+_ASCII_CODE_RE = re.compile(r"\b(?:[A-Za-z]{2,}|\d+[A-Za-z]|[A-Za-z]\d+)(?:-[A-Za-z0-9]+)?\b")
+
+
+def _load_pronunciation_meta(
+    pron_yaml_path: Optional[Path] = None,
+    episode_pron_path: Optional[Path] = None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(watchwords, replacement_keys)`` from global YAML + optional episode dict."""
     p = pron_yaml_path or DEFAULT_GLOBAL_PRON_YAML
-    if not p.is_file():
-        return []
-    try:
-        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    except Exception:
-        return []
-    words = data.get("watchwords") or []
-    return [str(w).strip() for w in words if str(w).strip()]
+    watchwords: list[str] = []
+    repl_keys: list[str] = []
+    if p.is_file():
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+            watchwords = [str(w).strip() for w in (data.get("watchwords") or []) if str(w).strip()]
+            repl = data.get("replacements") or {}
+            if isinstance(repl, dict):
+                repl_keys.extend(str(k).strip() for k in repl.keys() if str(k).strip())
+        except Exception:
+            pass
+    if episode_pron_path is not None and episode_pron_path.is_file():
+        try:
+            ep_data = json.loads(episode_pron_path.read_text(encoding="utf-8"))
+            if isinstance(ep_data, dict):
+                for k in ep_data.keys():
+                    ks = str(k).strip()
+                    # Skip pure numeric comma entries like "32,432" to avoid noisy table rows
+                    if ks and not re.fullmatch(r"[\d,.\-%]+", ks):
+                        repl_keys.append(ks)
+        except Exception:
+            pass
+    return list(dict.fromkeys(watchwords)), list(dict.fromkeys(repl_keys))
+
+
+def _load_watchwords(pron_yaml_path: Optional[Path] = None) -> list[str]:
+    w, _ = _load_pronunciation_meta(pron_yaml_path=pron_yaml_path)
+    return w
 
 
 def _resolve_script_file(episode_dir: Path, script_path: Optional[Path] = None) -> Optional[Path]:
@@ -74,21 +101,44 @@ def ensure_commentary_decisions_file(
     return path
 
 
-def _scan_watchwords_in_text(text: str, watchwords: list[str], *, max_rows: int = 20) -> str:
-    if not text or not watchwords:
-        return "（未检出全局高危观察词）"
+def _scan_watchwords_in_text(
+    text: str,
+    watchwords: list[str],
+    *,
+    replacement_keys: Optional[list[str]] = None,
+    max_rows: int = 24,
+) -> str:
+    if not text:
+        return "（未检出高危读音或英文代号）"
     hits: list[str] = []
+    seen: set[str] = set()
     for w in watchwords:
         cnt = text.count(w)
-        if cnt > 0:
-            hits.append(f"| `{w}` | {cnt} | 配音后人耳核对声调与连读 |")
+        if cnt > 0 and w not in seen:
+            seen.add(w)
+            hits.append(f"| `{w}` | {cnt} | 高危多音词 · 核对声调与连读 |")
+    for rk in replacement_keys or []:
+        cnt = text.count(rk)
+        if cnt > 0 and rk not in seen:
+            seen.add(rk)
+            hits.append(f"| `{rk}` | {cnt} | 词典替字 · 核对替换自然度 |")
+    code_counts: dict[str, int] = {}
+    for m in _ASCII_CODE_RE.finditer(text):
+        tok = m.group(0)
+        if tok in seen:
+            continue
+        code_counts[tok] = code_counts.get(tok, 0) + 1
+    for tok, cnt in sorted(code_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if len(hits) >= max_rows:
+            break
+        hits.append(f"| `{tok}` | {cnt} | 英文/代号 · 核对字母发音 |")
     if not hits:
-        return "（未检出全局高危观察词）"
-    header = "| 观察词 | 出现次数 | 建议 |\n| --- | --- | --- |"
+        return "（未检出高危读音或英文代号）"
+    header = "| 词 / 代号 | 出现次数 | 风险与建议 |\n| --- | --- | --- |"
     return "\n".join([header] + hits[:max_rows])
 
 
-def _summarize_verified_facts(episode_dir: Path, *, max_items: int = 16) -> tuple[int, str]:
+def _summarize_verified_facts(episode_dir: Path, *, max_items: int = 40) -> tuple[int, str]:
     fp = episode_dir / "verified_facts.json"
     if not fp.is_file():
         return 0, "（未找到 `verified_facts.json`）"
@@ -104,10 +154,12 @@ def _summarize_verified_facts(episode_dir: Path, *, max_items: int = 16) -> tupl
         if not isinstance(f, dict):
             continue
         fid = str(f.get("id") or "-")
-        src = str(f.get("source") or f.get("title") or "").strip()[:48]
+        src = str(f.get("source") or f.get("title") or "").strip()
+        if len(src) > 88:
+            src = src[:88].rstrip("（(,， ") + "…"
         url = str(f.get("url") or "").strip()
         quotes = f.get("exact_quotes") or []
-        q_snip = str(quotes[0]).strip()[:56] if quotes else str(f.get("claim") or f.get("summary") or "").strip()[:56]
+        q_snip = str(quotes[0]).strip()[:64] if quotes else str(f.get("claim") or f.get("summary") or "").strip()[:64]
         src_part = f"[{src}]({url})" if (src and url) else (src or url or "未知来源")
         q_part = f"｜摘录：「{q_snip}」" if q_snip else ""
         lines.append(f"- `{fid}` {src_part}{q_part}")
@@ -196,8 +248,9 @@ def write_commentary_script_handoff(
         encoding="utf-8",
     )
 
-    watchwords = _load_watchwords(pron_yaml_path)
-    watch_table = _scan_watchwords_in_text(script_body, watchwords)
+    ep_pron_p = ep_dir / "pron_dict.json"
+    watchwords, repl_keys = _load_pronunciation_meta(pron_yaml_path, ep_pron_p if ep_pron_p.is_file() else None)
+    watch_table = _scan_watchwords_in_text(script_body, watchwords, replacement_keys=repl_keys)
     facts_count, facts_summary = _summarize_verified_facts(ep_dir)
 
     rendered = _render_template(
@@ -225,6 +278,7 @@ def _collect_commentary_listen_rows(
     ep_dir: Path,
     manifest: dict[str, Any],
     watchwords: list[str],
+    replacement_keys: Optional[list[str]] = None,
     max_rows: int = 24,
 ) -> str:
     rows: list[str] = []
@@ -292,23 +346,32 @@ def _collect_commentary_listen_rows(
         reason = str(anom.get("reason") or anom.get("issue") or "语速/时长异常")
         _add(ts, spk, txt, "音频 QA 告警", reason, gid or "-")
 
-    # 3. High-risk watchwords matched on vo_manifest sentences
-    if watchwords:
-        seen_groups: set[tuple[str, str]] = set()
-        for s in sents:
-            if len(rows) >= max_rows:
-                break
-            text = str(s.get("text") or "")
-            if not text:
-                continue
-            gid = str(s.get("tts_group") or s.get("id") or "")
-            for w in watchwords:
-                if w in text and (gid, w) not in seen_groups:
-                    seen_groups.add((gid, w))
-                    a = s.get("a")
-                    ts = format_mm_ss(float(a)) if isinstance(a, (int, float)) else "--:--"
-                    spk = _speaker_label(s.get("speaker_cn"), s.get("speaker"))
-                    _add(ts, spk, f"「{w}」{text}", "高危多音词", "人耳核对纯声调与咬字", gid or "-")
+    # 3. High-risk watchwords, pronunciation replacement keys & ASCII codes matched on vo_manifest sentences
+    seen_groups: set[tuple[str, str]] = set()
+    for s in sents:
+        if len(rows) >= max_rows:
+            break
+        text = str(s.get("text") or "")
+        if not text:
+            continue
+        gid = str(s.get("tts_group") or s.get("id") or "")
+        a = s.get("a")
+        ts = format_mm_ss(float(a)) if isinstance(a, (int, float)) else "--:--"
+        spk = _speaker_label(s.get("speaker_cn"), s.get("speaker"))
+
+        for w in watchwords:
+            if w in text and (gid, w) not in seen_groups:
+                seen_groups.add((gid, w))
+                _add(ts, spk, f"「{w}」{text}", "高危多音词", "人耳核对纯声调与咬字", gid or "-")
+        for rk in replacement_keys or []:
+            if rk in text and (gid, rk) not in seen_groups:
+                seen_groups.add((gid, rk))
+                _add(ts, spk, f"「{rk}」{text}", "词典替字", "核对替换后自然度与重音", gid or "-")
+        for m in _ASCII_CODE_RE.finditer(text):
+            tok = m.group(0)
+            if (gid, tok) not in seen_groups:
+                seen_groups.add((gid, tok))
+                _add(ts, spk, f"「{tok}」{text}", "英文/代号", "核对字母/数字发音是否生硬", gid or "-")
 
     if not rows:
         rows.append("| `--:--` | 大维 / 小夏 | （未检出异常或观察词，建议抽听开场/收尾及关键数字句） | 常规抽听 | 核对气口与数字读法 | `-` |")
@@ -379,11 +442,13 @@ def write_commentary_video_handoff(
     covers = [p.name for p in sorted(ep_dir.glob("cover*.png")) if "bg" not in p.name.lower()]
     cover_hint = " / ".join(covers[:2]) if covers else "16:9 / 4:3 封面图"
 
-    watchwords = _load_watchwords(pron_yaml_path)
+    ep_pron_p = ep_dir / "pron_dict.json"
+    watchwords, repl_keys = _load_pronunciation_meta(pron_yaml_path, ep_pron_p if ep_pron_p.is_file() else None)
     human_rows = _collect_commentary_listen_rows(
         ep_dir=ep_dir,
         manifest=manifest,
         watchwords=watchwords,
+        replacement_keys=repl_keys,
     )
 
     rendered = _render_template(
