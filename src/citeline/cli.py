@@ -1763,21 +1763,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.stage in ("audio", "all") and not getattr(args, "skip_approval_check", False):
-            ok_appr, appr_msg = check_script_approval(out_dir, script)
-            if not ok_appr:
-                print(
-                    json.dumps(
-                        {
-                            "error": "script_approval_required",
-                            "message": appr_msg,
-                            "review_pack": str(review_pack_path),
-                            "hint": "请先对照 review_pack.md 审阅全文，确认通过后加 --approve-script 放行（或测试时传 --skip-approval-check）。",
-                        },
-                        ensure_ascii=False,
+        if args.stage in ("audio", "all"):
+            if not getattr(args, "skip_approval_check", False):
+                ok_appr, appr_msg = check_script_approval(out_dir, script)
+                if not ok_appr:
+                    print(
+                        json.dumps(
+                            {
+                                "error": "script_approval_required",
+                                "message": appr_msg,
+                                "review_pack": str(review_pack_path),
+                                "hint": "请先对照 review_pack.md 审阅全文，确认通过后加 --approve-script 放行（或测试时传 --skip-approval-check）。",
+                            },
+                            ensure_ascii=False,
+                        )
                     )
-                )
-                return 2
+                    return 2
             if eval_report.blocking_issues:
                 print(
                     json.dumps(
@@ -1786,7 +1787,7 @@ def main(argv: list[str] | None = None) -> int:
                             "message": f"文稿存在 {len(eval_report.blocking_issues)} 项硬性结构错误，已阻断配音/渲染。",
                             "blocking_issues": eval_report.blocking_issues,
                             "review_pack": str(review_pack_path),
-                            "hint": "请先修复 script.json 中的上述阻断项（中置句号/顿号行尾劈行/信源层级错配），再重新执行。",
+                            "hint": "请先修复 script.json 中的上述阻断项（中置句号/顿号行尾劈行/信源层级错配/同组混绑多信源/直引未命中/news_photo失联），再重新执行。",
                         },
                         ensure_ascii=False,
                     )

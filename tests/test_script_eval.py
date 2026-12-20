@@ -471,3 +471,74 @@ def test_eval_all_issues_and_review_pack_never_truncate_later_chapters(tmp_path)
     assert "全章完整列出" in txt
     assert txt.count("第二章主题乙") >= 3
     assert "CCC" in txt
+
+
+def test_eval_blocking_gates_and_non_blocking_review_warnings(tmp_path) -> None:
+    from datetime import timezone
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    store = ArchiveStore(tmp_path / "p02_arch")
+    it1 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.LOCAL_MEDIA,
+        source_name="新京报",
+        published_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        url="https://example.com/a",
+        title="报道A",
+        raw_text="据新京报报道，这个案件应该是全国首例涉及地方政府管理基金的案件。",
+    )
+    it2 = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.LOCAL_MEDIA,
+        source_name="RSSHub-界面新闻中国",
+        published_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        url="https://example.com/b",
+        title="报道B",
+        raw_text="界面新闻报道，相关数据正在核查中。",
+    )
+    store.save(it1)
+    store.save(it2)
+    brief = InvestigationBrief(topic_id="t1", title="门禁分级测试", claims=[_make_claim("C1", "案件详情。")])
+
+    lines = [
+        ScriptLine(
+            line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0, shot_type="editorial_clipping",
+            evidence_item_id=it1.item_id, source_name="新京报",
+            highlight_quote="这个案件应该是全国首例涉及地方政府管理基金的案件。",
+            display_text="界面新闻报道，这是全国首例地方政府管理基金的案件。",
+            spoken_text="界面新闻报道，这是全国首例地方政府管理基金的案件。",
+        ),
+        ScriptLine(
+            line_id=1, chapter_id="ep_t1", claim_id="C1", tts_group=0, shot_type="editorial_clipping",
+            evidence_item_id=it2.item_id, source_name="知乎热榜",
+            display_text="知乎网友称“这段话压根不存在于绑定信源的原始文本当中”。",
+            spoken_text="知乎网友称这段话压根不存在于绑定信源的原始文本当中。",
+        ),
+        ScriptLine(
+            line_id=2, chapter_id="ep_t1", claim_id="C1", tts_group=1, shot_type="news_photo",
+            evidence_item_id="dead0000000000000000000000000000", source_name="新京报",
+            display_text="该配图绑定了一个根本不存在的归档编号。",
+            spoken_text="该配图绑定了一个根本不存在的归档编号。",
+        ),
+    ]
+    script = VideoScript(
+        topic_id="ep_p02",
+        title="门禁测试",
+        chapters=[ChapterSpec(chapter_id="ep_t1", label="门禁测试", title=brief.title)],
+        lines=lines,
+    )
+    rep = evaluate_episode_script(script, [brief], stores=[store])
+    # 1. Dead code fixed: 界面新闻 vs 新京报 mismatch must be caught
+    assert any("点名媒体与绑定信源不一致" in iss for iss in rep.all_issues)
+    # 2. Hard blocking gates
+    assert any("同组混绑多信源" in iss for iss in rep.blocking_issues)
+    assert any("直接引语未在对应原文命中" in iss for iss in rep.blocking_issues)
+    assert any("news_photo绑定信源失联" in iss for iss in rep.blocking_issues)
+    # 3. Non-blocking review hints (UGC + qualifier hardening must NOT be in blocking_issues)
+    assert any("弱信源复核提示" in iss for iss in rep.all_issues)
+    assert not any("弱信源复核提示" in iss for iss in rep.blocking_issues)
+    assert any("口径复核提示" in iss for iss in rep.all_issues)
+    assert not any("口径复核提示" in iss for iss in rep.blocking_issues)

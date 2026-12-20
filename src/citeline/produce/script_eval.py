@@ -1054,7 +1054,9 @@ def _eval_broadcast_factuality(
 
         _official_disp_re = re.compile(r"(?:官方通报|政府(?:已)?通报|联合调查组|警方立案|公安部声明)")
         _commentary_marker_re = re.compile(r"(?:[三四五六七八九十]问|锐评|社评|时评|评论文章)")
-        _named_media_re = re.compile(r"(财新|南方周末|界面新闻|澎湃新闻|新京报|第一财经)(?:报道|还原|披露|获悉|反映|指出)")
+        _named_media_re = re.compile(
+            r"(财新|南方周末|界面新闻|澎湃新闻|新京报|第一财经|联合早报|中新网|中国新闻网)(?:报道|还原|披露|获悉|反映|指出|援引|快评指出)"
+        )
 
         for ln in t_lines:
             disp = (ln.display_text or "").strip()
@@ -1117,11 +1119,14 @@ def _eval_broadcast_factuality(
                 t_issues.append(msg)
                 issues.append(msg)
             m_media = _named_media_re.search(disp)
-            if m_media and src_str and m_media.group(1) not in src_str and "新闻" not in m_media.group(1):
-                source_mismatch_hits += 1
-                msg = f"[{title[:14]}] 点名媒体与绑定信源不一致（口播提{m_media.group(1)}，绑定{src_str}）：「{disp[:22]}」"
-                t_issues.append(msg)
-                issues.append(msg)
+            if m_media and src_str:
+                mentioned = m_media.group(1)
+                core_name = mentioned[:-2] if mentioned.endswith("新闻") and len(mentioned) > 2 else mentioned
+                if mentioned not in src_str and core_name not in src_str:
+                    source_mismatch_hits += 1
+                    msg = f"[{title[:14]}] 点名媒体与绑定信源不一致（口播提{mentioned}，绑定{src_str}）：「{disp[:22]}」"
+                    t_issues.append(msg)
+                    issues.append(msg)
 
         t_score -= min(10.0, 5.0 * hallucination_hits)
         t_score -= min(4.5, 1.5 * hanging_quote_hits)
@@ -1247,6 +1252,10 @@ def _eval_news_photo_sources(
                 f"章节 {ln.chapter_id}（Line {ln.line_id}）的 news_photo 绑定信源正文仅 {len(raw_text)} 字"
                 f"（低于 {min_chars} 字门槛），易退化为短讯聚合，请改绑同题主报道源"
             )
+        elif not found:
+            warnings.append(
+                f"章节 {ln.chapter_id}（Line {ln.line_id}）的 news_photo绑定信源失联（item_id={ln.evidence_item_id[:12]}）"
+            )
     return warnings
 
 
@@ -1342,8 +1351,47 @@ def evaluate_episode_script(
         )
 
     # Optional direct-quote grounding check against archived source raw_text
+    # 0. Mixed evidence_item_id within same (chapter_id, tts_group) -> blocking gate
+    grp_items: dict[tuple[str, int], list[str]] = {}
+    grp_titles: dict[tuple[str, int], tuple[str, str]] = {}
+    for _brief, tid, title, t_lines in topics:
+        for ln in t_lines:
+            if not ln.evidence_item_id or ln.shot_type == "host_center":
+                continue
+            gid = ln.tts_group if ln.tts_group is not None else ln.line_id
+            gkey = (ln.chapter_id, gid)
+            lst = grp_items.setdefault(gkey, [])
+            if ln.evidence_item_id not in lst:
+                lst.append(ln.evidence_item_id)
+            grp_titles.setdefault(gkey, (tid, title))
+    for gkey, eids in grp_items.items():
+        if len(eids) >= 2:
+            tid_g, title_g = grp_titles[gkey]
+            msg = f"[{title_g[:14]}] 同组混绑多信源（g={gkey[1]} 绑定 {len(eids)} 个 evidence_item_id）"
+            dim_fact.issues.append(msg)
+            pt_fact[tid_g][1].append(msg)
+
+    # 0b. High-visibility non-blocking UGC weak-source review hint
+    ugc_seen: set[tuple[str, str]] = set()
+    _ugc_name_markers = ("知乎", "B站", "微博", "贴吧", "小红书", "虎扑", "豆瓣")
+    for _brief, tid, title, t_lines in topics:
+        for ln in t_lines:
+            src_n = (ln.source_name or "").strip()
+            if not src_n or ln.shot_type == "host_center":
+                continue
+            if any(m in src_n for m in _ugc_name_markers):
+                ukey = (tid, src_n)
+                if ukey not in ugc_seen:
+                    ugc_seen.add(ukey)
+                    msg = f"[{title[:14]}] 弱信源复核提示（引用 {src_n} 等 UGC 渠道，建议人工核验一手出处）"
+                    dim_fact.issues.append(msg)
+                    pt_fact[tid][1].append(msg)
+
+    # Grounded direct quotes + conservative qualifier-hardening INFO check
+    _cautious_qualifiers = ("应该", "外界看不到", "一度", "不足", "可能", "初步")
     if stores:
         item_texts: dict[str, str] = {}
+        item_raw_texts: dict[str, str] = {}
         all_corpus_parts: list[str] = []
         for st in stores:
             if st is None:
@@ -1354,6 +1402,7 @@ def evaluate_episode_script(
                     try:
                         it = st.get(eid) if hasattr(st, "get") else st.load_item(eid)
                         if it and getattr(it, "raw_text", None):
+                            item_raw_texts[eid] = str(it.raw_text)
                             cleaned = _clean_text(it.raw_text)
                             item_texts[eid] = cleaned
                             all_corpus_parts.append(cleaned)
@@ -1361,9 +1410,19 @@ def evaluate_episode_script(
                         pass
         combined_corpus = "".join(all_corpus_parts)
         quote_re = re.compile(r"(?:“([^”]{8,})”|「([^」]{8,})」)")
+        unmatched_quote_deduct = 0.0
         for _brief, tid, title, t_lines in topics:
             for ln in t_lines:
                 disp = (ln.display_text or "").strip()
+                # Qualifier-hardening check (conservative: only when highlight_quote itself has a qualifier missing from disp)
+                hq = (ln.highlight_quote or "").strip()
+                if hq and disp:
+                    for qual in _cautious_qualifiers:
+                        if qual in hq and qual not in disp:
+                            msg = f"[{title[:14]}] 口径复核提示（原文含谨慎限定词“{qual}”，正文未保留）：「{disp[:22]}」"
+                            dim_fact.issues.append(msg)
+                            pt_fact[tid][1].append(msg)
+                            break
                 for qm in quote_re.finditer(disp):
                     q_raw = (qm.group(1) or qm.group(2) or "").strip()
                     q_clean = _clean_text(q_raw)
@@ -1372,7 +1431,7 @@ def evaluate_episode_script(
                     target_text = item_texts.get(ln.evidence_item_id or "", "") or combined_corpus
                     if not target_text:
                         continue
-                    # Grounded if full clean quote or at least 70% of 6-char windows appear in source
+                    # Grounded if full clean quote or at least 60% of 6-char windows appear in source
                     if q_clean not in target_text:
                         win = 6
                         chunks = [q_clean[i : i + win] for i in range(0, max(1, len(q_clean) - win + 1), 3)]
@@ -1381,11 +1440,24 @@ def evaluate_episode_script(
                             msg = f"[{title[:14]}] 直接引语未在对应原文命中：「{q_raw[:22]}」"
                             dim_fact.issues.append(msg)
                             pt_fact[tid][1].append(msg)
+                            unmatched_quote_deduct = min(6.0, unmatched_quote_deduct + 2.0)
+                            pt_fact[tid] = (max(0.0, pt_fact[tid][0] - 2.0), pt_fact[tid][1])
+        if unmatched_quote_deduct > 0:
+            dim_fact.score = round(max(0.0, dim_fact.score - unmatched_quote_deduct), 2)
 
-    # Collect hard structural blocking issues (mid-line period, trailing dunhao, official-on-commentary mismatch)
-    blocking_markers = ("字幕中置句号残留", "顿号行尾劈行", "信源层级错配")
+    news_photo_warnings = _eval_news_photo_sources(script, stores, min_chars=300)
+
+    # Collect hard structural blocking issues (mid-line period, trailing dunhao, source mismatch, mixed group, missing quote, dead photo item)
+    blocking_markers = (
+        "字幕中置句号残留",
+        "顿号行尾劈行",
+        "信源层级错配",
+        "同组混绑多信源",
+        "直接引语未在对应原文命中",
+        "news_photo绑定信源失联",
+    )
     blocking_issues: list[str] = []
-    for iss in dim_fact.issues:
+    for iss in dim_fact.issues + news_photo_warnings:
         if any(m in iss for m in blocking_markers) and iss not in blocking_issues:
             blocking_issues.append(iss)
 
@@ -1420,7 +1492,6 @@ def evaluate_episode_script(
             )
         )
 
-    news_photo_warnings = _eval_news_photo_sources(script, stores, min_chars=300)
     high_risk_pronunciations = _scan_high_risk_pronunciations(script)
 
     # Collect ALL unique issues across compliance, photo warnings, and every dimension (no silent drop)
