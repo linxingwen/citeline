@@ -12,13 +12,13 @@
 ### 模式一：日常出片模式（默认，凡用户要求“制作新一期 / yinxianN”自动进入）
 1. **引擎绝对冻结**：严禁修改 `src/citeline/`、`profiles/`、`config/` 下任何代码与配置。遇新多音字、脏文本或引擎边界问题，仅在当期脚本层绕过并记入 `data/bugs_todo.md`。
 2. **目录洁净**：单期临时脚本与产物全部收敛在 `data/studio_episodes/<ep>/`，禁止在仓库根目录遗留临时文件。
-3. **两道硬门禁**：
-   - **审稿门禁**：`--stage script` 完成后立即暂停，严禁偷跑配音与渲染；必须同时给出 `strict_editorial_eval` 得分、`review_pack.md` 路径、`visual_cards` 定义及自动检出的高危读音/选源告警。
-   - **交付门禁**：获批后先跑 `--stage audio` 仅抽听高危读音切片；`--stage all` 完成后，**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 EBU R128 响度值**，`visual_audit.passed` 不为 `true` 严禁宣称完成。
+3. **两道硬门禁与双循环交接单**：
+   - **审稿门禁**：`--stage script` 完成后立即暂停，严禁偷跑配音与渲染；必须同时给出 `strict_editorial_eval` 得分、`review_pack.md`、`handoff/01_script_review.md`（含轮次 diff、`decisions.md` 锁定项与「往期关联纸条」）、`visual_cards` 定义及自动检出的高危读音/选源告警。
+   - **交付门禁**：获批后先跑 `--stage audio` 抽听高危读音切片（及 `audio_audit.json` 异常项）；`--stage all` 完成后，**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 `loudness_audit`（EBU R128 响度值）**并附上 `handoff/02_video_review.md`（A 栏审画面、B 栏 30 秒人耳抽听表），`visual_audit.passed` 不为 `true` 严禁宣称完成。
 
 ### 模式二：集中维护模式（仅当用户明确要求“修 bug / 执行工程工单 / 重构”时进入）
-1. 读取 `data/bugs_todo.md` 或工单做最小范围改动，禁止无故重构无关模块。
-2. 每修复一条真实脏文本/错音/视觉 bug，必须补写入 `tests/` 回归单测，全量 `.venv\Scripts\python.exe -m pytest -q` 通过后再提交清晰 Git Commit。
+1. 读取 `data/bugs_todo.md` 或工单在独立分支做最小范围改动，禁止无故重构无关模块。
+2. 每修复一条真实脏文本/错音/视觉 bug，必须补写入 `tests/` 回归单测，**严禁为过测放宽既有断言或门禁**，全量 `.venv\Scripts\python.exe -m pytest -q` 通过后，运行 `citeline handoff audit --base main --head HEAD --out <path>` 生成 `04_code_audit.md` 验收单供独立复核，确认后再合并回 `main`。
 3. **特性冻结（Feature Freeze）模块**：`src/citeline/studio/`（本地 Web 审片台）与 `evidence_shot.py` 内旧版 `live_web` 实时网页裁切分支当前处于**维护冻结**——保留代码不删，日常引擎迭代默认不触碰，待主干稳定后再择期专项同步。
 
 ## 3. 全局不可违背红线

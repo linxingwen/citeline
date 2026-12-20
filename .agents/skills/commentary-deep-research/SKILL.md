@@ -128,7 +128,7 @@ description: >
      - 仅派 **1 个统一口径的新闻节目主编**（只读 `research` 子智能体）审校全稿；
      - **保留原稿不覆盖**：在执行去 AI 味改写前，必须保留原版 `script_final.md` 不动，复制出一份新稿 `script_final_deai.md` 在副本上局部微创，并向用户呈报《原句 → 病灶 → 改写》对照表；
      - **反降智铁律**：去 AI 味只删咨询大词、假两难对仗、废话过渡路标和书面嵌套破折号，**绝不允许为了“像人话”把严谨的财税/法律术语、限定口径（如“不含税90万元”）或论证密度降级为廉价口水话**；严禁整篇推倒重写。
-   - **4c. 改后复跑 `fact_gate.py` 兜底锁死**：对 `script_final_deai.md` 再次跑通 `fact_gate.py`，确保改写过程**零数字漂移、零角标丢失、零事实回退（`fail_count == 0`）**，随后交由用户人工审稿拍板（未获明确授权严禁进入配音/渲染）。
+   - **4c. 改后复跑 `fact_gate.py` + 导出审稿交接单**：对 `script_final_deai.md` 再次跑通 `fact_gate.py`（`fail_count == 0`），并运行 `citeline commentary handoff --episode-dir <episode_dir> --handoff-stage script` 生成 `handoff/01_script_review.md`（含引导头、全局/单期高危读音与英文代号扫描、`verified_facts.json` 证据摘要及完整正文，模板位于 `config/handoff_templates/commentary/`），交由用户与网页端 AI 审稿拍板（未获明确授权严禁进入配音/渲染）。
 5. **步骤五（发布后沉淀进合订本记忆库）**：成片发布拿到 BV 号后，执行 `citeline memory ingest --episode-dir <episode_dir> --show guancha --episode-num <N> --bvid <BV...>` 自动将本期实体、基线数据与可证伪预测入库，并用 `citeline memory resolve` 核销本期已兑现/证伪的往期预测。
 
 ---
@@ -139,10 +139,15 @@ description: >
 - **背景底色与水印避让**：**4 档沉稳紫灰 48px 网格**（`paper_bg: #7f7499`，`paper_grid: #6d6287`，与《引线简报》3 档深雾紫灰 `#a99fc0` / `#958aaf` 形成系列辨识度）；顶部品牌角标与期次标签统一放在**左上角**，**右上角 100% 留白避让 B 站水印**；底部 1:1 真实时间轴章节进度条（`#14161a` 底色、`#393c70` 当前高亮）。
 - **左右双人大头圆框常驻**：左小夏（`cx=165, h_ratio=1.44`）、右大维（`cx=1755, h_ratio=1.48`），按人物高度统一缩放保证双眼水平线与脸部占比 1:1 齐平；发言态 `r=114` 提亮+柔和白紫光晕，倾听态 `r=108` 压暗至 52%+降饱和；名牌胶囊极简只写 **`小夏`** / **`大维`**（不加“核查/主讲”后缀）。
 
-### 5.2 先排全片视觉分镜，再写渲染代码
-- **严禁直接按自然段堆砌整页网页截图**。动代码前必须先通读精确时间轴，输出完整 `visual_storyboard.md`：
-  - 按 **6 类叙事功能** 映射画面：① 章节破题/反驳（深靛紫 `#1a182a` 极简大字/红线划线卡，制造明暗呼吸）；② 时间线（2–4 节点极简横轴）；③ 一手铁证（局部放大特写+红线+信源，彻底剥离网页导航/热榜/弹窗广告）；④ 量级对比（大数字台阶或结论型数据图）；⑤ 机制博弈（双栏反差/全景结构图）；⑥ 群体处境（氛围图/极简锚点）。
-  - **零套娃、1 秒视觉中心**：严禁在画布顶部加多余红蓝/紫蓝双色装饰横条，严禁框中框多层套娃；常规自制卡尽量 `≤ 35` 字，避免与 280 字/分口播抢大脑阅读通道。
+### 5.2 锚点驱动分镜与声明式图卡（优先替代手写 `build_visuals.py`）
+- **文稿内画面锚点**：在定稿 Markdown 中用独占行 HTML 注释标出 `<!-- CHAPTER: 02 财政算账 -->` 与 `<!-- CARD: card_id [focus=true|false] -->`（长独白中途切卡保持说话人不断裂；配音、字幕与读音雷达均自动剥离，正文审稿保留便于看切点；`focus` 省略时继承 `cards_spec.yaml`，显式写出时覆盖）。
+- **声明式图卡 + 逃生舱**：在 `<episode_dir>/cards_spec.yaml` 中定义 `dark_chapter`、`two_col_contrast`、`bar_chart`、`official_redline`（默认跳过已存在红线卡防重复联网抓拍，`--force`/`--only` 可重拍）及 `custom_png`（定制机制/时间轴图逃生舱），一键执行：
+  ```powershell
+  .venv\Scripts\python.exe -m citeline commentary build-assets --episode-dir <episode_dir>
+  ```
+  自动编译 100% 向后兼容的 `storyboard.json`、生成图卡并跑通 `visual_gate`（严禁直接按自然段堆砌整页网页截图）。
+  - **6 类叙事功能**：① 章节破题/反驳（深靛紫 `#1a182a` 极简大字）；② 时间线；③ 一手铁证（局部放大+红线+信源）；④ 量级对比；⑤ 机制博弈；⑥ 群体处境。
+  - **零套娃、1 秒视觉中心**：严禁在画布顶部加多余双色装饰横条或框中框；常规自制卡尽量 `≤ 35` 字。
 
 ### 5.3 双规格原生零拉伸画布与 4 种克制动效
 - **常规信息卡**：`1920×1080`（16:9）满出血贴合居中 **`1260×708`**（占屏 43.0%）。
@@ -151,4 +156,5 @@ description: >
 
 ### 5.4 视觉量化体检门禁与交付前验收
 - **门禁 3（`visual_gate.py` 自动化体检，0 FAIL）**：像素级扫描全部镜头卡——**边缘 0 裁切**（四周安全边距内零截断文字）、密集图有效内容占比 **`≥ 75%`**、文本 WCAG 对比度 **`≥ 7.0:1`**、最终输出帧数据标签有效字高 **`≥ 30–36px`**。
+- **音频安全网与成片复核交接单**：`commentary/audio.py` 默认加载全局 `config/tts_pronunciation.yaml`（单期 `pron_dict.json` 追加/覆盖），输出 `audio/audio_audit.json` 与 `vo_manifest.json["loudness_audit"]`；`render` 完成后输出 `render_audit.json` 并自动生成 `handoff/02_video_review.md`（A 栏审画面、B 栏带 `MM:SS` 与大维/小夏说话人）及 `handoff/03_engine_retro.md`（已存在不覆盖）。
 - **门禁 4（先切片验货 + 静音看片测试）**：先裁取 1–2 段核心切片用 `read_file` 原生看片并做 **静音测试（关声能否看懂 70%+ 脉络）**，用户确认无瑕后再一键 `h264_nvenc` 渲染完整成片。

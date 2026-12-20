@@ -61,7 +61,8 @@ description: >-
   --episode-title "引线简报 YYYY年MM月DD日"
 ```
 - `script.json` 为唯一真相源（仅显式 `--import-vo` 才允许由 `vo_lines.txt` 反向同步）；
-- `review_pack.md` 顶部自动汇总：`strict_editorial_eval` 得分、阻断项、合规告警、`news_photo` 选源告警与**高危读音抽听清单**；
+- `review_pack.md` 顶部自动汇总：`strict_editorial_eval` 得分、阻断项、合规告警、`news_photo` 选源告警与**高危读音抽听清单**（全量分章告警，不再硬截断前 5 条）；
+- 同阶段自动在 `data/studio_episodes/<ep>/handoff/` 生成 `01_script_review.md`（引导头 `≤600` 字符、轮次 diff、`decisions.md` 已锁定项、`---` 下方「## 往期关联纸条」）并初始化 `decisions.md`（已存在不覆盖）；模板统一位于 `config/handoff_templates/`。
 - **严禁未经用户明确放行启动配音或渲染**。
 
 ---
@@ -82,11 +83,11 @@ description: >-
 
 ## Step 4：防呆门禁 + 原生直读验收（交付前必过）
 
-1. **渲染后置视觉防呆门禁（第一硬门槛）**：先核查 `manifest.json["visual_audit"]`，确认 `passed == true`（`cross_chapter_violations`、`stuck_card_warnings`、`dirty_text_warnings` 全部为空），**严禁仅凭多模态肉眼扫片放行**。
-2. **指标核验**：
+1. **渲染后置视觉防呆门禁（第一硬门槛）**：先核查 `manifest.json["visual_audit"]`，确认 `passed == true`（`cross_chapter_violations`、`stuck_card_warnings`、`dirty_text_warnings`、`overflow_warnings`、`missing_highlight_warnings`、`orphan_line_warnings`、`empty_card_warnings` 全部为空），**严禁仅凭多模态肉眼扫片放行**。
+2. **指标核验与成片交接单**：
    - `wpm_audit.within_target == true`（目标 `240–300` 字/分）；
-   - `ffmpeg -hide_banner -i <mp4> -af ebur128=peak=true -f null -` 确认整合响度约 `-16.0 LUFS`、真峰值 `≤ -1.0 dBFS`；
-   - 交付回复中必须原样贴出 `visual_audit`、`wpm_audit` 与 EBU R128 实测值。
+   - 核对 `manifest.json["loudness_audit"]`（EBU R128 整合响度约 `-16.0 LUFS`、真峰值 `≤ -1.0 dBFS`）；
+   - 交付回复中必须原样贴出 `visual_audit`、`wpm_audit`、`loudness_audit`，并附上自动生成的 `handoff/02_video_review.md`（B 栏已汇入 `audio_audit.json` 与高危读音秒点）；封版后按需补充 `handoff/03_engine_retro.md`（已存在不覆盖）。
 3. **原生直读审片**：直接调用 `read_file` 原生读取最终 `.mp4` 与封面 PNG，核验音画同步、红线与口播 1:1 对位、透明浮卡网格透出、底部章节对齐、封面双安全区无裁切。
 
 ---
