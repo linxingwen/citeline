@@ -3075,9 +3075,10 @@ def write_review_pack(
             md.append(f"- **高危读音抽听清单（{len(pron_risks)} 组，配音后优先抽听对应 tts_cache 切片）**：")
             for pr in pron_risks:
                 md.append(f"  - `{pr}`")
-        non_blocking = [x for x in top_iss if x not in blocking and x not in compliance and x not in photo_warns][:5]
+        full_iss = list(getattr(eval_report, "all_issues", None) or top_iss or [])
+        non_blocking = [x for x in full_iss if x not in blocking and x not in compliance and x not in photo_warns]
         if non_blocking:
-            md.append("- **建议优化项**：")
+            md.append(f"- **建议优化项（共 {len(non_blocking)} 项，全章完整列出）**：")
             for w_iss in non_blocking:
                 md.append(f"  - `[WARN]` {w_iss}")
         md.append("")

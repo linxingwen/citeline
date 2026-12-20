@@ -1726,6 +1726,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[produce] 已写入文稿审批放行记录：{approval_path}", file=sys.stderr, flush=True)
 
         if args.stage == "script":
+            full_issues = list(getattr(eval_report, "all_issues", None) or eval_report.top_issues or [])
+            excl = set(eval_report.blocking_issues) | set(eval_report.compliance_warnings) | set(eval_report.news_photo_warnings)
+            all_non_blocking = [x for x in full_issues if x not in excl]
             print(
                 json.dumps(
                     {
@@ -1741,6 +1744,19 @@ def main(argv: list[str] | None = None) -> int:
                         "eval_grade": eval_report.grade,
                         "blocking_issues": eval_report.blocking_issues,
                         "compliance_warnings": eval_report.compliance_warnings,
+                        "news_photo_warnings": eval_report.news_photo_warnings,
+                        "high_risk_pronunciations": eval_report.high_risk_pronunciations,
+                        "all_issues_count": len(all_non_blocking),
+                        "warnings": all_non_blocking,
+                        "topic_scores": [
+                            {
+                                "topic_id": t.topic_id,
+                                "title": t.title,
+                                "score": t.score,
+                                "issue_count": len(t.issues),
+                            }
+                            for t in eval_report.topics
+                        ],
                     },
                     ensure_ascii=False,
                 )

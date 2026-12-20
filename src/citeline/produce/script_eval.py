@@ -40,6 +40,7 @@ class ScriptEvalReport(BaseModel):
     topics: list[TopicEvalSummary]
     summary: str
     top_issues: list[str] = Field(default_factory=list)
+    all_issues: list[str] = Field(default_factory=list)
     blocking_issues: list[str] = Field(default_factory=list)
     compliance_warnings: list[str] = Field(default_factory=list)
     news_photo_warnings: list[str] = Field(default_factory=list)
@@ -1422,8 +1423,21 @@ def evaluate_episode_script(
     news_photo_warnings = _eval_news_photo_sources(script, stores, min_chars=300)
     high_risk_pronunciations = _scan_high_risk_pronunciations(script)
 
-    # Prioritize compliance warnings & top issues from lowest-scoring ratio dimensions first
+    # Collect ALL unique issues across compliance, photo warnings, and every dimension (no silent drop)
     ordered_dims = sorted(dimensions, key=lambda d: (d.score / max(1.0, d.max_score)))
+    all_issues: list[str] = []
+    seen_all: set[str] = set()
+    for iss in compliance_warnings + news_photo_warnings:
+        if iss not in seen_all:
+            seen_all.add(iss)
+            all_issues.append(iss)
+    for d in dimensions:
+        for iss in d.issues:
+            if iss not in seen_all:
+                seen_all.add(iss)
+                all_issues.append(iss)
+
+    # Round-robin top_issues summary across chapters (max 2 per chapter first, then fill) so Chapter 1 can't starve others
     top_issues: list[str] = []
     seen: set[str] = set()
     for cw in compliance_warnings + news_photo_warnings:
@@ -1432,15 +1446,29 @@ def evaluate_episode_script(
             top_issues.append(cw)
         if len(top_issues) >= 8:
             break
-    for d in ordered_dims:
-        for iss in d.issues:
-            if iss not in seen:
-                seen.add(iss)
-                top_issues.append(iss)
+    if len(top_issues) < 8:
+        ch_buckets: dict[str, list[str]] = {}
+        for t in topic_summaries:
+            ch_buckets[t.title[:14]] = [iss for iss in t.issues if iss not in seen]
+        for rnd in range(2):
+            for _k, b_list in ch_buckets.items():
+                if rnd < len(b_list) and b_list[rnd] not in seen:
+                    seen.add(b_list[rnd])
+                    top_issues.append(b_list[rnd])
+                    if len(top_issues) >= 8:
+                        break
             if len(top_issues) >= 8:
                 break
-        if len(top_issues) >= 8:
-            break
+    if len(top_issues) < 8:
+        for d in ordered_dims:
+            for iss in d.issues:
+                if iss not in seen:
+                    seen.add(iss)
+                    top_issues.append(iss)
+                if len(top_issues) >= 8:
+                    break
+            if len(top_issues) >= 8:
+                break
 
     weakest = ordered_dims[0]
     if total_score >= 82.0:
@@ -1487,6 +1515,7 @@ def evaluate_episode_script(
         topics=topic_summaries,
         summary=summary,
         top_issues=top_issues,
+        all_issues=all_issues,
         blocking_issues=blocking_issues,
         compliance_warnings=compliance_warnings,
         news_photo_warnings=news_photo_warnings,

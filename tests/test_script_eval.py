@@ -426,3 +426,48 @@ def test_ai_cliche_redline_and_long_depth_story_budget() -> None:
     assert clean_rep.direct_quote_ratio == 1.0
     assert clean_rep.total_score >= 90.0
     assert not any("偏长" in iss for iss in _dim(clean_rep, "conciseness_dedup").issues)
+
+
+def test_eval_all_issues_and_review_pack_never_truncate_later_chapters(tmp_path) -> None:
+    from citeline.produce.scriptwriter import write_review_pack
+    from citeline.storage.archive import ArchiveStore
+
+    long_a = "第一章节这是一段刻意写得非常非常长且明显超过三十六个汉字用来触发节奏告警的长句子内容"
+    long_b = "第二章节同样刻意写得非常非常长且明显超过三十六个汉字用来确认不会被首章饿死丢弃内容"
+    b1 = InvestigationBrief(topic_id="t1", title="第一章主题甲", claims=[_make_claim("C1", "第一章核心事实。")])
+    b2 = InvestigationBrief(topic_id="t2", title="第二章主题乙", claims=[_make_claim("C2", "第二章核心事实。")])
+    lines = []
+    for i in range(6):
+        ln = _make_line(i, "ep_t1", f"第{i}句{long_a}。", claim_id="C1")
+        ln.tts_group = i
+        lines.append(ln)
+    for j in range(3):
+        ln = _make_line(6 + j, "ep_t2", f"第{j}句{long_b}CCC。", claim_id="C2")
+        ln.tts_group = 6 + j
+        lines.append(ln)
+    script = VideoScript(
+        topic_id="ep_no_trunc",
+        title="全章告警不截断测试",
+        chapters=[
+            ChapterSpec(chapter_id="ep_t1", label="第一章", title=b1.title),
+            ChapterSpec(chapter_id="ep_t2", label="第二章", title=b2.title),
+        ],
+        lines=lines,
+    )
+    rep = evaluate_episode_script(script, [b1, b2])
+    rhythm_all = [x for x in rep.all_issues if "分句节奏异常" in x]
+    assert len(rhythm_all) >= 9
+    assert any("第一章主题甲" in x for x in rep.top_issues)
+    assert any("第二章主题乙" in x for x in rep.top_issues)
+    assert any("CCC" in p for p in rep.high_risk_pronunciations)
+
+    rp = write_review_pack(
+        script,
+        [(b1, ArchiveStore(tmp_path / "s1")), (b2, ArchiveStore(tmp_path / "s2"))],
+        tmp_path / "review_pack.md",
+        eval_report=rep,
+    )
+    txt = rp.read_text(encoding="utf-8")
+    assert "全章完整列出" in txt
+    assert txt.count("第二章主题乙") >= 3
+    assert "CCC" in txt
