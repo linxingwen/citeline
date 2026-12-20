@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import Optional
 
 from citeline.collect.adapters import CollectorAdapter
@@ -15,6 +16,8 @@ from citeline.storage.snapshots import SnapshotStore
 class CollectStats:
     """Summary counts from a collection run."""
 
+    total_sources: int = 0
+    ok_sources: int = 0
     fetched: int = 0
     saved: int = 0
     skipped_duplicates: int = 0
@@ -33,21 +36,35 @@ class CollectRunner:
         snapshot_store: Optional[SnapshotStore] = None,
         save_snapshots: bool = False,
         snapshot_use_playwright: bool = True,
+        retries: int = 1,
+        retry_delay_s: float = 0.5,
     ) -> None:
         self.store = store
         self.snapshot_store = snapshot_store or (SnapshotStore(store.root_dir) if save_snapshots else None)
         self.save_snapshots = save_snapshots
         self.snapshot_use_playwright = snapshot_use_playwright
+        self.retries = max(0, retries)
+        self.retry_delay_s = max(0.0, retry_delay_s)
 
     def run(self, adapters: list[CollectorAdapter]) -> CollectStats:
-        stats = CollectStats()
+        stats = CollectStats(total_sources=len(adapters))
         newly_saved: list[UnifiedItem] = []
         for adapter in adapters:
-            try:
-                items = adapter.fetch()
-            except Exception as exc:  # noqa: BLE001 - isolate failing source adapter
-                stats.errors.append(f"{adapter.name}: {exc}")
+            items: list[UnifiedItem] | None = None
+            last_exc: Optional[Exception] = None
+            for attempt in range(self.retries + 1):
+                try:
+                    items = adapter.fetch()
+                    last_exc = None
+                    break
+                except Exception as exc:  # noqa: BLE001 - isolate failing source adapter
+                    last_exc = exc
+                    if attempt < self.retries and self.retry_delay_s > 0:
+                        time.sleep(self.retry_delay_s)
+            if last_exc is not None or items is None:
+                stats.errors.append(f"{adapter.name}: {last_exc}")
                 continue
+            stats.ok_sources += 1
             stats.fetched += len(items)
             for item in items:
                 try:

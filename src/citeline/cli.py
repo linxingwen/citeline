@@ -851,11 +851,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         from citeline.investigate.funnel import build_event_shortlist, render_shortlist_markdown
 
+        preflight = None
+        collect_stats = None
         if args.sources is not None:
             adapters = _build_adapters(args.sources, cfg)
-            if not args.no_auto_start:
-                ensure_collect_services(cfg, adapters=adapters, auto_start=True)
-            CollectRunner(store, save_snapshots=False).run(adapters)
+            preflight = ensure_collect_services(cfg, adapters=adapters, auto_start=not args.no_auto_start)
+            if preflight.still_down:
+                print(
+                    f"[shortlist][WARN] 本地采集服务未就绪: {', '.join(preflight.still_down)}",
+                    file=sys.stderr,
+                )
+                for hint in preflight.hints:
+                    print(f"[shortlist][WARN] {hint}", file=sys.stderr)
+            collect_stats = CollectRunner(store, save_snapshots=False).run(adapters)
+            if collect_stats.errors:
+                print(
+                    f"[shortlist][WARN] 采集失败 {len(collect_stats.errors)}/{collect_stats.total_sources} 个信源",
+                    file=sys.stderr,
+                )
+                for err_line in collect_stats.errors[:10]:
+                    print(f"[shortlist][WARN] {err_line}", file=sys.stderr)
 
         track = args.track
         eff_top_k = args.top_k if args.top_k is not None else (18 if track == "reference" else 8)
@@ -1010,21 +1025,33 @@ def main(argv: list[str] | None = None) -> int:
             ),
             encoding="utf-8",
         )
-        print(
-            json.dumps(
-                {
-                    "shortlist_md": str(md_path),
-                    "track": track,
-                    "mode": "llm_judge" if args.llm_judge else "rules_only",
-                    "count": len(candidates),
-                    "synthesized_proposals": [p.model_dump() for p in synthesized],
-                    "recommended_pack": [p.title for p in rec_pack],
-                    "candidates": [c.to_summary_dict() for c in candidates],
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload: dict[str, object] = {
+            "shortlist_md": str(md_path),
+            "track": track,
+            "mode": "llm_judge" if args.llm_judge else "rules_only",
+            "count": len(candidates),
+            "synthesized_proposals": [p.model_dump() for p in synthesized],
+            "recommended_pack": [p.title for p in rec_pack],
+            "candidates": [c.to_summary_dict() for c in candidates],
+        }
+        if preflight is not None:
+            payload["collect_preflight"] = {
+                "ready": preflight.ready,
+                "started": preflight.started,
+                "still_down": preflight.still_down,
+                "hints": preflight.hints,
+            }
+        if collect_stats is not None:
+            payload["collect_stats"] = {
+                "total_sources": collect_stats.total_sources,
+                "ok_sources": collect_stats.ok_sources,
+                "failed_sources": len(collect_stats.errors),
+                "fetched": collect_stats.fetched,
+                "saved": collect_stats.saved,
+                "skipped_duplicates": collect_stats.skipped_duplicates,
+                "errors": collect_stats.errors,
+            }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     if args.command == "funnel":

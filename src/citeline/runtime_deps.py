@@ -126,6 +126,8 @@ def _is_docker_daemon_down_error(err_msg: str) -> bool:
     low = (err_msg or "").lower()
     markers = (
         "dockerdesktoplinuxengine",
+        "npipe://",
+        "failed to connect to the docker",
         "cannot connect to the docker daemon",
         "error during connect",
         "the system cannot find the file specified",
@@ -179,8 +181,8 @@ def ensure_collect_services(
     *,
     adapters: Optional[list[Any]] = None,
     auto_start: bool = True,
-    wait_timeout_s: float = 15.0,
-    daemon_wait_timeout_s: float = 60.0,
+    wait_timeout_s: float = 25.0,
+    daemon_wait_timeout_s: float = 90.0,
     probe_fn: Callable[[str], bool] = _default_probe,
     run_fn: Callable[..., Any] = subprocess.run,
     popen_fn: Callable[[list[str]], Any] = _default_popen_detached,

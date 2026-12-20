@@ -256,3 +256,65 @@ def test_cli_up_and_investigate_fail_fast_with_hint(capsys, tmp_path) -> None:
         err_out = json.loads(capsys.readouterr().out)
         assert "unreachable" in err_out["error"]
         assert "ollama serve" in err_out["hint"]
+
+
+def test_is_docker_daemon_down_error_matches_modern_npipe_message() -> None:
+    from citeline.runtime_deps import _is_docker_daemon_down_error
+
+    assert _is_docker_daemon_down_error(
+        "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine"
+    )
+    assert _is_docker_daemon_down_error("Cannot connect to the Docker daemon")
+    assert not _is_docker_daemon_down_error("Error: No such container: citeline-rsshub")
+
+
+def test_shortlist_reports_preflight_still_down_and_collect_errors(capsys, tmp_path) -> None:
+    src_yaml = tmp_path / "sources.yaml"
+    src_yaml.write_text(
+        "sources:\n"
+        "  - name: broken_src\n"
+        "    channel: news_app\n"
+        "    actor_level: local_media\n"
+        "    adapter: rsshub\n"
+        "    endpoint: /yicai/news\n"
+        "    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    class _AlwaysFailAdapter:
+        name = "broken_src"
+
+        def fetch(self):
+            raise RuntimeError("502 Bad Gateway")
+
+    with (
+        patch("citeline.cli.ensure_collect_services") as mock_svc,
+        patch("citeline.cli._build_adapters", return_value=[_AlwaysFailAdapter()]),
+    ):
+        mock_svc.return_value = SimpleNamespace(
+            ready=[],
+            started=[],
+            still_down=["rsshub"],
+            hints=["请启动 Docker"],
+            all_ready=False,
+        )
+        rc = cli_main(
+            [
+                "shortlist",
+                "--sources",
+                str(src_yaml),
+                "--data-dir",
+                str(tmp_path / "data"),
+                "--no-auto-start",
+            ]
+        )
+    assert rc == 0
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert out["collect_preflight"]["still_down"] == ["rsshub"]
+    assert out["collect_preflight"]["hints"] == ["请启动 Docker"]
+    assert out["collect_stats"]["total_sources"] == 1
+    assert out["collect_stats"]["ok_sources"] == 0
+    assert out["collect_stats"]["failed_sources"] == 1
+    assert any("broken_src" in e for e in out["collect_stats"]["errors"])
+    assert "[shortlist][WARN]" in captured.err

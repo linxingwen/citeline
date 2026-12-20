@@ -201,3 +201,44 @@ def test_direct_list_adapter_json_and_html_gbk() -> None:
     assert items_h[0].raw_text == "财政部发布消费税征收环节调整公告"
     assert items_h[0].url == "https://www.mof.gov.cn/art/20261214/1001.html"
     assert items_h[0].published_at.date().isoformat() == "2026-12-14"
+
+
+def test_collect_runner_retries_transient_failure_once(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from citeline.collect.runner import CollectRunner
+    from citeline.schema.models import UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    class _FlakyAdapter:
+        name = "flaky_rss"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def fetch(self) -> list[UnifiedItem]:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient timeout")
+            return [
+                UnifiedItem.create(
+                    channel=Channel.NEWS_APP,
+                    actor_level=ActorLevel.LOCAL_MEDIA,
+                    source_name=self.name,
+                    published_at=datetime(2026, 12, 20, 1, 0, tzinfo=timezone.utc),
+                    collected_at=datetime(2026, 12, 20, 1, 0, tzinfo=timezone.utc),
+                    url="https://example.com/flaky-1",
+                    title="重试后成功抓取",
+                    raw_text="重试后成功抓取的新闻正文。",
+                )
+            ]
+
+    flaky = _FlakyAdapter()
+    store = ArchiveStore(tmp_path / "archive_retry")
+    stats = CollectRunner(store, retries=1, retry_delay_s=0.0).run([flaky])
+    assert flaky.calls == 2
+    assert stats.total_sources == 1
+    assert stats.ok_sources == 1
+    assert stats.fetched == 1
+    assert stats.saved == 1
+    assert stats.errors == []

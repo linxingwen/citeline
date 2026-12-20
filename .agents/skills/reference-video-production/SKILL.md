@@ -22,7 +22,7 @@ description: >-
    ```powershell
    .venv\Scripts\python.exe -m citeline shortlist `
      --sources config/sources.editorial.example.yaml `
-     --data-dir data/brief_live --track reference --no-auto-start
+     --data-dir data/brief_live --track reference
    ```
    - 从 28 条实测活跃免登录源中精选 **5–6 条**跨题材新闻（覆盖民生政策、宏观产业、公司财报、司法问责、公共安全、国际与跨国科技），主题相关条目相邻排布便于短句软串联。
    - 对归档 `raw_text` 不足 150 字的免费权威网页补抓正文入库，主模型通读一手全文并落盘 `data/studio_episodes/<ep>/briefs/t*_brief.json`；**严格闭卷**，严禁编造库外事实。
@@ -45,7 +45,7 @@ description: >-
 - **去 AI 评价腔红线**：严禁使用 `颇具讽刺意味的是`、`讽刺的是`、`堪称魔幻`、`值得深思`、`令人深思`、`不难看出`、`总而言之`、`综上所述`、`不可否认`、`……的边界正进一步收紧`；全片 `值得注意的是` ≤1 次；官方定性前禁用隐含主观故意的动词。
 
 ### 2. 结构化分镜与静态数据图卡
-- **1 条新闻 = 1 个完整短标章节**：手写 `5–7` 字语义短标，剥离 `【独家】` 等方括号前缀。
+- **1 条新闻 = 1 个完整短标章节**：手写**自然完整、符合正常中文阅读习惯的 5–8 字短语**，剥离 `【独家】` 等方括号前缀，严禁过度压缩成电报体或生硬简写（避免“令退”“续征”“新通报”这类不自然缩略）。
 - **开场实景图选源规范**：绑定 `news_photo` 时，**必须选用归档正文 ≥300 字、配图规范的同题主报道源**，严禁绑定几十宇标题的短讯聚合条目（`script_eval.py` 自动告警拦截）；商业图库（`视觉中国`/`VCG`/`Getty` 等）自动熔断降级。
 - **克制标红 + 首卡/续卡透明浮卡**：每条仅挑 **2–3 处**逐字拷贝自 `raw_text` 的 `highlight_quote` 做 `editorial_clipping` 红下划线卡，其余用 `context_clean`；同章节同文章首张文字卡带完整报头，后续续卡自动输出透明底 RGBA 浮卡；严禁把官方通报挂在评论稿标题下，口播点名媒体与绑定信源须 100% 一致。
 - **启用 `data_cards.py` 静态图卡**：全期为数字最密集的 **1–2 条**新闻在 `brief.visual_cards` 构造 `VisualDataCardSpec`（`bar_chart` / `line_chart` / `comparison_table`）并绑定 `visual_card_id`。
