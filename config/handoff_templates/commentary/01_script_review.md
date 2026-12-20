@@ -17,6 +17,9 @@
 ## 高危读音扫描表（基于全局 `config/tts_pronunciation.yaml`）
 {pronunciation_watch_table}
 
+## 跨期高频套语提醒（近 3 期 Top 10，仅告警不自动改写）
+{cross_episode_cliches}
+
 ## 一手证据摘要（`verified_facts.json`）
 {facts_summary}
 
