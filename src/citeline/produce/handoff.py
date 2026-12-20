@@ -145,6 +145,69 @@ def _compute_round_diff_summary(prev_snap: dict[str, Any], curr_snap: dict[str, 
     return "\n".join(diffs)
 
 
+def build_continuity_notes_section(
+    script: Any,
+    *,
+    episodes_root: Optional[Path] = None,
+    exclude_episode_id: str = "",
+    exclude_episode_ids: Optional[set[str]] = None,
+    max_per_topic: int = 2,
+    max_total: int = 6,
+) -> str:
+    """Build a restrained, read-only ``## 往期关联纸条`` section placed below ``---``."""
+    lines: list[str] = ["## 往期关联纸条"]
+    if episodes_root is None or not Path(episodes_root).is_dir():
+        lines.append("- 本期暂无高相关往期记录")
+        return "\n".join(lines)
+
+    from citeline.investigate.continuity import ChannelHistoryIndex
+
+    idx = ChannelHistoryIndex.from_episodes_root(
+        Path(episodes_root),
+        exclude_episode_id=exclude_episode_id,
+        exclude_episode_ids=exclude_episode_ids,
+        produced_only=False,
+    )
+    if not idx.entries:
+        lines.append("- 本期暂无高相关往期记录")
+        return "\n".join(lines)
+
+    # Extract per-chapter titles (fall back to script title if single-topic without chapters)
+    topics: list[tuple[str, str]] = []
+    for ch in getattr(script, "chapters", None) or []:
+        cid = str(ch.get("chapter_id") if isinstance(ch, dict) else getattr(ch, "chapter_id", "") or "").strip()
+        title = str(ch.get("title") if isinstance(ch, dict) else getattr(ch, "title", "") or "").strip()
+        label = str(ch.get("label") if isinstance(ch, dict) else getattr(ch, "label", "") or cid or title[:10]).strip()
+        if title:
+            topics.append((label, title))
+    if not topics:
+        st = str(getattr(script, "title", "") or "").strip()
+        if st:
+            topics.append(("本期", st))
+
+    notes: list[str] = []
+    for label, title in topics:
+        if len(notes) >= max_total:
+            break
+        matches = idx.match_topic_candidates(title, max_matches=max_per_topic)
+        for m in matches:
+            if len(notes) >= max_total:
+                break
+            overlap = "、".join(m.shared_terms[:4]) if m.shared_terms else "语义相近"
+            key_part = f"｜摘句：「{m.key_line}」" if m.key_line else ""
+            notes.append(
+                f"- `{label}` → **`{m.episode_id}` {m.published_status}** 《{m.prior_topic_title}》"
+                f"{key_part}｜重叠：`{overlap}`｜相似度 `{m.similarity:.2f}`"
+            )
+
+    if not notes:
+        lines.append("- 本期暂无高相关往期记录")
+    else:
+        lines.append("> 仅作“翻旧账、递纸条”参考，是否呼应或转给深度栏目由内容总编拍板。")
+        lines.extend(notes)
+    return "\n".join(lines)
+
+
 def write_script_handoff(
     *,
     handoff_dir: Path,
@@ -153,6 +216,8 @@ def write_script_handoff(
     review_pack_path: Path,
     eval_report: Optional[Any] = None,
     date_str: Optional[str] = None,
+    episodes_root: Optional[Path] = None,
+    exclude_episode_ids: Optional[set[str]] = None,
     template_dir: Optional[Path] = None,
 ) -> tuple[Path, int]:
     """Write ``01_script_review.md`` with round tracking, diff summary, and locked items."""
@@ -200,6 +265,19 @@ def write_script_handoff(
     eff_date = date_str or datetime.now().strftime("%Y-%m-%d")
     review_pack_body = review_pack_path.read_text(encoding="utf-8") if review_pack_path.is_file() else ""
 
+    eff_episodes_root = episodes_root
+    if eff_episodes_root is None:
+        parent_ep = handoff_dir.parent
+        if parent_ep.parent.name == "studio_episodes":
+            eff_episodes_root = parent_ep.parent
+    eff_exclude_id = handoff_dir.parent.name if eff_episodes_root is not None else episode_id
+    continuity_notes = build_continuity_notes_section(
+        script,
+        episodes_root=eff_episodes_root,
+        exclude_episode_id=eff_exclude_id,
+        exclude_episode_ids=exclude_episode_ids,
+    )
+
     tpl = _load_template("01_script_review.md", template_dir)
     rendered = _render_template(
         tpl,
@@ -211,6 +289,7 @@ def write_script_handoff(
             "blocking": blocking,
             "round_diff_summary": diff_summary,
             "locked_items": locked_items,
+            "continuity_notes": continuity_notes,
             "review_pack_body": review_pack_body.strip(),
         },
     )
