@@ -74,9 +74,17 @@ def _align_group_clauses_from_words(
     boundaries: list[float] = [group_start]
 
     for c_idx in range(len(out) - 1):
-        cl_norm = _norm_chars(str(out[c_idx].get("text") or ""))
+        # Match against spoken_text (dual-track digits/units) while never modifying display text
+        cl_norm = _norm_chars(str(out[c_idx].get("spoken_text") or out[c_idx].get("text") or ""))
+        remaining_slots = len(out) - 1 - c_idx
+        avail = max(0.01, group_end - boundaries[-1])
+        step_floor = min(0.15, avail / (remaining_slots + 1.5))
+        lo_b = boundaries[-1] + step_floor
+        hi_b = max(lo_b, group_end - step_floor * remaining_slots)
+
         if not cl_norm:
-            boundaries.append(float(out[c_idx]["b"]))
+            orig_b = max(lo_b, min(hi_b, float(out[c_idx]["b"])))
+            boundaries.append(round(orig_b, 3))
             continue
 
         # Search for clause tail anchor in remaining ASR char stream
@@ -105,13 +113,13 @@ def _align_group_clauses_from_words(
             else:
                 raw_cut = prev_end - lead_sec * 0.5
             t_boundary = round(raw_cut, 3)
-            # Clamp strictly inside group bounds and keep monotonic
-            t_boundary = max(boundaries[-1] + 0.15, min(group_end - 0.15, t_boundary))
-            boundaries.append(t_boundary)
+            # Clamp strictly inside group bounds with adaptive floor so ultra-short groups never invert (a > b)
+            t_boundary = max(lo_b, min(hi_b, t_boundary))
+            boundaries.append(round(t_boundary, 3))
             cursor_char = matched_end_char + 1
         else:
             # Graceful fallback to original acoustic weight boundary
-            orig_b = max(boundaries[-1] + 0.15, min(group_end - 0.15, float(out[c_idx]["b"])))
+            orig_b = max(lo_b, min(hi_b, float(out[c_idx]["b"])))
             boundaries.append(round(orig_b, 3))
             cursor_char = min(len(full_asr), cursor_char + len(cl_norm))
 
@@ -120,6 +128,15 @@ def _align_group_clauses_from_words(
         out[idx]["a"] = round(boundaries[idx], 3)
         out[idx]["b"] = round(boundaries[idx + 1], 3)
     return out
+
+
+def _is_readable_pcm_wav(audio_path: Path) -> bool:
+    """Fast header check so stub/corrupt WAV files never trigger heavy torch/whisper imports."""
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            return wf.getnframes() > 0 and wf.getframerate() > 0
+    except Exception:
+        return False
 
 
 def align_manifest_subtitles_with_whisper(
@@ -135,9 +152,10 @@ def align_manifest_subtitles_with_whisper(
     Returns `(updated_manifest, stats)`. If `faster_whisper` is unavailable or fails, returns original manifest cleanly.
     """
     sentences: list[dict[str, Any]] = manifest.get("sentences") or []
-    if not sentences or not Path(audio_path).is_file():
+    if not sentences or not Path(audio_path).is_file() or not _is_readable_pcm_wav(Path(audio_path)):
         return manifest, {"aligned": False, "reason": "no_sentences_or_audio"}
 
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
     try:
         from faster_whisper import WhisperModel
     except ImportError:
@@ -206,7 +224,7 @@ def align_manifest_subtitles_with_whisper(
     # Group sentences by tts_group and align each multi-clause group independently
     grouped_indices: dict[Any, list[int]] = {}
     for idx, s in enumerate(sentences):
-        g = s.get("tts_group", idx)
+        g = (str(s.get("chapter_id") or ""), s.get("tts_group", idx))
         grouped_indices.setdefault(g, []).append(idx)
 
     updated = [dict(s) for s in sentences]
@@ -285,20 +303,19 @@ def _align_manifest_with_qwen3(
     Each `tts_group` clip is sliced (typically 3-15s), safely staying far below the 5-minute model limit.
     """
     sentences: list[dict[str, Any]] = manifest.get("sentences") or []
-    if not sentences or not Path(audio_path).is_file():
+    if not sentences or not Path(audio_path).is_file() or not _is_readable_pcm_wav(Path(audio_path)):
         return manifest, {"aligned": False, "backend": "qwen3", "reason": "no_sentences_or_audio"}
 
     model = aligner_model
     used_device = device
     if model is None:
+        # Guard against Windows OpenMP duplicate runtime crashes BEFORE importing torch/qwen_asr
+        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         try:
             import torch  # type: ignore[import-not-found]
             from qwen_asr import Qwen3ForcedAligner  # type: ignore[import-not-found]
         except ImportError:
             return manifest, {"aligned": False, "backend": "qwen3", "reason": "qwen_asr_not_installed"}
-
-        # Guard against Windows OpenMP duplicate runtime crashes and unstable torch.compile
-        os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
         used_device = "cuda" if use_cuda else "cpu"
         dtype = torch.bfloat16 if use_cuda else torch.float32
@@ -310,7 +327,7 @@ def _align_manifest_with_qwen3(
 
     grouped_indices: dict[Any, list[int]] = {}
     for idx, s in enumerate(sentences):
-        g = s.get("tts_group", idx)
+        g = (str(s.get("chapter_id") or ""), s.get("tts_group", idx))
         grouped_indices.setdefault(g, []).append(idx)
 
     updated = [dict(s) for s in sentences]
@@ -330,7 +347,10 @@ def _align_manifest_with_qwen3(
             try:
                 if not _slice_wav_segment(Path(audio_path), g_start, g_end, seg_wav):
                     continue
-                full_text = str(updated[g_idxs[0]].get("full_sentence") or "".join(str(updated[i].get("text") or "") for i in g_idxs))
+                full_text = str(
+                    updated[g_idxs[0]].get("full_sentence")
+                    or "".join(str(updated[i].get("spoken_text") or updated[i].get("text") or "") for i in g_idxs)
+                )
                 results = model.align(audio=str(seg_wav), text=full_text, language="Chinese")
                 raw_items = results[0] if results else []
                 raw_words = [

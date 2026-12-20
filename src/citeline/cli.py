@@ -182,6 +182,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ep.add_argument("--stage", choices=("script", "review", "audio", "all"), default="all", help="Execution gate passed to produce")
     p_ep.add_argument("--no-snapshots", action="store_true", help="Skip the pre-produce webpage snapshot step")
     p_ep.add_argument("--no-auto-start", action="store_true", help="Do not auto-start local Ollama when polish_llm is enabled")
+    p_ep.add_argument("--reuse-script", action="store_true", help="Reuse existing script.json (SSOT) in out_dir")
+    p_ep.add_argument("--import-vo", action="store_true", help="With --reuse-script, sync manual edits from vo_lines.txt")
+    p_ep.add_argument("--approve-script", action="store_true", help="Record approval.json v2 for current script.json")
+    p_ep.add_argument("--skip-approval-check", action="store_true", help="Bypass approval.json check (tests/CI only)")
+    p_ep.add_argument("--skip-tts", action="store_true", help="Reuse existing vo.wav/timeline.json")
+    p_ep.add_argument("--skip-live-shot", action="store_true", help="Force editorial_html cards without live webpage fetch")
+    p_ep.add_argument("--no-align-whisper", action="store_true", help="Skip post-TTS subtitle alignment")
+    p_ep.add_argument("--whisper-model", default=None, help="Override Whisper alignment model size")
 
     p_studio = sub.add_parser("studio", help="Launch Citeline Studio all-in-one local web workbench")
     p_studio.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -415,12 +423,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if (svc_res.all_ready and llm_res.ready) else 1
 
     if args.command == "episode":
+        ep_extra: dict[str, Any] = {
+            "reuse_script": bool(getattr(args, "reuse_script", False)),
+            "import_vo": bool(getattr(args, "import_vo", False)),
+            "approve_script": bool(getattr(args, "approve_script", False)),
+            "skip_approval_check": bool(getattr(args, "skip_approval_check", False)),
+            "skip_tts": bool(getattr(args, "skip_tts", False)),
+            "skip_live_shot": bool(getattr(args, "skip_live_shot", False)),
+            "no_align_whisper": bool(getattr(args, "no_align_whisper", False)),
+            "whisper_model": getattr(args, "whisper_model", None),
+        }
         return run_episode_command(
             cfg,
             args.spec,
             stage=args.stage,
             snapshots=not args.no_snapshots,
             auto_start=not args.no_auto_start,
+            cli_overrides=ep_extra,
         )
 
     if args.command == "studio":
@@ -545,7 +564,13 @@ def main(argv: list[str] | None = None) -> int:
             if script_path.is_file()
             else None
         )
-        visual_audit = audit_rendered_manifest(manifest_obj, script=script_obj, raise_on_critical=True)
+        visual_audit = audit_rendered_manifest(
+            manifest_obj,
+            script=script_obj,
+            card_texts=manifest_obj.get("card_texts"),
+            card_dom_audits=manifest_obj.get("card_dom_audits"),
+            raise_on_critical=True,
+        )
         manifest_obj["visual_audit"] = visual_audit
         print(
             f"[rerender] 视觉防呆审计：passed={visual_audit['passed']} | "
@@ -557,11 +582,24 @@ def main(argv: list[str] | None = None) -> int:
         )
         m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        audio_wav = out_dir / "vo_mixed.wav"
-        if not audio_wav.is_file():
-            audio_wav = out_dir / "vo.wav"
-        existing_mp4s = sorted(out_dir.glob("*.mp4"))
-        target_mp4 = args.out_mp4 or (existing_mp4s[0] if existing_mp4s else (out_dir / f"{manifest_obj.get('topic_id', 'episode')}.mp4"))
+        vo_raw = out_dir / "vo.wav"
+        vo_mixed = out_dir / "vo_mixed.wav"
+        if vo_raw.is_file() and (not vo_mixed.is_file() or vo_raw.stat().st_mtime > vo_mixed.stat().st_mtime + 0.5):
+            from citeline.produce.audio_sfx import mix_broadcast_sfx
+
+            print("[rerender][WARN] 检测到 vo_mixed.wav 缺失或早于 vo.wav，正在重新混音...", file=sys.stderr, flush=True)
+            audio_wav = mix_broadcast_sfx(vo_raw, vo_mixed, manifest_obj)
+        elif vo_mixed.is_file():
+            audio_wav = vo_mixed
+        else:
+            audio_wav = vo_raw
+        from citeline.produce.audio_sfx import measure_ebur128_loudness
+
+        loudness_audit = measure_ebur128_loudness(audio_wav)
+        if loudness_audit is not None:
+            manifest_obj["loudness_audit"] = loudness_audit
+            m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        target_mp4 = args.out_mp4 or (out_dir / f"{manifest_obj.get('topic_id', 'episode')}.mp4")
         render_video(
             manifest_obj,
             target_mp4,
@@ -577,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
                     "refreshed_images": refreshed,
                     "audio": str(audio_wav),
                     "visual_audit": visual_audit,
+                    "loudness_audit": loudness_audit,
                 },
                 ensure_ascii=False,
             )
@@ -1631,7 +1670,19 @@ def main(argv: list[str] | None = None) -> int:
         script_json_path = out_dir / "script.json"
         existing_vo_path = out_dir / "vo_lines.txt"
         reused_existing = False
-        if getattr(args, "reuse_script", False) and script_json_path.is_file():
+        if getattr(args, "reuse_script", False):
+            if not script_json_path.is_file():
+                print(
+                    json.dumps(
+                        {
+                            "error": "reuse_script_not_found",
+                            "path": str(script_json_path),
+                            "message": "已指定 --reuse-script，但未找到已有 script.json，已拒绝静默重生成。",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
             try:
                 from citeline.produce.scriptwriter import VideoScript, sync_script_from_vo_lines
 
@@ -1642,12 +1693,24 @@ def main(argv: list[str] | None = None) -> int:
                         existing_vo_path,
                         briefs_and_stores=briefs_and_stores,
                         allow_ugc_sources=args.allow_ugc_sources,
+                        pronunciation_dict_path=profile.pronunciation_dict_path,
                     )
                     print("[produce] 已按 --import-vo 将 vo_lines.txt 反向同步至 script.json。", file=sys.stderr, flush=True)
                 reused_existing = True
                 print("[produce] 复用已有编导口播稿 script.json（SSOT，跳过重复 LLM 编导）。", file=sys.stderr, flush=True)
-            except Exception:
-                reused_existing = False
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "error": "reuse_script_invalid",
+                            "path": str(script_json_path),
+                            "detail": str(exc),
+                            "message": "读取或同步已有 script.json 失败，已终止以防覆盖手改文稿。",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
 
         if not reused_existing:
             if len(briefs_and_stores) == 1:
@@ -1726,6 +1789,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[produce] 已写入文稿审批放行记录：{approval_path}", file=sys.stderr, flush=True)
 
         if args.stage == "script":
+            full_issues = list(getattr(eval_report, "all_issues", None) or eval_report.top_issues or [])
+            excl = set(eval_report.blocking_issues) | set(eval_report.compliance_warnings) | set(eval_report.news_photo_warnings)
+            all_non_blocking = [x for x in full_issues if x not in excl]
             print(
                 json.dumps(
                     {
@@ -1741,27 +1807,41 @@ def main(argv: list[str] | None = None) -> int:
                         "eval_grade": eval_report.grade,
                         "blocking_issues": eval_report.blocking_issues,
                         "compliance_warnings": eval_report.compliance_warnings,
+                        "news_photo_warnings": eval_report.news_photo_warnings,
+                        "high_risk_pronunciations": eval_report.high_risk_pronunciations,
+                        "all_issues_count": len(all_non_blocking),
+                        "warnings": all_non_blocking,
+                        "topic_scores": [
+                            {
+                                "topic_id": t.topic_id,
+                                "title": t.title,
+                                "score": t.score,
+                                "issue_count": len(t.issues),
+                            }
+                            for t in eval_report.topics
+                        ],
                     },
                     ensure_ascii=False,
                 )
             )
             return 0
 
-        if args.stage in ("audio", "all") and not getattr(args, "skip_approval_check", False):
-            ok_appr, appr_msg = check_script_approval(out_dir, script)
-            if not ok_appr:
-                print(
-                    json.dumps(
-                        {
-                            "error": "script_approval_required",
-                            "message": appr_msg,
-                            "review_pack": str(review_pack_path),
-                            "hint": "请先对照 review_pack.md 审阅全文，确认通过后加 --approve-script 放行（或测试时传 --skip-approval-check）。",
-                        },
-                        ensure_ascii=False,
+        if args.stage in ("audio", "all"):
+            if not getattr(args, "skip_approval_check", False):
+                ok_appr, appr_msg = check_script_approval(out_dir, script)
+                if not ok_appr:
+                    print(
+                        json.dumps(
+                            {
+                                "error": "script_approval_required",
+                                "message": appr_msg,
+                                "review_pack": str(review_pack_path),
+                                "hint": "请先对照 review_pack.md 审阅全文，确认通过后加 --approve-script 放行（或测试时传 --skip-approval-check）。",
+                            },
+                            ensure_ascii=False,
+                        )
                     )
-                )
-                return 2
+                    return 2
             if eval_report.blocking_issues:
                 print(
                     json.dumps(
@@ -1770,12 +1850,92 @@ def main(argv: list[str] | None = None) -> int:
                             "message": f"文稿存在 {len(eval_report.blocking_issues)} 项硬性结构错误，已阻断配音/渲染。",
                             "blocking_issues": eval_report.blocking_issues,
                             "review_pack": str(review_pack_path),
-                            "hint": "请先修复 script.json 中的上述阻断项（中置句号/顿号行尾劈行/信源层级错配），再重新执行。",
+                            "hint": "请先修复 script.json 中的上述阻断项（中置句号/顿号行尾劈行/信源层级错配/同组混绑多信源/直引未命中/news_photo失联），再重新执行。",
                         },
                         ensure_ascii=False,
                     )
                 )
                 return 2
+
+        def _validate_skip_tts_artifacts(vp: Path, wav_p: Path, tl_p: Path) -> Optional[dict[str, Any]]:
+            if not wav_p.is_file():
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"已指定 --skip-tts，但音频文件不存在：{wav_p}",
+                }
+            if not tl_p.is_file():
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"已指定 --skip-tts，但时间轴文件不存在：{tl_p}",
+                }
+            try:
+                tl_obj = json.loads(tl_p.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"时间轴文件解析失败：{tl_p}",
+                    "detail": str(exc),
+                }
+            tl_sents = tl_obj.get("sentences") or []
+            tl_count = len(tl_sents)
+            vo_raw_lines = [
+                ln.strip()
+                for ln in vp.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            vo_count = len(vo_raw_lines)
+            if tl_count != vo_count:
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"vo_lines.txt 非空句数（{vo_count}）与 timeline.json 句数（{tl_count}）不一致，已阻止复用过期配音。",
+                    "vo_lines_count": vo_count,
+                    "timeline_sentences_count": tl_count,
+                }
+            # Content fingerprint check: prevent reusing stale audio when text/numbers changed at same line count
+            import re as _re
+
+            _strip_p = lambda t: _re.sub(r"[\s，。、；：！？“”‘’\"'《》（）()—–\-「」『』]", "", t or "")
+
+            def _line_matches_tl(vo_ln: str, tl_txt: str) -> bool:
+                if " || " in vo_ln:
+                    d_part, s_part = vo_ln.split(" || ", 1)
+                else:
+                    d_part, s_part = vo_ln, vo_ln
+                tl_c = _strip_p(tl_txt)
+                d_c = _strip_p(d_part)
+                s_c = _strip_p(s_part)
+                if not tl_c:
+                    return True
+                if tl_c == d_c or tl_c == s_c:
+                    return True
+                tl_nums = _re.findall(r"\d+(?:\.\d+)?", tl_txt or "")
+                d_nums = _re.findall(r"\d+(?:\.\d+)?", d_part)
+                s_nums = _re.findall(r"\d+(?:\.\d+)?", s_part)
+                if tl_nums and tl_nums != d_nums and tl_nums != s_nums:
+                    return False
+                tl_bi = {tl_c[k : k + 2] for k in range(max(0, len(tl_c) - 1))}
+                for cand in (d_c, s_c):
+                    c_bi = {cand[k : k + 2] for k in range(max(0, len(cand) - 1))}
+                    if tl_bi and c_bi:
+                        jacc = len(tl_bi & c_bi) / max(1, len(tl_bi | c_bi))
+                        if jacc >= 0.85:
+                            return True
+                return False
+
+            mismatch_indices = [
+                idx
+                for idx, (v_ln, tl_s) in enumerate(zip(vo_raw_lines, tl_sents))
+                if not _line_matches_tl(v_ln, str(tl_s.get("text") or ""))
+            ]
+            if mismatch_indices:
+                return {
+                    "error": "skip_tts_timeline_mismatch",
+                    "message": f"vo_lines.txt 与 timeline.json 同句数但文本内容指纹不一致（共 {len(mismatch_indices)} 句变更），已阻止静默复用过期配音。",
+                    "vo_lines_count": vo_count,
+                    "timeline_sentences_count": tl_count,
+                    "mismatch_indices": mismatch_indices[:10],
+                }
+            return None
 
         if args.stage == "audio":
             vo_wav = out_dir / "vo.wav"
@@ -1794,7 +1954,44 @@ def main(argv: list[str] | None = None) -> int:
                     pronunciation_dict_path=profile.pronunciation_dict_path,
                 )
                 print("[produce] (audio) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
+            else:
+                bad_tts = _validate_skip_tts_artifacts(vo_lines_path, vo_wav, timeline_path)
+                if bad_tts is not None:
+                    print(json.dumps(bad_tts, ensure_ascii=False))
+                    return 2
             wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
+            from citeline.produce.scriptwriter import (
+                _parse_vo_lines,
+                _tts_utterance_key,
+                apply_tts_pronunciation_map,
+                load_tts_pronunciation_map,
+            )
+
+            eff_voice = args.voice or profile.tts_voice
+            pron_map_audio = load_tts_pronunciation_map(profile.pronunciation_dict_path)
+            vo_parsed = _parse_vo_lines(vo_lines_path)
+            cache_root = vo_wav.parent / "tts_cache"
+            high_risk_wavs: list[dict[str, Any]] = []
+            for finding in eval_report.high_risk_pronunciations:
+                m_g = re.match(r"^\[g=(\d+)\]", finding)
+                gid = int(m_g.group(1)) if m_g else -1
+                wav_p_str = ""
+                exists = False
+                if 0 <= gid < len(vo_parsed):
+                    _, raw_spk = vo_parsed[gid]
+                    eff_spk = apply_tts_pronunciation_map(raw_spk, pronunciation_map=pron_map_audio)
+                    key = _tts_utterance_key(eff_voice, profile.tts_speed, eff_spk)
+                    cand_wav = cache_root / f"{key}.wav"
+                    wav_p_str = str(cand_wav)
+                    exists = cand_wav.is_file()
+                high_risk_wavs.append(
+                    {
+                        "group": gid,
+                        "finding": finding,
+                        "wav_path": wav_p_str,
+                        "exists": exists,
+                    }
+                )
             print(
                 json.dumps(
                     {
@@ -1805,6 +2002,7 @@ def main(argv: list[str] | None = None) -> int:
                         "timeline": str(timeline_path),
                         "eval_score": eval_report.total_score,
                         "wpm_audit": wpm_audit,
+                        "high_risk_pronunciation_wavs": high_risk_wavs,
                     },
                     ensure_ascii=False,
                 )
@@ -1865,6 +2063,11 @@ def main(argv: list[str] | None = None) -> int:
                 pronunciation_dict_path=profile.pronunciation_dict_path,
             )
             print("[produce] (2/5) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
+        else:
+            bad_tts = _validate_skip_tts_artifacts(vo_lines_path, vo_wav, timeline_path)
+            if bad_tts is not None:
+                print(json.dumps(bad_tts, ensure_ascii=False))
+                return 2
         timeline = json.loads(timeline_path.read_text(encoding="utf-8"))
         wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
 
@@ -1881,19 +2084,20 @@ def main(argv: list[str] | None = None) -> int:
             assets,
             profile=profile,
             host_avatar_path=eff_host_avatar,
+            skip_dwell_stabilize=True,
         )
         if not getattr(args, "no_align_whisper", False):
             try:
-                from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
+                from citeline.produce.subtitle_align import align_manifest_subtitles
 
-                manifest, align_stats = align_manifest_subtitles_with_whisper(
+                manifest, align_stats = align_manifest_subtitles(
                     manifest,
                     vo_wav,
                     model_size=getattr(args, "whisper_model", "base") or "base",
                 )
                 if align_stats.get("aligned"):
                     print(
-                        f"[produce] Faster-Whisper 字幕精对齐完成：{align_stats.get('adjusted_groups', 0)} 组 / "
+                        f"[produce] 字幕精对齐完成（{align_stats.get('backend', 'auto')}）：{align_stats.get('adjusted_groups', 0)} 组 / "
                         f"{align_stats.get('words_detected', 0)} 词（{align_stats.get('device', 'cpu')}）。",
                         file=sys.stderr,
                         flush=True,
@@ -1901,12 +2105,30 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 print(f"[produce] Faster-Whisper 字幕精对齐跳过（{exc}），沿用字重比例切分。", file=sys.stderr, flush=True)
 
-        from citeline.produce.renderer import audit_rendered_manifest
+        from citeline.produce.renderer import audit_rendered_manifest, stabilize_manifest_dwell_times
 
+        # Stabilize shot dwell times AFTER subtitle alignment so final cut boundaries reflect real speech
+        manifest = stabilize_manifest_dwell_times(
+            manifest,
+            available_assets=set(assets.keys()),
+        )
+
+        manifest["card_texts"] = {
+            k: (a.rendered_text or a.quote or "")
+            for k, a in assets.items()
+            if (a.rendered_text or a.quote)
+        }
+        manifest["card_dom_audits"] = {
+            k: a.dom_audit
+            for k, a in assets.items()
+            if getattr(a, "dom_audit", None)
+        }
         visual_audit = audit_rendered_manifest(
             manifest,
             script=script,
             assets=assets,
+            card_texts=manifest["card_texts"],
+            card_dom_audits=manifest["card_dom_audits"],
             raise_on_critical=True,
         )
         manifest["visual_audit"] = visual_audit
@@ -1922,7 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[produce][WARN] 视觉防呆告警明细：{json.dumps(visual_audit, ensure_ascii=False)}", file=sys.stderr, flush=True)
         (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        from citeline.produce.audio_sfx import mix_broadcast_sfx
+        from citeline.produce.audio_sfx import measure_ebur128_loudness, mix_broadcast_sfx
 
         final_audio = mix_broadcast_sfx(
             vo_wav,
@@ -1933,6 +2155,10 @@ def main(argv: list[str] | None = None) -> int:
             enable_loudnorm=profile.enable_audio_loudnorm,
             target_lufs=profile.target_lufs,
         )
+        loudness_audit = measure_ebur128_loudness(final_audio, target_lufs=profile.target_lufs)
+        if loudness_audit is not None:
+            manifest["loudness_audit"] = loudness_audit
+            (out_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
         print(f"[produce] (4/5) 正在渲染 1080p{args.fps} 成片：{out_mp4.name} ...", file=sys.stderr, flush=True)
         render_video(
@@ -2000,6 +2226,7 @@ def main(argv: list[str] | None = None) -> int:
                     "sentences": len(manifest["sentences"]),
                     "evidence_cards": len(assets),
                     "wpm_audit": wpm_audit,
+                    "loudness_audit": loudness_audit,
                     "visual_audit": visual_audit,
                 },
                 ensure_ascii=False,
@@ -2149,6 +2376,7 @@ def run_episode_command(
     stage: str = "all",
     snapshots: bool = True,
     auto_start: bool = True,
+    cli_overrides: Optional[dict[str, Any]] = None,
 ) -> int:
     """Orchestrate snapshot -> produce (incl. publish pack) for one episode described by a YAML spec."""
     import yaml
@@ -2207,19 +2435,27 @@ def run_episode_command(
         ("fps", "--fps"),
         ("max_claims", "--max-claims"),
         ("out_mp4", "--out-mp4"),
+        ("whisper_model", "--whisper-model"),
     ):
-        if spec.get(key) not in (None, ""):
-            argv += [flag, str(spec[key])]
+        val = (cli_overrides or {}).get(key) or spec.get(key)
+        if val not in (None, ""):
+            argv += [flag, str(val)]
     for key, flag in (
         ("cover", "--cover"),
         ("polish_llm", "--polish-llm"),
         ("prefer_snapshot", "--prefer-snapshot"),
         ("force_recapture", "--force-recapture"),
+        ("reuse_script", "--reuse-script"),
+        ("import_vo", "--import-vo"),
+        ("approve_script", "--approve-script"),
+        ("skip_approval_check", "--skip-approval-check"),
         ("skip_tts", "--skip-tts"),
+        ("skip_live_shot", "--skip-live-shot"),
+        ("no_align_whisper", "--no-align-whisper"),
         ("allow_archive_topic", "--allow-archive-topic"),
         ("allow_ugc_sources", "--allow-ugc-sources"),
     ):
-        if spec.get(key):
+        if (cli_overrides or {}).get(key) or spec.get(key):
             argv.append(flag)
     return main(argv)
 

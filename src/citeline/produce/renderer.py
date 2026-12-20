@@ -70,7 +70,7 @@ def _stabilize_shot_dwell_times(
         tgt_ak: str,
         tgt_st: str,
     ) -> bool:
-        if tgt_st == "host_center":
+        if tgt_st == "host_center" or str(tgt_ak or "").startswith("vcard_"):
             return False
         if _is_redline_run(tgt_ak, tgt_st):
             src_claims = _run_claim_ids(src_start, src_end)
@@ -129,6 +129,8 @@ def _stabilize_shot_dwell_times(
         for r_idx, (start_i, end_i, ch, ak, st, dwell) in enumerate(runs):
             if st == "host_center":
                 continue
+            if str(ak or "").startswith("vcard_"):
+                continue
             if st == "news_photo" and chapter_first_visual_run.get(ch) == r_idx:
                 continue
             if dwell >= min_dwell_sec:
@@ -173,6 +175,24 @@ def _stabilize_shot_dwell_times(
     return out
 
 
+def stabilize_manifest_dwell_times(
+    manifest: dict[str, Any],
+    *,
+    min_dwell_sec: float = 4.5,
+    available_assets: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Run anti-flash dwell stabilization AFTER subtitle alignment so final boundaries match real speech."""
+    sents = manifest.get("sentences") or []
+    avail = available_assets if available_assets is not None else set((manifest.get("images") or {}).keys())
+    updated = dict(manifest)
+    updated["sentences"] = _stabilize_shot_dwell_times(
+        sents,
+        min_dwell_sec=min_dwell_sec,
+        available_assets=avail,
+    )
+    return updated
+
+
 def build_render_manifest(
     script: VideoScript,
     timeline: dict[str, Any],
@@ -181,6 +201,7 @@ def build_render_manifest(
     embed_base64: bool = True,
     profile: Optional[ShowProfile] = None,
     host_avatar_path: Optional[Path] = None,
+    skip_dwell_stabilize: bool = False,
 ) -> dict[str, Any]:
     """Combine VideoScript, TTS timeline.json, and PNG assets into one render manifest."""
     raw_sentences = timeline.get("sentences", [])
@@ -206,12 +227,38 @@ def build_render_manifest(
     grouped_lines: dict[int, list[Any]] = {}
     group_display_by_idx: dict[int, str] = {}
     if has_tts_groups:
+        # Detect cross-chapter tts_group ID collisions; when unique keep exact gid keys, otherwise index sequentially by (chapter_id, tts_group)
+        seen_gid_to_ch: dict[int, str] = {}
+        has_gid_collision = False
         for ln in script.lines:
-            if ln.tts_group is not None:
-                grouped_lines.setdefault(ln.tts_group, []).append(ln)
-                group_display_by_idx[ln.tts_group] = (
-                    f"{group_display_by_idx.get(ln.tts_group, '')}{ln.display_text or ''}"
+            if ln.tts_group is None:
+                continue
+            prev_ch = seen_gid_to_ch.get(ln.tts_group)
+            if prev_ch is not None and prev_ch != ln.chapter_id:
+                has_gid_collision = True
+                break
+            seen_gid_to_ch[ln.tts_group] = ln.chapter_id
+        if has_gid_collision:
+            seq_idx = -1
+            last_pair: Optional[tuple[str, int]] = None
+            for ln in script.lines:
+                if ln.tts_group is None:
+                    continue
+                pair = (ln.chapter_id, ln.tts_group)
+                if pair != last_pair:
+                    seq_idx += 1
+                    last_pair = pair
+                grouped_lines.setdefault(seq_idx, []).append(ln)
+                group_display_by_idx[seq_idx] = (
+                    f"{group_display_by_idx.get(seq_idx, '')}{ln.display_text or ''}"
                 )
+        else:
+            for ln in script.lines:
+                if ln.tts_group is not None:
+                    grouped_lines.setdefault(ln.tts_group, []).append(ln)
+                    group_display_by_idx[ln.tts_group] = (
+                        f"{group_display_by_idx.get(ln.tts_group, '')}{ln.display_text or ''}"
+                    )
 
     para_clean_by_prefix: dict[str, list[tuple[str, str]]] = {}
     for k, asset in assets.items():
@@ -395,6 +442,7 @@ def build_render_manifest(
                     {
                         "i": sub_idx,
                         "text": ln.display_text,
+                        "spoken_text": ln.spoken_text or ln.display_text,
                         "a": round(cursor, 3),
                         "b": seg_end,
                         "chapter_id": ln.chapter_id,
@@ -424,6 +472,7 @@ def build_render_manifest(
             {
                 "i": sub_idx,
                 "text": s["text"],
+                "spoken_text": (ln.spoken_text or ln.display_text) if ln else s["text"],
                 "a": a_ts,
                 "b": b_ts,
                 "chapter_id": ln.chapter_id if ln else script.chapters[0].chapter_id,
@@ -442,12 +491,13 @@ def build_render_manifest(
         )
         sub_idx += 1
 
-    synced_sentences = _stabilize_shot_dwell_times(
-        synced_sentences,
-        min_dwell_sec=4.5,
-        available_assets=set(assets.keys()),
-        clean_asset_resolver=_pick_clean_asset_key,
-    )
+    if not skip_dwell_stabilize:
+        synced_sentences = _stabilize_shot_dwell_times(
+            synced_sentences,
+            min_dwell_sec=4.5,
+            available_assets=set(assets.keys()),
+            clean_asset_resolver=_pick_clean_asset_key,
+        )
 
     prof = profile or REFERENCE_PROFILE
     if host_avatar_path is not None and host_avatar_path.is_file():
@@ -514,9 +564,10 @@ def audit_rendered_manifest(
     assets: Optional[dict[str, EvidenceCardAsset]] = None,
     *,
     card_texts: Optional[dict[str, str]] = None,
+    card_dom_audits: Optional[dict[str, dict[str, Any]]] = None,
     raise_on_critical: bool = False,
 ) -> dict[str, Any]:
-    """Deterministic post-build audit for cross-chapter leakage, stuck clean cards, and dirty card text."""
+    """Deterministic post-build audit for cross-chapter leakage, stuck clean cards, dirty text, and card DOM health."""
     sentences = manifest.get("sentences") or []
     allowed_by_ch: dict[str, set[str]] = {}
     if script is not None and getattr(script, "lines", None):
@@ -627,13 +678,46 @@ def audit_rendered_manifest(
     for k, txt in texts_to_scan.items():
         if _AUDIT_DUP_LEAD_RE.search(txt):
             dirty_text_warnings.append({"asset_key": k, "reason": "duplicate_lead_sentence", "snippet": txt[:80]})
-        elif _AUDIT_BYLINE_RE.search(txt):
+        if _AUDIT_BYLINE_RE.search(txt):
             dirty_text_warnings.append({"asset_key": k, "reason": "editorial_byline_leak", "snippet": txt[:80]})
+
+    # 4. DOM layout audit aggregation (overflow, missing highlight, orphan last line, empty card)
+    merged_dom_audits: dict[str, dict[str, Any]] = {}
+    if manifest.get("card_dom_audits") and isinstance(manifest["card_dom_audits"], dict):
+        for k, v in manifest["card_dom_audits"].items():
+            if isinstance(v, dict) and v:
+                merged_dom_audits[k] = v
+    if assets:
+        for k, a in assets.items():
+            da = getattr(a, "dom_audit", None)
+            if isinstance(da, dict) and da:
+                merged_dom_audits[k] = da
+    if card_dom_audits:
+        for k, v in card_dom_audits.items():
+            if isinstance(v, dict) and v:
+                merged_dom_audits[k] = v
+
+    overflow_warnings: list[dict[str, Any]] = []
+    missing_highlight_warnings: list[dict[str, Any]] = []
+    orphan_line_warnings: list[dict[str, Any]] = []
+    empty_card_warnings: list[dict[str, Any]] = []
+    for k, da in merged_dom_audits.items():
+        if da.get("overflow"):
+            overflow_warnings.append({"asset_key": k, "final_font_size": da.get("final_font_size", 0)})
+        if da.get("missing_highlight"):
+            missing_highlight_warnings.append({"asset_key": k})
+        if da.get("orphan_last_line"):
+            orphan_line_warnings.append({"asset_key": k, "final_font_size": da.get("final_font_size", 0)})
+        if da.get("empty_card"):
+            empty_card_warnings.append({"asset_key": k})
 
     passed = (
         len(cross_chapter_violations) == 0
         and len(stuck_card_warnings) == 0
         and len(dirty_text_warnings) == 0
+        and len(overflow_warnings) == 0
+        and len(missing_highlight_warnings) == 0
+        and len(empty_card_warnings) == 0
     )
     report: dict[str, Any] = {
         "passed": passed,
@@ -641,6 +725,10 @@ def audit_rendered_manifest(
         "cross_chapter_violations": cross_chapter_violations,
         "stuck_card_warnings": stuck_card_warnings,
         "dirty_text_warnings": dirty_text_warnings,
+        "overflow_warnings": overflow_warnings,
+        "missing_highlight_warnings": missing_highlight_warnings,
+        "orphan_line_warnings": orphan_line_warnings,
+        "empty_card_warnings": empty_card_warnings,
     }
     if raise_on_critical and cross_chapter_violations:
         raise ValueError(

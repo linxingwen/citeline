@@ -181,6 +181,7 @@ class VisualDataCardSpec(BaseModel):
     columns: list[str] = Field(default_factory=list)
     rows: list[list[str]] = Field(default_factory=list)
     series: list[dict[str, Any]] = Field(default_factory=list)
+    note: str = Field(default="")
 
 
 class InvestigationBrief(BaseModel):

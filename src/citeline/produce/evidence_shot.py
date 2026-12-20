@@ -6,12 +6,13 @@ import base64
 import hashlib
 import html
 import io
+import json
 import math
 import re
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from citeline.schema.models import InvestigationBrief, UnifiedItem
 from citeline.storage.archive import ArchiveStore
@@ -31,6 +32,19 @@ class EvidenceCardAsset(BaseModel):
     capture_mode: Literal["live_webpage", "rendered_card"] = "rendered_card"
     is_transparent: bool = False
     rendered_text: str = ""
+    dom_audit: dict[str, Any] = Field(default_factory=dict)
+
+
+def _load_card_dom_audit(png_path: Path) -> dict[str, Any]:
+    """Load persisted `<png>.audit.json` DOM audit sidecar if present."""
+    sidecar = png_path.with_suffix(".png.audit.json")
+    if not sidecar.is_file():
+        return {}
+    try:
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def is_png_transparent_floating(png_path: Path) -> bool:
@@ -766,12 +780,51 @@ def _trim_paragraph_around_span(
     return (before, match, after)
 
 
+_NEIGHBOR_TOPIC_SHIFT_RE = re.compile(
+    r"^(?:同场发布会还|另据|此外|此前报道|相关新闻|延伸阅读|责编|责任编辑|记者[：:]|[一二三四五六七八九十]+、|\d+[.、])"
+)
+_NEIGHBOR_STOP_BIGRAMS = frozenset(
+    {
+        "记者", "报道", "表示", "指出", "显示", "相关", "部门", "方面", "同时",
+        "其中", "目前", "已经", "进行", "工作", "情况", "问题", "人员", "信息",
+        "新闻", "公司", "企业", "中国", "今年", "近日", "此前", "发布", "布会",
+        "称，", "提出", "认为", "发现", "要求", "通报", "有关", "我们", "他们",
+        "这一", "一个", "可以", "因为", "但是", "不过", "因此", "而且", "还是",
+    }
+)
+
+
+def _is_related_neighbor_paragraph(focus_text: str, cand_para: str) -> bool:
+    """Return True only when an adjacent paragraph continues the focus topic (blocks unrelated subtopics/headings)."""
+    f = (focus_text or "").strip()
+    c = (cand_para or "").strip()
+    if not f or not c:
+        return False
+    # Reject short standalone subheadings lacking terminal punctuation
+    if len(c) <= 26 and c[-1] not in "。！？”’」』":
+        return False
+    # Reject explicit topic-shift / unrelated-item markers
+    if _NEIGHBOR_TOPIC_SHIFT_RE.search(c):
+        return False
+    # Check meaningful >=3-digit/decimal numbers or non-stopword 2-char CJK bigrams
+    num_re = re.compile(r"\d{3,}(?:\.\d+)?|\d+\.\d+")
+    f_nums = set(num_re.findall(f))
+    c_nums = set(num_re.findall(c))
+    if f_nums & c_nums:
+        return True
+    f_cjk = re.sub(r"[^\u4e00-\u9fff]", "", f)
+    c_cjk = re.sub(r"[^\u4e00-\u9fff]", "", c)
+    f_bi = {f_cjk[i : i + 2] for i in range(max(0, len(f_cjk) - 1))} - _NEIGHBOR_STOP_BIGRAMS
+    c_bi = {c_cjk[i : i + 2] for i in range(max(0, len(c_cjk) - 1))} - _NEIGHBOR_STOP_BIGRAMS
+    return len(f_bi & c_bi) >= 2
+
+
 def _short_context_excerpt(para: str, *, from_end: bool, max_chars: int = 68) -> str:
     """Take one concise lead or tail sentence from an adjacent paragraph snapped away from numbers/ASCII."""
     p = (para or "").strip()
     if not p:
         return ""
-    sents = [s.strip() for s in re.split(r"(?<=[。！？])", p) if s.strip()]
+    sents = [s.strip() for s in re.split(r"(?<=[。！？])(?![”’）」』》】\"'])", p) if s.strip()]
     chosen = (sents[-1] if from_end else sents[0]) if sents else p
     if len(chosen) <= max_chars:
         return chosen
@@ -892,13 +945,18 @@ def _extract_editorial_focus_and_context(
         if not before and not after and len(paras[0]) > len(match) + 20:
             matched_p_idx = 0
 
-    focus_len = len(before) + len(match) + len(after)
+    focus_txt = f"{before}{match}{after}"
+    focus_len = len(focus_txt)
     prev_ctx = ""
     next_ctx = ""
     if matched_p_idx is not None and focus_len < 135:
-        if matched_p_idx > 0:
+        if matched_p_idx > 0 and _is_related_neighbor_paragraph(focus_txt, paras[matched_p_idx - 1]):
             prev_ctx = _short_context_excerpt(paras[matched_p_idx - 1], from_end=True, max_chars=56)
-        if focus_len + len(prev_ctx) < 160 and matched_p_idx + 1 < len(paras):
+        if (
+            focus_len + len(prev_ctx) < 160
+            and matched_p_idx + 1 < len(paras)
+            and _is_related_neighbor_paragraph(focus_txt, paras[matched_p_idx + 1])
+        ):
             next_ctx = _short_context_excerpt(paras[matched_p_idx + 1], from_end=False, max_chars=56)
     return (prev_ctx, before, match, after, next_ctx)
 
@@ -1024,6 +1082,8 @@ def build_evidence_card_html(
     line-height: 1.50;
     color: #9ca3af;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clipping-text {{
     font-size: {font_size}px;
@@ -1031,6 +1091,8 @@ def build_evidence_card_html(
     letter-spacing: 0.4px;
     color: #1f2937;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   mark.hl {{
     background: rgba(225, 29, 72, 0.08);
@@ -1123,6 +1185,8 @@ def build_evidence_card_html(
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .editorial-rule {{
     width: 100%;
@@ -1136,7 +1200,7 @@ def build_evidence_card_html(
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    justify-content: safe center;
     gap: 12px;
     padding: 14px 0 8px 0;
   }}
@@ -1145,6 +1209,8 @@ def build_evidence_card_html(
     line-height: 1.50;
     color: #9ca3af;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clipping-text {{
     font-size: {font_size}px;
@@ -1152,6 +1218,8 @@ def build_evidence_card_html(
     letter-spacing: 0.4px;
     color: #1f2937;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   mark.hl {{
     background: rgba(225, 29, 72, 0.08);
@@ -1226,16 +1294,31 @@ def build_clean_card_html(
                 break
         max_focus = 195 if continuation else 210
         if len(focus_raw) > max_focus:
-            focus_raw = _trim_paragraph_around_span(focus_raw, 0, min(80, len(focus_raw)), max_chars=max_focus)
-            lead_raw = "".join(focus_raw)
+            cut_idx = max_focus
+            cut = focus_raw[:cut_idx]
+            best_sep = max(cut.rfind("。"), cut.rfind("！"), cut.rfind("？"))
+            if best_sep >= 60:
+                end_pos = best_sep + 1
+                while end_pos < len(focus_raw) and focus_raw[end_pos] in "”’）」』》】\"'":
+                    end_pos += 1
+                lead_raw = focus_raw[:end_pos]
+            else:
+                while cut_idx > 40 and cut_idx < len(focus_raw) and re.match(r"[A-Za-z0-9.%]", focus_raw[cut_idx - 1]) and re.match(r"[A-Za-z0-9.%]", focus_raw[cut_idx]):
+                    cut_idx -= 1
+                lead_raw = focus_raw[:cut_idx].rstrip("，、；： ") + "……"
         else:
             lead_raw = focus_raw
         ctx_limit = 85 if continuation else 135
         ctx_chars = 42 if continuation else 56
         if p_idx is not None and len(lead_raw) < ctx_limit:
-            if p_idx > 0:
+            if p_idx > 0 and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1]):
                 prev_ctx = _short_context_excerpt(paras[p_idx - 1], from_end=True, max_chars=ctx_chars)
-            if not continuation and len(lead_raw) + len(prev_ctx) < 160 and p_idx + 1 < len(paras):
+            if (
+                not continuation
+                and len(lead_raw) + len(prev_ctx) < 160
+                and p_idx + 1 < len(paras)
+                and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1])
+            ):
                 next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=ctx_chars)
     else:
         lead_raw = paras[0] if paras else _clean_editorial_text(raw_body)
@@ -1244,12 +1327,15 @@ def build_clean_card_html(
             cut = lead_raw[:cut_idx]
             best_sep = max(cut.rfind("。"), cut.rfind("！"), cut.rfind("？"))
             if best_sep >= 60:
-                lead_raw = cut[: best_sep + 1]
+                end_pos = best_sep + 1
+                while end_pos < len(lead_raw) and lead_raw[end_pos] in "”’）」』》】\"'":
+                    end_pos += 1
+                lead_raw = lead_raw[:end_pos]
             else:
                 while cut_idx > 40 and cut_idx < len(lead_raw) and re.match(r"[A-Za-z0-9.%]", lead_raw[cut_idx - 1]) and re.match(r"[A-Za-z0-9.%]", lead_raw[cut_idx]):
                     cut_idx -= 1
                 lead_raw = lead_raw[:cut_idx].rstrip("，、；： ") + "……"
-        if not continuation and len(lead_raw) < 135 and len(paras) >= 2:
+        if not continuation and len(lead_raw) < 135 and len(paras) >= 2 and _is_related_neighbor_paragraph(lead_raw, paras[1]):
             next_ctx = _short_context_excerpt(paras[1], from_end=False, max_chars=56)
 
     if not title_text and not lead_raw:
@@ -1326,6 +1412,8 @@ def build_clean_card_html(
     line-height: 1.50;
     color: #9ca3af;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clean-lead {{
     font-size: {lead_font}px;
@@ -1333,6 +1421,8 @@ def build_clean_card_html(
     letter-spacing: 0.4px;
     color: #1f2937;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clean-footer {{
     display: flex;
@@ -1416,6 +1506,8 @@ def build_clean_card_html(
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clean-divider {{
     width: 100%;
@@ -1429,7 +1521,7 @@ def build_clean_card_html(
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    justify-content: safe center;
     gap: 12px;
     padding: 14px 0 8px 0;
   }}
@@ -1438,6 +1530,8 @@ def build_clean_card_html(
     line-height: 1.50;
     color: #9ca3af;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clean-lead {{
     font-size: {lead_font}px;
@@ -1445,6 +1539,8 @@ def build_clean_card_html(
     letter-spacing: 0.4px;
     color: #1f2937;
     word-break: break-word;
+    text-wrap: pretty;
+    line-break: strict;
   }}
   .clean-footer {{
     display: flex;
@@ -2234,23 +2330,160 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
+EDITORIAL_CARD_RENDER_VERSION = 3
+
+
+def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:
+    """Compute a stable SHA-1 digest over render version, transparency mode, and HTML payload."""
+    payload = f"v{EDITORIAL_CARD_RENDER_VERSION}|t={int(bool(transparent))}|{html_str}".encode("utf-8")
+    return hashlib.sha1(payload).hexdigest()
+
+
+def is_editorial_card_cache_fresh(
+    png_path: Path,
+    html_str: str,
+    *,
+    transparent: bool = False,
+) -> bool:
+    """Return True iff png_path exists, matches transparency mode, and matches its .png.sha1 sidecar."""
+    if not png_path.is_file() or png_path.stat().st_size <= 1024:
+        return False
+    if is_png_transparent_floating(png_path) != bool(transparent):
+        return False
+    sidecar = png_path.with_suffix(".png.sha1")
+    if not sidecar.is_file():
+        return False
+    try:
+        recorded = sidecar.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return recorded == compute_editorial_card_hash(html_str, transparent=transparent)
+
+
+_DOM_AUDIT_JS = """() => {
+  const containers = ['.floating-card', '.clipping-body', '.clean-body'];
+  let overflow = false;
+  for (const sel of containers) {
+    const el = document.querySelector(sel);
+    if (el && el.scrollHeight > el.clientHeight + 2) overflow = true;
+  }
+  if (document.documentElement.scrollHeight > document.documentElement.clientHeight + 2) overflow = true;
+  const hlNodes = Array.from(document.querySelectorAll('mark.hl'));
+  const has_highlight = hlNodes.some(el => (el.innerText || '').trim().length > 0);
+  const text_len = ((document.body && document.body.innerText) || '').trim().length;
+
+  function checkOrphan(el) {
+    if (!el) return false;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const lines = new Map();
+    let node;
+    while ((node = walker.nextNode())) {
+      const val = node.nodeValue || '';
+      for (let i = 0; i < val.length; i++) {
+        const ch = val[i];
+        if (/\\s/.test(ch)) continue;
+        const r = document.createRange();
+        r.setStart(node, i);
+        r.setEnd(node, i + 1);
+        const rect = r.getBoundingClientRect();
+        if (!rect || rect.width === 0 || rect.height === 0) continue;
+        const key = Math.round(rect.top / 6);
+        lines.set(key, (lines.get(key) || 0) + 1);
+      }
+    }
+    if (lines.size < 2) return false;
+    const sorted = Array.from(lines.entries()).sort((a, b) => a[0] - b[0]);
+    return sorted[sorted.length - 1][1] <= 2;
+  }
+
+  const mainEl = document.querySelector('.clipping-text, .clean-lead');
+  const hlOrphan = hlNodes.some(el => checkOrphan(el));
+  const orphan_last_line = checkOrphan(mainEl) || hlOrphan;
+  const final_font_size = mainEl ? parseFloat(getComputedStyle(mainEl).fontSize || '0') : 0;
+  return { overflow, has_highlight, orphan_last_line, text_len, final_font_size };
+}"""
+
+
 def _render_html_2x_png(
     card_page_2x: Any,
     html_str: str,
     out_png: Path,
     *,
     transparent: bool = False,
-) -> None:
-    """Render 1320x660 HTML at 2x DPI in Playwright and downsample via LANCZOS (preserving RGBA when transparent)."""
+    expect_highlight: bool = False,
+) -> dict[str, Any]:
+    """Render 1320x660 HTML at 2x DPI with DOM overflow/orphan auto-fit and sidecar SHA-1 + audit JSON."""
     from PIL import Image
 
     card_page_2x.set_content(html_str, wait_until="load")
+    dom_res: dict[str, Any] = {}
+    autofit_steps = 0
+    try:
+        dom_res = dict(card_page_2x.evaluate(_DOM_AUDIT_JS) or {})
+        for step in range(4):
+            if dom_res.get("overflow"):
+                card_page_2x.evaluate(
+                    """(step) => {
+                      const el = document.querySelector('.clipping-text, .clean-lead');
+                      if (el) {
+                        const cur = parseFloat(getComputedStyle(el).fontSize || '24');
+                        el.style.fontSize = Math.max(18, cur - 2) + 'px';
+                        el.style.lineHeight = '1.58';
+                      }
+                      if (step >= 2) {
+                        document.querySelectorAll('.ctx-line').forEach(c => { c.style.display = 'none'; });
+                      }
+                    }""",
+                    step,
+                )
+                autofit_steps += 1
+                dom_res = dict(card_page_2x.evaluate(_DOM_AUDIT_JS) or {})
+            elif dom_res.get("orphan_last_line") and autofit_steps < 2:
+                card_page_2x.evaluate(
+                    """(step) => {
+                      const el = document.querySelector('.clipping-text, .clean-lead');
+                      if (!el) return;
+                      if (step === 0) {
+                        el.style.letterSpacing = '-0.2px';
+                      } else {
+                        const cur = parseFloat(getComputedStyle(el).fontSize || '24');
+                        el.style.letterSpacing = '-0.5px';
+                        el.style.fontSize = Math.max(18, cur - 1) + 'px';
+                      }
+                    }""",
+                    step,
+                )
+                autofit_steps += 1
+                dom_res = dict(card_page_2x.evaluate(_DOM_AUDIT_JS) or {})
+            else:
+                break
+    except Exception:
+        dom_res = {}
+
+    dom_audit: dict[str, Any] = {
+        "overflow": bool(dom_res.get("overflow", False)),
+        "missing_highlight": bool(expect_highlight and not dom_res.get("has_highlight", True)),
+        "orphan_last_line": bool(dom_res.get("orphan_last_line", False)),
+        "empty_card": bool(dom_res.get("text_len", 10) < 4),
+        "final_font_size": dom_res.get("final_font_size", 0),
+        "autofit_steps": autofit_steps,
+    }
+
     raw = card_page_2x.screenshot(type="png", omit_background=bool(transparent))
     im = Image.open(io.BytesIO(raw)).convert("RGBA" if transparent else "RGB")
     if im.size != (1320, 660):
         im = im.resize((1320, 660), Image.Resampling.LANCZOS)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     im.save(out_png, format="PNG")
+    out_png.with_suffix(".png.sha1").write_text(
+        compute_editorial_card_hash(html_str, transparent=transparent),
+        encoding="utf-8",
+    )
+    out_png.with_suffix(".png.audit.json").write_text(
+        json.dumps(dom_audit, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return dom_audit
 
 
 def _chapter_primary_item_map(
@@ -2316,14 +2549,32 @@ def _card_audit_text_for_clean(
     *,
     normalize_to_simplified: bool = True,
 ) -> str:
-    """Return the cleaned consumer-side text that actually appears on a clean contextual card."""
+    """Return the cleaned consumer-side text (focus + filtered prev/next neighbor ctx) appearing on a clean card."""
     if item is None:
         return _clean_editorial_text(focus_paragraph or "")
-    if focus_paragraph:
-        return _clean_editorial_text(_to_simplified_zh(focus_paragraph, enabled=normalize_to_simplified))
     title = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
     paras = _split_article_paragraphs(_to_simplified_zh(item.raw_text or "", enabled=normalize_to_simplified), title)
-    return paras[0] if paras else _clean_editorial_text(item.raw_text or "")
+    focus_raw = _to_simplified_zh(focus_paragraph or "", enabled=normalize_to_simplified).strip()
+    prev_ctx = ""
+    next_ctx = ""
+    if focus_raw:
+        lead_raw = _clean_editorial_text(focus_raw)
+        p_idx: Optional[int] = None
+        norm_focus = _RELAXED_STRIP_RE.sub("", focus_raw)
+        for idx, p in enumerate(paras):
+            if p == focus_raw or _RELAXED_STRIP_RE.sub("", p) == norm_focus:
+                p_idx = idx
+                break
+        if p_idx is not None and len(lead_raw) < 135:
+            if p_idx > 0 and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1]):
+                prev_ctx = _short_context_excerpt(paras[p_idx - 1], from_end=True, max_chars=56)
+            if len(lead_raw) + len(prev_ctx) < 160 and p_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1]):
+                next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=56)
+        return " ".join(x for x in (prev_ctx, lead_raw, next_ctx) if x).strip()
+    lead_raw = paras[0] if paras else _clean_editorial_text(item.raw_text or "")
+    if len(lead_raw) < 135 and len(paras) >= 2 and _is_related_neighbor_paragraph(lead_raw, paras[1]):
+        next_ctx = _short_context_excerpt(paras[1], from_end=False, max_chars=56)
+    return " ".join(x for x in (lead_raw, next_ctx) if x).strip()
 
 
 def _compute_continuation_card_keys(
@@ -2716,26 +2967,54 @@ def capture_evidence_cards(
         by_item.setdefault(it_id, [])
 
     # Fast-path: if every required evidence card, clean card, and visual card is already cached on disk
-    # AND its transparency state matches continuation_keys, skip launching Playwright/msedge completely.
+    # AND its sidecar SHA-1 + transparency state match, skip launching Playwright/msedge completely.
+    pre_target_html: dict[str, str] = {}
+    pre_clean_html: dict[str, str] = {}
     need_browser = force_recapture or bool(overrides)
     if not need_browser:
-        for k in targets:
+        for k, (item_id, quote, depth_level, statement) in targets.items():
             p = out_dir / f"{k}.png"
-            if not p.is_file() or p.stat().st_size <= 1024:
-                need_browser = True
-                break
-            if eff_mode == "editorial_html" and is_png_transparent_floating(p) != (k in continuation_keys):
-                need_browser = True
-                break
+            if eff_mode == "editorial_html":
+                is_cont = k in continuation_keys
+                item = store.get(item_id)
+                card_html = build_evidence_card_html(
+                    item,
+                    quote,
+                    depth_level,
+                    claim_statement=statement,
+                    normalize_to_simplified=eff_simp,
+                    continuation=is_cont,
+                )
+                pre_target_html[k] = card_html
+                if not is_editorial_card_cache_fresh(p, card_html, transparent=is_cont):
+                    need_browser = True
+                    break
+            else:
+                if not p.is_file() or p.stat().st_size <= 1024:
+                    need_browser = True
+                    break
     if not need_browser:
-        for ck in clean_targets:
+        for ck, (item_id, matched_para, _depth_level) in clean_targets.items():
             c_png = out_dir / f"{ck}.png"
-            if not c_png.is_file() or c_png.stat().st_size <= 1024:
-                need_browser = True
-                break
-            if eff_mode == "editorial_html" and is_png_transparent_floating(c_png) != (ck in continuation_keys):
-                need_browser = True
-                break
+            if eff_mode == "editorial_html":
+                is_cont = ck in continuation_keys
+                item = store.get(item_id)
+                src_name = item.source_name if item else "公开信源"
+                clean_html = build_clean_card_html(
+                    item,
+                    source_name=src_name,
+                    focus_paragraph=matched_para,
+                    normalize_to_simplified=eff_simp,
+                    continuation=is_cont,
+                )
+                pre_clean_html[ck] = clean_html
+                if not is_editorial_card_cache_fresh(c_png, clean_html, transparent=is_cont):
+                    need_browser = True
+                    break
+            else:
+                if not c_png.is_file() or c_png.stat().st_size <= 1024:
+                    need_browser = True
+                    break
     if not need_browser and eff_fetch_photos:
         for item_id in news_photo_item_ids:
             item = store.get(item_id)
@@ -2751,11 +3030,11 @@ def capture_evidence_cards(
                 need_browser = True
                 break
     if not need_browser and brief.visual_cards:
-        from citeline.produce.data_cards import make_visual_card_asset_key
+        from citeline.produce.data_cards import is_visual_card_cache_fresh, make_visual_card_asset_key
 
         for vspec in brief.visual_cards:
             vpng = out_dir / f"{make_visual_card_asset_key(vspec.card_id)}.png"
-            if not vpng.is_file() or vpng.stat().st_size <= 1024:
+            if not is_visual_card_cache_fresh(vpng, vspec, profile=profile):
                 need_browser = True
                 break
 
@@ -2779,6 +3058,7 @@ def capture_evidence_cards(
                 capture_mode=default_cached_mode,
                 is_transparent=is_png_transparent_floating(p),
                 rendered_text=_card_audit_text_for_quote(item, quote, normalize_to_simplified=eff_simp),
+                dom_audit=_load_card_dom_audit(p),
             )
         for ck, (item_id, matched_para, depth_level) in clean_targets.items():
             item = store.get(item_id)
@@ -2794,6 +3074,7 @@ def capture_evidence_cards(
                 capture_mode=default_cached_mode,
                 is_transparent=is_png_transparent_floating(c_png),
                 rendered_text=_card_audit_text_for_clean(item, matched_para, normalize_to_simplified=eff_simp),
+                dom_audit=_load_card_dom_audit(c_png),
             )
         for item_id, depth_level in base_item_depths.items():
             item = store.get(item_id)
@@ -2929,13 +3210,8 @@ def capture_evidence_cards(
                 png_path = out_dir / f"{key}.png"
                 is_cont = key in eff_continuation_keys
                 already_done = _rendered_keys is not None and key in _rendered_keys
-                if not already_done and (
-                    force_recapture
-                    or key in overrides
-                    or not png_path.is_file()
-                    or png_path.stat().st_size <= 1024
-                    or is_png_transparent_floating(png_path) != is_cont
-                ):
+                card_html = pre_target_html.get(key) if is_cont == (key in continuation_keys) else None
+                if card_html is None:
                     card_html = build_evidence_card_html(
                         item,
                         quote,
@@ -2944,7 +3220,21 @@ def capture_evidence_cards(
                         normalize_to_simplified=eff_simp,
                         continuation=is_cont,
                     )
-                    _render_html_2x_png(card_page, card_html, png_path, transparent=is_cont)
+                dom_audit: dict[str, Any] = {}
+                if not already_done and (
+                    force_recapture
+                    or key in overrides
+                    or not is_editorial_card_cache_fresh(png_path, card_html, transparent=is_cont)
+                ):
+                    dom_audit = _render_html_2x_png(
+                        card_page,
+                        card_html,
+                        png_path,
+                        transparent=is_cont,
+                        expect_highlight=bool((quote or "").strip()),
+                    )
+                else:
+                    dom_audit = _load_card_dom_audit(png_path)
                 if _rendered_keys is not None:
                     _rendered_keys.add(key)
                 assets[key] = EvidenceCardAsset(
@@ -2958,6 +3248,7 @@ def capture_evidence_cards(
                     capture_mode="rendered_card",
                     is_transparent=is_cont,
                     rendered_text=_card_audit_text_for_quote(item, quote, normalize_to_simplified=eff_simp),
+                    dom_audit=dom_audit,
                 )
 
             for ck, (item_id, matched_para, depth_level) in clean_targets.items():
@@ -2967,12 +3258,8 @@ def capture_evidence_cards(
                 c_png = out_dir / f"{ck}.png"
                 is_cont = ck in eff_continuation_keys
                 already_done = _rendered_keys is not None and ck in _rendered_keys
-                if not already_done and (
-                    force_recapture
-                    or not c_png.is_file()
-                    or c_png.stat().st_size <= 1024
-                    or is_png_transparent_floating(c_png) != is_cont
-                ):
+                clean_html = pre_clean_html.get(ck) if is_cont == (ck in continuation_keys) else None
+                if clean_html is None:
                     clean_html = build_clean_card_html(
                         item,
                         source_name=source_name,
@@ -2980,7 +3267,14 @@ def capture_evidence_cards(
                         normalize_to_simplified=eff_simp,
                         continuation=is_cont,
                     )
-                    _render_html_2x_png(card_page, clean_html, c_png, transparent=is_cont)
+                c_dom_audit: dict[str, Any] = {}
+                if not already_done and (
+                    force_recapture
+                    or not is_editorial_card_cache_fresh(c_png, clean_html, transparent=is_cont)
+                ):
+                    c_dom_audit = _render_html_2x_png(card_page, clean_html, c_png, transparent=is_cont)
+                else:
+                    c_dom_audit = _load_card_dom_audit(c_png)
                 if _rendered_keys is not None:
                     _rendered_keys.add(ck)
                 assets[ck] = EvidenceCardAsset(
@@ -2994,15 +3288,20 @@ def capture_evidence_cards(
                     capture_mode="rendered_card",
                     is_transparent=is_cont,
                     rendered_text=_card_audit_text_for_clean(item, matched_para, normalize_to_simplified=eff_simp),
+                    dom_audit=c_dom_audit,
                 )
 
             if brief.visual_cards:
-                from citeline.produce.data_cards import make_visual_card_asset_key, render_data_card_png
+                from citeline.produce.data_cards import (
+                    is_visual_card_cache_fresh,
+                    make_visual_card_asset_key,
+                    render_data_card_png,
+                )
 
                 for vspec in brief.visual_cards:
                     vkey = make_visual_card_asset_key(vspec.card_id)
                     vpng = out_dir / f"{vkey}.png"
-                    if force_recapture or not vpng.is_file() or vpng.stat().st_size <= 1024:
+                    if force_recapture or not is_visual_card_cache_fresh(vpng, vspec, profile=profile):
                         render_data_card_png(vspec, vpng, profile=profile, card_page=card_page)
                     assets[vkey] = EvidenceCardAsset(
                         asset_key=vkey,
@@ -3337,12 +3636,16 @@ def capture_evidence_cards(
                         pass
 
         if brief.visual_cards:
-            from citeline.produce.data_cards import make_visual_card_asset_key, render_data_card_png
+            from citeline.produce.data_cards import (
+                is_visual_card_cache_fresh,
+                make_visual_card_asset_key,
+                render_data_card_png,
+            )
 
             for vspec in brief.visual_cards:
                 vkey = make_visual_card_asset_key(vspec.card_id)
                 vpng = out_dir / f"{vkey}.png"
-                if force_recapture or not vpng.is_file() or vpng.stat().st_size <= 1024:
+                if force_recapture or not is_visual_card_cache_fresh(vpng, vspec, profile=profile):
                     render_data_card_png(vspec, vpng, profile=profile, card_page=card_page)
                 assets[vkey] = EvidenceCardAsset(
                     asset_key=vkey,

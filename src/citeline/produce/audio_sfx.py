@@ -63,21 +63,87 @@ def synthesize_page_turn_sfx(sample_rate: int = 24000, duration_s: float = 0.36)
     return out.astype(np.float32)
 
 
-def detect_chapter_transition_times(manifest: dict[str, Any]) -> list[float]:
-    """Return exact timestamps (seconds) where the active chapter_id changes."""
+def detect_chapter_transition_spans(manifest: dict[str, Any]) -> list[tuple[float, float]]:
+    """Return `(prev_chapter_last_b, next_chapter_first_a)` spans for every chapter change."""
     sentences = manifest.get("sentences") or []
-    times: list[float] = []
+    spans: list[tuple[float, float]] = []
     prev_cid: str | None = None
+    prev_b = 0.0
     for s in sentences:
         cid = str(s.get("chapter_id") or "")
+        a_t = float(s.get("a") or 0.0)
+        b_t = float(s.get("b") or a_t)
         if prev_cid is not None and cid and cid != prev_cid:
-            times.append(float(s.get("a") or 0.0))
+            spans.append((prev_b, a_t))
         if cid:
             prev_cid = cid
-    return times
+            prev_b = b_t
+    return spans
+
+
+def detect_chapter_transition_times(manifest: dict[str, Any]) -> list[float]:
+    """Return exact timestamps (seconds) where the active chapter_id changes."""
+    return [next_a for _prev_b, next_a in detect_chapter_transition_spans(manifest)]
 
 
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+_EBUR128_I_RE = re.compile(r"Integrated loudness:\s*[\r\n]+\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.IGNORECASE)
+_EBUR128_LRA_RE = re.compile(r"Loudness range:\s*[\r\n]+\s*LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.IGNORECASE)
+_EBUR128_TP_RE = re.compile(r"True peak:\s*[\r\n]+\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.IGNORECASE)
+
+
+def parse_ebur128_summary(stderr_text: str, *, target_lufs: float = -16.0) -> Optional[dict[str, Any]]:
+    """Parse final FFmpeg `ebur128=peak=true` Summary block into structured loudness metrics."""
+    txt = stderr_text or ""
+    idx = txt.rfind("Summary:")
+    block = txt[idx:] if idx != -1 else txt
+    m_i = _EBUR128_I_RE.search(block)
+    m_lra = _EBUR128_LRA_RE.search(block)
+    m_tp = _EBUR128_TP_RE.search(block)
+    if not m_i:
+        return None
+    val_i = float(m_i.group(1))
+    val_lra = float(m_lra.group(1)) if m_lra else 0.0
+    val_tp = float(m_tp.group(1)) if m_tp else 0.0
+    if any(math.isnan(v) or math.isinf(v) for v in (val_i, val_lra, val_tp)):
+        return None
+    return {
+        "integrated_lufs": round(val_i, 2),
+        "lra_lu": round(val_lra, 2),
+        "true_peak_dbfs": round(val_tp, 2),
+        "target_lufs": round(float(target_lufs), 2),
+        "within_1lu": abs(val_i - float(target_lufs)) <= 1.0,
+    }
+
+
+def measure_ebur128_loudness(
+    audio_path: Path,
+    *,
+    target_lufs: float = -16.0,
+) -> Optional[dict[str, Any]]:
+    """Measure exact EBU R128 loudness (I / LRA / TP) via FFmpeg `ebur128=peak=true`."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not Path(audio_path).is_file():
+        return None
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-nostats",
+        "-i",
+        str(audio_path),
+        "-af",
+        "ebur128=peak=true",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90)
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    return parse_ebur128_summary(res.stderr or "", target_lufs=target_lufs)
 
 
 def measure_wav_loudness(
@@ -135,10 +201,17 @@ def normalize_wav_loudness(
     target_lufs: float = -16.0,
     true_peak: float = -1.5,
     lra: float = 11.0,
+    raise_on_error: bool = False,
 ) -> Path:
     """Apply 2-pass linear EBU R128 loudnorm via FFmpeg while preserving original WAV sample rate & channels."""
+    import sys
+
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin or not Path(in_wav_path).is_file():
+        msg = f"[audio_sfx][WARN] loudnorm 跳过：ffmpeg={'found' if ffmpeg_bin else 'missing'}, file={in_wav_path}"
+        print(msg, file=sys.stderr, flush=True)
+        if raise_on_error:
+            raise RuntimeError(msg)
         return in_wav_path
 
     try:
@@ -146,7 +219,11 @@ def normalize_wav_loudness(
             n_channels = wf.getnchannels()
             sample_rate = wf.getframerate()
             n_frames = wf.getnframes()
-    except (wave.Error, EOFError, OSError):
+    except (wave.Error, EOFError, OSError) as exc:
+        msg = f"[audio_sfx][WARN] loudnorm 跳过（无法读取 WAV 头）: {exc}"
+        print(msg, file=sys.stderr, flush=True)
+        if raise_on_error:
+            raise RuntimeError(msg) from exc
         return in_wav_path
 
     if n_frames == 0:
@@ -160,6 +237,10 @@ def normalize_wav_loudness(
     )
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
     if metrics is None:
+        msg = f"[audio_sfx][WARN] loudnorm pass-1 测量失败，保留未标准化音频: {in_wav_path}"
+        print(msg, file=sys.stderr, flush=True)
+        if raise_on_error:
+            raise RuntimeError(msg)
         if in_wav_path.resolve() != out_wav_path.resolve():
             shutil.copy2(in_wav_path, out_wav_path)
         return out_wav_path
@@ -175,6 +256,7 @@ def normalize_wav_loudness(
     fd, tmp_name = tempfile.mkstemp(prefix="citeline_ln_", suffix=".wav", dir=str(out_wav_path.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
+    fail_reason = ""
     try:
         cmd = [
             ffmpeg_bin,
@@ -197,8 +279,9 @@ def normalize_wav_loudness(
         if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 44:
             os.replace(tmp_path, out_wav_path)
             return out_wav_path
-    except Exception:
-        pass
+        fail_reason = f"rc={res.returncode} stderr={(res.stderr or '')[-160:].strip()}"
+    except Exception as exc:
+        fail_reason = str(exc)
     finally:
         if tmp_path.is_file():
             try:
@@ -206,6 +289,10 @@ def normalize_wav_loudness(
             except OSError:
                 pass
 
+    msg = f"[audio_sfx][WARN] loudnorm pass-2 失败，保留未标准化音频: {fail_reason}"
+    print(msg, file=sys.stderr, flush=True)
+    if raise_on_error:
+        raise RuntimeError(msg)
     if in_wav_path.resolve() != out_wav_path.resolve():
         shutil.copy2(in_wav_path, out_wav_path)
     return out_wav_path
@@ -268,8 +355,10 @@ def mix_broadcast_sfx(
 
     if enable_page_turn:
         page_sfx = synthesize_page_turn_sfx(sample_rate=sample_rate)
-        for t_sec in detect_chapter_transition_times(manifest):
-            _overlay(page_sfx, max(0.0, t_sec - 0.14))
+        for prev_b, next_a in detect_chapter_transition_spans(manifest):
+            # Clamp SFX start inside the inter-chapter silence so it never bleeds over the previous chapter's tail syllable
+            sfx_start = max(prev_b + 0.01, next_a - 0.14) if next_a > prev_b + 0.01 else next_a
+            _overlay(page_sfx, max(0.0, sfx_start))
 
     mixed = np.clip(pcm, -0.98, 0.98)
     out_i16 = (mixed * 32767.0).astype(np.int16)

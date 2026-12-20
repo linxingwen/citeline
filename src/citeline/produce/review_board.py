@@ -7,6 +7,7 @@ import html
 from pathlib import Path
 from typing import Any
 
+from citeline.produce.data_cards import make_visual_card_asset_key
 from citeline.produce.evidence_shot import (
     EvidenceCardAsset,
     clean_media_source_name,
@@ -44,9 +45,12 @@ def audit_script_visual_bindings(
     rows: list[dict[str, Any]] = []
     for ln in script.lines:
         asset = None
-        if ln.evidence_item_id and ln.highlight_quote:
+        # Match renderer.py priority: visual_card_id FIRST, then editorial_clipping, news_photo, context_clean
+        if getattr(ln, "visual_card_id", None):
+            asset = assets.get(make_visual_card_asset_key(str(ln.visual_card_id)))
+        if asset is None and ln.evidence_item_id and ln.highlight_quote:
             asset = assets.get(make_asset_key(ln.evidence_item_id, ln.highlight_quote))
-        elif ln.evidence_item_id:
+        elif asset is None and ln.evidence_item_id:
             if ln.shot_type == "news_photo":
                 asset = assets.get(make_photo_asset_key(ln.evidence_item_id))
             is_opener = ln.claim_id is None and ln.shot_type != "host_center"
@@ -63,6 +67,11 @@ def audit_script_visual_bindings(
                         asset = best_a
             if asset is None:
                 asset = assets.get(make_clean_card_key(ln.evidence_item_id))
+        capture_mode = (
+            asset.capture_mode
+            if asset is not None
+            else ("host_center" if ln.shot_type == "host_center" else "missing")
+        )
         overlap = clause_quote_overlap(ln.display_text, ln.highlight_quote or "")
         flags: list[str] = []
         raw_src = ln.source_name or (asset.source_name if asset else "")
@@ -82,7 +91,7 @@ def audit_script_visual_bindings(
                 "display_text": ln.display_text,
                 "spoken_text": ln.spoken_text,
                 "source_name": src_name,
-                "capture_mode": asset.capture_mode if asset else "missing",
+                "capture_mode": capture_mode,
                 "quote": ln.highlight_quote or "",
                 "image_path": asset.image_path if asset else "",
                 "overlap": round(overlap, 3),
