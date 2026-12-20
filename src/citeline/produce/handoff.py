@@ -72,26 +72,37 @@ def ensure_decisions_file(
     return decisions_path
 
 
+_BULLET_LOCK_RE = re.compile(r"^\s*[-*]\s*(?:\[[xX ]\]\s*)?(.+)$")
+
+
 def load_locked_items_summary(decisions_path: Path) -> str:
-    """Parse non-example lock rows from ``decisions.md`` into compact bullet lines."""
+    """Parse non-example lock entries from ``decisions.md`` (4-column table OR bullet/checkbox list)."""
     if not decisions_path.is_file():
         return ">   - （暂无已锁定项）"
     rows: list[str] = []
     for raw in decisions_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
-        if not line.startswith("|") or not line.endswith("|"):
+        if not line:
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
-        if len(cells) < 4:
+        if line.startswith("|") and line.endswith("|"):
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if len(cells) < 4:
+                continue
+            if cells[0] in ("ID", "---") or all(ch in "-: " for ch in cells[0]):
+                continue
+            # Skip untouched template example row
+            if "示例" in cells[2] and "待按本期实际补充" in cells[2]:
+                continue
+            lock_id, stage, item, reason = cells[0], cells[1], cells[2], cells[3]
+            if item:
+                rows.append(f">   - `{lock_id}`（{stage}）{item} — {reason}")
             continue
-        if cells[0] in ("ID", "---") or all(ch in "-: " for ch in cells[0]):
-            continue
-        # Skip untouched template example row
-        if "示例" in cells[2] and "待按本期实际补充" in cells[2]:
-            continue
-        lock_id, stage, item, reason = cells[0], cells[1], cells[2], cells[3]
-        if item:
-            rows.append(f">   - `{lock_id}`（{stage}）{item} — {reason}")
+        bm = _BULLET_LOCK_RE.match(raw)
+        if bm:
+            content = bm.group(1).strip()
+            if not content or ("示例" in content and "待按本期实际补充" in content):
+                continue
+            rows.append(f">   - {content}")
     if not rows:
         return ">   - （暂无已锁定项）"
     return "\n".join(rows)

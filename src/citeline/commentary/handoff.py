@@ -101,6 +101,17 @@ def ensure_commentary_decisions_file(
     return path
 
 
+_REF_SPLIT_RE = re.compile(r"(?m)^##\s*参考文献")
+_CLICHE_IGNORE_SUBSTRINGS = (
+    "各位观众好", "欢迎收看", "引线观察", "就到这里", "我们下期见",
+    "观众好欢迎", "欢迎收看引", "期引线观察", "观察就到",
+)
+
+
+def _strip_references_section(text: str) -> str:
+    return _REF_SPLIT_RE.split(text or "", maxsplit=1)[0]
+
+
 def _scan_watchwords_in_text(
     text: str,
     watchwords: list[str],
@@ -112,7 +123,7 @@ def _scan_watchwords_in_text(
         return "（未检出高危读音或英文代号）"
     from citeline.commentary.audio import strip_script_anchors
 
-    scan_text = strip_script_anchors(text)
+    scan_text = strip_script_anchors(_strip_references_section(text))
     hits: list[str] = []
     seen: set[str] = set()
     for w in watchwords:
@@ -139,6 +150,103 @@ def _scan_watchwords_in_text(
         return "（未检出高危读音或英文代号）"
     header = "| 词 / 代号 | 出现次数 | 风险与建议 |\n| --- | --- | --- |"
     return "\n".join([header] + hits[:max_rows])
+
+
+def _clean_for_ngram(text: str) -> str:
+    from citeline.commentary.audio import strip_script_anchors
+
+    body = strip_script_anchors(_strip_references_section(text))
+    body = re.sub(r"\[\d+\]|\*\*(?:[^*]+)\*\*：|#.*", "", body)
+    # Strip fixed show intro/outro sentences BEFORE n-gram slicing so shifted windows don't leak in
+    body = re.sub(
+        r"各位观众好[，,、\s]*欢迎收看《?引线观察》?[。！!\s]*|本期《?引线观察》?就到这里[，,、\s]*我们下期见[。！!\s]*",
+        "",
+        body,
+    )
+    return re.sub(r"[^\u4e00-\u9fff]", "", body)
+
+
+def _scan_cross_episode_cliches(
+    current_body: str,
+    episode_dir: Path,
+    *,
+    max_recent: int = 3,
+    max_items: int = 10,
+) -> str:
+    """Compare 4-6 char CJK n-grams against up to `max_recent` sibling episodes (warn-only, Top 10)."""
+    from collections import Counter
+
+    parent = Path(episode_dir).parent
+    if not parent.is_dir():
+        return "（暂无跨期高频套语告警）"
+
+    curr_clean = _clean_for_ngram(current_body)
+    if len(curr_clean) < 10:
+        return "（暂无跨期高频套语告警）"
+
+    siblings: list[tuple[float, str, str]] = []
+    for cand_dir in parent.iterdir():
+        if not cand_dir.is_dir() or cand_dir.resolve() == Path(episode_dir).resolve():
+            continue
+        sp = _resolve_script_file(cand_dir)
+        if sp is None:
+            continue
+        try:
+            mtime = sp.stat().st_mtime
+            txt = sp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        siblings.append((mtime, cand_dir.name, _clean_for_ngram(txt)))
+
+    if not siblings:
+        return "（暂无跨期高频套语告警）"
+
+    siblings.sort(key=lambda x: x[0], reverse=True)
+    recent = siblings[:max_recent]
+
+    def _ngram_counter(s: str) -> Counter[str]:
+        c: Counter[str] = Counter()
+        for n in (6, 5, 4):
+            for i in range(0, max(0, len(s) - n + 1)):
+                g = s[i : i + n]
+                if any(ig in g for ig in _CLICHE_IGNORE_SUBSTRINGS):
+                    continue
+                c[g] += 1
+        return c
+
+    curr_counts = _ngram_counter(curr_clean)
+    sib_counts = [(name, _ngram_counter(txt)) for _, name, txt in recent]
+
+    raw_hits: list[tuple[int, int, int, str, list[str]]] = []
+    for gram, c_cnt in curr_counts.items():
+        matched_eps = [name for name, sc in sib_counts if sc.get(gram, 0) > 0]
+        if not matched_eps:
+            continue
+        tot = c_cnt + sum(sc.get(gram, 0) for _, sc in sib_counts)
+        if tot < 3 and len(matched_eps) < 2:
+            continue
+        raw_hits.append((len(matched_eps) + 1, tot, len(gram), gram, matched_eps))
+
+    if not raw_hits:
+        return "（暂无跨期高频套语告警）"
+
+    raw_hits.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
+    kept: list[tuple[int, int, int, str, list[str]]] = []
+    for item in raw_hits:
+        gram = item[3]
+        if any(gram in prev[3] or prev[3] in gram for prev in kept):
+            continue
+        kept.append(item)
+        if len(kept) >= max_items:
+            break
+
+    if not kept:
+        return "（暂无跨期高频套语告警）"
+
+    lines = ["| 套语片段 | 命中期数 | 合计次数 | 曾出现于 |", "| --- | --- | --- | --- |"]
+    for n_eps, tot, _ln, gram, eps in kept:
+        lines.append(f"| `{gram}` | {n_eps} 期 | {tot} | {', '.join(eps)} |")
+    return "\n".join(lines)
 
 
 def _summarize_verified_facts(episode_dir: Path, *, max_items: int = 40) -> tuple[int, str]:
@@ -254,6 +362,7 @@ def write_commentary_script_handoff(
     ep_pron_p = ep_dir / "pron_dict.json"
     watchwords, repl_keys = _load_pronunciation_meta(pron_yaml_path, ep_pron_p if ep_pron_p.is_file() else None)
     watch_table = _scan_watchwords_in_text(script_body, watchwords, replacement_keys=repl_keys)
+    cliche_table = _scan_cross_episode_cliches(script_body, ep_dir, max_recent=3, max_items=10)
     facts_count, facts_summary = _summarize_verified_facts(ep_dir)
 
     rendered = _render_template(
@@ -266,6 +375,7 @@ def write_commentary_script_handoff(
             "round_diff_summary": diff_summary,
             "locked_items": locked_items,
             "pronunciation_watch_table": watch_table,
+            "cross_episode_cliches": cliche_table,
             "facts_summary": facts_summary,
             "script_name": script_name,
             "script_body": script_body.strip(),
@@ -284,18 +394,21 @@ def _collect_commentary_listen_rows(
     replacement_keys: Optional[list[str]] = None,
     max_rows: int = 24,
 ) -> str:
-    rows: list[str] = []
+    # Separate quotas so noisy dropout alerts never crowd out high-risk watchwords / replacements
+    anom_quota = max(1, max_rows - 8)
+    anom_rows: list[str] = []
+    word_rows: list[str] = []
     seen: set[tuple[str, str, str]] = set()
     sents = list(manifest.get("sentences") or [])
 
-    def _add(ts: str, speaker: str, snippet: str, kind: str, focus: str, slice_ref: str) -> None:
+    def _add(bucket: list[str], cap: int, ts: str, speaker: str, snippet: str, kind: str, focus: str, slice_ref: str) -> None:
         key = (ts, speaker, kind)
-        if key in seen or len(rows) >= max_rows:
+        if key in seen or len(bucket) >= cap:
             return
         seen.add(key)
         safe_snip = snippet.replace("|", "\\|").replace("\n", " ")[:40]
         safe_focus = focus.replace("|", "\\|").replace("\n", " ")
-        rows.append(f"| `{ts}` | {speaker} | {safe_snip} | {kind} | {safe_focus} | `{slice_ref}` |")
+        bucket.append(f"| `{ts}` | {speaker} | {safe_snip} | {kind} | {safe_focus} | `{slice_ref}` |")
 
     def _speaker_label(raw_cn: Any, raw_id: Any) -> str:
         s = str(raw_cn or "").strip()
@@ -308,7 +421,7 @@ def _collect_commentary_listen_rows(
             return "大维"
         return rid or "未知"
 
-    # 1. audio_audit.json (graceful skip if missing)
+    # 1. audio_audit.json (filter <0.55s normal comma_slot_outlier noise; keep >=0.55s breaks, prosody_splits, CPS, ASR)
     audit_path = ep_dir / "audio" / "audio_audit.json"
     if not audit_path.is_file():
         audit_path = ep_dir / "audio_audit.json"
@@ -329,12 +442,27 @@ def _collect_commentary_listen_rows(
             key_ref = str(item.get("key") or "-")
             if drop.get("flagged"):
                 reason = str(drop.get("reason") or "RMS 断拍")
-                _add(ts, spk, txt, "RMS 断拍", f"疑似断拍（{reason}）", key_ref)
-            elif isinstance(cps, (int, float)) and (cps < 2.1 or cps > 8.5):
-                _add(ts, spk, txt, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", key_ref)
+                max_gap = float(drop.get("max_dead_air_sec") or 0.0)
+                if "comma_slot_outlier" in reason and max_gap < 0.55:
+                    pass
+                else:
+                    _add(anom_rows, anom_quota, ts, spk, txt, "RMS 断拍", f"疑似断拍（{reason}）", key_ref)
+            if isinstance(cps, (int, float)) and (cps < 2.1 or cps > 8.5):
+                _add(anom_rows, anom_quota, ts, spk, txt, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", key_ref)
             asr = item.get("asr")
             if isinstance(asr, dict) and asr.get("flagged"):
-                _add(ts, spk, txt, "拼音 ASR 提示", str(asr.get("reason") or "拼音差异"), key_ref)
+                _add(anom_rows, anom_quota, ts, spk, txt, "拼音 ASR 提示", str(asr.get("reason") or "拼音差异"), key_ref)
+
+        for sp in audit_data.get("prosody_splits") or []:
+            if not isinstance(sp, dict):
+                continue
+            t_val = sp.get("t")
+            ts = format_mm_ss(float(t_val)) if isinstance(t_val, (int, float)) else "--:--"
+            spk = _speaker_label(sp.get("speaker_cn"), sp.get("speaker"))
+            snip = str(sp.get("snippet") or "")
+            gap_s = float(sp.get("gap_sec") or 0.0)
+            gid_ref = str(sp.get("tts_group") or "-")
+            _add(anom_rows, anom_quota, ts, spk, snip, "句内劈词", f"无标点词内异常停顿 {gap_s:.2f}s", gid_ref)
 
     # 2. Legacy audio_qa_report anomalies inside vo_manifest.json
     qa = manifest.get("audio_qa_report") or {}
@@ -347,12 +475,13 @@ def _collect_commentary_listen_rows(
         spk = _speaker_label((match_s or {}).get("speaker_cn") or anom.get("speaker_cn"), (match_s or {}).get("speaker") or anom.get("speaker"))
         txt = str((match_s or {}).get("full_sentence") or anom.get("text") or gid)
         reason = str(anom.get("reason") or anom.get("issue") or "语速/时长异常")
-        _add(ts, spk, txt, "音频 QA 告警", reason, gid or "-")
+        _add(anom_rows, anom_quota, ts, spk, txt, "音频 QA 告警", reason, gid or "-")
 
-    # 3. High-risk watchwords, pronunciation replacement keys & ASCII codes matched on vo_manifest sentences
-    seen_groups: set[tuple[str, str]] = set()
+    # 3. High-risk watchwords, pronunciation replacement keys & ASCII codes (guaranteed reserved quota)
+    word_quota = max(4, max_rows - len(anom_rows))
+    seen_words: set[str] = set()
     for s in sents:
-        if len(rows) >= max_rows:
+        if len(word_rows) >= word_quota:
             break
         text = str(s.get("text") or "")
         if not text:
@@ -363,19 +492,20 @@ def _collect_commentary_listen_rows(
         spk = _speaker_label(s.get("speaker_cn"), s.get("speaker"))
 
         for w in watchwords:
-            if w in text and (gid, w) not in seen_groups:
-                seen_groups.add((gid, w))
-                _add(ts, spk, f"「{w}」{text}", "高危多音词", "人耳核对纯声调与咬字", gid or "-")
+            if w in text and w not in seen_words:
+                seen_words.add(w)
+                _add(word_rows, word_quota, ts, spk, f"「{w}」{text}", "高危多音词", "人耳核对纯声调与咬字", gid or "-")
         for rk in replacement_keys or []:
-            if rk in text and (gid, rk) not in seen_groups:
-                seen_groups.add((gid, rk))
-                _add(ts, spk, f"「{rk}」{text}", "词典替字", "核对替换后自然度与重音", gid or "-")
+            if rk in text and rk not in seen_words:
+                seen_words.add(rk)
+                _add(word_rows, word_quota, ts, spk, f"「{rk}」{text}", "词典替字", "核对替换后自然度与重音", gid or "-")
         for m in _ASCII_CODE_RE.finditer(text):
             tok = m.group(0)
-            if (gid, tok) not in seen_groups:
-                seen_groups.add((gid, tok))
-                _add(ts, spk, f"「{tok}」{text}", "英文/代号", "核对字母/数字发音是否生硬", gid or "-")
+            if tok not in seen_words:
+                seen_words.add(tok)
+                _add(word_rows, word_quota, ts, spk, f"「{tok}」{text}", "英文/代号", "核对字母/数字发音是否生硬", gid or "-")
 
+    rows = (anom_rows + word_rows)[:max_rows]
     if not rows:
         rows.append("| `--:--` | 大维 / 小夏 | （未检出异常或观察词，建议抽听开场/收尾及关键数字句） | 常规抽听 | 核对气口与数字读法 | `-` |")
     return "\n".join(rows)

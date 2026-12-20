@@ -165,3 +165,34 @@ def test_subtitle_align_ultra_short_group_never_inverts_and_maps_spoken_to_displ
     assert out_pct[0]["text"] == "信用评分占比8%到10%"
     assert 2.60 <= out_pct[0]["b"] <= 2.90
     assert out_pct[0]["b"] == out_pct[1]["a"]
+
+
+def test_detect_intraword_prosody_splits_catches_midword_and_filters_noise() -> None:
+    from citeline.produce.subtitle_align import detect_intraword_prosody_splits
+
+    # Simulate Qwen3 character-level timestamps with:
+    # - mid-word split inside "病害猪" (病->害 gap=0.24s)
+    # - normal punctuation pause after comma (0.35s) -> MUST be skipped
+    # - moderate gap next to function char "的" (0.21s) -> MUST be filtered for noise reduction
+    # - mid-word split between "付" and "直" (0.26s)
+    text = "归病害猪，转移支付直达的办法。"
+    aligned = [
+        ("归", 0.00, 0.15),
+        ("病", 0.15, 0.30),
+        ("害", 0.54, 0.70),  # gap=0.24s inside 病害猪 -> HIT
+        ("猪", 0.70, 0.85),
+        ("转", 1.20, 1.35),  # gap=0.35s after comma -> SKIP
+        ("移", 1.35, 1.50),
+        ("支", 1.50, 1.65),
+        ("付", 1.65, 1.80),
+        ("直", 2.06, 2.20),  # gap=0.26s -> HIT
+        ("达", 2.20, 2.35),
+        ("的", 2.56, 2.70),  # gap=0.21s next to 的 -> SKIP
+        ("办", 2.70, 2.85),
+        ("法", 2.85, 3.00),
+    ]
+    alerts = detect_intraword_prosody_splits(text, aligned)
+    snips = [a["snippet"] for a in alerts]
+    assert len(alerts) == 2, alerts
+    assert any("病|害" in s for s in snips)
+    assert any("付|直" in s for s in snips)

@@ -351,3 +351,111 @@ def test_commentary_renderer_writes_render_audit_json(tmp_path: Path, monkeypatc
     assert ra["video"] == str(out_mp4)
     assert ra["loudness_audit"]["integrated_lufs"] == -15.9
 
+
+def test_commentary_handoff_strips_refs_detects_cliches_and_denoises_b_column(tmp_path: Path) -> None:
+    root = tmp_path / "commentary"
+    ep_prev = root / "ep_prev"
+    ep_curr = root / "ep_curr"
+    (ep_curr / "audio").mkdir(parents=True)
+    ep_prev.mkdir(parents=True)
+
+    cliche_phrase = "这就是最典型的结构漏洞"
+    (ep_prev / "script_final_deai.md").write_text(
+        f"**大维**：各位观众好，欢迎收看《引线观察》。{cliche_phrase}，而且反复出现。本期《引线观察》就到这里，我们下期见。\n",
+        encoding="utf-8",
+    )
+    (ep_curr / "script_final_deai.md").write_text(
+        f"**小夏**：各位观众好，欢迎收看《引线观察》。这里涉及胴体检测。\n\n"
+        f"**大维**：{cliche_phrase}，{cliche_phrase}。本期《引线观察》就到这里，我们下期见。\n\n"
+        "## 参考文献\n"
+        "1. [来源](https://www.example.gov.cn/article/20261220.html)\n",
+        encoding="utf-8",
+    )
+    hdir = ep_curr / "handoff"
+    hdir.mkdir(parents=True)
+    # Write checkbox-list style decisions.md (non-table format)
+    (hdir / "decisions.md").write_text(
+        "# 锁定决策\n\n- [x] **口径锁定**：917.4 吨仅为总发货量。\n- [x] **案情边界**：5 名留置人员不猜测职务。\n",
+        encoding="utf-8",
+    )
+    p1, _ = write_commentary_script_handoff(
+        episode_dir=ep_curr,
+        handoff_dir=hdir,
+        episode_id="ep_curr",
+        date_str="2026-12-20",
+    )
+    t1 = p1.read_text(encoding="utf-8")
+    header = t1.split("\n---\n", 1)[0]
+    assert len(header) <= 600
+    # Checkbox-list decisions.md must be parsed and echoed
+    assert "917.4 吨仅为总发货量" in t1
+    assert "5 名留置人员不猜测职务" in t1
+    # References URL ASCII words must NOT pollute watch table
+    watch_section = t1.split("## 高危读音扫描表", 1)[1].split("## 跨期高频套语提醒", 1)[0]
+    assert "https" not in watch_section
+    assert "www" not in watch_section
+    assert "胴体" in watch_section
+    # Cross-episode cliche alert section present and capped at Top 10
+    cliche_section = t1.split("## 跨期高频套语提醒", 1)[1].split("## 一手证据摘要", 1)[0]
+    assert "ep_prev" in cliche_section
+    cliche_rows = [ln for ln in cliche_section.splitlines() if ln.startswith("| `")]
+    assert 1 <= len(cliche_rows) <= 10
+
+    # Video handoff B-column: filter <0.55s comma_slot_outlier noise, keep >=0.55s break + prosody_splits + watchword
+    (ep_curr / "audio" / "vo_manifest.json").write_text(
+        json.dumps(
+            {
+                "duration_sec": 30.0,
+                "sentences": [
+                    {"id": "S001_1", "tts_group": "S001", "turn_idx": 1, "speaker": "dawei", "speaker_cn": "大维", "text": "这里是猪胴体总发货量。", "a": 1.0, "b": 4.0}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    noisy_items = [
+        {
+            "key": f"S{i:03d}",
+            "speaker": "dawei",
+            "speaker_cn": "大维",
+            "text": f"正常逗号停顿测试第{i}句",
+            "cps": 5.2,
+            "dropout": {"flagged": True, "reason": "comma_slot_outlier(max=0.31s,excess=0.12s)", "max_dead_air_sec": 0.31},
+            "a": float(i),
+            "b": float(i + 2),
+        }
+        for i in range(1, 28)
+    ]
+    noisy_items.append(
+        {
+            "key": "S127",
+            "speaker": "dawei",
+            "speaker_cn": "大维",
+            "text": "这里有真实长断拍",
+            "cps": 4.5,
+            "dropout": {"flagged": True, "reason": "max_dead_air=0.95s>=0.55s", "max_dead_air_sec": 0.95},
+            "a": 20.0,
+            "b": 25.0,
+        }
+    )
+    (ep_curr / "audio" / "audio_audit.json").write_text(
+        json.dumps(
+            {
+                "flagged_count": len(noisy_items),
+                "items": noisy_items,
+                "prosody_splits": [
+                    {"tts_group": "S010", "speaker": "dawei", "speaker_cn": "大维", "snippet": "归病|害猪", "gap_sec": 0.24, "t": 12.0}
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    p2 = write_commentary_video_handoff(episode_dir=ep_curr, handoff_dir=hdir, episode_id="ep_curr")
+    t2 = p2.read_text(encoding="utf-8")
+    assert "comma_slot_outlier" not in t2
+    assert "S127" in t2 and "0.95" in t2
+    assert "句内劈词" in t2 and "归病" in t2
+    assert "胴体" in t2 and "00:01" in t2
+

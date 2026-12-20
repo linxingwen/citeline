@@ -441,3 +441,30 @@ def test_cli_stage_script_and_all_emit_handoff_sheets(tmp_path: Path, monkeypatc
     capsys.readouterr()
     assert sentinel in retro.read_text(encoding="utf-8")
 
+
+def test_load_locked_items_summary_supports_table_and_checkbox_lists(tmp_path: Path) -> None:
+    from citeline.produce.handoff import load_locked_items_summary
+
+    dec_table = tmp_path / "dec_table.md"
+    dec_table.write_text(
+        "| ID | 阶段 | 已锁定内容 | 为什么锁 | 解禁条件 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| D-01 | 稿件 | 保留原口径 | 一手公告 | 新版发布 |\n",
+        encoding="utf-8",
+    )
+    out_t = load_locked_items_summary(dec_table)
+    assert "`D-01`（稿件）保留原口径 — 一手公告" in out_t
+
+    dec_list = tmp_path / "dec_list.md"
+    dec_list.write_text(
+        "# 锁定决策\n\n"
+        "- [x] **口径锁定**：917.4 吨仅为总发货量。\n"
+        "- [ ] （示例：待按本期实际补充）\n"
+        "- 另一条锁定说明。\n",
+        encoding="utf-8",
+    )
+    out_l = load_locked_items_summary(dec_list)
+    assert "917.4 吨仅为总发货量" in out_l
+    assert "另一条锁定说明" in out_l
+    assert "示例" not in out_l
+
