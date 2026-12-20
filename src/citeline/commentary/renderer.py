@@ -213,6 +213,91 @@ def _draw_tracked(draw: ImageDraw.ImageDraw, x: float, y: float, text: str, font
         cx += draw.textlength(ch, font=font) + tracking
 
 
+def _compute_chapter_slots(
+    spans: list[dict[str, Any]],
+    full_duration: float,
+    *,
+    bar_w: int = W,
+    min_slot_w: int = 140,
+) -> list[tuple[int, int]]:
+    """Compute non-overlapping `[sx, ex]` pixel slots for the bottom chapter bar.
+
+    Reserves at least `min(min_slot_w, bar_w // n_chapters)` per chapter so short
+    outro chapters never collapse into unreadable clipped slivers.
+    """
+    n = len(spans)
+    if n == 0:
+        return []
+    eff_min = min(min_slot_w, max(1, bar_w // n))
+    durations = [max(0.0, float(sp["end"]) - float(sp["start"])) for sp in spans]
+    tot_dur = sum(durations) or max(1e-6, float(full_duration))
+    extra_pool = max(0, bar_w - eff_min * n)
+
+    widths = [eff_min + int(round(extra_pool * (d / tot_dur))) for d in durations]
+    diff = bar_w - sum(widths)
+    if diff != 0:
+        # Adjust the widest slot so total width matches bar_w exactly without going below eff_min
+        idx = max(range(n), key=lambda k: widths[k])
+        widths[idx] = max(eff_min, widths[idx] + diff)
+
+    slots: list[tuple[int, int]] = []
+    cur = 0
+    for i, sw in enumerate(widths):
+        ex = bar_w if i == n - 1 else min(bar_w, cur + sw)
+        slots.append((cur, ex))
+        cur = ex
+    return slots
+
+
+def _fit_chapter_label(
+    draw: ImageDraw.ImageDraw,
+    label: str,
+    slot_w: int,
+    font_cache: dict[int, ImageFont.FreeTypeFont],
+    *,
+    max_px: int = 21,
+    min_px: int = 15,
+    pad_x: int = 16,
+) -> tuple[str, ImageFont.FreeTypeFont, float, float]:
+    """Fit a chapter label inside `slot_w - pad_x` via adaptive font shrink + safe ellipsis."""
+    avail_w = max(12, slot_w - pad_x)
+    text = str(label or "").strip()
+
+    def _measure(txt: str, px: int) -> tuple[ImageFont.FreeTypeFont, float, float]:
+        if px not in font_cache:
+            font_cache[px] = load_cjk_font(px, True)
+        fnt = font_cache[px]
+        bb = draw.textbbox((0, 0), txt, font=fnt)
+        return fnt, float(bb[2] - bb[0]), float(bb[3] - bb[1])
+
+    for px in range(max_px, min_px - 1, -1):
+        fnt, tw, th = _measure(text, px)
+        if tw <= avail_w:
+            return text, fnt, tw, th
+
+    # Still too wide at min_px: try stripping leading numbering like "06 "
+    stripped = re.sub(r"^\d{1,2}\s+", "", text).strip()
+    if stripped and stripped != text:
+        fnt, tw, th = _measure(stripped, min_px)
+        if tw <= avail_w:
+            return stripped, fnt, tw, th
+        text = stripped
+
+    # Final fallback: truncate with ellipsis inside slot bounds
+    fnt = font_cache.get(min_px) or load_cjk_font(min_px, True)
+    font_cache[min_px] = fnt
+    ell = "…"
+    cut = text
+    while len(cut) > 1:
+        cand = cut + ell
+        bb = draw.textbbox((0, 0), cand, font=fnt)
+        if (bb[2] - bb[0]) <= avail_w:
+            return cand, fnt, float(bb[2] - bb[0]), float(bb[3] - bb[1])
+        cut = cut[:-1]
+    bb = draw.textbbox((0, 0), ell, font=fnt)
+    return ell, fnt, float(bb[2] - bb[0]), float(bb[3] - bb[1])
+
+
 def render_commentary_episode(
     *,
     episode_dir: Path,
@@ -377,7 +462,8 @@ def render_commentary_episode(
     card_cache: dict[tuple[str, bool], Image.Image] = {}
     motion_cache: dict[tuple[str, bool], list[Image.Image]] = {}
     sub_fonts: dict[int, ImageFont.FreeTypeFont] = {}
-    f_chap = load_cjk_font(21, True)
+    chap_fonts: dict[int, ImageFont.FreeTypeFont] = {21: load_cjk_font(21, True)}
+    chapter_slots = _compute_chapter_slots(spans, full_duration, bar_w=W, min_slot_w=140)
 
     def _get_motion_frames(path_str: str, focus: bool) -> list[Image.Image]:
         """Decode a short (3-5s) HyperFrames MP4 data card into rounded RGBA frames once per render."""
@@ -469,18 +555,47 @@ def render_commentary_episode(
         bar_y, bar_h = 1012, 68
         dr.rectangle([0, bar_y, W, H], fill=(*pal["chapter_bg"], 255))
         for i, sp in enumerate(spans):
-            sx = int((sp["start"] / full_duration) * W)
-            ex = W if i == len(spans) - 1 else int((sp["end"] / full_duration) * W)
+            sx, ex = chapter_slots[i]
+            slot_w = max(1, ex - sx)
             is_act = sp["cid"] == active_cid
             if is_act:
                 dr.rectangle([sx, bar_y + 4, ex, H], fill=(*pal["chapter_active"], 255))
             if i > 0:
                 dr.rectangle([sx - 1, bar_y + 10, sx + 1, H - 10], fill=(*pal["divider"], 255))
-            bb = dr.textbbox((0, 0), sp["label"], font=f_chap)
-            tw, th = bb[2] - bb[0], bb[3] - bb[1]
-            dr.text((sx + (max(1, ex - sx) - tw) // 2, bar_y + (bar_h - th) // 2 - 2), sp["label"], font=f_chap, fill=(255, 255, 255, 255) if is_act else (163, 170, 181, 255))
+            fit_lbl, f_lbl, tw, th = _fit_chapter_label(dr, sp["label"], slot_w, chap_fonts)
+            raw_tx = sx + (slot_w - tw) / 2.0
+            tx = max(sx + 6.0, min(ex - 6.0 - tw, raw_tx)) if tw + 12.0 <= slot_w else sx + 4.0
+            dr.text(
+                (tx, bar_y + (bar_h - th) // 2 - 2),
+                fit_lbl,
+                font=f_lbl,
+                fill=(255, 255, 255, 255) if is_act else (163, 170, 181, 255),
+            )
         dr.rectangle([0, bar_y, W, bar_y + 4], fill=(*pal["divider"], 255))
         dr.rectangle([0, bar_y, int(min(1.0, max(0.0, t_val / max(1.0, full_duration))) * W), bar_y + 4], fill=(*pal["accent_light"], 255))
+
+    # Fallback EBU R128 loudnorm if external/legacy audio deviates >1 LU from -16.0 LUFS
+    eff_audio_path = a_path
+    tmp_norm_audio: Path | None = None
+    try:
+        from citeline.produce.audio_sfx import measure_ebur128_loudness, normalize_wav_loudness
+
+        pre_loud = measure_ebur128_loudness(a_path, target_lufs=-16.0)
+        if pre_loud is not None and not pre_loud.get("within_1lu", True):
+            cand_norm = target_out.with_suffix(".norm_tmp.wav")
+            res_norm = normalize_wav_loudness(
+                a_path,
+                cand_norm,
+                target_lufs=-16.0,
+                true_peak=-1.5,
+                lra=7.0,
+            )
+            if res_norm.is_file() and res_norm != a_path:
+                eff_audio_path = res_norm
+                tmp_norm_audio = res_norm
+    except Exception:
+        eff_audio_path = a_path
+        tmp_norm_audio = None
 
     end_sec = min(full_duration, start_sec + duration_sec) if duration_sec else full_duration
     clip_dur = max(0.5, end_sec - start_sec)
@@ -490,7 +605,7 @@ def render_commentary_episode(
 
     cmd = [
         "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
-        "-i", "pipe:0", "-ss", f"{start_sec:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(a_path),
+        "-i", "pipe:0", "-ss", f"{start_sec:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(eff_audio_path),
         "-c:v", encoder,
     ]
     cmd += (["-preset", "p4", "-cq", "21", "-pix_fmt", "yuv420p"] if encoder == "h264_nvenc" else ["-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
@@ -589,6 +704,8 @@ def render_commentary_episode(
         finally:
             proc.stdin.close()
         ret = proc.wait()
+    if tmp_norm_audio is not None:
+        tmp_norm_audio.unlink(missing_ok=True)
 
     if ret != 0:
         raise RuntimeError(f"FFmpeg render failed (exit {ret}), see {log_path}")

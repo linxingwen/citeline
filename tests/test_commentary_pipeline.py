@@ -468,3 +468,227 @@ def test_visual_gate_slideshow_risk_scoring_and_external_audio_relay(tmp_path: P
     assert Path(res["vo_full"]).is_file()
     assert res["duration_sec"] >= 3.9
     assert res["subtitle_clauses"] >= 2
+
+
+def test_audio_chunking_conjunction_leading_absorb_and_anchor_isolation(tmp_path: Path):
+    from citeline.commentary.audio import parse_dual_host_script, split_prosodic_chunks
+
+    # Leading <=12 char signpost must forward-absorb within the same paragraph
+    chunks = split_prosodic_chunks(
+        "先说那枚粉色假耳标。电子耳标设计的本意是给每头猪发一张全国唯一的身份证。",
+        max_tts_len=72,
+    )
+    assert len(chunks) == 1
+    assert chunks[0][0].startswith("先说那枚粉色假耳标。")
+
+    # Long sentence with non-conjunction comma alternative must avoid splitting right before 以及/但是
+    long_sent = (
+        "在正常的商业运行里，一家屠宰场每天都会统计入厂生猪头数和耳标激活率，"
+        "电子检疫证开具速度，以及跨省冷链发运量，这几组数据之间应当保持严丝合缝。"
+    )
+    lchunks = split_prosodic_chunks(long_sent, max_tts_len=48)
+    assert len(lchunks) >= 2
+    assert not any(t.startswith(("但", "而", "而且", "以及", "不过")) for t, _ in lchunks[1:]), lchunks
+
+    # Leading short sentence MUST NOT merge across <!-- CARD --> anchor, paragraph break, or speaker switch
+    md = tmp_path / "anchor_iso.md"
+    md.write_text(
+        "**小夏**：先看开场。\n\n"
+        "<!-- CARD: card_a -->\n"
+        "这是新卡片的第一句完整说明内容。\n\n"
+        "**大维**：再看这里。\n\n"
+        "另一段的第一句完整说明内容。\n",
+        encoding="utf-8",
+    )
+    items = parse_dual_host_script(md, max_tts_len=72)
+    assert len(items) == 4
+    assert items[0]["speaker"] == "xiaoxia" and items[0]["display"] == "先看开场。"
+    assert items[1]["card_id"] == "card_a" and items[1]["display"].startswith("这是新卡片")
+    assert items[2]["speaker"] == "dawei" and items[2]["display"] == "再看这里。"
+    assert items[3]["speaker"] == "dawei" and items[3]["display"].startswith("另一段")
+
+
+def test_audio_dead_air_retry_capped_at_2_and_picks_smallest_gap(tmp_path: Path):
+    import sys
+    from citeline.commentary.audio import _synth_speaker_batch
+
+    counter_file = tmp_path / "calls.txt"
+    mock_tts = tmp_path / "mock_dead_air_tts.py"
+    mock_tts.write_text(
+        "import argparse, json, wave, numpy as np\n"
+        "from pathlib import Path\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--text-file'); ap.add_argument('--voice'); ap.add_argument('--speed');\n"
+        "ap.add_argument('--pause-ms'); ap.add_argument('--cache-dir'); ap.add_argument('--out'); ap.add_argument('--timeline');\n"
+        "a = ap.parse_args()\n"
+        f"cf = Path({str(counter_file)!r})\n"
+        "n = int(cf.read_text()) if cf.exists() else 0\n"
+        "n += 1; cf.write_text(str(n))\n"
+        "# Call 1: 0.95s dead air, Call 2: 0.78s dead air (still >=0.7s), Call 3: 0.82s (worse than call 2)\n"
+        "gaps = {1: 0.95, 2: 0.78, 3: 0.82}\n"
+        "gap = gaps.get(n, 0.82)\n"
+        "sr = 24000\n"
+        "def mk(d, amp):\n"
+        "    k = int(round(d * sr))\n"
+        "    return np.zeros(k, dtype=np.int16) if amp <= 0 else (amp * np.sin(2*np.pi*220*np.arange(k)/sr) * 32767).astype(np.int16)\n"
+        "sig = np.concatenate([mk(1.2, 0.25), mk(gap, 0.0), mk(1.2, 0.25)])\n"
+        "with wave.open(a.out, 'wb') as wf:\n"
+        "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(sig.tobytes())\n"
+        "Path(a.timeline).write_text(json.dumps([{'start': 0.0, 'end': len(sig)/sr}]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    items = [{"id": "S001", "display": "测试长断拍自动重试上限。", "pron": "测试长断拍自动重试上限。"}]
+    host_cfg = {"voice": "test", "speed": 1.0, "pause_ms": 160, "target_rms_db": -18.0}
+    out_map, anoms = _synth_speaker_batch(
+        "dawei",
+        items,
+        host_cfg=host_cfg,
+        audio_dir=tmp_path,
+        cache_dir=tmp_path / "cache",
+        omnivoice_python=sys.executable,
+        omnivoice_tts=str(mock_tts),
+        max_retries=2,
+        dead_air_retry_sec=0.7,
+    )
+    # Strictly 1 initial + 2 retries = 3 calls total (never loops forever)
+    assert int(counter_file.read_text()) == 3
+    assert len(anoms) == 1
+    assert anoms[0]["trigger"] == "dead_air"
+    assert anoms[0]["retry_attempts"] == 2
+    assert anoms[0]["adopted_retry"] is True
+    # Best candidate chosen is call 2 (0.78s), NOT call 1 (0.95s) or call 3 (0.82s)
+    assert 0.74 <= out_map["S001"]["max_dead_air_sec"] <= 0.82
+
+
+def test_subtitles_no_short_leading_fragments_or_solo_conjunctions():
+    for sent in (
+        "第一条，把夜间屠宰和耳标核验做成硬联锁。",
+        "第二，定点屠宰厂如果频繁申报病害猪就会引来排查。",
+        "当然，这条补贴方案在财政官员眼里也有明显风险。",
+        "人员上，不能再让同一个兽医常年固定盯同一家厂子。",
+        "而对猪，法律并没有一刀切禁止所有无法站立的猪。",
+    ):
+        parts = split_semantic_clauses(sent, max_len=29)
+        assert len(parts) >= 1
+        assert all(len(p.replace("，", "").replace("。", "")) >= 6 for p in parts), parts
+
+    # Solo `和` / `但` / `而` must not strand at the start of a continuation clause
+    p_conj = split_semantic_clauses("哈尔滨福润食品有限公司，和哈尔滨华康肉制品加工有限责任公司。", max_len=29)
+    assert not any(p.startswith("和") for p in p_conj[1:]), p_conj
+
+
+def test_evidence_offline_fixture_and_mount_pass_visual_gate(tmp_path: Path):
+    from PIL import Image, ImageDraw
+    from citeline.commentary.evidence import (
+        build_evidence_extract_js,
+        capture_official_redline_card,
+        mount_evidence_card,
+    )
+
+    # 1. Verify mounted synthetic screenshot passes visual_gate strictly at 1920x1080
+    shot = Image.new("RGB", (1280, 620), (255, 255, 255))
+    dr = ImageDraw.Draw(shot)
+    dr.rectangle((56, 48, 1224, 52), fill=(220, 226, 234))
+    dr.rectangle((56, 110, 980, 148), fill=(15, 23, 42))
+    dr.rectangle((56, 196, 1180, 230), fill=(30, 41, 59))
+    dr.rectangle((56, 270, 640, 304), fill=(185, 28, 28))
+    dr.rectangle((56, 350, 1140, 384), fill=(30, 41, 59))
+
+    mounted = mount_evidence_card(
+        shot,
+        "来源：模拟官方公告（offline fixture）",
+        title_hint="生猪屠宰管理条例（测试）",
+    )
+    assert mounted.size == (1920, 1080)
+    out_png = tmp_path / "ev_mounted.png"
+    mounted.save(out_png)
+    audit = audit_card(out_png, is_dense_chart=False)
+    assert audit["passed"] is True, audit
+
+    # 2. Offline Playwright file:// fixture (zero network) verifying sidebar/footer filtering
+    js_src = build_evidence_extract_js()
+    assert "sidebar" in js_src and "footer" in js_src and "article" in js_src
+    fixture_html = tmp_path / "mock_official.html"
+    fixture_html.write_text(
+        "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>模拟通报</title></head><body>"
+        "<aside class='sidebar'>右侧广告栏无关内容，包含货值金额15倍。</aside>"
+        "<article class='rm_txt_con'>"
+        "<h1>模拟官方条例公告</h1>"
+        "<p>前导条款说明：定点屠宰企业应当依法接受驻场检疫监督。</p>"
+        "<p>核心罚则条款：货值金额1万元以上的，并处货值金额15倍以上30倍以下的罚款。</p>"
+        "<p>配套条款说明：情节严重的，依法吊销生猪定点屠宰证书。</p>"
+        "</article>"
+        "<footer class='footer copyright'>版权所有 2026 模拟页脚</footer>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    cap_png = tmp_path / "ev_fixture.png"
+    try:
+        ok = capture_official_redline_card(
+            fixture_html.as_uri(),
+            ["并处货值金额15倍以上30倍以下的罚款"],
+            "来源：本地离线夹具",
+            cap_png,
+        )
+        assert ok is True
+        cap_audit = audit_card(cap_png, is_dense_chart=False)
+        assert cap_audit["size"] == "1920x1080"
+        assert cap_audit["passed"] is True, cap_audit
+    except Exception as exc:
+        # Only allow skip if headless Edge binary is genuinely unavailable in test env
+        assert "Executable doesn't exist" in str(exc) or "msedge" in str(exc).lower()
+
+
+def test_renderer_chapter_bar_6_chapters_short_outro_no_clip():
+    from PIL import Image, ImageDraw
+    from citeline.commentary.renderer import _compute_chapter_slots, _fit_chapter_label
+
+    spans = [
+        {"cid": 1, "label": "01 案情与反差", "start": 0.0, "end": 180.0},
+        {"cid": 2, "label": "02 法规与套利", "start": 180.0, "end": 440.0},
+        {"cid": 3, "label": "03 假耳标与时间差", "start": 440.0, "end": 660.0},
+        {"cid": 4, "label": "04 平台哑巴与基层困境", "start": 660.0, "end": 860.0},
+        {"cid": 5, "label": "05 工程防呆与制度补丁", "start": 860.0, "end": 1078.0},
+        {"cid": 6, "label": "06 收尾总结与观察", "start": 1078.0, "end": 1108.0},
+    ]
+    slots = _compute_chapter_slots(spans, 1108.0, bar_w=1920, min_slot_w=140)
+    assert len(slots) == 6
+    assert slots[0][0] == 0 and slots[-1][1] == 1920
+    # Short 30s outro chapter still gets >=140px floor
+    assert (slots[-1][1] - slots[-1][0]) >= 140
+    # Narrow bar edge-case: min_slot_w clamps to bar_w // n_chapters without overflow
+    narrow = _compute_chapter_slots(spans, 1108.0, bar_w=600, min_slot_w=140)
+    assert narrow[0][0] == 0 and narrow[-1][1] == 600
+    assert all((ex - sx) >= 100 for sx, ex in narrow)
+
+    img = Image.new("RGB", (1920, 68), (20, 22, 26))
+    dr = ImageDraw.Draw(img)
+    cache = {}
+    for sp, (sx, ex) in zip(spans, slots):
+        sw = ex - sx
+        txt, fnt, tw, th = _fit_chapter_label(dr, sp["label"], sw, cache)
+        assert tw <= sw - 12 or txt == "…"
+        tx = max(sx + 6.0, min(ex - 6.0 - tw, sx + (sw - tw) / 2.0))
+        assert tx >= sx and (tx + tw) <= ex
+
+
+def test_cover_16x9_and_4x3_safe_box_no_sticker_collision():
+    from citeline.commentary.cover import _compute_cover_text_layout
+
+    l16 = _compute_cover_text_layout("假耳标穿透六道关", "拆解哈尔滨濒死病猪案", "16:9")
+    duo_top_16 = 1080 - l16["duo_bottom"] - l16["duo_h"]
+    assert l16["ty2"] <= l16["safe_bottom"] < duo_top_16
+    assert l16["ty1"] < l16["ty2"]
+
+    # Ultra-long headline auto-shrinks inside frame right margin
+    l16_long = _compute_cover_text_layout("非常长的一行主标题测试防溢出", "非常长的一行副标题用来检验自动缩字号", "16:9")
+    max_right = l16_long["fx"] + l16_long["fw"] - 40
+    est_w2 = len("非常长的一行副标题用来检验自动缩字号") * l16_long["hl2_size"] + l16_long["stroke2"]
+    assert l16_long["tx"] + est_w2 <= max_right + 40
+
+    # 4:3 regression: preserves original positions and stays clear of duo sticker
+    l43 = _compute_cover_text_layout("假耳标穿透六道关", "拆解哈尔滨濒死病猪案", "4:3")
+    duo_top_43 = 1080 - l43["duo_bottom"] - l43["duo_h"]
+    assert l43["ty1"] == 472 and l43["ty2"] == 602
+    assert l43["ty2"] < duo_top_43

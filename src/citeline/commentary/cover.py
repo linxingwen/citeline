@@ -43,6 +43,72 @@ def build_banana_bg_prompt(
     )
 
 
+def _compute_cover_text_layout(
+    hl1: str,
+    hl2: str,
+    aspect_ratio: AspectRatio,
+) -> dict[str, int]:
+    """Compute headline font sizes & coordinates inside a strict safe box clear of the duo sticker."""
+    width, height = RATIO_DIMENSIONS[aspect_ratio]
+    n1 = len(hl1)
+    n2 = len(hl2)
+    letter_spacing = 2
+
+    if aspect_ratio == "16:9":
+        fx, fy, fw, fh = 104, 102, 1712, 876
+        hl1_size = 152 if n1 <= 7 else (138 if n1 == 8 else (124 if n1 <= 10 else 104))
+        hl2_size = 140 if n2 <= 7 else (128 if n2 == 8 else (114 if n2 <= 10 else 96))
+        tx = 205
+        duo_right, duo_bottom, duo_h, duo_max_w = 24, 14, 495, 710
+        host_right, host_bottom, host_h = 34, 14, 560
+        cohost_right, cohost_bottom, cohost_h = 310, 14, 440
+        pill_left, pill_top, pill_font = 48, 80, 56
+        stroke1, stroke2 = 24, 22
+        # Hard vertical safe ceiling above the bottom-right duo avatar sticker (y >= 571)
+        safe_bottom = height - duo_bottom - duo_h - 18  # 553 px
+        ty1 = 408 if hl2 else 510
+        ty2 = min(546, safe_bottom)
+    else:
+        fx, fy, fw, fh = 84, 82, 1272, 916
+        hl1_size = 122 if n1 <= 7 else (110 if n1 == 8 else (98 if n1 <= 10 else 84))
+        hl2_size = 112 if n2 <= 7 else (100 if n2 == 8 else (88 if n2 <= 10 else 76))
+        tx = 138
+        duo_right, duo_bottom, duo_h, duo_max_w = 18, 12, 415, 590
+        host_right, host_bottom, host_h = 20, 12, 445
+        cohost_right, cohost_bottom, cohost_h = 235, 12, 355
+        pill_left, pill_top, pill_font = 36, 68, 48
+        stroke1, stroke2 = 20, 18
+        # Duo sticker occupies y >= 653 on 4:3; keep default ty2=602 safely above it
+        safe_bottom = height - duo_bottom - duo_h - 13  # 640 px
+        ty1 = 472 if hl2 else 530
+        ty2 = min(602, safe_bottom)
+
+    max_text_w = (fx + fw - 40) - tx
+
+    def _fit_size(n: int, base_size: int, stroke: int) -> int:
+        if n <= 0:
+            return base_size
+        est_w = n * base_size + max(0, n - 1) * letter_spacing + stroke
+        if est_w <= max_text_w:
+            return base_size
+        avail = max(120, max_text_w - stroke - max(0, n - 1) * letter_spacing)
+        return max(56, min(base_size, int(avail / n)))
+
+    hl1_size = _fit_size(n1, hl1_size, stroke1)
+    hl2_size = _fit_size(n2, hl2_size, stroke2)
+
+    return {
+        "fx": fx, "fy": fy, "fw": fw, "fh": fh,
+        "hl1_size": hl1_size, "hl2_size": hl2_size,
+        "tx": tx, "ty1": ty1, "ty2": ty2, "safe_bottom": safe_bottom,
+        "pill_left": pill_left, "pill_top": pill_top, "pill_font": pill_font,
+        "duo_right": duo_right, "duo_bottom": duo_bottom, "duo_h": duo_h, "duo_max_w": duo_max_w,
+        "host_right": host_right, "host_bottom": host_bottom, "host_h": host_h,
+        "cohost_right": cohost_right, "cohost_bottom": cohost_bottom, "cohost_h": cohost_h,
+        "stroke1": stroke1, "stroke2": stroke2,
+    }
+
+
 def build_commentary_cover_html(
     primary_headline: str,
     secondary_headline: str = "",
@@ -74,33 +140,15 @@ def build_commentary_cover_html(
     hl2 = secondary_headline.strip()
     safe_badge = html.escape((badge_text or "引线观察").strip())
 
-    n1 = len(hl1)
-    n2 = len(hl2)
-
-    if aspect_ratio == "16:9":
-        fx, fy, fw, fh = 104, 102, 1712, 876
-        hl1_size = 152 if n1 <= 7 else (138 if n1 == 8 else (124 if n1 <= 10 else 104))
-        hl2_size = 140 if n2 <= 7 else (128 if n2 == 8 else (114 if n2 <= 10 else 96))
-        tx = 205
-        ty1 = 475 if hl2 else 555
-        ty2 = 635
-        pill_left, pill_top, pill_font = 48, 80, 56
-        duo_right, duo_bottom, duo_h, duo_max_w = 24, 14, 495, 710
-        host_right, host_bottom, host_h = 34, 14, 560
-        cohost_right, cohost_bottom, cohost_h = 310, 14, 440
-        stroke1, stroke2 = 24, 22
-    else:
-        fx, fy, fw, fh = 84, 82, 1272, 916
-        hl1_size = 122 if n1 <= 7 else (110 if n1 == 8 else (98 if n1 <= 10 else 84))
-        hl2_size = 112 if n2 <= 7 else (100 if n2 == 8 else (88 if n2 <= 10 else 76))
-        tx = 138
-        ty1 = 472 if hl2 else 530
-        ty2 = 602
-        pill_left, pill_top, pill_font = 36, 68, 48
-        duo_right, duo_bottom, duo_h, duo_max_w = 18, 12, 415, 590
-        host_right, host_bottom, host_h = 20, 12, 445
-        cohost_right, cohost_bottom, cohost_h = 235, 12, 355
-        stroke1, stroke2 = 20, 18
+    lay = _compute_cover_text_layout(hl1, hl2, aspect_ratio)
+    fx, fy, fw, fh = lay["fx"], lay["fy"], lay["fw"], lay["fh"]
+    hl1_size, hl2_size = lay["hl1_size"], lay["hl2_size"]
+    tx, ty1, ty2 = lay["tx"], lay["ty1"], lay["ty2"]
+    pill_left, pill_top, pill_font = lay["pill_left"], lay["pill_top"], lay["pill_font"]
+    duo_right, duo_bottom, duo_h, duo_max_w = lay["duo_right"], lay["duo_bottom"], lay["duo_h"], lay["duo_max_w"]
+    host_right, host_bottom, host_h = lay["host_right"], lay["host_bottom"], lay["host_h"]
+    cohost_right, cohost_bottom, cohost_h = lay["cohost_right"], lay["cohost_bottom"], lay["cohost_h"]
+    stroke1, stroke2 = lay["stroke1"], lay["stroke2"]
 
     p1, p2, p3 = _smooth_marker_frame_paths(fx, fy, fw, fh, r=36.0)
 
