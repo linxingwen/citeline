@@ -15,11 +15,12 @@
 3. **两道硬门禁与双循环交接单**：
    - **审稿门禁**：`--stage script` 完成后立即暂停，严禁偷跑配音与渲染；必须同时给出 `strict_editorial_eval` 得分、`review_pack.md`、`handoff/01_script_review.md`（含轮次 diff、`decisions.md` 锁定项与「往期关联纸条」）、`visual_cards` 定义及自动检出的高危读音/选源告警。
    - **交付门禁**：获批后先跑 `--stage audio` 抽听高危读音切片（及 `audio_audit.json` 异常项）；`--stage all` 完成后，**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 `loudness_audit`（EBU R128 响度值）**并附上 `handoff/02_video_review.md`（A 栏审画面、B 栏 30 秒人耳抽听表），`visual_audit.passed` 不为 `true` 严禁宣称完成。
+   - **《引线观察》对应门禁**：按其 Skill 执行 `fact_gate`、`visual_gate`、`render_audit.json` 及 `commentary` 专属交接单（`handoff/01`–`03` + `decisions.md`）。
 
 ### 模式二：集中维护模式（仅当用户明确要求“修 bug / 执行工程工单 / 重构”时进入）
 1. 读取 `data/bugs_todo.md` 或工单在独立分支做最小范围改动，禁止无故重构无关模块。
 2. 每修复一条真实脏文本/错音/视觉 bug，必须补写入 `tests/` 回归单测，**严禁为过测放宽既有断言或门禁**，全量 `.venv\Scripts\python.exe -m pytest -q` 通过后，运行 `citeline handoff audit --base main --head HEAD --out <path>` 生成 `04_code_audit.md` 验收单供独立复核，确认后再合并回 `main`。
-3. **特性冻结（Feature Freeze）模块**：`src/citeline/studio/`（本地 Web 审片台）与 `evidence_shot.py` 内旧版 `live_web` 实时网页裁切分支当前处于**维护冻结**——保留代码不删，日常引擎迭代默认不触碰，待主干稳定后再择期专项同步。
+3. **特性冻结（Feature Freeze）与只读验效样本**：`src/citeline/studio/`（本地 Web 审片台）与 `evidence_shot.py` 内旧版 `live_web` 实时网页裁切分支处于**维护冻结**——保留代码不删，日常引擎迭代默认不触碰。`data/studio_episodes/yinxian7/` 与 `data/commentary/ep01_consumption_tax/` 为**只读验效样本**——严禁写入或覆盖，仅允许只读回放。
 
 ## 3. 全局不可违背红线
 - **零外部云端 LLM 与闭卷核验**：《引线简报》选品、核验、撰稿与分镜全程由当前对话主模型闭卷完成，严禁调用云端 DeepSeek 等外部 LLM API；`ArchiveStore` 已归档文件只读不可修改。
