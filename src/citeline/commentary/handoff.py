@@ -157,6 +157,12 @@ def _clean_for_ngram(text: str) -> str:
 
     body = strip_script_anchors(_strip_references_section(text))
     body = re.sub(r"\[\d+\]|\*\*(?:[^*]+)\*\*：|#.*", "", body)
+    # Strip fixed show intro/outro sentences BEFORE n-gram slicing so shifted windows don't leak in
+    body = re.sub(
+        r"各位观众好[，,、\s]*欢迎收看《?引线观察》?[。！!\s]*|本期《?引线观察》?就到这里[，,、\s]*我们下期见[。！!\s]*",
+        "",
+        body,
+    )
     return re.sub(r"[^\u4e00-\u9fff]", "", body)
 
 
