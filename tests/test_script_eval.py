@@ -542,3 +542,71 @@ def test_eval_blocking_gates_and_non_blocking_review_warnings(tmp_path) -> None:
     assert not any("弱信源复核提示" in iss for iss in rep.blocking_issues)
     assert any("口径复核提示" in iss for iss in rep.all_issues)
     assert not any("口径复核提示" in iss for iss in rep.blocking_issues)
+
+
+def test_review_pack_excerpt_dedup_quote_boundary_and_multisource(tmp_path) -> None:
+    from datetime import timezone
+    from citeline.produce.scriptwriter import _locate_source_excerpt, write_review_pack
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    # 1. Closing quote must never be stranded at the start of the next excerpt
+    raw_quote = "前一句结束于此。“买车的时候是鸿蒙智行，出了问题就是江淮汽车。”他写道：下一句解释权责。"
+    ex_q = _locate_source_excerpt(raw_quote, "下一句解释权责", highlight_quote=None)
+    assert not ex_q.startswith("”"), f"orphan closing quote: {ex_q}"
+
+    # 2. Highlight branch must choose nearest period over distant newline (no header drag-in)
+    raw_hl = "大标题一行\n导语内容说明。这是需要高亮的核心句。后文还有其他内容。"
+    ex_hl = _locate_source_excerpt(raw_hl, "core", highlight_quote="这是需要高亮的核心句。")
+    assert "大标题一行" not in ex_hl
+    assert "\n" not in ex_hl
+    assert "**这是需要高亮的核心句。**" in ex_hl
+
+    # 3. Same-article non-highlight groups must deduplicate rather than repeating the lead verbatim
+    raw_dup = (
+        "2020年12月18日，商务部发布公告，对美韩欧征收反倾销税5年，美国214.9%—222.0%，韩国12.5%—24.5%，欧盟14.7%—31.7%。\n"
+        "2025年12月19日发起期终复审，2026年12月20日起继续征收5年。"
+    )
+    used: set[str] = set()
+    e1 = _locate_source_excerpt(raw_dup, "2020年实施反倾销税，美国公司214.9%至222.0%，韩国12.5%至24.5%", used_chunks=used)
+    e2 = _locate_source_excerpt(raw_dup, "2025年12月发起期终复审，2026年12月继续征收5年", used_chunks=used)
+    assert e1 != e2
+
+    # 4. Multi-source tts_group must preserve BOTH citations instead of grp[0]-only drop
+    store = ArchiveStore(tmp_path / "p03_arch")
+    it1 = UnifiedItem.create(
+        channel=Channel.NEWS_APP, actor_level=ActorLevel.LOCAL_MEDIA, source_name="新京报",
+        published_at=datetime(2026, 12, 19, tzinfo=timezone.utc), collected_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        url="https://example.com/1", title="甲", raw_text="新京报消息，甲事件发生于12月19日，涉及金额100万元。",
+    )
+    it2 = UnifiedItem.create(
+        channel=Channel.NEWS_APP, actor_level=ActorLevel.LOCAL_MEDIA, source_name="界面新闻",
+        published_at=datetime(2026, 12, 19, tzinfo=timezone.utc), collected_at=datetime(2026, 12, 19, tzinfo=timezone.utc),
+        url="https://example.com/2", title="乙", raw_text="界面新闻补充，乙方面回应称正在核查处理中。",
+    )
+    store.save(it1)
+    store.save(it2)
+    brief = InvestigationBrief(topic_id="t1", title="多源归因测试", claims=[_make_claim("C1", "测试。")])
+    script = VideoScript(
+        topic_id="ep_p03",
+        title="溯源测试",
+        chapters=[ChapterSpec(chapter_id="ep_t1", label="溯源测试", title=brief.title)],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                evidence_item_id=it1.item_id, source_name="新京报",
+                display_text="甲事件涉及金额100万元。", spoken_text="甲事件涉及金额一百万元。",
+            ),
+            ScriptLine(
+                line_id=1, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                evidence_item_id=it2.item_id, source_name="界面新闻",
+                highlight_quote="乙方面回应称正在核查处理中。",
+                display_text="乙方面回应称正在核查处理中。", spoken_text="乙方面回应称正在核查处理中。",
+            ),
+        ],
+    )
+    rp = write_review_pack(script, [(brief, store)], tmp_path / "review_pack.md")
+    txt = rp.read_text(encoding="utf-8")
+    assert "[1]" in txt and "[2]" in txt
+    assert "新京报" in txt and "界面新闻" in txt
+    assert "**乙方面回应称正在核查处理中。**" in txt

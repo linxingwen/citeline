@@ -2941,7 +2941,16 @@ def audit_audio_wpm(
     }
 
 
-def _locate_source_excerpt(raw_text: str, spoken_segment: str, highlight_quote: Optional[str] = None) -> str:
+_CLOSING_QUOTE_CHARS = "”’）」』》】\"'"
+
+
+def _locate_source_excerpt(
+    raw_text: str,
+    spoken_segment: str,
+    highlight_quote: Optional[str] = None,
+    *,
+    used_chunks: Optional[set[str]] = None,
+) -> str:
     """Locate the exact matching paragraph/sentence slice in raw_text for a spoken segment."""
     clean_raw = (raw_text or "").strip()
     if not clean_raw:
@@ -2952,25 +2961,51 @@ def _locate_source_excerpt(raw_text: str, spoken_segment: str, highlight_quote: 
         if idx != -1:
             start = max(0, idx - 45)
             end = min(len(clean_raw), idx + len(q) + 55)
-            if start > 0:
-                for sep in ("\n", "。", "！", "？"):
-                    pos = clean_raw.rfind(sep, 0, idx)
-                    if pos != -1 and pos >= start - 40:
-                        start = pos + 1
-                        break
+            # Pick the CLOSEST sentence/paragraph boundary on the left (never let distant \n or title lines drag in)
+            left_candidates = [
+                pos for sep in ("\n", "。", "！", "？")
+                if (pos := clean_raw.rfind(sep, 0, idx)) != -1 and pos >= max(0, start - 40)
+            ]
+            if left_candidates:
+                best_left = max(left_candidates)
+                start = best_left + 1
+                while start < idx and clean_raw[start] in _CLOSING_QUOTE_CHARS + " \t":
+                    start += 1
             if end < len(clean_raw):
-                for sep in ("\n", "。", "！", "？"):
-                    pos = clean_raw.find(sep, idx + len(q))
-                    if pos != -1 and pos <= end + 60:
-                        end = pos + 1
-                        break
-            excerpt = clean_raw[start:end].strip()
+                right_candidates = [
+                    pos for sep in ("\n", "。", "！", "？")
+                    if (pos := clean_raw.find(sep, idx + len(q))) != -1 and pos <= end + 60
+                ]
+                if right_candidates:
+                    best_right = min(right_candidates)
+                    end = best_right + (0 if clean_raw[best_right] == "\n" else 1)
+                    while end < len(clean_raw) and clean_raw[end] in _CLOSING_QUOTE_CHARS:
+                        end += 1
+            excerpt = re.sub(r"\s*\n+\s*", " ", clean_raw[start:end].strip())
+            if used_chunks is not None:
+                used_chunks.add(excerpt[:80])
             return excerpt.replace(q, f"**{q}**", 1)
 
-    # Split raw_text into sentence-like chunks and pick best overlap with spoken_segment
-    chunks = [c.strip() for c in re.split(r"(?<=[。！？\n])", clean_raw) if len(c.strip()) >= 8]
-    if not chunks:
-        return clean_raw[:220]
+    # Split into paragraphs first so short-chunk padding never crosses into unrelated subtopics
+    paras = [p.strip() for p in re.split(r"\n+", clean_raw) if p.strip()]
+    chunk_records: list[tuple[int, str]] = []
+    for p_idx, para in enumerate(paras):
+        # Keep closing quotes attached to the sentence they terminate (fixes orphan leading ”他写道：)
+        for part in re.split(r"(?<=[。！？])(?![”’）」』》】\"'])", para):
+            s = part.strip()
+            if len(s) >= 8:
+                chunk_records.append((p_idx, s))
+    if not chunk_records:
+        return re.sub(r"\s*\n+\s*", " ", clean_raw)[:220]
+
+    def _num_weight(tok: str) -> float:
+        if "." in tok:
+            return 4.5
+        if len(tok) == 4 and tok[:2] in ("18", "19", "20"):
+            return 0.6
+        if len(tok) <= 2:
+            return 0.5
+        return 3.5
 
     seg_nums = set(re.findall(r"\d+(?:\.\d+)?", spoken_segment))
     seg_clean = re.sub(r"[\s，。、；：！？“”‘’《》()（）]", "", spoken_segment)
@@ -2978,22 +3013,26 @@ def _locate_source_excerpt(raw_text: str, spoken_segment: str, highlight_quote: 
 
     best_idx = 0
     best_score = -1.0
-    for i, ch in enumerate(chunks):
+    for i, (_p_idx, ch) in enumerate(chunk_records):
         ch_nums = set(re.findall(r"\d+(?:\.\d+)?", ch))
-        num_hit = len(seg_nums & ch_nums)
+        num_score = sum(_num_weight(n) for n in (seg_nums & ch_nums))
         ch_clean = re.sub(r"[\s，。、；：！？“”‘’《》()（）]", "", ch)
         ch_bi = {ch_clean[j : j + 2] for j in range(max(0, len(ch_clean) - 1))}
         bi_hit = len(seg_bi & ch_bi)
-        score = num_hit * 4.0 + bi_hit * 0.6
+        score = num_score + bi_hit * 0.6
+        if used_chunks is not None and (ch[:80] in used_chunks or any(ch[:40] in u for u in used_chunks)):
+            score *= 0.25
         if score > best_score:
             best_score = score
             best_idx = i
 
     if best_score <= 0:
-        return chunks[0][:220]
-    picked = chunks[best_idx]
-    if len(picked) < 55 and best_idx + 1 < len(chunks):
-        picked = picked + " " + chunks[best_idx + 1]
+        return chunk_records[0][1][:220]
+    best_p, picked = chunk_records[best_idx]
+    if len(picked) < 55 and best_idx + 1 < len(chunk_records) and chunk_records[best_idx + 1][0] == best_p:
+        picked = picked + " " + chunk_records[best_idx + 1][1]
+    if used_chunks is not None:
+        used_chunks.add(picked[:80])
     return picked[:260]
 
 
@@ -3088,8 +3127,8 @@ def write_review_pack(
         body_parts: list[str] = []
         refs: list[str] = []
         ref_idx = 0
+        used_chunks_by_item: dict[str, set[str]] = {}
         for grp in groups:
-            first = grp[0]
             parts: list[str] = []
             for x in grp:
                 dt = (x.display_text or "").strip()
@@ -3101,26 +3140,60 @@ def write_review_pack(
             text = "".join(parts).strip()
             if not text:
                 continue
-            if first.shot_type == "host_center":
+            non_host = [x for x in grp if x.shot_type != "host_center"]
+            if not non_host:
                 body_parts.append(text)
                 continue
 
-            item = _get_item(ch.chapter_id, first.evidence_item_id)
-            if item is not None:
+            # Collect distinct (evidence_item_id, highlight_quote) pairs across ALL lines in the group (never grp[0]-only)
+            ev_entries: list[tuple[str, Optional[str], str]] = []
+            seen_ev: set[tuple[str, str]] = set()
+            by_eid_idx: dict[str, int] = {}
+            for x in non_host:
+                if not x.evidence_item_id:
+                    continue
+                hq = (x.highlight_quote or "").strip() or None
+                if x.evidence_item_id in by_eid_idx and hq is None:
+                    continue
+                if x.evidence_item_id in by_eid_idx and ev_entries[by_eid_idx[x.evidence_item_id]][1] is None:
+                    prev_eid, _, _ = ev_entries[by_eid_idx[x.evidence_item_id]]
+                    ev_entries[by_eid_idx[x.evidence_item_id]] = (prev_eid, hq, x.shot_type)
+                    seen_ev.add((prev_eid, hq or ""))
+                    continue
+                ekey = (x.evidence_item_id, hq or "")
+                if ekey in seen_ev:
+                    continue
+                seen_ev.add(ekey)
+                by_eid_idx.setdefault(x.evidence_item_id, len(ev_entries))
+                ev_entries.append((x.evidence_item_id, hq, x.shot_type))
+
+            tags: list[str] = []
+            from citeline.produce.evidence_shot import clean_media_source_name
+
+            for eid, hq, stype in ev_entries:
+                item = _get_item(ch.chapter_id, eid)
+                if item is None:
+                    continue
                 ref_idx += 1
                 tag = f"[{ref_idx}]"
-                # Insert superscript-style marker neatly before terminal punctuation or at end
-                if text[-1] in "。！？":
-                    body_parts.append(f"{text[:-1]}{tag}{text[-1]}")
-                else:
-                    body_parts.append(f"{text}{tag}。")
-                from citeline.produce.evidence_shot import clean_media_source_name
-
+                tags.append(tag)
                 src = clean_media_source_name(item.source_name or "公开信源")
                 pub = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
-                excerpt = _locate_source_excerpt(item.raw_text or "", text, first.highlight_quote)
-                shot_note = " · 红线卡" if first.shot_type == "editorial_clipping" else ""
+                used_set = used_chunks_by_item.setdefault(eid, set())
+                excerpt = _locate_source_excerpt(item.raw_text or "", text, hq, used_chunks=used_set)
+                shot_note = " · 红线卡" if stype == "editorial_clipping" and hq else ""
                 refs.append(f"- `{tag}` **[{src} · {pub}]({item.url})**{shot_note}：{excerpt}")
+
+            if tags:
+                tag_str = "".join(tags)
+                if text[-1] in "。！？":
+                    body_parts.append(f"{text[:-1]}{tag_str}{text[-1]}")
+                elif len(text) >= 2 and text[-1] in _CLOSING_QUOTE_CHARS and text[-2] in "。！？":
+                    body_parts.append(f"{text[:-2]}{tag_str}{text[-2:]}")
+                elif text[-1] in _CLOSING_QUOTE_CHARS:
+                    body_parts.append(f"{text}{tag_str}。")
+                else:
+                    body_parts.append(f"{text}{tag_str}。")
             else:
                 body_parts.append(text)
 
