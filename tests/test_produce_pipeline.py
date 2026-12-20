@@ -550,7 +550,7 @@ chunks = []
 cur = 0.0
 for idx, ln in enumerate(lines):
     n = int(sr * dur_per)
-    chunks.append(b"\\x01\\x00" * n)
+    chunks.append(b"\\x00\\x10" * n)
     sents.append({"a": cur, "b": cur + dur_per, "text": ln.split("||")[0].strip()})
     cur += dur_per
     if idx < len(lines) - 1:

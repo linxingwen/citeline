@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -2969,6 +2970,11 @@ def synthesize_voiceover(
                 _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
                 return out_audio_path, timeline_path
 
+            from citeline.produce.audio_audit import detect_audio_dropout
+
+            ephemeral_pcm: dict[str, tuple[int, int, int, bytes]] = {}
+            audit_warnings: list[dict[str, Any]] = []
+
             for (key, disp_u, spk_u), sent in zip(missing_unique, sents):
                 a_idx = max(0, int(round(float(sent["a"]) * sr)))
                 b_idx = min(total_samples, int(round(float(sent["b"]) * sr)))
@@ -2976,13 +2982,25 @@ def synthesize_voiceover(
                     b_idx = min(total_samples, a_idx + max(1, int(0.05 * sr)))
                 slice_bytes = raw_bytes[a_idx * frame_bytes : b_idx * frame_bytes]
 
-                # Guard against anomalous TTS speaking rate (swallowed words or runaway silence)
+                # Guard against anomalous TTS speaking rate or abnormal interior RMS dead-air dropout
                 cn_count = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_u))
                 dur_sec = max(0.05, (b_idx - a_idx) / max(1, sr))
                 cps = cn_count / dur_sec
-                if cn_count >= 10 and (cps < 2.1 or cps > 8.5):
-                    best_bytes = slice_bytes
-                    best_err = abs(cps - 4.6)
+                rate_bad = cn_count >= 10 and (cps < 2.1 or cps > 8.5)
+                drop_info = detect_audio_dropout((nch, sw, sr, slice_bytes), spk_u)
+                drop_bad = bool(drop_info.get("flagged"))
+
+                def _cand_rank(c_cps: float, c_drop: dict[str, Any]) -> tuple[int, float, float]:
+                    c_rate_ok = 0 if not (cn_count >= 10 and (c_cps < 2.1 or c_cps > 8.5)) else 1
+                    c_drop_ok = 0 if not c_drop.get("flagged") else 1
+                    return (c_rate_ok + c_drop_ok, float(c_drop.get("excess_dead_air_sec") or 0.0), abs(c_cps - 4.6))
+
+                best_bytes = slice_bytes
+                best_cps = cps
+                best_drop = drop_info
+                best_rank = _cand_rank(cps, drop_info)
+
+                if rate_bad or drop_bad:
                     for retry_i in range(2):
                         r_txt = tmp_root / f"retry_{key}_{retry_i}.txt"
                         r_wav = tmp_root / f"retry_{key}_{retry_i}.wav"
@@ -2994,19 +3012,65 @@ def synthesize_voiceover(
                             if rpcm is not None:
                                 rnch, rsw, rsr, rbytes = rpcm
                                 if (rnch, rsw, rsr) == (nch, sw, sr):
+                                    # Trim retry audio by r_tl [a, b] instead of keeping leading/trailing silence
+                                    try:
+                                        r_tl_obj = json.loads(r_tl.read_text(encoding="utf-8"))
+                                        r_sents = r_tl_obj.get("sentences") or []
+                                        if r_sents:
+                                            r_tot = len(rbytes) // frame_bytes
+                                            ra = max(0, int(round(float(r_sents[0]["a"]) * rsr)))
+                                            rb = min(r_tot, int(round(float(r_sents[0]["b"]) * rsr)))
+                                            if rb > ra:
+                                                rbytes = rbytes[ra * frame_bytes : rb * frame_bytes]
+                                    except Exception:
+                                        pass
                                     rdur = max(0.05, (len(rbytes) // frame_bytes) / max(1, sr))
                                     rcps = cn_count / rdur
-                                    rerr = abs(rcps - 4.6)
-                                    if rerr < best_err:
-                                        best_err = rerr
+                                    rdrop = detect_audio_dropout((rnch, rsw, rsr, rbytes), spk_u)
+                                    rrank = _cand_rank(rcps, rdrop)
+                                    if rrank < best_rank:
+                                        best_rank = rrank
                                         best_bytes = rbytes
-                                    if 2.1 <= rcps <= 8.5:
+                                        best_cps = rcps
+                                        best_drop = rdrop
+                                    if rrank[0] == 0:
                                         break
                         except Exception:
                             break
                     slice_bytes = best_bytes
 
-                _write_pcm_wav(effective_cache / f"{key}.wav", nch, sw, sr, slice_bytes)
+                still_severe = cn_count >= 10 and (best_cps < 1.2 or best_cps > 12.0)
+                still_flagged = bool(best_drop.get("flagged")) or (cn_count >= 10 and (best_cps < 2.1 or best_cps > 8.5))
+                if still_flagged:
+                    warn_item = {
+                        "key": key,
+                        "text": disp_u[:40],
+                        "cps": round(best_cps, 2),
+                        "dropout": best_drop,
+                        "cached": False,
+                    }
+                    audit_warnings.append(warn_item)
+                    print(
+                        f"[produce][WARN] TTS 切片异常（未写入永久缓存，下次将自动重试）key={key} cps={best_cps:.2f} "
+                        f"dropout={best_drop.get('reason') or 'none'} text={disp_u[:28]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if (not still_severe) and (not best_drop.get("flagged")) and len(slice_bytes) > 0:
+                    _write_pcm_wav(effective_cache / f"{key}.wav", nch, sw, sr, slice_bytes)
+                else:
+                    ephemeral_pcm[key] = (nch, sw, sr, slice_bytes)
+
+            audit_path = out_audio_path.parent / "audio_audit.json"
+            try:
+                audit_path.write_text(
+                    json.dumps({"flagged_count": len(audit_warnings), "items": audit_warnings}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+    else:
+        ephemeral_pcm = {}
 
     # Stitch all cached utterances in exact order with pause_ms silence
     if entries:
@@ -3016,7 +3080,7 @@ def synthesize_voiceover(
         cursor_samples = 0
 
         for idx, (key, (disp, _)) in enumerate(zip(keys, entries)):
-            pcm = _read_pcm_wav(effective_cache / f"{key}.wav")
+            pcm = ephemeral_pcm.get(key) if key in ephemeral_pcm else _read_pcm_wav(effective_cache / f"{key}.wav")
             if pcm is None:
                 _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
                 return out_audio_path, timeline_path

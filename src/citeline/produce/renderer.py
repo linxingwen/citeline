@@ -395,6 +395,7 @@ def build_render_manifest(
                     {
                         "i": sub_idx,
                         "text": ln.display_text,
+                        "spoken_text": ln.spoken_text or ln.display_text,
                         "a": round(cursor, 3),
                         "b": seg_end,
                         "chapter_id": ln.chapter_id,
@@ -424,6 +425,7 @@ def build_render_manifest(
             {
                 "i": sub_idx,
                 "text": s["text"],
+                "spoken_text": (ln.spoken_text or ln.display_text) if ln else s["text"],
                 "a": a_ts,
                 "b": b_ts,
                 "chapter_id": ln.chapter_id if ln else script.chapters[0].chapter_id,

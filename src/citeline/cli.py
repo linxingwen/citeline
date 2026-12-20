@@ -2060,16 +2060,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not getattr(args, "no_align_whisper", False):
             try:
-                from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
+                from citeline.produce.subtitle_align import align_manifest_subtitles
 
-                manifest, align_stats = align_manifest_subtitles_with_whisper(
+                manifest, align_stats = align_manifest_subtitles(
                     manifest,
                     vo_wav,
                     model_size=getattr(args, "whisper_model", "base") or "base",
                 )
                 if align_stats.get("aligned"):
                     print(
-                        f"[produce] Faster-Whisper 字幕精对齐完成：{align_stats.get('adjusted_groups', 0)} 组 / "
+                        f"[produce] 字幕精对齐完成（{align_stats.get('backend', 'auto')}）：{align_stats.get('adjusted_groups', 0)} 组 / "
                         f"{align_stats.get('words_detected', 0)} 词（{align_stats.get('device', 'cpu')}）。",
                         file=sys.stderr,
                         flush=True,
