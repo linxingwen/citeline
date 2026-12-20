@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import tempfile
@@ -10,6 +11,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 DEFAULT_QWEN3_ALIGNER_MODEL = "Qwen/Qwen3-ForcedAligner-0.6B"
+_DEFAULT_PRON_YAML = Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
+_JIEBA_READY = False
+_JIEBA_EXTRA_ADDED: set[str] = set()
 
 
 def _sanitize_aligned_words(
@@ -270,23 +274,76 @@ def align_manifest_subtitles_with_whisper(
 
 _PROSODY_PUNCT_RE = re.compile(r"[，。；：？！、（）()“”‘’《》【】「」『』—\-,.!?;:\s]")
 _FUNCTION_BOUNDARY_CHARS = set("的了是在但而且却就也都还并被把对向给为着过呢吗吧和与或这那其于之以")
+_PURE_CJK_WORD_RE = re.compile(r"^[\u4e00-\u9fff]{2,}$")
+
+
+def _load_pron_dict_words(pron_yaml_path: Optional[Path] = None) -> list[str]:
+    """Load multi-char pure-CJK terms from `config/tts_pronunciation.yaml` for custom jieba dict."""
+    p = pron_yaml_path or _DEFAULT_PRON_YAML
+    if not p.is_file():
+        return []
+    try:
+        import yaml
+
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return []
+    words: list[str] = []
+    repl = data.get("replacements") or {}
+    if isinstance(repl, dict):
+        for k in repl.keys():
+            w = str(k).strip()
+            if _PURE_CJK_WORD_RE.match(w):
+                words.append(w)
+    for item in data.get("watchwords") or []:
+        w = str(item).strip()
+        if _PURE_CJK_WORD_RE.match(w):
+            words.append(w)
+    return words
+
+
+def _ensure_jieba_dict(
+    extra_words: Optional[list[str]] = None,
+    *,
+    pron_yaml_path: Optional[Path] = None,
+) -> Any:
+    """Lazily initialize `jieba` with custom pronunciation-dict words; return module or None."""
+    global _JIEBA_READY
+    try:
+        import jieba  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    if not _JIEBA_READY:
+        jieba.setLogLevel(logging.WARNING)
+        for w in _load_pron_dict_words(pron_yaml_path):
+            jieba.add_word(w, freq=10000)
+            _JIEBA_EXTRA_ADDED.add(w)
+        _JIEBA_READY = True
+    if extra_words:
+        for raw in extra_words:
+            w = str(raw or "").strip()
+            if _PURE_CJK_WORD_RE.match(w) and w not in _JIEBA_EXTRA_ADDED:
+                jieba.add_word(w, freq=10000)
+                _JIEBA_EXTRA_ADDED.add(w)
+    return jieba
 
 
 def detect_intraword_prosody_splits(
     full_text: str,
     aligned_words: list[tuple[str, float, float]],
     *,
-    gap_threshold_sec: float = 0.18,
+    gap_threshold_sec: float = 0.14,
     high_gap_sec: float = 0.30,
+    extra_words: Optional[list[str]] = None,
+    pron_yaml_path: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
-    """Detect abnormal mid-word silences from Qwen3 character-level timestamps (pure stdlib).
+    """Detect abnormal mid-word silences from Qwen3 character-level timestamps.
 
-    Rules to suppress false positives:
-    - Any pair separated by punctuation in `full_text` is skipped.
-    - For moderate gaps (`gap_threshold_sec < gap < high_gap_sec`), skip pairs where
-      either side is a common function/clause-boundary character so B-column alerts stay
-      focused on high-confidence intra-word breaks (e.g. `归病|害猪`, `转移支付|直达`).
-    - Gaps `>= high_gap_sec` with no punctuation are always reported.
+    When `jieba` is available (default dependency), tokenizes `full_text` with custom
+    terms from `config/tts_pronunciation.yaml` loaded into the dictionary, and reports
+    a split **only** when two strictly adjacent CJK characters (`p2 == p1 + 1`) fall
+    inside the exact same multi-char `jieba` word span with `gap > gap_threshold_sec`.
+    Falls back cleanly to the pure-stdlib no-punctuation heuristic if `jieba` is missing.
     """
     src = str(full_text or "")
     if not src or len(aligned_words) < 2:
@@ -322,6 +379,16 @@ def detect_intraword_prosody_splits(
         else:
             src_pos.append(-1)
 
+    jb = _ensure_jieba_dict(extra_words=extra_words, pron_yaml_path=pron_yaml_path)
+    char_to_word: Optional[dict[int, tuple[int, int, str]]] = None
+    if jb is not None:
+        char_to_word = {}
+        for word, w_start, w_end in jb.tokenize(src):
+            if w_end - w_start >= 2 and _PURE_CJK_WORD_RE.match(word):
+                span_info = (w_start, w_end, word)
+                for pos in range(w_start, w_end):
+                    char_to_word[pos] = span_info
+
     alerts: list[dict[str, Any]] = []
     for i in range(len(char_items) - 1):
         ch1, _, e1 = char_items[i]
@@ -329,21 +396,31 @@ def detect_intraword_prosody_splits(
         gap = s2 - e1
         if gap <= gap_threshold_sec:
             continue
-        # Require both characters to be CJK for intra-word Chinese split checks
         if not ("\u4e00" <= ch1 <= "\u9fff" and "\u4e00" <= ch2 <= "\u9fff"):
             continue
         p1, p2 = src_pos[i], src_pos[i + 1]
         if p1 == -1 or p2 == -1 or p2 <= p1:
             continue
-        between = src[p1 + 1 : p2]
-        if _PROSODY_PUNCT_RE.search(between):
-            continue
-        if gap < high_gap_sec and (ch1 in _FUNCTION_BOUNDARY_CHARS or ch2 in _FUNCTION_BOUNDARY_CHARS):
-            continue
+        if char_to_word is not None:
+            if p2 != p1 + 1:
+                continue
+            w1 = char_to_word.get(p1)
+            w2 = char_to_word.get(p2)
+            if w1 is None or w1 != w2:
+                continue
+            word_hit = w1[2]
+        else:
+            between = src[p1 + 1 : p2]
+            if _PROSODY_PUNCT_RE.search(between):
+                continue
+            if gap < high_gap_sec and (ch1 in _FUNCTION_BOUNDARY_CHARS or ch2 in _FUNCTION_BOUNDARY_CHARS):
+                continue
+            word_hit = ""
         left = "".join(c[0] for c in char_items[max(0, i - 2) : i + 1])
         right = "".join(c[0] for c in char_items[i + 1 : min(len(char_items), i + 4)])
         alerts.append(
             {
+                "word": word_hit,
                 "left": left,
                 "right": right,
                 "snippet": f"{left}|{right}",

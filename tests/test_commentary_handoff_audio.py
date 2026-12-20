@@ -459,3 +459,38 @@ def test_commentary_handoff_strips_refs_detects_cliches_and_denoises_b_column(tm
     assert "句内劈词" in t2 and "归病" in t2
     assert "胴体" in t2 and "00:01" in t2
 
+
+def test_clean_for_ngram_prevents_cross_number_gluing(tmp_path: Path) -> None:
+    from citeline.commentary.handoff import _clean_for_ngram, _scan_cross_episode_cliches
+
+    sample = "货值15万元到30万元，约200元，也就是一半，每斤10元；以上的标准。这就是最典型的结构漏洞。"
+    cleaned = _clean_for_ngram(sample)
+    segs = [s for s in cleaned.split("\n") if s]
+    assert len(segs) >= 5
+    assert not any("万元到万元" in s for s in segs)
+    assert not any("元也就是" in s for s in segs)
+    assert not any("元以上的" in s for s in segs)
+    assert any("最典型的结构漏洞" in s for s in segs)
+
+    root = tmp_path / "commentary"
+    ep_prev = root / "ep_prev"
+    ep_curr = root / "ep_curr"
+    ep_prev.mkdir(parents=True)
+    ep_curr.mkdir(parents=True)
+    (ep_prev / "script_final_deai.md").write_text(
+        "**大维**：货值15万元到30万元，约200元，也就是一半，每斤10元；以上的标准。"
+        "这就是最典型的结构漏洞，最典型的结构漏洞。\n",
+        encoding="utf-8",
+    )
+    (ep_curr / "script_final_deai.md").write_text(
+        "**大维**：货值10万元到20万元，约100元，也就是一半，每斤50元；以上的标准。"
+        "这就是最典型的结构漏洞。\n",
+        encoding="utf-8",
+    )
+    out = _scan_cross_episode_cliches((ep_curr / "script_final_deai.md").read_text(encoding="utf-8"), ep_curr)
+    assert "万元到万元" not in out
+    assert "元也就是" not in out
+    assert "元以上的" not in out
+    assert "最典型的结构" in out or "结构漏洞" in out
+
+
