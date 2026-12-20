@@ -1666,6 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
                         existing_vo_path,
                         briefs_and_stores=briefs_and_stores,
                         allow_ugc_sources=args.allow_ugc_sources,
+                        pronunciation_dict_path=profile.pronunciation_dict_path,
                     )
                     print("[produce] 已按 --import-vo 将 vo_lines.txt 反向同步至 script.json。", file=sys.stderr, flush=True)
                 reused_existing = True
@@ -1932,6 +1933,38 @@ def main(argv: list[str] | None = None) -> int:
                     print(json.dumps(bad_tts, ensure_ascii=False))
                     return 2
             wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
+            from citeline.produce.scriptwriter import (
+                _parse_vo_lines,
+                _tts_utterance_key,
+                apply_tts_pronunciation_map,
+                load_tts_pronunciation_map,
+            )
+
+            eff_voice = args.voice or profile.tts_voice
+            pron_map_audio = load_tts_pronunciation_map(profile.pronunciation_dict_path)
+            vo_parsed = _parse_vo_lines(vo_lines_path)
+            cache_root = vo_wav.parent / "tts_cache"
+            high_risk_wavs: list[dict[str, Any]] = []
+            for finding in eval_report.high_risk_pronunciations:
+                m_g = re.match(r"^\[g=(\d+)\]", finding)
+                gid = int(m_g.group(1)) if m_g else -1
+                wav_p_str = ""
+                exists = False
+                if 0 <= gid < len(vo_parsed):
+                    _, raw_spk = vo_parsed[gid]
+                    eff_spk = apply_tts_pronunciation_map(raw_spk, pronunciation_map=pron_map_audio)
+                    key = _tts_utterance_key(eff_voice, profile.tts_speed, eff_spk)
+                    cand_wav = cache_root / f"{key}.wav"
+                    wav_p_str = str(cand_wav)
+                    exists = cand_wav.is_file()
+                high_risk_wavs.append(
+                    {
+                        "group": gid,
+                        "finding": finding,
+                        "wav_path": wav_p_str,
+                        "exists": exists,
+                    }
+                )
             print(
                 json.dumps(
                     {
@@ -1942,6 +1975,7 @@ def main(argv: list[str] | None = None) -> int:
                         "timeline": str(timeline_path),
                         "eval_score": eval_report.total_score,
                         "wpm_audit": wpm_audit,
+                        "high_risk_pronunciation_wavs": high_risk_wavs,
                     },
                     ensure_ascii=False,
                 )

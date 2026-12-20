@@ -1992,6 +1992,89 @@ def test_p0_followup_skip_approval_still_blocks_and_skip_tts_text_fingerprint(tm
     assert p_fp["mismatch_indices"] == [0]
 
 
+def test_p1_1_normalize_spoken_text_and_audio_high_risk_wavs(tmp_path: Path, monkeypatch, capsys) -> None:
+    import citeline.produce.scriptwriter as sw_mod
+    from citeline.produce.script_eval import _scan_high_risk_pronunciations
+    from citeline.produce.scriptwriter import (
+        ScriptLine,
+        VideoScript,
+        _normalize_spoken_text,
+        _tts_utterance_key,
+        apply_tts_pronunciation_map,
+        load_tts_pronunciation_map,
+    )
+
+    # 1. Trailing zero, thousands comma, negative/range, SI units, >=9-digit 亿, quote strip
+    assert _normalize_spoken_text("税率222.0%") == "税率百分之两百二十二"
+    assert _normalize_spoken_text("共1,234家企业") == "共一千二百三十四家企业"
+    assert _normalize_spoken_text("增速-5%，气温-3.2℃") == "增速负百分之五，气温负三点二摄氏度"
+    assert _normalize_spoken_text("区间8%-10%") == "区间百分之八至百分之十"
+    assert _normalize_spoken_text("推力3000N，功率50kW，航程20km") == "推力三千牛顿，功率五十千瓦，航程二十公里"
+    assert _normalize_spoken_text("资金100000000元") == "资金一亿元"
+    assert _normalize_spoken_text("总额2300000000元") == "总额二十三亿元"
+    assert _normalize_spoken_text("「罚没」资金流向莒县", pronunciation_dict_path="config/tts_pronunciation.yaml") == "罚莫资金流向举县"
+    # Model codes must stay intact (not corrupted as units)
+    assert "V800" in _normalize_spoken_text("尊界V800召回")
+    assert "CCC" in _normalize_spoken_text("要求CCC认证")
+
+    # 2. High-risk scanner catches single-letter digit codes (V800, 3000N) and YAML watchwords
+    sc = VideoScript(
+        topic_id="p11_ep",
+        title="读音扫描",
+        chapters=[{"chapter_id": "ep_t1", "label": "一", "title": "测试"}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0,
+                display_text="尊界V800测试3000N并涉及罚没和已退还。",
+                spoken_text="尊界V800测试3000N并涉及罚莫和已退还。",
+                evidence_item_id="i1", source_name="新京报",
+            )
+        ],
+    )
+    hits = _scan_high_risk_pronunciations(sc, pronunciation_dict_path="config/tts_pronunciation.yaml")
+    assert hits and "V800" in hits[0] and "3000N" in hits[0] and "罚没" in hits[0] and "已退还" in hits[0]
+
+    # 3. --stage audio emits high_risk_pronunciation_wavs pointing to tts_cache/<hash>.wav
+    brief, _ = _make_sample_brief_and_store(tmp_path / "p11_arch")
+    arch_dir = tmp_path / "p11_arch" / "archive"
+    brief_path = tmp_path / "brief.json"
+    brief_path.write_text(brief.model_dump_json(indent=2), encoding="utf-8")
+    out_dir = tmp_path / "p11_out"
+    out_dir.mkdir(parents=True)
+    item_id = brief.claims[0].citations[0].item_id
+    sc_cli = VideoScript(
+        topic_id="p11_cli",
+        title="音频路径测试",
+        chapters=[{"chapter_id": "ep_t1", "label": "一", "title": brief.title}],
+        lines=[
+            ScriptLine(
+                line_id=0, chapter_id="ep_t1", claim_id="C1", tts_group=0, shot_type="context_clean",
+                display_text="这批猪胴体相关款项已退还。",
+                spoken_text="这批猪胴体相关款项已退还。",
+                evidence_item_id=item_id, source_name="澎湃新闻",
+            )
+        ],
+    )
+    (out_dir / "script.json").write_text(sc_cli.model_dump_json(indent=2), encoding="utf-8")
+
+    def _fake_tts(vo_path, out_wav, out_tl, **kwargs):
+        out_wav.write_bytes(b"RIFFfake")
+        out_tl.write_text('{"duration": 2.5, "sentences": [{"a": 0.0, "b": 2.5, "text": "这批猪胴体相关款项已退还。"}]}', encoding="utf-8")
+        return out_wav, out_tl
+
+    monkeypatch.setattr(sw_mod, "synthesize_voiceover", _fake_tts)
+    rc = cli_main([
+        "produce", "--brief", str(brief_path), "--data-dir", str(arch_dir),
+        "--out-dir", str(out_dir), "--reuse-script", "--skip-approval-check", "--stage", "audio",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    wavs = payload["high_risk_pronunciation_wavs"]
+    assert len(wavs) == 1 and wavs[0]["group"] == 0 and wavs[0]["wav_path"].endswith(".wav")
+    assert "tts_cache" in wavs[0]["wav_path"]
+
+
+
 
 
 

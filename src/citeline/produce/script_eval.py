@@ -1210,7 +1210,7 @@ def _eval_visual_source_compliance(
 
 
 _HIGH_RISK_LATIN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:[A-Za-z][A-Za-z0-9._-]{1,}|[0-9]+[A-Za-z][A-Za-z0-9._-]*)(?![A-Za-z0-9])"
+    r"(?<![A-Za-z])(?:[A-Za-z]{2,}(?:[-.]?\d+(?:\.\d+)?)*|\d+(?:\.\d+)?[A-Za-z]+|[A-Za-z]\d+(?:\.\d+)?)(?![A-Za-z])"
 )
 _HIGH_RISK_BARE_NUM_RE = re.compile(r"(?<![A-Za-z0-9.])\d{3,}(?:\.\d+)?(?![A-Za-z0-9.])|(?<![A-Za-z0-9.])\d+\.\d+(?![A-Za-z0-9.])")
 _HIGH_RISK_POLYPHONES = ("重创", "调拨", "行长", "单于", "胴体", "倒损", "互扇", "秘鲁", "两重")
@@ -1259,36 +1259,50 @@ def _eval_news_photo_sources(
     return warnings
 
 
-def _scan_high_risk_pronunciations(script: VideoScript) -> list[str]:
-    """Scan spoken_text by tts_group for acronyms/models, bare multi-digit numbers, and polyphone watchwords."""
-    grouped: dict[int, list[str]] = {}
+def _scan_high_risk_pronunciations(
+    script: VideoScript,
+    *,
+    pronunciation_dict_path: Optional[str | Any] = None,
+) -> list[str]:
+    """Scan tts_group spoken_text (and display_text for watchwords) for acronyms/units, bare numbers, and polyphones."""
+    from citeline.produce.scriptwriter import load_tts_watchwords
+
+    watchwords = load_tts_watchwords(pronunciation_dict_path)
+    grouped_spk: dict[int, list[str]] = {}
+    grouped_disp: dict[int, list[str]] = {}
     order: list[int] = []
     for ln in script.lines:
         gid = ln.tts_group if ln.tts_group is not None else ln.line_id
-        if gid not in grouped:
-            grouped[gid] = []
+        if gid not in grouped_spk:
+            grouped_spk[gid] = []
+            grouped_disp[gid] = []
             order.append(gid)
-        txt = (ln.spoken_text or ln.display_text or "").strip()
-        if txt:
-            grouped[gid].append(txt)
+        spk_txt = (ln.spoken_text or ln.display_text or "").strip()
+        disp_txt = (ln.display_text or "").strip()
+        if spk_txt:
+            grouped_spk[gid].append(spk_txt)
+        if disp_txt:
+            grouped_disp[gid].append(disp_txt)
 
     findings: list[str] = []
     for gid in order:
-        joined = "".join(grouped[gid])
-        if not joined:
+        joined_spk = "".join(grouped_spk[gid])
+        joined_disp = "".join(grouped_disp[gid])
+        if not joined_spk and not joined_disp:
             continue
         tags: list[str] = []
-        latin_hits = list(dict.fromkeys(_HIGH_RISK_LATIN_RE.findall(joined)))
+        latin_hits = list(dict.fromkeys(_HIGH_RISK_LATIN_RE.findall(joined_spk)))
         if latin_hits:
             tags.append("英文/代号: " + ", ".join(latin_hits[:6]))
         # Strip latin tokens first so model versions like GPT-6.3 aren't double-flagged as bare decimals
-        no_latin = _HIGH_RISK_LATIN_RE.sub(" ", joined)
+        no_latin = _HIGH_RISK_LATIN_RE.sub(" ", joined_spk)
         num_hits = list(dict.fromkeys(_HIGH_RISK_BARE_NUM_RE.findall(no_latin)))
         if num_hits:
             tags.append("裸数字: " + ", ".join(num_hits[:6]))
-        poly_hits = [w for w in _HIGH_RISK_POLYPHONES if w in joined]
+        poly_src = f"{joined_disp}\n{joined_spk}"
+        poly_hits = [w for w in watchwords if w in poly_src]
         if poly_hits:
-            tags.append("易错多音词: " + ", ".join(poly_hits))
+            tags.append("易错多音词: " + ", ".join(poly_hits[:8]))
         if tags:
             findings.append(f"[g={gid}] " + " | ".join(tags))
     return findings
@@ -1510,7 +1524,10 @@ def evaluate_episode_script(
             )
         )
 
-    high_risk_pronunciations = _scan_high_risk_pronunciations(script)
+    high_risk_pronunciations = _scan_high_risk_pronunciations(
+        script,
+        pronunciation_dict_path=getattr(profile, "pronunciation_dict_path", None) if profile is not None else None,
+    )
 
     # Collect ALL unique issues across compliance, photo warnings, and every dimension (no silent drop)
     ordered_dims = sorted(dimensions, key=lambda d: (d.score / max(1.0, d.max_score)))

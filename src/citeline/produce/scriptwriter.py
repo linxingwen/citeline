@@ -468,6 +468,42 @@ def load_tts_pronunciation_map(dict_path: Optional[str | Path] = None) -> dict[s
     return dict(merged)
 
 
+_DEFAULT_TTS_WATCHWORDS: tuple[str, ...] = (
+    "重创", "调拨", "行长", "单于", "胴体", "倒损", "互扇", "秘鲁", "两重",
+    "罚没", "莒县", "已退还", "未退还", "差额", "应国内", "佛山", "混剪",
+    "从价计征", "鸿蒙智行", "飞行检查",
+)
+
+
+def load_tts_watchwords(dict_path: Optional[str | Path] = None) -> tuple[str, ...]:
+    """Merge built-in watchwords with YAML `replacements` keys and `watchwords` list."""
+    words: list[str] = list(_DEFAULT_TTS_WATCHWORDS)
+    seen = set(words)
+
+    def _add(w: str) -> None:
+        ws = str(w or "").strip()
+        if ws and ws not in seen:
+            seen.add(ws)
+            words.append(ws)
+
+    resolved = _resolve_pronunciation_dict_path(dict_path)
+    if resolved is not None:
+        try:
+            raw = yaml.safe_load(resolved.read_bytes().decode("utf-8")) or {}
+            if isinstance(raw, dict):
+                repl = raw.get("replacements")
+                if isinstance(repl, dict):
+                    for k in repl.keys():
+                        _add(str(k))
+                wl = raw.get("watchwords")
+                if isinstance(wl, list):
+                    for item in wl:
+                        _add(str(item))
+        except Exception:
+            pass
+    return tuple(words)
+
+
 def apply_tts_pronunciation_map(
     text: str,
     *,
@@ -520,33 +556,68 @@ def _int_under_10000_to_cn(num: int, *, use_liang: bool = True) -> str:
 
 
 def _int_to_cn_spoken(num: int) -> str:
-    """Convert large or trailing-zero integers (e.g. 210, 28636) into full spoken Chinese so TTS never swallows digits."""
+    """Convert arbitrarily large integers (including 亿+ and trailing zeros) into full spoken Chinese."""
+    if num < 0:
+        return f"负{_int_to_cn_spoken(-num)}"
     if num < 10000:
         return _int_under_10000_to_cn(num, use_liang=True)
-    wan, rem = divmod(num, 10000)
-    wan_str = "两" if wan == 2 else _int_under_10000_to_cn(wan, use_liang=True)
+    if num < 100_000_000:
+        wan, rem = divmod(num, 10000)
+        wan_str = "两" if wan == 2 else _int_under_10000_to_cn(wan, use_liang=True)
+        if rem == 0:
+            return f"{wan_str}万"
+        rem_str = _int_under_10000_to_cn(rem, use_liang=False)
+        if rem < 1000:
+            return f"{wan_str}万零{rem_str}"
+        return f"{wan_str}万{rem_str}"
+    yi, rem = divmod(num, 100_000_000)
+    yi_str = "两" if yi == 2 else _int_to_cn_spoken(yi)
     if rem == 0:
-        return f"{wan_str}万"
-    rem_str = _int_under_10000_to_cn(rem, use_liang=False)
-    if rem < 1000:
-        return f"{wan_str}万零{rem_str}"
-    return f"{wan_str}万{rem_str}"
+        return f"{yi_str}亿"
+    rem_str = _int_to_cn_spoken(rem)
+    if rem < 10_000_000:
+        return f"{yi_str}亿零{rem_str}"
+    return f"{yi_str}亿{rem_str}"
 
 
 def _decimal_to_cn_spoken(int_part: str, frac_part: str) -> str:
-    """Convert multi-digit decimals (e.g. 917.4 -> 九百一十七点四) so TTS never skips tens."""
+    """Convert multi-digit decimals (e.g. 917.4 -> 九百一十七点四) and drop pure trailing zeros (222.0 -> 二百二十二)."""
     iv = int(int_part)
     cn_int = _int_to_cn_spoken(iv) if iv > 0 else "零"
+    if not frac_part or set(frac_part) == {"0"}:
+        return cn_int
     cn_frac = "".join(_DIGIT_CH.get(ch, ch) for ch in frac_part)
     return f"{cn_int}点{cn_frac}"
 
 
 def _number_token_to_cn_spoken(num_str: str) -> str:
-    """Convert an integer or decimal numeric token into full spoken Chinese."""
-    if "." in num_str:
-        int_part, frac_part = num_str.split(".", 1)
+    """Convert an integer or decimal numeric token (optional leading -) into full spoken Chinese."""
+    ns = (num_str or "").strip().replace(",", "")
+    if ns.startswith("-"):
+        return f"负{_number_token_to_cn_spoken(ns[1:])}"
+    if "." in ns:
+        int_part, frac_part = ns.split(".", 1)
         return _decimal_to_cn_spoken(int_part, frac_part)
-    return _int_to_cn_spoken(int(num_str))
+    return _int_to_cn_spoken(int(ns))
+
+
+_SI_UNIT_CN_MAP: tuple[tuple[str, str], ...] = (
+    ("kWh", "千瓦时"),
+    ("GHz", "吉赫兹"),
+    ("MHz", "兆赫兹"),
+    ("MW", "兆瓦"),
+    ("kW", "千瓦"),
+    ("km", "公里"),
+    ("mm", "毫米"),
+    ("cm", "厘米"),
+    ("kg", "公斤"),
+    ("℃", "摄氏度"),
+    ("N", "牛顿"),
+)
+_SI_UNIT_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*(kWh|GHz|MHz|MW|kW|km|mm|cm|kg|℃|N)(?![A-Za-z])"
+)
+_SI_UNIT_LOOKUP = dict(_SI_UNIT_CN_MAP)
 
 
 def _normalize_spoken_text(
@@ -555,8 +626,10 @@ def _normalize_spoken_text(
     pronunciation_dict_path: Optional[str | Path] = None,
     pronunciation_map: Optional[dict[str, str]] = None,
 ) -> str:
-    """Convert symbols/punctuation/years/numbers into natural spoken Chinese for TTS."""
+    """Convert symbols/punctuation/years/numbers/units into natural spoken Chinese for TTS."""
     s = text.strip()
+    # 0. Strip thousands separators inside numeric tokens (e.g. "1,234家" -> "1234家")
+    s = re.sub(r"(?<!\d)(\d{1,3}(?:,\d{3})+)(?!\d)", lambda m: m.group(1).replace(",", ""), s)
     # 1. Convert year ranges (e.g. "2022到2025年", "2022-2025年") and standalone years digit-by-digit first
     s = re.sub(
         r"(?<!\d)((?:18|19|20)\d{2})\s*(到|至|—|–|-)\s*((?:18|19|20)\d{2})年",
@@ -571,30 +644,52 @@ def _normalize_spoken_text(
     s = re.sub(r"(\d{4})年", lambda m: "".join(_DIGIT_CH[ch] for ch in m.group(1)) + "年", s)
     # 2. Prevent TTS swallowing adjacent digit after counter unit (e.g. "362只7日年化" -> "362只，7日年化")
     s = re.sub(r"(\d+[只家名辆套起件人个])(?=\d)", r"\1，", s)
-    # 3. Convert numeric ranges like "1—10月" or "1-11月" to "1至10月" (never touching model names like GPT-6.3)
-    s = re.sub(r"(?<![A-Za-z0-9.])(\d+)\s*[—–\-]\s*(\d+)", r"\1至\2", s)
-    # 4. Normalize both "94.63%" and "百分之94.63" to pure Chinese spoken percentages
+    # 3a. Convert percentage ranges ("8%-10%", "12.5%—24.5%") before single percentages
     s = re.sub(
-        r"(?:百分之(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)%)",
-        lambda m: "百分之" + _number_token_to_cn_spoken(m.group(1) or m.group(2)),
+        r"(-?\d+(?:\.\d+)?)%\s*(?:到|至|—|–|-|~|～)\s*(-?\d+(?:\.\d+)?)%",
+        lambda m: f"百分之{_number_token_to_cn_spoken(m.group(1))}至百分之{_number_token_to_cn_spoken(m.group(2))}",
         s,
     )
-    # 5. Convert non-model/non-version decimals (e.g. 1.26万亿, 1704.3亩) into spoken Chinese
+    # 3b. Convert numeric ranges like "1—10月" or "1-11月" to "1至10月" (never touching model names like GPT-6.3 or negative numbers)
+    s = re.sub(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*[—–\-]\s*(\d+(?:\.\d+)?)", r"\1至\2", s)
+    # 4a. Convert common SI / physical units attached to numbers (e.g. "3000N" -> "三千牛顿", "-3.2℃" -> "负三点二摄氏度")
+    s = _SI_UNIT_RE.sub(
+        lambda m: f"{_number_token_to_cn_spoken(m.group(1))}{_SI_UNIT_LOOKUP[m.group(2)]}",
+        s,
+    )
+    # 4b. Normalize negative/positive percentages ("-5%", "94.63%", "百分之94.63", "222.0%") to pure Chinese
     s = re.sub(
-        r"(?<![A-Za-z0-9\-\.])(\d{1,8})\.(\d+)(?![A-Za-z0-9.])",
+        r"(?:百分之(-?\d+(?:\.\d+)?)|(-?\d+(?:\.\d+)?)%)",
+        lambda m: (
+            (
+                "负百分之" + _number_token_to_cn_spoken((m.group(1) or m.group(2))[1:])
+                if (m.group(1) or m.group(2)).startswith("-")
+                else "百分之" + _number_token_to_cn_spoken(m.group(1) or m.group(2))
+            )
+        ),
+        s,
+    )
+    # 5a. Convert negative standalone numbers (e.g. "-12", "-3.2") after ranges/units/percentages
+    s = re.sub(
+        r"(?<![A-Za-z0-9\.])-(?=\d)(\d+(?:\.\d+)?)(?![A-Za-z0-9.])",
+        lambda m: "负" + _number_token_to_cn_spoken(m.group(1)),
+        s,
+    )
+    # 5b. Convert non-model/non-version decimals (e.g. 1.26万亿, 1704.3亩) into spoken Chinese
+    s = re.sub(
+        r"(?<![A-Za-z0-9\-\.])(\d{1,12})\.(\d+)(?![A-Za-z0-9.])",
         lambda m: _decimal_to_cn_spoken(m.group(1), m.group(2)),
         s,
     )
-    # 6. Convert 3-8 digit quantity integers (e.g. 2097人, 213家, 5399人, 4726家) while keeping GPT-6.3/4K/G20/3C intact
+    # 6. Convert 3+ digit quantity integers (incl. >=9 digits / 亿+) while keeping GPT-6.3/4K/G20/3C/V800 intact
     s = re.sub(
-        r"(?<![A-Za-z0-9\-\.])([1-9]\d{2,7})(?![A-Za-z0-9\.])",
+        r"(?<![A-Za-z0-9\-\.])([1-9]\d{2,15})(?![A-Za-z0-9\.])",
         lambda m: _int_to_cn_spoken(int(m.group(1))),
         s,
     )
-    # Strip typographic quotes before pronunciation dictionary so adjacent terms like “两重”“两新” match cleanly
-    s = s.replace("《", "").replace("》", "")
-    s = s.replace("“", "").replace("”", "")
-    s = s.replace("‘", "").replace("’", "")
+    # Strip typographic quotes before pronunciation dictionary so adjacent terms like “两重”“两新” / 「」『』 match cleanly
+    for qch in ("《", "》", "“", "”", "‘", "’", "「", "」", "『", "』"):
+        s = s.replace(qch, "")
     s = apply_tts_pronunciation_map(
         s,
         pronunciation_dict_path=pronunciation_dict_path,
@@ -1145,7 +1240,7 @@ def build_video_script(
                     chapter_id=chapter_id,
                     claim_id=claim.claim_id if claim else None,
                     display_text=clause,
-                    spoken_text=_normalize_spoken_text(clause),
+                    spoken_text=_normalize_spoken_text(clause, pronunciation_dict_path=getattr(profile, "pronunciation_dict_path", None)),
                     evidence_item_id=item_id,
                     highlight_quote=quote,
                     depth_level=claim.depth_level.value if claim else None,
@@ -1561,7 +1656,7 @@ def _compose_story_with_llm(
                 chapter_id=chapter_id,
                 claim_id=first_claim.claim_id,
                 display_text=greeting.rstrip("。"),
-                spoken_text=_normalize_spoken_text(greeting.rstrip("。")),
+                spoken_text=_normalize_spoken_text(greeting.rstrip("。"), pronunciation_dict_path=getattr(profile, "pronunciation_dict_path", None)),
                 evidence_item_id=it_id,
                 highlight_quote=h_quote,
                 depth_level=first_claim.depth_level.value,
@@ -1798,7 +1893,7 @@ def polish_script_with_llm(
                     chapter_id=ch_id,
                     claim_id=cid,
                     display_text=clause,
-                    spoken_text=_normalize_spoken_text(clause),
+                    spoken_text=_normalize_spoken_text(clause, pronunciation_dict_path=getattr(profile, "pronunciation_dict_path", None)),
                     evidence_item_id=template.evidence_item_id,
                     highlight_quote=template.highlight_quote,
                     depth_level=template.depth_level,
@@ -1871,7 +1966,7 @@ def build_episode_script(
                     chapter_id=chapter_id,
                     claim_id=claim.claim_id if claim else None,
                     display_text=clause,
-                    spoken_text=_normalize_spoken_text(clause),
+                    spoken_text=_normalize_spoken_text(clause, pronunciation_dict_path=getattr(profile, "pronunciation_dict_path", None)),
                     evidence_item_id=item_id,
                     highlight_quote=quote,
                     depth_level=claim.depth_level.value if claim else None,
@@ -2179,6 +2274,7 @@ def sync_script_from_vo_lines(
     briefs_and_stores: Optional[list[tuple[InvestigationBrief, ArchiveStore]]] = None,
     allow_ugc_sources: bool = False,
     max_highlights_per_chapter: int = 3,
+    pronunciation_dict_path: Optional[str | Path] = None,
 ) -> VideoScript:
     """Sync manual/Web-AI edits from vo_lines.txt back onto script.lines with full brief-backed re-anchoring."""
     if not vo_lines_path.is_file():
@@ -2205,10 +2301,10 @@ def sync_script_from_vo_lines(
         if has_explicit_spk:
             disp, spk = s.split(" || ", 1)
         else:
-            disp, spk = s, _normalize_spoken_text(s)
+            disp, spk = s, _normalize_spoken_text(s, pronunciation_dict_path=pronunciation_dict_path)
         disp, spk = disp.strip(), spk.strip()
         if disp:
-            raw_entries.append((cur_ch, disp, spk or _normalize_spoken_text(disp), has_explicit_spk and bool(spk)))
+            raw_entries.append((cur_ch, disp, spk or _normalize_spoken_text(disp, pronunciation_dict_path=pronunciation_dict_path), has_explicit_spk and bool(spk)))
     if not raw_entries:
         return script
 
@@ -2561,7 +2657,7 @@ def sync_script_from_vo_lines(
             if disp.rstrip("。") == orig_disp and orig_grp[0].chapter_id == ch_id:
                 matched_grp = orig_grp
 
-        norm_disp_flat = _norm_flat(_normalize_spoken_text(disp))
+        norm_disp_flat = _norm_flat(_normalize_spoken_text(disp, pronunciation_dict_path=pronunciation_dict_path))
         spk_flat = _norm_flat(spk)
         if matched_grp is not None and not _has_awkward_split(matched_grp):
             clauses = [ln.display_text for ln in matched_grp]
@@ -2574,7 +2670,7 @@ def sync_script_from_vo_lines(
             if has_explicit_spk and spk_flat and spk_flat != norm_disp_flat:
                 spokens = _split_spoken_to_clauses(spk, clauses)
             else:
-                spokens = [_normalize_spoken_text(c) for c in clauses]
+                spokens = [_normalize_spoken_text(c, pronunciation_dict_path=pronunciation_dict_path) for c in clauses]
 
         sentence_tmpl = _resolve_sentence_template(ch_id, disp, orig_grp=matched_grp)
         is_chapter_first = not updated_lines or updated_lines[-1].chapter_id != ch_id
