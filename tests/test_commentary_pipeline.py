@@ -490,22 +490,28 @@ def test_audio_chunking_conjunction_leading_absorb_and_anchor_isolation(tmp_path
     assert len(lchunks) >= 2
     assert not any(t.startswith(("但", "而", "而且", "以及", "不过")) for t, _ in lchunks[1:]), lchunks
 
-    # Leading short sentence MUST NOT merge across <!-- CARD --> anchor, paragraph break, or speaker switch
+    # Leading short sentence AND conjunction-led sentence MUST NOT merge across
+    # <!-- CARD -->, <!-- CHAPTER -->, paragraph break, or speaker switch
     md = tmp_path / "anchor_iso.md"
     md.write_text(
         "**小夏**：先看开场。\n\n"
         "<!-- CARD: card_a -->\n"
-        "这是新卡片的第一句完整说明内容。\n\n"
+        "但是这条规则不能跨卡片合并到上一句。\n\n"
+        "<!-- CHAPTER: 02 第二章 -->\n"
+        "而且跨章节时同样不能往前合并。\n\n"
         "**大维**：再看这里。\n\n"
-        "另一段的第一句完整说明内容。\n",
+        "不过换段之后也不能往前合并到短句里。\n\n"
+        "**小夏**：但换了说话人绝不能合并。\n",
         encoding="utf-8",
     )
     items = parse_dual_host_script(md, max_tts_len=72)
-    assert len(items) == 4
+    assert len(items) == 6
     assert items[0]["speaker"] == "xiaoxia" and items[0]["display"] == "先看开场。"
-    assert items[1]["card_id"] == "card_a" and items[1]["display"].startswith("这是新卡片")
-    assert items[2]["speaker"] == "dawei" and items[2]["display"] == "再看这里。"
-    assert items[3]["speaker"] == "dawei" and items[3]["display"].startswith("另一段")
+    assert items[1]["card_id"] == "card_a" and items[1]["display"].startswith("但是这条规则")
+    assert items[2]["chapter_label"] == "02 第二章" and items[2]["display"].startswith("而且跨章节时")
+    assert items[3]["speaker"] == "dawei" and items[3]["display"] == "再看这里。"
+    assert items[4]["speaker"] == "dawei" and items[4]["display"].startswith("不过换段之后")
+    assert items[5]["speaker"] == "xiaoxia" and items[5]["display"].startswith("但换了说话人")
 
 
 def test_audio_dead_air_retry_capped_at_2_and_picks_smallest_gap(tmp_path: Path):

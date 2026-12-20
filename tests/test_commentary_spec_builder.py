@@ -165,3 +165,50 @@ def test_build_cards_from_spec_escape_hatch_and_redline_skip_logic(tmp_path: Pat
     bad_spec = {"cards": [{"id": "bad_c", "type": "custom_png", "src": "charts/nope.png"}]}
     with pytest.raises(FileNotFoundError, match="custom_png"):
         build_cards_from_spec(bad_spec, out_dir=out_dir, run_gate=False)
+
+
+def test_build_cards_from_spec_official_redline_offline_passes_visual_gate(tmp_path: Path) -> None:
+    from PIL import Image
+
+    fixture_html = tmp_path / "mock_official_spec.html"
+    fixture_html.write_text(
+        "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'><title>模拟条例</title></head><body>"
+        "<aside class='sidebar'>右侧广告栏无关内容，包含货值金额15倍。</aside>"
+        "<article class='rm_txt_con'>"
+        "<h1>模拟生猪屠宰管理条例公告</h1>"
+        "<p>前导条款说明：定点屠宰企业应当依法接受驻场检疫监督。</p>"
+        "<p>核心罚则条款：货值金额1万元以上的，并处货值金额15倍以上30倍以下的罚款。</p>"
+        "<p>配套条款说明：情节严重的，依法吊销生猪定点屠宰证书。</p>"
+        "</article>"
+        "<footer class='footer copyright'>版权所有 2026 模拟页脚</footer>"
+        "</body></html>",
+        encoding="utf-8",
+    )
+    spec = {
+        "cards": [
+            {
+                "id": "ev_offline",
+                "type": "official_redline",
+                "url": fixture_html.as_uri(),
+                "quotes": ["并处货值金额15倍以上30倍以下的罚款"],
+                "source_footer": "来源：离线集成测试夹具",
+            }
+        ]
+    }
+    out_dir = tmp_path / "ep_offline"
+    try:
+        res = build_cards_from_spec(spec, out_dir=out_dir, run_gate=True)
+    except Exception as exc:
+        if "Executable doesn't exist" in str(exc) or "msedge" in str(exc).lower():
+            pytest.skip(f"Headless Edge unavailable in test environment: {exc}")
+        raise
+
+    assert res["ok"] is True
+    assert res["generated"] == ["ev_offline"]
+    assert res["visual_gate"] is not None
+    assert res["visual_gate"]["passed_count"] == 1
+    assert res["visual_gate"]["fail_count"] == 0
+    ev_png = out_dir / "cards" / "ev_offline.png"
+    assert ev_png.is_file()
+    with Image.open(ev_png) as im:
+        assert im.size == (1920, 1080)
