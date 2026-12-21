@@ -190,3 +190,115 @@ def test_pronunciation_dict_bank_replacements_do_not_harm_xing_words() -> None:
 
     assert _apply("世界银行与人民银行和世行央行") == "世界银航与人民银航和世航央航"
     assert _apply("绿色出行与稳定运行和重点行业") == "绿色出行与稳定运行和重点行业"
+
+
+def test_publish_ready_md_for_jianbao_and_guancha_all_7_blocks_and_clean_tags(tmp_path: Path) -> None:
+    import json
+    from datetime import datetime, timezone
+
+    from citeline.commentary.publish_pack import build_commentary_publish_pack
+    from citeline.produce.publish_pack import _clean_article_title, _clean_source_name, generate_publish_pack
+    from citeline.produce.scriptwriter import ChapterSpec, ScriptLine, VideoScript
+    from citeline.schema.models import ActorLevel, Channel, CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    # Source & title cleaning
+    assert _clean_source_name("新浪财经-全文") == "新浪财经"
+    assert _clean_source_name("新京报-全文") == "新京报"
+    assert "本文来自微信公众号" not in _clean_article_title("别让家庭的存款单替社会兜底 本文来自微信公众号：安可有话说")
+
+    # 1) 《引线简报》 publish_ready.md
+    arch = ArchiveStore(tmp_path / "arch")
+    now = datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc)
+    it = UnifiedItem.create(
+        channel=Channel.NEWS_APP,
+        actor_level=ActorLevel.COMMERCIAL_MEDIA,
+        source_name="新浪财经-全文",
+        published_at=now,
+        collected_at=now,
+        url="https://finance.sina.com.cn/demo",
+        title="明年国家将适当提高养老金",
+        raw_text="明年国家将适当提高城乡居民基础养老金和退休人员基本养老金。",
+    )
+    arch.save(it)
+    brief = InvestigationBrief(
+        topic_id="yinxian8_t4",
+        title="明年国家将适当提高城乡居民基础养老金和退休人员基本养老金",
+        claims=[
+            FactClaim(
+                claim_id="c1",
+                statement="明年国家将适当提高养老金。",
+                depth_level=InvestigationDepth.L1_TIMELINE,
+                citations=[CitationSpan(item_id=it.item_id, char_start=0, char_end=9, quote="明年国家将适当提高")],
+            )
+        ],
+    )
+    script = VideoScript(
+        topic_id="yinxian8",
+        title="引线简报 2026年12月21日",
+        chapters=[
+            ChapterSpec(chapter_id="ep_t1", label="基层整治两百多万起", title="集中整治查处257万起"),
+            ChapterSpec(chapter_id="ep_t3", label="世行上调今年增速", title="世界银行上调增速至4.5%"),
+            ChapterSpec(chapter_id="ep_t4", label="明年拟提高养老金", title="两类养老金适当提高"),
+        ],
+        lines=[
+            ScriptLine(
+                line_id=1,
+                chapter_id="ep_t4",
+                tts_group=1,
+                shot_type="editorial_clipping",
+                evidence_item_id=it.item_id,
+                source_name="新浪财经-全文",
+                display_text="明年国家将适当提高养老金。",
+                spoken_text="明年国家将适当提高养老金。",
+            )
+        ],
+    )
+    manifest = {
+        "show_name": "引线简报",
+        "title": "引线简报 2026年12月21日",
+        "duration": 304.0,
+        "chapters": [c.model_dump() for c in script.chapters],
+        "sentences": [{"chapter_id": "ep_t1", "a": 0.0}, {"chapter_id": "ep_t3", "a": 133.0}, {"chapter_id": "ep_t4", "a": 195.0}],
+    }
+    res = generate_publish_pack(
+        script=script,
+        manifest=manifest,
+        briefs_and_stores=[(brief, arch)],
+        out_dir=tmp_path / "jb_out",
+        mp4_path=tmp_path / "jb_out" / "yinxian8.mp4",
+        cover_path=tmp_path / "jb_out" / "cover_yinxian8.png",
+        cover_4x3_path=tmp_path / "jb_out" / "cover_yinxian8_4x3.png",
+    )
+    ready_txt = Path(res.publish_ready_path).read_text(encoding="utf-8")
+    for heading in ("## 1. 备选标题", "## 2. 推荐分区", "## 3. 一键复制标签", "## 4. 视频简介", "## 5. 置顶评论草稿", "## 6. B 站动态文案", "## 7. 交付资产与发片后一键命令"):
+        assert heading in ready_txt
+    assert "引线简报 2026年12月21日`" not in ready_txt  # never bare date as title option
+    assert "新浪财经-全文" not in ready_txt
+    assert 8 <= len(res.recommended_tags) <= 10
+    assert all(len(t) <= 8 for t in res.recommended_tags)
+    assert "memory set-bvid --show jianbao --episode-num 8" in ready_txt
+
+    # 2) 《引线观察》 publish_ready.md
+    ep_dir = tmp_path / "ep02_demo"
+    (ep_dir / "audio").mkdir(parents=True)
+    (ep_dir / "storyboard.json").write_text(
+        json.dumps({"episode_tag": "ep02", "chapters": [{"id": 1, "label": "病猪产业链", "turns": [1]}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (ep_dir / "audio" / "vo_manifest.json").write_text(
+        json.dumps({"duration_sec": 780.0, "sentences": [{"turn_idx": 1, "a": 0.0, "b": 120.0}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (ep_dir / "verified_facts.json").write_text(
+        json.dumps({"topic": "哈尔滨濒死病猪屠宰链条调查", "facts": [{"id": "F1", "source": "国务院食安办-全文", "url": "https://example.gov.cn/1"}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    c_pack = build_commentary_publish_pack(ep_dir, out_dir=tmp_path / "comm_out", episode_num=2)
+    c_ready = Path(c_pack["publish_ready_path"]).read_text(encoding="utf-8")
+    for heading in ("## 1. 备选标题", "## 2. 推荐分区", "## 3. 一键复制标签", "## 4. 视频简介", "## 5. 置顶评论草稿", "## 6. B 站动态文案", "## 7. 交付资产与发片后一键命令"):
+        assert heading in c_ready
+    assert "知识 · 社科·法律·心理" in c_ready
+    assert "国务院食安办-全文" not in c_ready
+    assert all(len(t) <= 8 for t in c_pack["recommended_tags"])
+    assert "memory set-bvid --show guancha --episode-num 2" in c_ready

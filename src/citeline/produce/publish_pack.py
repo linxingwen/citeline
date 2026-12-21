@@ -39,10 +39,12 @@ class PublishPackResult(BaseModel):
     description_path: str
     sources_audit_path: str
     meta_path: str
+    publish_ready_path: str = ""
     description_chars: int
     chapter_count: int
     source_count: int
     recommended_tags: list[str] = Field(default_factory=list)
+    title_options: list[str] = Field(default_factory=list)
     sources: list[PublishedSourceEntry] = Field(default_factory=list)
 
 
@@ -52,7 +54,31 @@ def _fmt_mmss(seconds: float) -> str:
 
 
 def _clean_source_name(name: str) -> str:
-    return clean_media_source_name(name)
+    cleaned = clean_media_source_name(name)
+    cleaned = re.sub(r"[-_（(]全文[)）]?$", "", cleaned).strip()
+    return cleaned or "公开信源"
+
+
+def _clean_article_title(raw: str) -> str:
+    s = re.sub(r"\s+", " ", (raw or "").strip())
+    if not s:
+        return ""
+    # Remove leading wire prefixes like "新华社权威快报｜"
+    s = re.sub(r"^(?:新华社权威快报|新华述评|界面早报|央视新闻消息)\s*[｜|丨：:]\s*", "", s).strip()
+    # Cut trailing WeChat / body-lead tails accidentally glued onto titles
+    for marker in ("本文来自微信公众号", "中国官方通报", "新华社星期", "由国家语言资源", "内需，包括投资", "群众身边风腐问题"):
+        idx = s.find(marker)
+        if idx >= 6:
+            s = s[:idx].strip()
+    # If title contains a duplicated lead separated by space (e.g. "世界银行上调... 世界银行上调...")
+    parts = s.split(" ")
+    if len(parts) >= 2 and len(parts[0]) >= 6 and parts[1].startswith(parts[0][:6]):
+        s = parts[0]
+    # Trim trailing dangling punctuation or ellipsis
+    s = s.rstrip("，,、：:… ")
+    if len(s) > 42:
+        s = s[:41].rstrip("，,、：: ") + "…"
+    return s
 
 
 def _derive_article_title(item: UnifiedItem, snap: Optional[SnapshotRecord]) -> str:
@@ -66,8 +92,8 @@ def _derive_article_title(item: UnifiedItem, snap: Optional[SnapshotRecord]) -> 
         txt = re.sub(r"【[^】]{1,16}】", "", item.raw_text or "")
         txt = re.sub(r"\s+", " ", txt).strip()
         first = re.split(r"[。！？\n]", txt, maxsplit=1)[0].strip()
-        raw = first[:36]
-    return re.sub(r"\s+", " ", raw).strip()
+        raw = first[:42]
+    return _clean_article_title(raw)
 
 
 def _extract_chapter_timestamps(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -238,26 +264,226 @@ def _render_sources_audit_md(
     return "\n".join(lines).strip() + "\n"
 
 
+_TOPIC_KEYWORD_DICT: tuple[tuple[str, str], ...] = (
+    ("养老金", "养老金"),
+    ("世行", "世界银行"),
+    ("世界银行", "世界银行"),
+    ("增速", "宏观经济"),
+    ("经济", "宏观经济"),
+    ("基层", "基层治理"),
+    ("整治", "反腐整治"),
+    ("腐败", "反腐整治"),
+    ("京津冀", "京津冀"),
+    ("创新联合体", "科技创新"),
+    ("汉语盘点", "汉语盘点"),
+    ("人工智能", "人工智能"),
+    ("病猪", "食品安全"),
+    ("屠宰", "食品安全"),
+    ("食安", "食品安全"),
+    ("消费税", "财税改革"),
+    ("医保", "医疗保障"),
+    ("坠亡", "公共安全"),
+    ("商场", "公共安全"),
+    ("补贴", "财政补贴"),
+    ("监管", "行业监管"),
+    ("司法", "法治社会"),
+    ("楼市", "房地产"),
+    ("房地产", "房地产"),
+)
+
+
 def _build_recommended_tags(
     *,
     show_name: str,
     chapters: list[dict[str, Any]],
-    max_tags: int = 8,
+    extra_texts: Optional[list[str]] = None,
+    default_seeds: tuple[str, ...] = ("资讯", "社会热点", "新闻解读"),
+    max_tags: int = 10,
 ) -> list[str]:
-    """Generate 6-8 clean Bilibili tags (show name + news defaults + chapter labels, max 10 allowed)."""
+    """Generate 8-10 crisp Bilibili tags (all <=8 chars; never dump >=8-char chapter sentences)."""
     tags: list[str] = []
-    for seed in (show_name, "资讯", "社会热点"):
-        s = seed.strip()
-        if s and s not in tags:
+
+    def _add(t: str) -> None:
+        s = re.sub(r"[\s#【】《》“”\"'：:，,。！？?!]+", "", (t or "").strip())
+        if 2 <= len(s) <= 8 and s not in tags:
             tags.append(s)
-    for ch in chapters:
-        raw = str(ch.get("label") or ch.get("title") or "").strip()
-        clean = re.sub(r"^[一二三四五六七八九十\d]+[·、.．\s-]+", "", raw).strip()
-        if clean and len(clean) <= 12 and clean not in tags:
-            tags.append(clean)
+
+    for seed in (show_name, *default_seeds):
+        _add(seed)
+
+    corpus = " ".join(
+        [str(ch.get("label") or "") + " " + str(ch.get("title") or "") for ch in chapters]
+        + [str(t or "") for t in (extra_texts or [])]
+    )
+    for kw, tag in _TOPIC_KEYWORD_DICT:
+        if kw in corpus:
+            _add(tag)
         if len(tags) >= max_tags:
             break
+
+    # Extract concise entity/noun chunks (2-6 chars) from chapter labels if still below 8 tags
+    if len(tags) < 8:
+        for ch in chapters:
+            raw = str(ch.get("label") or ch.get("title") or "").strip()
+            clean = re.sub(r"^[一二三四五六七八九十\d]+[·、.．\s-]+", "", raw).strip()
+            if 2 <= len(clean) <= 7:
+                _add(clean)
+            else:
+                for tok in re.findall(r"[\u4e00-\u9fa5]{2,5}", clean):
+                    if tok not in ("今年", "明年", "我国", "全国", "有关", "进行", "发布", "揭晓", "上调", "提高"):
+                        _add(tok)
+                        break
+            if len(tags) >= max_tags:
+                break
+
+    for fallback in ("时事评论", "财经观察", "民生政策", "公共治理", "深度解析"):
+        if len(tags) >= 8:
+            break
+        _add(fallback)
+
     return tags[: min(max_tags, 10)]
+
+
+def _build_title_options(
+    *,
+    show_name: str,
+    base_title: str,
+    chapters: list[dict[str, Any]],
+    override_titles: Optional[list[str]] = None,
+    is_commentary: bool = False,
+) -> list[dict[str, Any]]:
+    """Build 3 distinct Bilibili title options with character counts (never bare date)."""
+    if override_titles:
+        cleaned = [t.strip() for t in override_titles if t and t.strip()][:3]
+        if cleaned:
+            labels = ["精修主推", "备选风格二", "备选风格三"]
+            return [
+                {"style": labels[i] if i < len(labels) else f"备选{i+1}", "title": t, "chars": len(t)}
+                for i, t in enumerate(cleaned)
+            ]
+
+    ch_labels = [str(c.get("label") or c.get("title") or "").strip() for c in chapters if (c.get("label") or c.get("title"))]
+    if is_commentary:
+        core = re.sub(r"^《[^》]+》\s*", "", base_title).strip() or (ch_labels[0] if ch_labels else "深度观察")
+        t1 = f"【{show_name}】{core}"[:48]
+        t2 = f"{core}：背后的真实账本与制度漏洞｜{show_name}"[:48]
+        t3 = f"为什么{core[:18]}反复发生？一层层拆透背后机制｜{show_name}"[:48]
+    else:
+        p1 = ch_labels[0] if len(ch_labels) >= 1 else base_title
+        p2 = ch_labels[1] if len(ch_labels) >= 2 else ""
+        p3 = ch_labels[2] if len(ch_labels) >= 3 else ""
+        p4 = ch_labels[3] if len(ch_labels) >= 4 else ""
+        hot_pair = "；".join(x for x in (p3 or p1, p4 or p2, p1 if p3 else "") if x)
+        t1 = f"【{show_name}】{hot_pair}"[:48]
+        macro_pair = "，".join(x for x in (p1, p2, p3) if x)
+        t2 = f"{macro_pair}｜{show_name}"[:48]
+        q_lead = p3 or p1
+        q_sub = p4 or p2 or "背后有何信号"
+        t3 = f"{q_lead}之后，{q_sub}？本期硬核读报一次说清｜{show_name}"[:48]
+
+    return [
+        {"style": "核心反差 / 热点直击", "title": t1, "chars": len(t1)},
+        {"style": "宏观 + 民生组合", "title": t2, "chars": len(t2)},
+        {"style": "悬念提问式", "title": t3, "chars": len(t3)},
+    ]
+
+
+def _extract_episode_num(topic_id: str) -> str:
+    m = re.search(r"(\d+)$", (topic_id or "").strip())
+    return m.group(1) if m else "<N>"
+
+
+def render_publish_ready_md(
+    *,
+    show_type: str,
+    show_name: str,
+    topic_id: str,
+    title_options: list[dict[str, Any]],
+    recommended_zone: str,
+    recommended_tags: list[str],
+    description_text: str,
+    chapters: list[dict[str, Any]],
+    mp4_path: str = "",
+    cover_path: str = "",
+    cover_4x3_path: str = "",
+    cover_warning: str = "",
+    episode_num: Optional[int] = None,
+) -> str:
+    """Render unified 7-block one-click copyable publish_ready.md for both 《引线简报》 and 《引线观察》."""
+    ep_num_str = str(episode_num) if episode_num is not None else _extract_episode_num(topic_id)
+    ch_names = [str(c.get("label") or c.get("title") or "").strip() for c in chapters if (c.get("label") or c.get("title"))]
+    lead_topic = ch_names[0] if ch_names else topic_id
+    second_topic = ch_names[1] if len(ch_names) > 1 else ""
+
+    if show_type == "guancha":
+        pinned_comment = (
+            f"看完本期对「{lead_topic}」的拆解，你觉得最难落地的是哪个环节？欢迎在评论区聊聊你身边的真实观察。\n"
+            "注：本期全部数字、法条与案例均来自公开一手信源，原始直达链接已附在视频简介区，欢迎核对指正。"
+        )
+        dynamic_text = (
+            f"新片上线！本期《{show_name}》深挖「{lead_topic}」：不靠情绪站队，逐条核对一手通报、法规条文与真实账本，"
+            f"把背后的利益链条和可行改良边界一次讲透。完整章节时间轴与直达参考链接见简介，欢迎一起讨论。"
+        )
+    else:
+        highlights = "、".join(ch_names[:3]) if ch_names else lead_topic
+        pinned_comment = (
+            f"本期 {len(ch_names)} 条读报里，你最关注「{lead_topic}」"
+            + (f"还是「{second_topic}」" if second_topic else "")
+            + "？欢迎评论区补充一线体感。\n"
+            "注：本期全部数据与引文均对照公开一手报道核验，原文直达链接与章节时间轴已放在视频简介。"
+        )
+        dynamic_text = (
+            f"本期《{show_name}》已更新！5 分钟快速读完 {len(ch_names)} 条重点公共新闻：{highlights}等。"
+            "纯干声读报、逐条附一手原文出处与章节跳转，通勤或午休刷完刚好，欢迎留言聊聊你最关心哪一条。"
+        )
+
+    lines: list[str] = [
+        f"# {show_name} · 一键发布包（`{topic_id}`）",
+        "",
+        "## 1. 备选标题（3 选 1）",
+    ]
+    for idx, opt in enumerate(title_options, start=1):
+        lines.append(f"{idx}. **[{opt['style']}]**（{opt['chars']} 字）：`{opt['title']}`")
+
+    lines.extend([
+        "",
+        "## 2. 推荐分区",
+        f"- `{recommended_zone}`",
+        "",
+        "## 3. 一键复制标签（Tags）",
+        f"- 单行复制：`{', '.join(recommended_tags)}`",
+        "- 逐项清单：" + " / ".join(f"`{t}`" for t in recommended_tags),
+        "",
+        "## 4. 视频简介（严格 ≤1950 字）",
+        "```text",
+        description_text.strip(),
+        "```",
+        "",
+        "## 5. 置顶评论草稿",
+        "```text",
+        pinned_comment,
+        "```",
+        "",
+        "## 6. B 站动态文案",
+        "```text",
+        dynamic_text,
+        "```",
+        "",
+        "## 7. 交付资产与发片后一键命令",
+        f"- **成片**：`{mp4_path or '（未指定）'}`",
+        f"- **16:9 封面**：`{cover_path or '（未生成）'}`",
+        f"- **4:3 封面**：`{cover_4x3_path or '（未生成）'}`",
+    ])
+    if cover_warning:
+        lines.append(f"- **封面选图告警**：{cover_warning}")
+    lines.extend([
+        "- **发片后补录 BV 号（直接复制执行）**：",
+        "```powershell",
+        f".venv\\Scripts\\python.exe -m citeline memory set-bvid --show {show_type} --episode-num {ep_num_str} --bvid <BV...>",
+        "```",
+        "",
+    ])
+    return "\n".join(lines)
 
 
 def generate_publish_pack(
@@ -270,9 +496,10 @@ def generate_publish_pack(
     cover_path: Optional[Path] = None,
     cover_4x3_path: Optional[Path] = None,
     cover_warning: Optional[str] = None,
+    title_options_override: Optional[list[str]] = None,
     max_description_chars: int = 1950,
 ) -> PublishPackResult:
-    """Build ready-to-publish Bilibili description, full source audit table, and publish metadata JSON."""
+    """Build ready-to-publish Bilibili description, full source audit table, publish_ready.md, and publish metadata JSON."""
     publish_dir = out_dir / "publish_pack"
     publish_dir.mkdir(parents=True, exist_ok=True)
 
@@ -318,12 +545,42 @@ def generate_publish_pack(
     audit_path = publish_dir / "sources_audit.md"
     audit_path.write_text(audit_md, encoding="utf-8")
 
-    recommended_tags = _build_recommended_tags(show_name=show_name, chapters=chapters)
+    recommended_zone = "资讯 · 社会"
+    recommended_tags = _build_recommended_tags(
+        show_name=show_name,
+        chapters=chapters,
+        extra_texts=[b.title for b, _ in briefs_and_stores],
+    )
+    title_opts = _build_title_options(
+        show_name=show_name,
+        base_title=title,
+        chapters=chapters,
+        override_titles=title_options_override,
+        is_commentary=False,
+    )
+    ready_md = render_publish_ready_md(
+        show_type="jianbao",
+        show_name=show_name,
+        topic_id=script.topic_id,
+        title_options=title_opts,
+        recommended_zone=recommended_zone,
+        recommended_tags=recommended_tags,
+        description_text=desc_text,
+        chapters=chapters,
+        mp4_path=str(mp4_path) if mp4_path else "",
+        cover_path=str(cover_path) if cover_path else "",
+        cover_4x3_path=str(cover_4x3_path) if cover_4x3_path else "",
+        cover_warning=cover_warning or "",
+    )
+    ready_path = publish_dir / "publish_ready.md"
+    ready_path.write_text(ready_md, encoding="utf-8")
+
     meta_payload = {
         "topic_id": script.topic_id,
         "show_name": show_name,
         "title": title,
-        "recommended_zone": "资讯",
+        "title_options": title_opts,
+        "recommended_zone": recommended_zone,
         "recommended_tags": recommended_tags,
         "duration": manifest.get("duration"),
         "mp4_path": str(mp4_path) if mp4_path else "",
@@ -331,6 +588,7 @@ def generate_publish_pack(
         "cover_4x3_path": str(cover_4x3_path) if cover_4x3_path else "",
         "cover_warning": cover_warning or "",
         "description_path": str(desc_path),
+        "publish_ready_path": str(ready_path),
         "sources_audit_path": str(audit_path),
         "description_chars": len(desc_text),
         "chapters": chapters,
@@ -345,9 +603,11 @@ def generate_publish_pack(
         description_path=str(desc_path),
         sources_audit_path=str(audit_path),
         meta_path=str(meta_path),
+        publish_ready_path=str(ready_path),
         description_chars=len(desc_text),
         chapter_count=len(chapters),
         source_count=len(sources),
         recommended_tags=recommended_tags,
+        title_options=[o["title"] for o in title_opts],
         sources=sources,
     )

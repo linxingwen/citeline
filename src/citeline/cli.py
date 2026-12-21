@@ -1403,6 +1403,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.duration_sec is None:
                 try:
                     from citeline.commentary.handoff import init_commentary_engine_retro, write_commentary_video_handoff
+                    from citeline.commentary.publish_pack import build_commentary_publish_pack
+
+                    build_commentary_publish_pack(
+                        episode_dir=args.episode_dir,
+                        storyboard_path=args.storyboard,
+                        manifest_path=args.manifest,
+                        out_dir=args.episode_dir / "publish_pack",
+                    )
 
                     write_commentary_video_handoff(episode_dir=args.episode_dir)
                     init_commentary_engine_retro(handoff_dir=args.episode_dir / "handoff", episode_id=args.episode_dir.name)

@@ -79,8 +79,18 @@ def build_commentary_publish_pack(
     show_name: str = "引线观察",
     summary_blurb: str = "",
     related_episodes: list[dict[str, Any]] | None = None,
+    title_options_override: list[str] | None = None,
+    episode_num: int | None = None,
 ) -> dict[str, Any]:
-    """Generate Bilibili description text (timestamps + verified references) and JSON pack."""
+    """Generate Bilibili description text (timestamps + verified references), publish_ready.md (7 blocks), and JSON pack."""
+    from citeline.produce.publish_pack import (
+        _build_recommended_tags,
+        _build_title_options,
+        _clean_article_title,
+        _clean_source_name,
+        render_publish_ready_md,
+    )
+
     sb_p = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_p.read_text(encoding="utf-8")) if sb_p.is_file() else {}
 
@@ -98,12 +108,13 @@ def build_commentary_publish_pack(
     topic = str(facts_bundle.get("topic") or manifest.get("topic") or sb.get("episode_tag") or episode_dir.name)
     chapters = compute_chapter_timestamps(manifest, sb.get("chapters"))
 
-    # Deduplicated reference list preserving order
+    # Deduplicated reference list preserving order, cleaning noisy source suffixes/titles
     references: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     for f in facts_bundle.get("facts") or []:
         url = (f.get("url") or "").strip()
-        src = (f.get("source") or f.get("id") or "公开信源").strip()
+        raw_src = (f.get("source") or f.get("id") or "公开信源").strip()
+        src = _clean_article_title(_clean_source_name(raw_src)) or raw_src
         if url and url not in seen_urls:
             seen_urls.add(url)
             references.append({"source": src, "url": url})
@@ -132,16 +143,57 @@ def build_commentary_publish_pack(
             desc_lines.append(f"- {prefix}{rel['title']}{bvid_part}")
 
     desc_text = "\n".join(desc_lines) + "\n"
+    if len(desc_text) > 1950:
+        desc_text = desc_text[:1945].rstrip() + "\n…\n"
+
     target_dir = out_dir or episode_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     desc_path = target_dir / "bilibili_description.txt"
     pack_path = target_dir / "publish_pack.json"
+    ready_path = target_dir / "publish_ready.md"
     desc_path.write_text(desc_text, encoding="utf-8")
+
+    recommended_zone = "知识 · 社科·法律·心理"
+    recommended_tags = _build_recommended_tags(
+        show_name=show_name,
+        chapters=chapters,
+        extra_texts=[topic],
+        default_seeds=("深度评述", "社会观察", "社科"),
+    )
+    title_opts = _build_title_options(
+        show_name=show_name,
+        base_title=topic,
+        chapters=chapters,
+        override_titles=title_options_override,
+        is_commentary=True,
+    )
+
+    mp4_cands = sorted(episode_dir.glob("*1080p*.mp4")) or sorted(episode_dir.glob("*.mp4"))
+    cov16 = episode_dir / "cover_16x9.png"
+    cov43 = episode_dir / "cover_16x9_4x3.png"
+    ready_md = render_publish_ready_md(
+        show_type="guancha",
+        show_name=show_name,
+        topic_id=episode_dir.name,
+        title_options=title_opts,
+        recommended_zone=recommended_zone,
+        recommended_tags=recommended_tags,
+        description_text=desc_text,
+        chapters=chapters,
+        mp4_path=str(mp4_cands[0]) if mp4_cands else "",
+        cover_path=str(cov16) if cov16.is_file() else "",
+        cover_4x3_path=str(cov43) if cov43.is_file() else "",
+        episode_num=episode_num,
+    )
+    ready_path.write_text(ready_md, encoding="utf-8")
 
     pack = {
         "ok": True,
         "show_name": show_name,
         "topic": topic,
+        "title_options": title_opts,
+        "recommended_zone": recommended_zone,
+        "recommended_tags": recommended_tags,
         "duration_sec": float(manifest.get("duration_sec") or 0.0),
         "chapter_count": len(chapters),
         "reference_count": len(references),
@@ -149,6 +201,7 @@ def build_commentary_publish_pack(
         "references": references,
         "related_episodes": rel_list[:3],
         "description_path": str(desc_path),
+        "publish_ready_path": str(ready_path),
         "pack_path": str(pack_path),
     }
     pack_path.write_text(json.dumps(pack, ensure_ascii=False, indent=2), encoding="utf-8")
