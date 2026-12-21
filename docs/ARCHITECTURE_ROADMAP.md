@@ -6,7 +6,7 @@
 ## 进度总览
 
 - [x] **Phase 1（`maint/p1-asr-audit-cleanup`）**：音频 ASR 落盘闭环 + 废弃依赖清理（已合入 `main @ db217fc`，原提交 `629e5a7`）
-- [ ] **Phase 2（`maint/p2-shared-utils`）**：双节目无状态公共工具抽取至 `src/citeline/shared/`
+- [x] **Phase 2（`maint/p2-shared-utils`）**：双节目无状态公共工具抽取至 `src/citeline/shared/`（已合入 `main @ fa80f9d`，原提交 `6393b1e`）
 - [ ] **Phase 3（`maint/p3-modularize-cli-tts`）**：拆分 `cli.py` 与 TTS 模块 + 固化 `studio/` 选品契约
 - [ ] **Phase 4（`maint/p4-retire-legacy`）**：分两笔原子提交下线 `continuity.py` 与冻结的 `live_web` 分支（含 `investigate/llm.py` 剩余 7 处调用方及测试迁走退场）
 
