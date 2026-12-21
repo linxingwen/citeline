@@ -10,6 +10,16 @@ import json
 from pathlib import Path
 from typing import Any
 
+from citeline.shared.publish_utils import (
+    TAG_STOPWORDS as _TAG_STOPWORDS,
+    TRAILING_PARTICLES as _TRAILING_PARTICLES,
+    clean_article_title,
+    clean_source_name,
+    extract_clean_tags,
+    extract_main_title_stem as _extract_commentary_main_stem,
+    render_publish_ready_md,
+)
+
 
 def _fmt_ts(sec: float) -> str:
     s = max(0, int(round(sec)))
@@ -69,13 +79,6 @@ def compute_chapter_timestamps(
     return spans
 
 
-_TRAILING_PARTICLES = set("与和及的在被把从为了着过于向对等或而但却也都就还")
-_TAG_STOPWORDS = {
-    "问题", "情况", "部门", "有关", "方面", "工作", "制度", "机制", "事件", "报道",
-    "新闻", "消息", "通知", "公告", "文件", "内容", "时间", "方式", "地方", "人员",
-    "企业", "公司", "中国", "全国", "社会", "进行", "开展", "出现", "发生", "导致",
-    "通道", "变成", "如何", "为何", "什么", "穿透", "背后", "真实", "全面", "最新",
-}
 _COMMENTARY_DOMAIN_TAGS: tuple[tuple[str, str], ...] = (
     ("濒死病猪", "食品安全"),
     ("病死猪", "食品安全"),
@@ -102,30 +105,6 @@ _COMMENTARY_DOMAIN_TAGS: tuple[tuple[str, str], ...] = (
     ("人工智能", "人工智能"),
     ("房地产", "房地产"),
 )
-
-
-def _extract_commentary_main_stem(topic: str) -> str:
-    """Extract a clean event/topic stem without trailing punctuation or colon-glued clauses."""
-    import re
-
-    core = re.sub(r"^《[^》]+》\s*", "", (topic or "").strip())
-    core = re.sub(r"\s+", " ", core).strip()
-    # Split on colon first so "主事件名：长副标题？" yields clean "主事件名"
-    if "：" in core:
-        stem = core.split("：", 1)[0].strip()
-    elif ":" in core:
-        stem = core.split(":", 1)[0].strip()
-    else:
-        stem = core
-    stem = re.split(r"[？?！!。；;]", stem, maxsplit=1)[0].strip()
-    stem = stem.rstrip("，,、：: ")
-    if len(stem) > 20:
-        # Trim at a comma if available, otherwise clean trim without dangling particle
-        if "，" in stem[:20]:
-            stem = stem.split("，", 1)[0].strip()
-        else:
-            stem = stem[:18].rstrip("".join(_TRAILING_PARTICLES) + "，,、 ")
-    return stem or "本期深度观察"
 
 
 def _build_commentary_title_options(
@@ -184,54 +163,27 @@ def _build_commentary_tags(
     facts_bundle: dict[str, Any],
     max_tags: int = 10,
 ) -> list[str]:
-    """Extract 8-10 clean 2-6 char search tags from topic & verified_facts (never chopping chapter titles)."""
-    import re
-
-    tags: list[str] = []
-
-    def _add(t: str) -> None:
-        s = re.sub(r"[\s#【】《》“”\"'：:，,。！？?!0-9A-Za-z._-]+", "", (t or "").strip())
-        if not (2 <= len(s) <= 6):
-            return
-        if s in _TAG_STOPWORDS or s[-1] in _TRAILING_PARTICLES or s[0] in _TRAILING_PARTICLES:
-            return
-        if s not in tags:
-            tags.append(s)
-
-    for seed in (show_name, "深度评述", "社会观察", "社科"):
-        _add(seed)
-
+    """Extract 8-10 clean 2-6 char search tags from topic & verified_facts (delegates to `shared.publish_utils`)."""
     fact_texts = [
         f"{f.get('source', '')} {f.get('claim', '')} {f.get('text', '')} {f.get('summary', '')}"
         for f in (facts_bundle.get("facts") or [])
         if isinstance(f, dict)
     ]
     corpus = f"{topic} " + " ".join(fact_texts)
-
-    for kw, tag in _COMMENTARY_DOMAIN_TAGS:
-        if kw in corpus:
-            _add(tag)
-        if len(tags) >= max_tags:
-            return tags[:max_tags]
-
-    # Use jieba POS tagging on topic + facts to pull clean 2-5 char noun/entity terms
-    try:
-        import jieba.posseg as pseg
-
-        for word, flag in pseg.cut(topic + " " + " ".join(fact_texts[:12])):
-            if flag in ("ns", "nt", "nz", "n", "vn") and 2 <= len(word) <= 5:
-                _add(word)
-            if len(tags) >= max_tags:
-                break
-    except Exception:
-        pass
-
-    for fallback in ("公共治理", "制度分析", "财经观察", "时事评论", "深度解析"):
-        if len(tags) >= 8:
-            break
-        _add(fallback)
-
-    return tags[:max_tags]
+    return extract_clean_tags(
+        show_name=show_name,
+        corpus=corpus,
+        domain_keywords=_COMMENTARY_DOMAIN_TAGS,
+        default_seeds=("深度评述", "社会观察", "社科"),
+        fallback_tags=("公共治理", "制度分析", "财经观察", "时事评论", "深度解析"),
+        jieba_text=topic + " " + " ".join(fact_texts[:12]),
+        use_jieba=True,
+        min_len=2,
+        max_len=6,
+        max_tags=max_tags,
+        strip_ascii_digits=True,
+        filter_particles=True,
+    )
 
 
 def build_commentary_publish_pack(
@@ -248,12 +200,6 @@ def build_commentary_publish_pack(
     episode_num: int | None = None,
 ) -> dict[str, Any]:
     """Generate Bilibili description text (timestamps + verified references), publish_ready.md (7 blocks), and JSON pack."""
-    from citeline.produce.publish_pack import (
-        _clean_article_title,
-        _clean_source_name,
-        render_publish_ready_md,
-    )
-
     sb_p = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_p.read_text(encoding="utf-8")) if sb_p.is_file() else {}
 
@@ -277,7 +223,7 @@ def build_commentary_publish_pack(
     for f in facts_bundle.get("facts") or []:
         url = (f.get("url") or "").strip()
         raw_src = (f.get("source") or f.get("id") or "公开信源").strip()
-        src = _clean_article_title(_clean_source_name(raw_src)) or raw_src
+        src = clean_article_title(clean_source_name(raw_src)) or raw_src
         if url and url not in seen_urls:
             seen_urls.add(url)
             references.append({"source": src, "url": url})

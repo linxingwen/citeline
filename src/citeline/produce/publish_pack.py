@@ -9,9 +9,15 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from citeline.produce.evidence_shot import clean_media_source_name
 from citeline.produce.scriptwriter import VideoScript
 from citeline.schema.models import InvestigationBrief, UnifiedItem
+from citeline.shared.publish_utils import (
+    clean_article_title as _clean_article_title,
+    clean_source_name as _clean_source_name,
+    extract_clean_tags,
+    extract_episode_num as _extract_episode_num,
+    render_publish_ready_md,
+)
 from citeline.storage.archive import ArchiveStore
 from citeline.storage.snapshots import SnapshotRecord, SnapshotStore
 
@@ -51,34 +57,6 @@ class PublishPackResult(BaseModel):
 def _fmt_mmss(seconds: float) -> str:
     total = max(0, int(round(seconds)))
     return f"{total // 60:02d}:{total % 60:02d}"
-
-
-def _clean_source_name(name: str) -> str:
-    cleaned = clean_media_source_name(name)
-    cleaned = re.sub(r"[-_（(]全文[)）]?$", "", cleaned).strip()
-    return cleaned or "公开信源"
-
-
-def _clean_article_title(raw: str) -> str:
-    s = re.sub(r"\s+", " ", (raw or "").strip())
-    if not s:
-        return ""
-    # Remove leading wire prefixes like "新华社权威快报｜"
-    s = re.sub(r"^(?:新华社权威快报|新华述评|界面早报|央视新闻消息)\s*[｜|丨：:]\s*", "", s).strip()
-    # Cut trailing WeChat / body-lead tails accidentally glued onto titles
-    for marker in ("本文来自微信公众号", "中国官方通报", "新华社星期", "由国家语言资源", "内需，包括投资", "群众身边风腐问题"):
-        idx = s.find(marker)
-        if idx >= 6:
-            s = s[:idx].strip()
-    # If title contains a duplicated lead separated by space (e.g. "世界银行上调... 世界银行上调...")
-    parts = s.split(" ")
-    if len(parts) >= 2 and len(parts[0]) >= 6 and parts[1].startswith(parts[0][:6]):
-        s = parts[0]
-    # Trim trailing dangling punctuation or ellipsis
-    s = s.rstrip("，,、：:… ")
-    if len(s) > 42:
-        s = s[:41].rstrip("，,、：: ") + "…"
-    return s
 
 
 def _derive_article_title(item: UnifiedItem, snap: Optional[SnapshotRecord]) -> str:
@@ -300,48 +278,25 @@ def _build_recommended_tags(
     default_seeds: tuple[str, ...] = ("资讯", "社会热点", "新闻解读"),
     max_tags: int = 10,
 ) -> list[str]:
-    """Generate 8-10 crisp Bilibili tags (all <=8 chars; never dump >=8-char chapter sentences)."""
-    tags: list[str] = []
-
-    def _add(t: str) -> None:
-        s = re.sub(r"[\s#【】《》“”\"'：:，,。！？?!]+", "", (t or "").strip())
-        if 2 <= len(s) <= 8 and s not in tags:
-            tags.append(s)
-
-    for seed in (show_name, *default_seeds):
-        _add(seed)
-
+    """Generate 8-10 crisp Bilibili tags (all <=8 chars; delegates to `shared.publish_utils`)."""
     corpus = " ".join(
         [str(ch.get("label") or "") + " " + str(ch.get("title") or "") for ch in chapters]
         + [str(t or "") for t in (extra_texts or [])]
     )
-    for kw, tag in _TOPIC_KEYWORD_DICT:
-        if kw in corpus:
-            _add(tag)
-        if len(tags) >= max_tags:
-            break
-
-    # Extract concise entity/noun chunks (2-6 chars) from chapter labels if still below 8 tags
-    if len(tags) < 8:
-        for ch in chapters:
-            raw = str(ch.get("label") or ch.get("title") or "").strip()
-            clean = re.sub(r"^[一二三四五六七八九十\d]+[·、.．\s-]+", "", raw).strip()
-            if 2 <= len(clean) <= 7:
-                _add(clean)
-            else:
-                for tok in re.findall(r"[\u4e00-\u9fa5]{2,5}", clean):
-                    if tok not in ("今年", "明年", "我国", "全国", "有关", "进行", "发布", "揭晓", "上调", "提高"):
-                        _add(tok)
-                        break
-            if len(tags) >= max_tags:
-                break
-
-    for fallback in ("时事评论", "财经观察", "民生政策", "公共治理", "深度解析"):
-        if len(tags) >= 8:
-            break
-        _add(fallback)
-
-    return tags[: min(max_tags, 10)]
+    return extract_clean_tags(
+        show_name=show_name,
+        corpus=corpus,
+        domain_keywords=_TOPIC_KEYWORD_DICT,
+        default_seeds=default_seeds,
+        fallback_tags=("时事评论", "财经观察", "民生政策", "公共治理", "深度解析"),
+        chapters=chapters,
+        use_jieba=False,
+        min_len=2,
+        max_len=8,
+        max_tags=max_tags,
+        strip_ascii_digits=False,
+        filter_particles=True,
+    )
 
 
 def _build_title_options(
@@ -386,104 +341,6 @@ def _build_title_options(
         {"style": "宏观 + 民生组合", "title": t2, "chars": len(t2)},
         {"style": "悬念提问式", "title": t3, "chars": len(t3)},
     ]
-
-
-def _extract_episode_num(topic_id: str) -> str:
-    m = re.search(r"(\d+)$", (topic_id or "").strip())
-    return m.group(1) if m else "<N>"
-
-
-def render_publish_ready_md(
-    *,
-    show_type: str,
-    show_name: str,
-    topic_id: str,
-    title_options: list[dict[str, Any]],
-    recommended_zone: str,
-    recommended_tags: list[str],
-    description_text: str,
-    chapters: list[dict[str, Any]],
-    mp4_path: str = "",
-    cover_path: str = "",
-    cover_4x3_path: str = "",
-    cover_warning: str = "",
-    episode_num: Optional[int] = None,
-) -> str:
-    """Render unified 7-block one-click copyable publish_ready.md for both 《引线简报》 and 《引线观察》."""
-    ep_num_str = str(episode_num) if episode_num is not None else _extract_episode_num(topic_id)
-    ch_names = [str(c.get("label") or c.get("title") or "").strip() for c in chapters if (c.get("label") or c.get("title"))]
-    lead_topic = ch_names[0] if ch_names else topic_id
-    second_topic = ch_names[1] if len(ch_names) > 1 else ""
-
-    if show_type == "guancha":
-        pinned_comment = (
-            f"看完本期对「{lead_topic}」的拆解，你觉得最难落地的是哪个环节？欢迎在评论区聊聊你身边的真实观察。\n"
-            "注：本期全部数字、法条与案例均来自公开一手信源，原始直达链接已附在视频简介区，欢迎核对指正。"
-        )
-        dynamic_text = (
-            f"新片上线！本期《{show_name}》深挖「{lead_topic}」：不靠情绪站队，逐条核对一手通报、法规条文与真实账本，"
-            f"把背后的利益链条和可行改良边界一次讲透。完整章节时间轴与直达参考链接见简介，欢迎一起讨论。"
-        )
-    else:
-        highlights = "、".join(ch_names[:3]) if ch_names else lead_topic
-        pinned_comment = (
-            f"本期 {len(ch_names)} 条读报里，你最关注「{lead_topic}」"
-            + (f"还是「{second_topic}」" if second_topic else "")
-            + "？欢迎评论区补充一线体感。\n"
-            "注：本期全部数据与引文均对照公开一手报道核验，原文直达链接与章节时间轴已放在视频简介。"
-        )
-        dynamic_text = (
-            f"本期《{show_name}》已更新！5 分钟快速读完 {len(ch_names)} 条重点公共新闻：{highlights}等。"
-            "纯干声读报、逐条附一手原文出处与章节跳转，通勤或午休刷完刚好，欢迎留言聊聊你最关心哪一条。"
-        )
-
-    lines: list[str] = [
-        f"# {show_name} · 一键发布包（`{topic_id}`）",
-        "",
-        "## 1. 备选标题（3 选 1）",
-    ]
-    for idx, opt in enumerate(title_options, start=1):
-        lines.append(f"{idx}. **[{opt['style']}]**（{opt['chars']} 字）：`{opt['title']}`")
-
-    lines.extend([
-        "",
-        "## 2. 推荐分区",
-        f"- `{recommended_zone}`",
-        "",
-        "## 3. 一键复制标签（Tags）",
-        f"- 单行复制：`{', '.join(recommended_tags)}`",
-        "- 逐项清单：" + " / ".join(f"`{t}`" for t in recommended_tags),
-        "",
-        "## 4. 视频简介（严格 ≤1950 字）",
-        "```text",
-        description_text.strip(),
-        "```",
-        "",
-        "## 5. 置顶评论草稿",
-        "```text",
-        pinned_comment,
-        "```",
-        "",
-        "## 6. B 站动态文案",
-        "```text",
-        dynamic_text,
-        "```",
-        "",
-        "## 7. 交付资产与发片后一键命令",
-        f"- **成片**：`{mp4_path or '（未指定）'}`",
-        f"- **16:9 封面**：`{cover_path or '（未生成）'}`",
-        f"- **4:3 封面**：`{cover_4x3_path or '（未生成）'}`",
-    ])
-    if cover_warning:
-        lines.append(f"- **封面选图告警**：{cover_warning}")
-    lines.extend([
-        "- **发片后补录 BV 号（直接复制执行）**：",
-        "```powershell",
-        f".venv\\Scripts\\python.exe -m citeline memory set-bvid --show {show_type} --episode-num {ep_num_str} --bvid <BV...>",
-        "```",
-        "",
-    ])
-    return "\n".join(lines)
 
 
 def generate_publish_pack(
