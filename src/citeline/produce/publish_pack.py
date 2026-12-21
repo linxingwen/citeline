@@ -268,6 +268,8 @@ def generate_publish_pack(
     out_dir: Path,
     mp4_path: Optional[Path] = None,
     cover_path: Optional[Path] = None,
+    cover_4x3_path: Optional[Path] = None,
+    cover_warning: Optional[str] = None,
     max_description_chars: int = 1950,
 ) -> PublishPackResult:
     """Build ready-to-publish Bilibili description, full source audit table, and publish metadata JSON."""
@@ -326,6 +328,8 @@ def generate_publish_pack(
         "duration": manifest.get("duration"),
         "mp4_path": str(mp4_path) if mp4_path else "",
         "cover_path": str(cover_path) if cover_path else "",
+        "cover_4x3_path": str(cover_4x3_path) if cover_4x3_path else "",
+        "cover_warning": cover_warning or "",
         "description_path": str(desc_path),
         "sources_audit_path": str(audit_path),
         "description_chars": len(desc_text),

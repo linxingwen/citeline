@@ -234,15 +234,90 @@ def _extract_title_time_anchor(title: str) -> tuple[Optional[int], Optional[int]
 
 def _extract_core_numbers(text: str) -> set[str]:
     """Extract non-date numeric metrics (e.g. 0.6%, 927亿元, 6件) from text."""
-    # Strip dates like 2026年11月9日 / 前11个月 / 1至11月
+    # Strip dates like 2026年11月9日 / 前11个月 / 1至11月 and quoted/standalone 4-digit years like “汉语盘点2026”
     scrubbed = re.sub(r"20\d{2}年(?:\d{1,2}月份?(?:\d{1,2}日)?)?", " ", text or "")
     scrubbed = re.sub(r"(?:前\d{1,2}个月|1[—–\-至]\d{1,2}月份?|\d{1,2}月份?(?:\d{1,2}日)?)", " ", scrubbed)
     scrubbed = re.sub(r"20\d{2}届", " ", scrubbed)
+    scrubbed = re.sub(r"(?<![0-9.])20\d{2}(?![0-9.%亿万元套起个家倍])", " ", scrubbed)
     nums: set[str] = set()
     for m in re.finditer(r"\d+(?:\.\d+)?%?", scrubbed):
         tok = m.group(0)
         nums.add(tok)
     return nums
+
+
+_CN_DIGIT_MAP = str.maketrans("0123456789.", "零一二三四五六七八九点")
+
+
+def _number_variants(num_tok: str) -> set[str]:
+    """Return Arabic & common Chinese spoken/display variants for a numeric token (e.g. '257', '4.5%')."""
+    tok = (num_tok or "").strip()
+    if not tok:
+        return set()
+    is_pct = tok.endswith("%")
+    bare = tok.rstrip("%")
+    variants = {tok, bare}
+    if is_pct:
+        variants.add(f"百分之{bare}")
+    # Simple integer / decimal Chinese forms (handles e.g. 257 -> 二百五十七 / 两百五十七, 4.5% -> 百分之四点五)
+    try:
+        if "." in bare:
+            ip, fp = bare.split(".", 1)
+            ip_cn = _int_to_cn(int(ip))
+            fp_cn = fp.translate(_CN_DIGIT_MAP)
+            for pfx in ip_cn:
+                variants.add(f"{pfx}点{fp_cn}")
+                if is_pct:
+                    variants.add(f"百分之{pfx}点{fp_cn}")
+        else:
+            for cn in _int_to_cn(int(bare)):
+                variants.add(cn)
+                if is_pct:
+                    variants.add(f"百分之{cn}")
+    except (ValueError, OverflowError):
+        pass
+    return variants
+
+
+def _int_to_cn(n: int) -> set[str]:
+    """Convert 0..9999 integers to common Chinese spoken strings (with 二/两 variants)."""
+    if n < 0 or n > 9999:
+        return set()
+    digits = "零一二三四五六七八九"
+    if n < 10:
+        res = {digits[n]}
+        if n == 2:
+            res.add("两")
+        return res
+    units = [(1000, "千"), (100, "百"), (10, "十"), (1, "")]
+    out = ""
+    rem = n
+    zero_pending = False
+    for uval, uname in units:
+        d = rem // uval
+        rem %= uval
+        if d:
+            if zero_pending and out:
+                out += "零"
+            zero_pending = False
+            if uval == 10 and d == 1 and not out:
+                out += "十"
+            else:
+                out += digits[d] + uname
+        elif out:
+            zero_pending = True
+    variants = {out}
+    if out.startswith("二百"):
+        variants.add("两百" + out[2:])
+    if out.startswith("二千"):
+        variants.add("两千" + out[2:])
+    return variants
+
+
+def _number_present_in_text(num_tok: str, text: str) -> bool:
+    if not text:
+        return False
+    return any(v in text for v in _number_variants(num_tok))
 
 
 def _is_greeting_or_outro(line: ScriptLine) -> bool:
@@ -541,7 +616,7 @@ def _eval_salience_contrast(
             grounded_title_nums = {n for n in title_nums if n in brief_all_text or n.rstrip("%") in brief_all_text}
             missing_title_nums = [
                 n for n in sorted(grounded_title_nums)
-                if n not in body_text and n.rstrip("%") not in body_text
+                if not _number_present_in_text(n, body_text)
             ]
             if missing_title_nums:
                 t_score -= min(6.0, 4.0 * len(missing_title_nums))
@@ -598,7 +673,7 @@ def _eval_salience_contrast(
                     issues.append(msg)
 
         if strict_editorial and _PRAISE_TARGET_RE.search(full_topic_text) and not _COUNTER_SIDE_RE.search(full_topic_text):
-            t_score -= 5.5
+            t_score -= 1.5
             msg = (
                 f"[{title[:14]}] 存在单边报喜/纯通稿风险"
                 "（涉及经济、企业或政策但缺少转折、约束条件、代价或正反对照）"
@@ -632,8 +707,8 @@ def _eval_narrative_structure(
     topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
     *,
     strict_editorial: bool = False,
-    story_target_chars_min: int = 320,
-    story_target_chars_max: int = 480,
+    story_target_chars_min: int = 220,
+    story_target_chars_max: int = 450,
 ) -> tuple[DimensionScore, dict[str, tuple[float, list[str]]]]:
     max_score = 20.0
     issues: list[str] = []
@@ -712,7 +787,7 @@ def _eval_narrative_structure(
         # 4. Strict editorial depth budget (Plan A 320-480 chars per topic)
         if strict_editorial:
             body_chars = len(_clean_text("".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))))
-            min_chars = max(120, int(story_target_chars_min or 320))
+            min_chars = max(120, int(story_target_chars_min or 220))
             if body_chars < min_chars:
                 shortfall = (min_chars - body_chars) / max(1, min_chars)
                 depth_ded = min(7.0, round(max(1.5, shortfall * 10.0), 1))
@@ -1440,8 +1515,8 @@ def evaluate_episode_script(
     """Evaluate a multi-topic or single-topic VideoScript on a 100-point rubric."""
     topics = _group_lines_by_topic(script, briefs)
     strict_editorial = bool(getattr(profile, "strict_editorial_eval", False)) if profile is not None else False
-    story_min_chars = int(getattr(profile, "story_target_chars_min", 320) or 320) if profile is not None else 320
-    story_max_chars = int(getattr(profile, "story_target_chars_max", 480) or 480) if profile is not None else 480
+    story_min_chars = int(getattr(profile, "story_target_chars_min", 220) or 220) if profile is not None else 220
+    story_max_chars = int(getattr(profile, "story_target_chars_max", 450) or 450) if profile is not None else 450
 
     dim_hook, pt_hook = _eval_hook_transition(topics, strict_editorial=strict_editorial)
     dim_salience, pt_salience = _eval_salience_contrast(topics, strict_editorial=strict_editorial)

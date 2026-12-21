@@ -1774,7 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "produce":
         from citeline.investigate.factgate import validate_news_worthiness
-        from citeline.produce.cover import generate_episode_covers
+        from citeline.produce.cover import generate_episode_covers, select_cover_background
         from citeline.produce.evidence_shot import capture_episode_evidence_cards
         from citeline.produce.profiles import load_show_profile
         from citeline.produce.renderer import build_render_manifest, render_video
@@ -2349,21 +2349,22 @@ def main(argv: list[str] | None = None) -> int:
 
         cover_path = None
         cover_4x3_path = None
+        cover_bg_warning = None
         if args.cover:
-            photo_candidates = sorted((out_dir / "evidence_cards").glob("photo_*.png"), key=lambda p: p.stat().st_size, reverse=True)
-            first_bg = (
-                args.cover_bg
-                if args.cover_bg and args.cover_bg.is_file()
-                else (
-                    photo_candidates[0]
-                    if photo_candidates
-                    else (Path(next(iter(assets.values())).image_path) if assets else None)
-                )
-            )
             hl1 = (args.cover_line1 or "").strip() or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
             hl2 = (args.cover_line2 or "").strip() or (
                 make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
             )
+            first_bg, cover_bg_warning = select_cover_background(
+                hl1,
+                chapters=list(script.chapters),
+                sentences=manifest.get("sentences") or [],
+                assets=assets,
+                evidence_dir=out_dir / "evidence_cards",
+                explicit_bg=args.cover_bg if args.cover_bg and args.cover_bg.is_file() else None,
+            )
+            if cover_bg_warning:
+                print(f"[produce][WARN] {cover_bg_warning}", file=sys.stderr, flush=True)
             badge_text = (args.cover_badge or "").strip() or profile.show_name or "引线简报"
             cover_path, cover_4x3_path = generate_episode_covers(
                 out_dir / f"cover_{out_mp4.stem}.png",
@@ -2384,6 +2385,8 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=out_dir,
             mp4_path=out_mp4,
             cover_path=cover_path,
+            cover_4x3_path=cover_4x3_path,
+            cover_warning=cover_bg_warning,
         )
         video_handoff_path = write_video_handoff(
             handoff_dir=handoff_dir,

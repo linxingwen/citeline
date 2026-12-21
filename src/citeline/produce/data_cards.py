@@ -243,7 +243,7 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
         f'<line x1="{pad_l}" y1="{zero_y:.1f}" x2="{w - pad_r}" y2="{zero_y:.1f}" stroke="{tok["zero"]}" stroke-width="1.5"/>'
     )
 
-    has_explicit_style = any(str(pt.get("style") or "").strip().lower() in ("lead", "primary", "muted", "dashed") for pt in series)
+    has_explicit_style = any(str(pt.get("style") or "").strip().lower() in ("lead", "highlight", "primary", "muted", "dashed") for pt in series)
     bar_w = min(84.0, slot * (0.56 if n >= 6 else 0.48))
     val_font = 17 if n >= 7 else 19
     for idx, pt in enumerate(series):
@@ -261,7 +261,7 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
                     f'fill="{tok["series_dashed_fill"]}" stroke="{tok["series_lead"]}" '
                     f'stroke-width="2.5" stroke-dasharray="8 5"'
                 )
-            elif style_tag == "lead":
+            elif style_tag in ("lead", "highlight"):
                 rect_attrs = f'fill="{tok["series_lead"]}"'
             elif style_tag == "muted":
                 rect_attrs = f'fill="{tok["series_muted"]}"'
@@ -399,12 +399,66 @@ def _render_table_html(spec: VisualDataCardSpec) -> str:
     """
 
 
+def validate_visual_card_spec(spec: VisualDataCardSpec) -> list[str]:
+    """Validate VisualDataCardSpec chart data to hard-block empty, nested, or all-zero charts."""
+    import math as _math
+
+    errors: list[str] = []
+    if spec.card_type not in ("bar_chart", "line_chart"):
+        return errors
+
+    series = spec.series
+    if not isinstance(series, list) or not series:
+        errors.append(f"[{spec.card_id}] {spec.card_type} 的 series 为空，必须提供扁平数据点列表。")
+        return errors
+    if spec.card_type == "line_chart" and len(series) < 2:
+        errors.append(f"[{spec.card_id}] line_chart 至少需要 2 个数据点（当前仅 {len(series)} 个）。")
+
+    vals: list[float] = []
+    for idx, pt in enumerate(series):
+        if not isinstance(pt, dict):
+            errors.append(f"[{spec.card_id}] series[{idx}] 不是对象 dict。")
+            continue
+        if ("labels" in pt or "values" in pt) and "value" not in pt:
+            errors.append(
+                f"[{spec.card_id}] series[{idx}] 使用了非法嵌套格式（含 labels/values），"
+                '必须改用扁平点结构 {"label": "...", "value": 123.4, "unit": "..."}。'
+            )
+            continue
+        lbl = str(pt.get("label") or "").strip()
+        if not lbl:
+            errors.append(f"[{spec.card_id}] series[{idx}] 缺少非空 label。")
+        raw_val = pt.get("value")
+        if raw_val is None or isinstance(raw_val, bool):
+            errors.append(f"[{spec.card_id}] series[{idx}] 缺少数值 value（严禁静默回退为 0.0）。")
+            continue
+        try:
+            fv = float(raw_val)
+            if not _math.isfinite(fv):
+                raise ValueError("non-finite")
+            vals.append(fv)
+        except (TypeError, ValueError):
+            errors.append(f"[{spec.card_id}] series[{idx}].value={raw_val!r} 无法解析为有限数值。")
+
+    if vals and all(v == 0.0 for v in vals):
+        errors.append(f"[{spec.card_id}] 所有数据点均为 0（全零空图），已拦截。")
+    elif spec.card_type == "line_chart" and len(vals) >= 2 and max(vals) == min(vals):
+        errors.append(f"[{spec.card_id}] 折线图所有数据点完全相等（{vals[0]:g}），零跨度空轴已拦截。")
+
+    return errors
+
+
 def build_data_card_html(
     spec: VisualDataCardSpec,
     *,
     profile: Optional[ShowProfile] = None,
+    strict: bool = True,
 ) -> str:
     """Build a crisp 1320x660 editorial print-style infographic card (Economist/Caixin aesthetic)."""
+    if strict:
+        errs = validate_visual_card_spec(spec)
+        if errs:
+            raise ValueError("VisualDataCardSpec 校验失败：" + "；".join(errs))
     tok = _theme_tokens(profile or DEEP_DIVE_PROFILE)
     kicker = {
         "bar_chart": "数据核查 · 指标对照",
@@ -583,9 +637,15 @@ def render_data_card_png(
     *,
     profile: Optional[ShowProfile] = None,
     card_page: Optional[Any] = None,
+    strict: bool = True,
 ) -> Path:
     """Render a VisualDataCardSpec PNG using Playwright card_page (downsampled to theme display size) or Pillow fallback."""
     import io
+
+    if strict:
+        errs = validate_visual_card_spec(spec)
+        if errs:
+            raise ValueError("VisualDataCardSpec 校验失败：" + "；".join(errs))
 
     png_path.parent.mkdir(parents=True, exist_ok=True)
     if card_page is not None:

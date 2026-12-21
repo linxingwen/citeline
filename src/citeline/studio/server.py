@@ -472,27 +472,41 @@ def create_studio_app(
             raise HTTPException(status_code=500, detail="Studio frontend assets not found")
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
+    _shortlist_stage1_cache: dict[tuple[str, str, float, int], tuple[list[dict[str, Any]], int]] = {}
+    _tool_probe_cache: dict[str, dict[str, Any]] = {}
+    _service_probe_cache: dict[str, Any] = {"ts": 0.0, "dailyhot": False, "rsshub": False}
+
     @app.get("/api/status")
     def get_status() -> dict[str, Any]:
+        show_local_llm = os.getenv("CITELINE_STUDIO_SHOW_LOCAL_LLM", "").strip().lower() in ("1", "true", "yes")
         models: list[str] = []
         llm_ready = False
         llm_error = ""
-        if config.llm_base_url:
+        if show_local_llm and config.llm_base_url:
             try:
                 models = list_openai_models(
                     config.llm_base_url,
                     api_key=config.llm_api_key,
-                    timeout_sec=1.8,
+                    timeout_sec=0.8,
                 )
                 llm_ready = True
             except Exception as exc:
                 llm_error = str(exc)
 
-        dailyhot_ok = _probe_http_ok(config.dailyhot_url)
-        rsshub_ok = _probe_http_ok(config.rsshub_url)
+        now_mono = time.monotonic()
+        if (now_mono - float(_service_probe_cache["ts"])) > 20.0:
+            _service_probe_cache["dailyhot"] = _probe_http_ok(config.dailyhot_url, timeout=0.35)
+            _service_probe_cache["rsshub"] = _probe_http_ok(config.rsshub_url, timeout=0.35)
+            _service_probe_cache["ts"] = now_mono
+        dailyhot_ok = bool(_service_probe_cache["dailyhot"])
+        rsshub_ok = bool(_service_probe_cache["rsshub"])
         active = jobs.get_active_job()
-        ytdlp = probe_ytdlp()
-        reach = probe_agent_reach()
+        if "ytdlp" not in _tool_probe_cache:
+            _tool_probe_cache["ytdlp"] = probe_ytdlp()
+        if "reach" not in _tool_probe_cache:
+            _tool_probe_cache["reach"] = probe_agent_reach()
+        ytdlp = _tool_probe_cache["ytdlp"]
+        reach = _tool_probe_cache["reach"]
         profiles_dir = config.profiles_dir if config.profiles_dir.is_absolute() else (root / config.profiles_dir)
         local_brand = discover_local_profiles(profiles_dir)
 
@@ -511,7 +525,7 @@ def create_studio_app(
                 "label": config.cloud_llm_label,
                 "models": list(config.cloud_llm_models),
             },
-            "show_local_llm": os.getenv("CITELINE_STUDIO_SHOW_LOCAL_LLM", "").strip().lower() in ("1", "true", "yes"),
+            "show_local_llm": show_local_llm,
             "branding": local_brand,
             "services": {
                 "dailyhot": {"url": config.dailyhot_url, "ready": dailyhot_ok},
@@ -798,49 +812,60 @@ def create_studio_app(
                     anchor_ts = max(it.published_at for it in all_items)
                     days_cut = 45 if track == "deep_dive" else 3
                     cutoff = anchor_ts - timedelta(days=days_cut)
-                    raw_recent_count = sum(1 for it in all_items if it.published_at >= cutoff)
+                    recent_items = [it for it in all_items if it.published_at >= cutoff]
+                    raw_recent_count = len(recent_items)
 
-                    tier1_titles = {str(c.get("title") or "").strip() for c in parsed["candidates"]}
-                    s1_cands = build_event_shortlist(
-                        all_items,
-                        store=arch,
-                        track=track,  # type: ignore[arg-type]
-                        top_k=80,
-                        history_index=hist_idx,
-                    )
-                    for sc in s1_cands:
-                        if sc.title.strip() in tier1_titles:
-                            continue
-                        stage1_extra.append(
-                            {
-                                "id": sc.event_id,
-                                "title": sc.title,
-                                "score": sc.score,
-                                "keyword": _guess_keyword(sc.title),
-                                "format": "深度专题" if sc.recommended_format == "deep_dive" else "简报快讯",
-                                "topic_bucket": sc.topic_bucket or "",
-                                "source_status": (
-                                    f"{'含免费权威源' if sc.has_free_authoritative else '需补一手免费源'}"
-                                    f"（{sc.item_count} 条 / {len(sc.distinct_sources)} 源）"
-                                ),
-                                "sources": sc.distinct_sources[:6],
-                                "editor_angle": sc.editor_angle or "",
-                                "editor_note": sc.editor_note or "",
-                                "compliance_warning": "；".join(sc.compliance_warnings) if sc.compliance_warnings else "",
-                                "silence_gap": "；".join(sc.silence_gaps) if sc.silence_gaps else "",
-                                "links": [
-                                    {
-                                        "source": lk.get("source_name", ""),
-                                        "date": lk.get("published_at", ""),
-                                        "title": lk.get("title", ""),
-                                        "url": lk.get("url", ""),
-                                    }
-                                    for lk in sc.sample_links[:3]
-                                ],
-                                "summary": ((sc.items[0].raw_text or "")[:220] if sc.items else ""),
-                                "history_match": sc.history_match,
-                            }
+                    shortlist_mtime = Path(sp).stat().st_mtime if exists else 0.0
+                    cache_key = (str(archive_dir), str(track), shortlist_mtime, len(all_items))
+                    cached = _shortlist_stage1_cache.get(cache_key)
+                    if cached is not None:
+                        stage1_extra, raw_recent_count = cached
+                    else:
+                        tier1_titles = {str(c.get("title") or "").strip() for c in parsed["candidates"]}
+                        # Cap live UI clustering preview so 1000+ archived items never stall page load
+                        preview_items = sorted(recent_items, key=lambda x: x.published_at, reverse=True)[:300]
+                        s1_cands = build_event_shortlist(
+                            preview_items,
+                            store=arch,
+                            track=track,  # type: ignore[arg-type]
+                            top_k=80,
+                            history_index=hist_idx,
                         )
+                        for sc in s1_cands:
+                            if sc.title.strip() in tier1_titles:
+                                continue
+                            stage1_extra.append(
+                                {
+                                    "id": sc.event_id,
+                                    "title": sc.title,
+                                    "score": sc.score,
+                                    "keyword": _guess_keyword(sc.title),
+                                    "format": "深度专题" if sc.recommended_format == "deep_dive" else "简报快讯",
+                                    "topic_bucket": sc.topic_bucket or "",
+                                    "source_status": (
+                                        f"{'含免费权威源' if sc.has_free_authoritative else '需补一手免费源'}"
+                                        f"（{sc.item_count} 条 / {len(sc.distinct_sources)} 源）"
+                                    ),
+                                    "sources": sc.distinct_sources[:6],
+                                    "editor_angle": sc.editor_angle or "",
+                                    "editor_note": sc.editor_note or "",
+                                    "compliance_warning": "；".join(sc.compliance_warnings) if sc.compliance_warnings else "",
+                                    "silence_gap": "；".join(sc.silence_gaps) if sc.silence_gaps else "",
+                                    "links": [
+                                        {
+                                            "source": lk.get("source_name", ""),
+                                            "date": lk.get("published_at", ""),
+                                            "title": lk.get("title", ""),
+                                            "url": lk.get("url", ""),
+                                        }
+                                        for lk in sc.sample_links[:3]
+                                    ],
+                                    "summary": ((sc.items[0].raw_text or "")[:220] if sc.items else ""),
+                                    "history_match": sc.history_match,
+                                }
+                            )
+                        _shortlist_stage1_cache.clear()
+                        _shortlist_stage1_cache[cache_key] = (stage1_extra, raw_recent_count)
             except Exception:
                 pass
 

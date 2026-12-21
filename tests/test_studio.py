@@ -450,6 +450,51 @@ def test_confirm_topics_persists_handoff_file_and_blocks_readonly_sample(tmp_pat
     assert r_ro.status_code == 403
 
 
+def test_studio_shortlist_stage1_cache_and_fast_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+    from citeline.storage.archive import ArchiveStore
+
+    calls = {"build": 0}
+    import citeline.investigate.funnel as funnel_mod
+
+    orig_build = funnel_mod.build_event_shortlist
+
+    def _counted_build(*args, **kwargs):
+        calls["build"] += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(funnel_mod, "build_event_shortlist", _counted_build)
+
+    client = _make_client(tmp_path)
+    arch_dir = tmp_path / "data" / "brief_live"
+    client.post(
+        "/api/episodes",
+        json={"episode_id": "ep_cache", "title": "缓存测试", "track": "reference", "data_dir": str(arch_dir)},
+    )
+    store = ArchiveStore(arch_dir)
+    now = datetime(2026, 12, 21, 8, 0, tzinfo=timezone.utc)
+    store.save(
+        UnifiedItem.create(
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.CENTRAL_MEDIA,
+            source_name="中国新闻网",
+            published_at=now,
+            collected_at=now,
+            url="https://example.com/1",
+            title="缓存测试新闻标题",
+            raw_text="这是一条用于验证 Studio shortlist 内存缓存命中的测试新闻正文。",
+        )
+    )
+
+    r1 = client.get("/api/episodes/ep_cache/shortlist")
+    r2 = client.get("/api/episodes/ep_cache/shortlist")
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert calls["build"] == 1  # Second call hits in-memory stage1 cache
+    assert r2.json()["raw_recent_count"] == 1
+
+
 def test_inverted_pyramid_narrative_order_and_no_hanging_quote(tmp_path: Path) -> None:
     from datetime import datetime, timezone
 
