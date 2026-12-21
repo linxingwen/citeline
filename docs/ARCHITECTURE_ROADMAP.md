@@ -5,10 +5,10 @@
 
 ## 进度总览
 
-- [ ] **Phase 1（`maint/p1-asr-audit-cleanup`）**：音频 ASR 落盘闭环 + 废弃依赖清理
+- [x] **Phase 1（`maint/p1-asr-audit-cleanup`）**：音频 ASR 落盘闭环 + 废弃依赖清理（已合入 `main @ db217fc`，原提交 `629e5a7`）
 - [ ] **Phase 2（`maint/p2-shared-utils`）**：双节目无状态公共工具抽取至 `src/citeline/shared/`
 - [ ] **Phase 3（`maint/p3-modularize-cli-tts`）**：拆分 `cli.py` 与 TTS 模块 + 固化 `studio/` 选品契约
-- [ ] **Phase 4（`maint/p4-retire-legacy`）**：分两笔原子提交下线 `continuity.py` 与冻结的 `live_web` 分支
+- [ ] **Phase 4（`maint/p4-retire-legacy`）**：分两笔原子提交下线 `continuity.py` 与冻结的 `live_web` 分支（含 `investigate/llm.py` 剩余 7 处调用方及测试迁走退场）
 
 ---
 
@@ -53,8 +53,8 @@
 - **本阶段红线**：**所有 `citeline` CLI 命令与现有单测 100% 兼容**。
 
 ### Phase 4（`maint/p4-retire-legacy`）：历史兼容壳与冻结分支退场
-- **目标**：彻底清偿历史技术债，削减约 1,900 行陈旧/冻结代码。
+- **目标**：彻底清偿历史技术债，削减约 1,900 行陈旧/冻结代码（含 `src/citeline/investigate/llm.py` 剩余 7 处调用方及测试迁走退场）。
 - **交付项（严格分两笔原子提交）**：
-  1. **Commit 1**：将 `src/citeline/investigate/continuity.py` 全部调用方迁移至 `src/citeline/memory/` 并下线 `continuity.py`；
+  1. **Commit 1**：将 `src/citeline/investigate/continuity.py` 全部调用方迁移至 `src/citeline/memory/` 并下线 `continuity.py`（同步按监理批复将 `investigate/llm.py` 剩余 7 处调用方及单测一并迁走退场）；
   2. **Commit 2**：审计并移除 `src/citeline/produce/evidence_shot.py` 内冻结的 `live_web` 分支及对应废弃单测。
 - **本阶段红线**：两笔原子提交各自独立通过全量 `pytest -q`，不得混包。
