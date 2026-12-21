@@ -6,7 +6,7 @@ import difflib
 import re
 import wave
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import numpy as np
 
@@ -257,3 +257,168 @@ def audit_utterance_asr_pinyin(
     res = diff_pinyin_sequences(expected_text, asr_text)
     res["ok"] = True
     return res
+
+
+def format_pinyin_mismatches(mismatches: list[dict[str, Any]], *, max_items: int = 4) -> str:
+    """Render toneless-pinyin diff opcodes into a concise Chinese hint for review tables."""
+    parts: list[str] = []
+    for item in mismatches[:max_items]:
+        tag = str(item.get("tag") or "")
+        exp_c = str(item.get("expected_chars") or "")
+        exp_p = str(item.get("expected_py") or "")
+        asr_c = str(item.get("asr_chars") or "")
+        asr_p = str(item.get("asr_py") or "")
+        if tag == "delete":
+            parts.append(f"疑似吞字「{exp_c}」({exp_p})")
+        elif tag == "insert":
+            parts.append(f"多读「{asr_c}」({asr_p})")
+        else:
+            parts.append(f"「{exp_c}」({exp_p})→「{asr_c}」({asr_p})")
+    if not parts:
+        return ""
+    suffix = f" 等{len(mismatches)}处" if len(mismatches) > max_items else ""
+    return "；".join(parts) + suffix
+
+
+def _fmt_mm_ss(sec: float) -> str:
+    s = max(0, int(round(float(sec))))
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def run_pinyin_asr_audit_for_utterances(
+    utterances: list[dict[str, Any]],
+    *,
+    asr_auditor: Optional[Callable[[Path, str], dict[str, Any]]] = None,
+    whisper_model: Any = None,
+    model_size: str = "base",
+    device: str = "auto",
+) -> dict[str, Any]:
+    """Run toneless-pinyin ASR audit across utterances and return structured anomaly rows.
+
+    Loads Faster-Whisper at most once per batch unless a custom ``asr_auditor`` or
+    pre-initialized ``whisper_model`` is injected (used by offline unit tests).
+    """
+    if not utterances:
+        return {
+            "ok": True,
+            "status": "empty",
+            "audited_count": 0,
+            "flagged_count": 0,
+            "asr_anomalies": [],
+            "by_key": {},
+        }
+
+    model = whisper_model
+    if asr_auditor is None and model is None:
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            return {
+                "ok": False,
+                "status": "skipped:faster_whisper_not_installed",
+                "audited_count": 0,
+                "flagged_count": 0,
+                "asr_anomalies": [],
+                "by_key": {},
+            }
+        if device == "auto":
+            for dev, ctype in (("cuda", "float16"), ("cpu", "int8")):
+                try:
+                    model = WhisperModel(model_size, device=dev, compute_type=ctype)
+                    break
+                except Exception:
+                    continue
+        else:
+            ctype = "float16" if device == "cuda" else "int8"
+            try:
+                model = WhisperModel(model_size, device=device, compute_type=ctype)
+            except Exception:
+                model = None
+        if model is None:
+            return {
+                "ok": False,
+                "status": "skipped:model_init_failed",
+                "audited_count": 0,
+                "flagged_count": 0,
+                "asr_anomalies": [],
+                "by_key": {},
+            }
+
+    audited_count = 0
+    asr_anomalies: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
+
+    for utt in utterances:
+        raw_wav = utt.get("wav_path")
+        if not raw_wav:
+            continue
+        wav_p = Path(str(raw_wav))
+        if not wav_p.is_file():
+            continue
+        expected = str(utt.get("spoken_text") or utt.get("text") or "").strip()
+        if not expected:
+            continue
+        try:
+            if asr_auditor is not None:
+                res = asr_auditor(wav_p, expected)
+            else:
+                res = audit_utterance_asr_pinyin(wav_p, expected, whisper_model=model)
+        except Exception as exc:
+            res = {"ok": False, "flagged": False, "reason": f"asr_error:{exc}", "mismatches": []}
+
+        if not isinstance(res, dict) or not res.get("ok", True):
+            continue
+        audited_count += 1
+
+        if res.get("flagged"):
+            a_sec = float(utt.get("a") or 0.0)
+            b_sec = float(utt.get("b") or a_sec)
+            key = str(utt.get("key") or "")
+            disp = str(utt.get("text") or expected)
+            mismatches = list(res.get("mismatches") or [])
+            detail = (
+                str(res.get("reason") or "").strip()
+                or str(res.get("diff") or "").strip()
+                or format_pinyin_mismatches(mismatches)
+                or "拼音差异"
+            )
+            row = {
+                "i": int(utt.get("i") or 0),
+                "key": key,
+                "a": round(a_sec, 3),
+                "b": round(b_sec, 3),
+                "mm_ss": _fmt_mm_ss(a_sec),
+                "text": disp[:60],
+                "spoken_text": expected[:60],
+                "wav_path": str(wav_p),
+                "wav_name": wav_p.name,
+                "level": str(res.get("level") or "定向抽听提示"),
+                "flagged": True,
+                "reason": detail,
+                "diff": detail,
+                "similarity": res.get("similarity"),
+                "mismatch_ratio": res.get("mismatch_ratio"),
+                "asr_text": str(res.get("asr_text") or ""),
+                "mismatches": mismatches,
+            }
+            asr_anomalies.append(row)
+            if key and key not in by_key:
+                by_key[key] = {
+                    "flagged": True,
+                    "level": row["level"],
+                    "reason": detail,
+                    "diff": detail,
+                    "similarity": row["similarity"],
+                    "mismatch_ratio": row["mismatch_ratio"],
+                    "asr_text": row["asr_text"],
+                    "mismatches": mismatches,
+                }
+
+    return {
+        "ok": True,
+        "status": "completed",
+        "audited_count": audited_count,
+        "flagged_count": len(asr_anomalies),
+        "asr_anomalies": asr_anomalies,
+        "by_key": by_key,
+    }

@@ -2136,6 +2136,8 @@ def main(argv: list[str] | None = None) -> int:
                     speed=profile.tts_speed,
                     pause_ms=profile.tts_pause_ms,
                     pronunciation_dict_path=profile.pronunciation_dict_path,
+                    enable_asr_audit=not getattr(args, "no_align_whisper", False),
+                    asr_model_size=getattr(args, "whisper_model", "base") or "base",
                 )
                 print("[produce] (audio) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
             else:
@@ -2245,6 +2247,8 @@ def main(argv: list[str] | None = None) -> int:
                 speed=profile.tts_speed,
                 pause_ms=profile.tts_pause_ms,
                 pronunciation_dict_path=profile.pronunciation_dict_path,
+                enable_asr_audit=not getattr(args, "no_align_whisper", False),
+                asr_model_size=getattr(args, "whisper_model", "base") or "base",
             )
             print("[produce] (2/5) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
         else:
@@ -2286,6 +2290,22 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                         flush=True,
                     )
+                align_prosody = list(align_stats.get("prosody_splits") or [])
+                if align_prosody:
+                    audit_json_path = out_dir / "audio_audit.json"
+                    try:
+                        existing_audit = (
+                            json.loads(audit_json_path.read_text(encoding="utf-8"))
+                            if audit_json_path.is_file()
+                            else {"flagged_count": 0, "items": []}
+                        )
+                        existing_audit["prosody_splits"] = align_prosody
+                        audit_json_path.write_text(
+                            json.dumps(existing_audit, ensure_ascii=False, indent=2),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
             except Exception as exc:
                 print(f"[produce] Faster-Whisper 字幕精对齐跳过（{exc}），沿用字重比例切分。", file=sys.stderr, flush=True)
 

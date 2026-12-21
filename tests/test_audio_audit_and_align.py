@@ -229,3 +229,124 @@ def test_detect_intraword_prosody_splits_catches_midword_and_filters_noise() -> 
     assert not any("付|直" in s for s in snips), alerts
     assert not any("业|发" in s for s in snips), alerts
     assert not any("令|第" in s for s in snips), alerts
+
+
+def test_synthesize_voiceover_persists_pinyin_asr_audit_and_renders_handoff_b_column(tmp_path: Path) -> None:
+    """Offline regression test: pinyin ASR anomalies persist into audio_audit.json and surface in 02_video_review.md B-column."""
+    from citeline.produce.audio_audit import format_pinyin_mismatches
+    from citeline.produce.handoff import write_video_handoff
+
+    # Mock TTS script that synthesizes 2 clean 1.5s utterances
+    mock_tts = tmp_path / "mock_tts_clean.py"
+    mock_tts.write_text(
+        "import argparse, json, wave, numpy as np\n"
+        "from pathlib import Path\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--text-file'); ap.add_argument('--voice'); ap.add_argument('--speed');\n"
+        "ap.add_argument('--pause-ms'); ap.add_argument('--out'); ap.add_argument('--timeline');\n"
+        "a = ap.parse_args()\n"
+        "lines = [ln.strip() for ln in Path(a.text_file).read_text(encoding='utf-8').splitlines() if ln.strip()]\n"
+        "sr = 24000\n"
+        "chunks = []\n"
+        "sents = []\n"
+        "cur = 0\n"
+        "for idx, ln in enumerate(lines):\n"
+        "    n = int(round(1.5 * sr))\n"
+        "    t = np.arange(n, dtype=np.float32) / sr\n"
+        "    sig = (0.25 * np.sin(2 * np.pi * 220 * t) * 32767).astype(np.int16)\n"
+        "    chunks.append(sig)\n"
+        "    sents.append({'i': idx, 'a': round(cur / sr, 4), 'b': round((cur + n) / sr, 4), 'text': ln.split('||')[0].strip()})\n"
+        "    cur += n\n"
+        "    if idx < len(lines) - 1:\n"
+        "        gap = int(round(0.12 * sr))\n"
+        "        chunks.append(np.zeros(gap, dtype=np.int16))\n"
+        "        cur += gap\n"
+        "full = np.concatenate(chunks)\n"
+        "with wave.open(a.out, 'wb') as wf:\n"
+        "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(sr); wf.writeframes(full.tobytes())\n"
+        "Path(a.timeline).write_text(json.dumps({'duration': cur / sr, 'sentences': sents}, ensure_ascii=False), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    video_dir = tmp_path / "video"
+    video_dir.mkdir(parents=True, exist_ok=True)
+    vo = video_dir / "vo_lines.txt"
+    vo.write_text(
+        "第一句正常播报。 || 第一句正常播报。\n"
+        "应国内产业申请此前启动复审。 || 应国内产业申请此前启动复审。\n",
+        encoding="utf-8",
+    )
+    out_wav = video_dir / "vo.wav"
+    out_tl = video_dir / "timeline.json"
+    cache_dir = video_dir / "tts_cache"
+
+    def _mock_asr(wav_path: Path, expected_text: str) -> dict:
+        assert wav_path.is_file()
+        if "此前" in expected_text:
+            # Simulate misread 应->因 and swallowed word 此前
+            res = diff_pinyin_sequences(expected_text, "因国内产业申请启动复审")
+            res["ok"] = True
+            return res
+        res = diff_pinyin_sequences(expected_text, expected_text)
+        res["ok"] = True
+        return res
+
+    synthesize_voiceover(
+        vo,
+        out_wav,
+        out_tl,
+        tts_python=sys.executable,
+        tts_script=str(mock_tts),
+        cache_dir=cache_dir,
+        pause_ms=260,
+        asr_auditor=_mock_asr,
+    )
+
+    audit_path = video_dir / "audio_audit.json"
+    assert audit_path.is_file()
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert audit["asr_status"] == "completed"
+    assert audit["asr_audited_count"] == 2
+    assert audit["asr_flagged_count"] == 1
+    assert len(audit["asr_anomalies"]) == 1
+
+    row = audit["asr_anomalies"][0]
+    assert row["i"] == 1
+    assert row["mm_ss"] == "00:02"  # 1.5s + 0.26s = 1.76s -> 00:02
+    assert row["a"] >= 1.7
+    assert row["wav_name"].endswith(".wav")
+    assert Path(row["wav_path"]).is_file()
+    assert "ying" in row["reason"] and "yin" in row["reason"]
+    assert "此前" in row["reason"]
+    assert format_pinyin_mismatches(row["mismatches"])
+
+    # Also verify prosody_splits + asr_anomalies both render cleanly into 02_video_review.md B-column
+    audit["prosody_splits"] = [{"word": "内需", "gap_sec": 0.24, "a": 1.2, "text": "内需对经济贡献"}]
+    audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    handoff_dir = tmp_path / "handoff"
+    manifest = {
+        "sentences": json.loads(out_tl.read_text(encoding="utf-8"))["sentences"],
+        "visual_audit": {"passed": True},
+        "loudness_audit": {"integrated_lufs": -14.1},
+    }
+    review_md = write_video_handoff(
+        handoff_dir=handoff_dir,
+        video_dir=video_dir,
+        episode_id="yinxian_test_asr",
+        manifest=manifest,
+    )
+    md_text = review_md.read_text(encoding="utf-8")
+    assert "拼音 ASR 提示" in md_text
+    assert "`00:02`" in md_text
+    assert "此前" in md_text
+    assert row["wav_name"] in md_text
+    assert "句内劈词" in md_text
+    assert "内需" in md_text
+
+
+def test_pyproject_has_no_stale_review_or_openai_entries() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "citeline.review" not in pyproject_text
+    assert "openai>=" not in pyproject_text
