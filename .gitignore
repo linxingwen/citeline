@@ -14,6 +14,7 @@ config/*.local.yaml
 ops_state/
 screenshots/
 1/
+local_archive/
 
 # === 本地运行时与缓存 ===
 __pycache__/
