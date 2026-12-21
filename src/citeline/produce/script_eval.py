@@ -784,7 +784,7 @@ def _eval_narrative_structure(
             t_issues.append(msg)
             issues.append(msg)
 
-        # 4. Strict editorial depth budget (Plan A 320-480 chars per topic)
+        # 4. Strict editorial depth budget (compact brief 220-450 chars per topic)
         if strict_editorial:
             body_chars = len(_clean_text("".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))))
             min_chars = max(120, int(story_target_chars_min or 220))
@@ -798,7 +798,7 @@ def _eval_narrative_structure(
                 )
                 t_issues.append(msg)
                 issues.append(msg)
-            max_chars = max(min_chars + 40, int(story_target_chars_max or 480))
+            max_chars = max(min_chars + 40, int(story_target_chars_max or 450))
             if body_chars > max_chars:
                 over_ratio = (body_chars - max_chars) / max(1, max_chars)
                 over_ded = min(3.0, round(max(1.0, over_ratio * 8.0), 1))

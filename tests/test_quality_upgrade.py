@@ -357,3 +357,29 @@ def test_commentary_long_colon_title_no_double_punct_and_clean_tags(tmp_path: Pa
         assert 2 <= len(tg) <= 6
         assert tg[-1] not in bad_tails
         assert tg not in ("平台哑巴与", "案情与反差")
+
+
+def test_docs_and_skills_no_stale_paths_or_outdated_counts() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    agents_md = (repo_root / "AGENTS.md").read_text(encoding="utf-8")
+    ref_skill = (repo_root / ".agents/skills/reference-video-production/SKILL.md").read_text(encoding="utf-8")
+    comm_skill = (repo_root / ".agents/skills/commentary-deep-research/SKILL.md").read_text(encoding="utf-8")
+    audit_tpl = (repo_root / "config/handoff_templates/04_code_audit.md").read_text(encoding="utf-8")
+
+    # No outdated hardcoded counts or stale studio freeze claims
+    combined = "\n".join([agents_md, ref_skill, comm_skill, audit_tpl])
+    assert "28 条实测活跃" not in combined
+    assert "src/citeline/studio/`（本地 Web 审片台）与" not in combined
+    assert "（`src/citeline/studio/` / `data/studio_episodes/yinxian7/`）" not in combined
+
+    # Core referenced repository paths must actually exist
+    for rel_path in (
+        ".agents/skills/reference-video-production/SKILL.md",
+        ".agents/skills/commentary-deep-research/SKILL.md",
+        "config/sources.editorial.example.yaml",
+        "config/tts_pronunciation.yaml",
+        "config/handoff_templates/04_code_audit.md",
+        "docs/script_example.json",
+        "docs/gzh_cloud_agent_prompt.md",
+    ):
+        assert (repo_root / rel_path).is_file(), f"Referenced doc path missing: {rel_path}"
