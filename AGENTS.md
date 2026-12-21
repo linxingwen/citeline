@@ -11,11 +11,11 @@
 ## 2. 双模式作业纪律（强制）
 ### 模式一：日常出片模式（默认，凡用户要求“制作新一期 / yinxianN”自动进入）
 1. **引擎绝对冻结**：严禁修改 `src/citeline/`、`profiles/`、`config/` 下任何代码与配置。遇新多音字、脏文本或引擎边界问题，仅在当期脚本层绕过并记入 `data/bugs_todo.md`。
-2. **目录洁净**：单期临时脚本与产物全部收敛在 `data/studio_episodes/<ep>/`，禁止在仓库根目录遗留临时文件。
+2. **目录洁净与选品停顿**：单期临时脚本与产物全部收敛在 `data/studio_episodes/<ep>/`，禁止在仓库根目录遗留临时文件。《引线简报》执行完 `shortlist` 后默认立即停顿等制片人拍板选题（除非用户已明确指定选题）。
 3. **两道硬门禁与双循环交接单**：
    - **审稿门禁**：`--stage script` 完成后立即暂停，严禁偷跑配音与渲染；必须同时给出 `strict_editorial_eval` 得分、`review_pack.md`、`handoff/01_script_review.md`（含轮次 diff、`decisions.md` 锁定项与「往期关联纸条」）、`visual_cards` 定义及自动检出的高危读音/选源告警。
-   - **交付门禁**：获批后先跑 `--stage audio` 抽听高危读音切片（及 `audio_audit.json` 异常项）；`--stage all` 完成后，**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 `loudness_audit`（EBU R128 响度值）**并附上 `handoff/02_video_review.md`（A 栏审画面、B 栏 30 秒人耳抽听表），`visual_audit.passed` 不为 `true` 严禁宣称完成。
-   - **《引线观察》对应门禁**：按其 Skill 执行 `fact_gate`、`visual_gate`、`render_audit.json` 及 `commentary` 专属交接单（`handoff/01`–`03` + `decisions.md`）。
+   - **交付门禁**：获批后先跑 `--stage audio` 抽听高危读音切片（及 `audio_audit.json` 异常项）；`--stage all` 完成后，**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 `loudness_audit`（EBU R128 响度值）**，附上 `handoff/02_video_review.md`（A 栏审画面、B 栏 30 秒人耳抽听表），并**输出完整一键发布包 `publish_ready.md` 且在结案回复中直接展示核心可复制文案（标题/分区/标签/简介/置顶评论/动态）**；`visual_audit.passed` 不为 `true` 严禁宣称完成。
+   - **《引线观察》对应门禁**：按其 Skill 执行 `fact_gate`、`visual_gate`、`render_audit.json`、`commentary` 专属交接单（`handoff/01`–`03` + `decisions.md`）与一键发布包 `publish_ready.md`。
 
 ### 模式二：集中维护模式（仅当用户明确要求“修 bug / 执行工程工单 / 重构”时进入）
 1. 读取 `data/bugs_todo.md` 或工单在独立分支做最小范围改动，禁止无故重构无关模块。

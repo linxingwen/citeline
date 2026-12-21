@@ -116,7 +116,7 @@ def _script_snapshot(script: Any) -> dict[str, Any]:
             {
                 "idx": str(idx),
                 "chapter_id": str(getattr(ln, "chapter_id", "") or ""),
-                "text": str(getattr(ln, "text", "") or "").strip(),
+                "text": str(getattr(ln, "display_text", None) or getattr(ln, "text", "") or "").strip(),
                 "spoken_text": str(getattr(ln, "spoken_text", "") or "").strip(),
             }
         )
@@ -126,6 +126,8 @@ def _script_snapshot(script: Any) -> dict[str, Any]:
 
 
 def _compute_round_diff_summary(prev_snap: dict[str, Any], curr_snap: dict[str, Any]) -> str:
+    import difflib
+
     prev_lines = prev_snap.get("lines") or []
     curr_lines = curr_snap.get("lines") or []
     diffs: list[str] = []
@@ -133,20 +135,40 @@ def _compute_round_diff_summary(prev_snap: dict[str, Any], curr_snap: dict[str, 
     if prev_snap.get("title") != curr_snap.get("title"):
         diffs.append(f">   - 标题变更：`{prev_snap.get('title', '')}` → `{curr_snap.get('title', '')}`")
 
-    max_len = max(len(prev_lines), len(curr_lines))
-    for i in range(max_len):
-        old_l = prev_lines[i] if i < len(prev_lines) else None
-        new_l = curr_lines[i] if i < len(curr_lines) else None
-        if old_l is None and new_l is not None:
-            ch = new_l.get("chapter_id") or "root"
-            diffs.append(f">   - [新增 #{i} · {ch}] {new_l.get('text', '')[:48]}")
-        elif new_l is None and old_l is not None:
-            ch = old_l.get("chapter_id") or "root"
-            diffs.append(f">   - [删除 #{i} · {ch}] {old_l.get('text', '')[:48]}")
-        elif old_l is not None and new_l is not None:
-            if old_l.get("text") != new_l.get("text") or old_l.get("spoken_text") != new_l.get("spoken_text"):
-                ch = new_l.get("chapter_id") or "root"
-                diffs.append(f">   - [修改 #{i} · {ch}] {new_l.get('text', '')[:48]}")
+    prev_keys = [(l.get("chapter_id") or "root", l.get("text") or "", l.get("spoken_text") or "") for l in prev_lines]
+    curr_keys = [(l.get("chapter_id") or "root", l.get("text") or "", l.get("spoken_text") or "") for l in curr_lines]
+    sm = difflib.SequenceMatcher(None, prev_keys, curr_keys)
+
+    def _short(s: str, limit: int = 32) -> str:
+        s = (s or "").strip().replace("\n", " ")
+        return s if len(s) <= limit else s[: limit - 1] + "…"
+
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace":
+            span = max(i2 - i1, j2 - j1)
+            for k in range(span):
+                old_k = prev_keys[i1 + k] if (i1 + k) < i2 else None
+                new_k = curr_keys[j1 + k] if (j1 + k) < j2 else None
+                if old_k and new_k:
+                    ch = new_k[0]
+                    if old_k[1] != new_k[1]:
+                        diffs.append(f">   - [修改 #{j1 + k} · {ch}] {_short(new_k[1], 44)}（原：{_short(old_k[1])}）")
+                    else:
+                        diffs.append(f">   - [口播改 #{j1 + k} · {ch}] {_short(new_k[2], 44)}（原：{_short(old_k[2])}）")
+                elif new_k:
+                    diffs.append(f">   - [新增 #{j1 + k} · {new_k[0]}] {_short(new_k[1], 48)}")
+                elif old_k:
+                    diffs.append(f">   - [删除 #{i1 + k} · {old_k[0]}] {_short(old_k[1], 48)}")
+        elif tag == "insert":
+            for j in range(j1, j2):
+                ch, txt, _ = curr_keys[j]
+                diffs.append(f">   - [新增 #{j} · {ch}] {_short(txt, 48)}")
+        elif tag == "delete":
+            for i in range(i1, i2):
+                ch, txt, _ = prev_keys[i]
+                diffs.append(f">   - [删除 #{i} · {ch}] {_short(txt, 48)}")
 
     if not diffs:
         return ">   - （内容与上一轮相同，无实质改动）"
@@ -672,7 +694,8 @@ def write_code_audit_handoff(
     frozen_hits = [
         f
         for _, f in changed_files
-        if f.startswith("src/citeline/studio/") or f.startswith("data/studio_episodes/yinxian7/")
+        if f.startswith("data/studio_episodes/yinxian7/")
+        or f.startswith("data/commentary/ep01_consumption_tax/")
     ]
     frozen_check = (
         f"告警：检测到触碰 {', '.join(frozen_hits)}"

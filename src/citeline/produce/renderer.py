@@ -558,6 +558,67 @@ def _infer_item_id_from_asset_key(
     return pfx
 
 
+def inspect_news_photo_quality(img_path: Path) -> Optional[str]:
+    """Lightweight local pixel audit for news_photo assets (detect white/solid logos & tiny bordered tables)."""
+    if not img_path or not img_path.is_file():
+        return None
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(img_path) as im:
+            rgb = im.convert("RGB")
+            if rgb.width > 480:
+                scale = 480.0 / rgb.width
+                rgb = rgb.resize((480, max(1, int(rgb.height * scale))), Image.Resampling.BILINEAR)
+            arr = np.asarray(rgb, dtype=np.float32)
+    except Exception:
+        return None
+
+    h, w, _ = arr.shape
+    if h < 16 or w < 16:
+        return "tiny_or_corrupt_photo"
+
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    hist, _ = np.histogram(lum, bins=32, range=(0, 256))
+    probs = hist[hist > 0].astype(np.float64) / float(lum.size)
+    entropy = float(-np.sum(probs * np.log2(probs)))
+
+    near_white_ratio = float(np.mean((arr[:, :, 0] >= 242) & (arr[:, :, 1] >= 242) & (arr[:, :, 2] >= 242)))
+    quant = (arr // 16).astype(np.int32)
+    flat_bins = quant[:, :, 0] * 256 + quant[:, :, 1] * 16 + quant[:, :, 2]
+    _, counts = np.unique(flat_bins, return_counts=True)
+    dominant_ratio = float(counts.max()) / float(flat_bins.size)
+
+    if near_white_ratio >= 0.72 and entropy < 3.0:
+        return f"white_bg_logo_placeholder (white={near_white_ratio:.2f}, entropy={entropy:.2f})"
+    if dominant_ratio >= 0.78 and entropy < 2.6:
+        return f"solid_banner_placeholder (dominant={dominant_ratio:.2f}, entropy={entropy:.2f})"
+
+    pad_y, pad_x = max(2, int(h * 0.14)), max(2, int(w * 0.14))
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[:pad_y, :] = True
+    border_mask[-pad_y:, :] = True
+    border_mask[:, :pad_x] = True
+    border_mask[:, -pad_x:] = True
+    border_rgb = arr[border_mask]
+    border_median = np.median(border_rgb, axis=0)
+    border_dist = np.max(np.abs(border_rgb - border_median), axis=1)
+    border_uniform = float(np.mean(border_dist <= 18.0))
+    if border_uniform >= 0.90:
+        all_dist = np.max(np.abs(arr - border_median), axis=2)
+        non_bg = all_dist > 22.0
+        ys, xs = np.where(non_bg)
+        if ys.size == 0:
+            return "blank_uniform_photo"
+        bbox_area = float((ys.max() - ys.min() + 1) * (xs.max() - xs.min() + 1))
+        content_ratio = bbox_area / float(h * w)
+        if content_ratio < 0.38:
+            return f"tiny_bordered_graphic (border_uniform={border_uniform:.2f}, content_box={content_ratio:.2f})"
+
+    return None
+
+
 def audit_rendered_manifest(
     manifest: dict[str, Any],
     script: Optional[VideoScript] = None,
@@ -565,6 +626,7 @@ def audit_rendered_manifest(
     *,
     card_texts: Optional[dict[str, str]] = None,
     card_dom_audits: Optional[dict[str, dict[str, Any]]] = None,
+    briefs: Optional[list[Any]] = None,
     raise_on_critical: bool = False,
 ) -> dict[str, Any]:
     """Deterministic post-build audit for cross-chapter leakage, stuck clean cards, dirty text, and card DOM health."""
@@ -701,6 +763,8 @@ def audit_rendered_manifest(
     missing_highlight_warnings: list[dict[str, Any]] = []
     orphan_line_warnings: list[dict[str, Any]] = []
     empty_card_warnings: list[dict[str, Any]] = []
+    invalid_chart_warnings: list[dict[str, Any]] = []
+    bad_photo_warnings: list[dict[str, Any]] = []
     for k, da in merged_dom_audits.items():
         if da.get("overflow"):
             overflow_warnings.append({"asset_key": k, "final_font_size": da.get("final_font_size", 0)})
@@ -710,6 +774,28 @@ def audit_rendered_manifest(
             orphan_line_warnings.append({"asset_key": k, "final_font_size": da.get("final_font_size", 0)})
         if da.get("empty_card"):
             empty_card_warnings.append({"asset_key": k})
+        if da.get("invalid_chart"):
+            invalid_chart_warnings.append({"asset_key": k, "reason": str(da.get("invalid_chart"))})
+
+    if briefs:
+        from citeline.produce.data_cards import validate_visual_card_spec
+
+        for b in briefs:
+            for vc in getattr(b, "visual_cards", None) or []:
+                errs = validate_visual_card_spec(vc)
+                if errs:
+                    invalid_chart_warnings.append(
+                        {"asset_key": f"vcard_{vc.card_id}", "card_id": vc.card_id, "errors": errs}
+                    )
+
+    if assets:
+        for k, a in assets.items():
+            if not str(k).startswith("photo_"):
+                continue
+            img_p = Path(str(getattr(a, "image_path", "") or ""))
+            reason = inspect_news_photo_quality(img_p)
+            if reason:
+                bad_photo_warnings.append({"asset_key": k, "image_path": str(img_p), "reason": reason})
 
     passed = (
         len(cross_chapter_violations) == 0
@@ -718,10 +804,12 @@ def audit_rendered_manifest(
         and len(overflow_warnings) == 0
         and len(missing_highlight_warnings) == 0
         and len(empty_card_warnings) == 0
+        and len(invalid_chart_warnings) == 0
+        and len(bad_photo_warnings) == 0
     )
     report: dict[str, Any] = {
         "passed": passed,
-        "critical_passed": len(cross_chapter_violations) == 0,
+        "critical_passed": len(cross_chapter_violations) == 0 and len(invalid_chart_warnings) == 0,
         "cross_chapter_violations": cross_chapter_violations,
         "stuck_card_warnings": stuck_card_warnings,
         "dirty_text_warnings": dirty_text_warnings,
@@ -729,6 +817,8 @@ def audit_rendered_manifest(
         "missing_highlight_warnings": missing_highlight_warnings,
         "orphan_line_warnings": orphan_line_warnings,
         "empty_card_warnings": empty_card_warnings,
+        "invalid_chart_warnings": invalid_chart_warnings,
+        "bad_photo_warnings": bad_photo_warnings,
     }
     if raise_on_critical and cross_chapter_violations:
         raise ValueError(

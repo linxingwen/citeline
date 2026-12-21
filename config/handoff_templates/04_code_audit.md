@@ -19,7 +19,7 @@
 ```text
 {git_status_short}
 ```
-- **是否触碰冻结目录/模块（`src/citeline/studio/` / `data/studio_episodes/yinxian7/`）**：`{frozen_check}`
+- **是否触碰冻结项（`evidence_shot.py` `live_web` 分支 / `data/studio_episodes/yinxian7/` / `data/commentary/ep01_consumption_tax/`）**：`{frozen_check}`
 
 ## 3. 既有测试与守卫变更说明
 | 测试文件 | 改动类型 | 是否放宽断言或守卫？理由 |
@@ -32,4 +32,4 @@
 ## 5. 实测回归证据
 - 全量单测：TODO（粘贴 `pytest -q` 实际结果）
 - 端到端/真实命令验证：TODO（粘贴关键输出）
-- 冻结成品时间戳核验：TODO（确认 `yinxian7/` 未动）
+- 冻结成品时间戳核验：TODO（确认 `yinxian7/`、`ep01_consumption_tax/` 等只读样本未动）

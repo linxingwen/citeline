@@ -372,6 +372,89 @@ def generate_episode_cover(
     return out_png
 
 
+def select_cover_background(
+    primary_headline: str,
+    *,
+    chapters: list[Any],
+    sentences: list[dict[str, Any]],
+    assets: dict[str, Any],
+    evidence_dir: Path,
+    explicit_bg: Optional[Path] = None,
+) -> tuple[Optional[Path], Optional[str]]:
+    """Select cover background prioritizing the chapter matching primary_headline (never silently borrowing cross-chapter photos)."""
+    import re
+
+    if explicit_bg and explicit_bg.is_file():
+        return explicit_bg, None
+
+    from citeline.produce.renderer import inspect_news_photo_quality
+
+    # 1. Identify which chapter primary_headline belongs to
+    hl_norm = re.sub(r"\s+", "", (primary_headline or "").strip())
+    target_ch_id = ""
+    target_ch_label = ""
+    best_overlap = 0
+    for idx, ch in enumerate(chapters or []):
+        cid = str(getattr(ch, "chapter_id", None) or (ch.get("chapter_id") if isinstance(ch, dict) else "") or "")
+        lbl = str(getattr(ch, "label", None) or (ch.get("label") if isinstance(ch, dict) else "") or "")
+        ttl = str(getattr(ch, "title", None) or (ch.get("title") if isinstance(ch, dict) else "") or "")
+        hay = re.sub(r"\s+", "", f"{lbl}{ttl}")
+        if hl_norm and (hl_norm in hay or (lbl and lbl in hl_norm)):
+            target_ch_id = cid
+            target_ch_label = lbl or cid
+            best_overlap = len(hl_norm)
+            break
+        if hl_norm and hay:
+            ov = sum(1 for c in set(hl_norm) if c in hay)
+            if ov > best_overlap:
+                best_overlap = ov
+                target_ch_id = cid
+                target_ch_label = lbl or cid
+        elif idx == 0 and not target_ch_id:
+            target_ch_id = cid
+            target_ch_label = lbl or cid
+
+    # 2. Gather photo candidates by chapter
+    ch_photos: dict[str, list[Path]] = {}
+    for s in sentences or []:
+        cid = str(s.get("chapter_id") or "")
+        ak = str(s.get("asset_key") or "")
+        if not ak.startswith("photo_"):
+            continue
+        asset = assets.get(ak) if assets else None
+        p = Path(str(getattr(asset, "image_path", "") or "")) if asset is not None else (evidence_dir / f"{ak}.png")
+        if p.is_file() and p not in ch_photos.setdefault(cid, []):
+            ch_photos[cid].append(p)
+
+    def _pick_best_valid(cands: list[Path]) -> Optional[Path]:
+        valid = [p for p in cands if inspect_news_photo_quality(p) is None]
+        pool = valid or cands
+        return max(pool, key=lambda p: p.stat().st_size) if pool else None
+
+    # 3. Prefer valid photo from the matching chapter
+    if target_ch_id and ch_photos.get(target_ch_id):
+        same_valid = [p for p in ch_photos[target_ch_id] if inspect_news_photo_quality(p) is None]
+        if same_valid:
+            return max(same_valid, key=lambda p: p.stat().st_size), None
+
+    # 4. Cross-chapter fallback with explicit warning
+    all_photos = sorted(evidence_dir.glob("photo_*.png"), key=lambda p: p.stat().st_size, reverse=True) if evidence_dir.is_dir() else []
+    fallback = _pick_best_valid(all_photos)
+    if fallback is not None:
+        warn = (
+            f"封面底图跨章借图告警：主标题「{primary_headline}」所属章节"
+            f"（{target_ch_label or target_ch_id or '首章'}）无可用实景图，已跨章借用 {fallback.name}"
+        )
+        return fallback, warn
+
+    if assets:
+        first_asset = next(iter(assets.values()))
+        fp = Path(str(getattr(first_asset, "image_path", "") or ""))
+        if fp.is_file():
+            return fp, None
+    return None, None
+
+
 def generate_episode_covers(
     out_png_16x9: Path,
     primary_headline: str,
