@@ -15,6 +15,13 @@ from typing import Any, Optional
 
 import numpy as np
 
+from citeline.shared.audio_utils import (
+    build_loudnorm_pass1_filter,
+    build_loudnorm_pass2_filter,
+    parse_ebur128_summary,
+    parse_loudnorm_pass1_json,
+)
+
 
 def synthesize_intro_chime(sample_rate: int = 24000, duration_s: float = 0.55) -> np.ndarray:
     """Synthesize a warm, understated two-tone broadcast intro chime (float32 in [-1, 1])."""
@@ -86,36 +93,6 @@ def detect_chapter_transition_times(manifest: dict[str, Any]) -> list[float]:
     return [next_a for _prev_b, next_a in detect_chapter_transition_spans(manifest)]
 
 
-_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
-_EBUR128_I_RE = re.compile(r"Integrated loudness:\s*[\r\n]+\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.IGNORECASE)
-_EBUR128_LRA_RE = re.compile(r"Loudness range:\s*[\r\n]+\s*LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.IGNORECASE)
-_EBUR128_TP_RE = re.compile(r"True peak:\s*[\r\n]+\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.IGNORECASE)
-
-
-def parse_ebur128_summary(stderr_text: str, *, target_lufs: float = -16.0) -> Optional[dict[str, Any]]:
-    """Parse final FFmpeg `ebur128=peak=true` Summary block into structured loudness metrics."""
-    txt = stderr_text or ""
-    idx = txt.rfind("Summary:")
-    block = txt[idx:] if idx != -1 else txt
-    m_i = _EBUR128_I_RE.search(block)
-    m_lra = _EBUR128_LRA_RE.search(block)
-    m_tp = _EBUR128_TP_RE.search(block)
-    if not m_i:
-        return None
-    val_i = float(m_i.group(1))
-    val_lra = float(m_lra.group(1)) if m_lra else 0.0
-    val_tp = float(m_tp.group(1)) if m_tp else 0.0
-    if any(math.isnan(v) or math.isinf(v) for v in (val_i, val_lra, val_tp)):
-        return None
-    return {
-        "integrated_lufs": round(val_i, 2),
-        "lra_lu": round(val_lra, 2),
-        "true_peak_dbfs": round(val_tp, 2),
-        "target_lufs": round(float(target_lufs), 2),
-        "within_1lu": abs(val_i - float(target_lufs)) <= 1.0,
-    }
-
-
 def measure_ebur128_loudness(
     audio_path: Path,
     *,
@@ -164,7 +141,7 @@ def measure_wav_loudness(
         "-i",
         str(wav_path),
         "-af",
-        f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:print_format=json",
+        build_loudnorm_pass1_filter(target_lufs=target_lufs, true_peak=true_peak, lra=lra),
         "-f",
         "null",
         "-",
@@ -175,23 +152,7 @@ def measure_wav_loudness(
         return None
     if res.returncode != 0:
         return None
-    m = _LOUDNORM_JSON_RE.search(res.stderr or "")
-    if not m:
-        return None
-    try:
-        data = json.loads(m.group(0))
-        metrics = {
-            "input_i": float(data["input_i"]),
-            "input_tp": float(data["input_tp"]),
-            "input_lra": float(data["input_lra"]),
-            "input_thresh": float(data["input_thresh"]),
-            "target_offset": float(data["target_offset"]),
-        }
-        if any(math.isnan(v) or math.isinf(v) for v in metrics.values()):
-            return None
-        return metrics
-    except Exception:
-        return None
+    return parse_loudnorm_pass1_json(res.stderr or "")
 
 
 def normalize_wav_loudness(
@@ -245,13 +206,11 @@ def normalize_wav_loudness(
             shutil.copy2(in_wav_path, out_wav_path)
         return out_wav_path
 
-    af_filter = (
-        f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:"
-        f"measured_I={metrics['input_i']:.4f}:"
-        f"measured_TP={metrics['input_tp']:.4f}:"
-        f"measured_LRA={metrics['input_lra']:.4f}:"
-        f"measured_thresh={metrics['input_thresh']:.4f}:"
-        f"offset={metrics['target_offset']:.4f}:linear=true:print_format=summary"
+    af_filter = build_loudnorm_pass2_filter(
+        metrics,
+        target_lufs=target_lufs,
+        true_peak=true_peak,
+        lra=lra,
     )
     fd, tmp_name = tempfile.mkstemp(prefix="citeline_ln_", suffix=".wav", dir=str(out_wav_path.parent))
     os.close(fd)

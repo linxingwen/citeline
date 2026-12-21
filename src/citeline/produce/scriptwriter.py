@@ -398,132 +398,16 @@ class VideoScript(BaseModel):
 _DIGIT_CH = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四", "5": "五", "6": "六", "7": "七", "8": "八", "9": "九"}
 
 
-DEFAULT_TTS_PRONUNCIATION_PATH = Path("config/tts_pronunciation.yaml")
-
-_DEFAULT_TTS_PRONUNCIATION_MAP: dict[str, str] = {
-    "两重两新": "两众两新",
-    "两重项目": "两众项目",
-    "两重政策": "两众政策",
-    "两重建设": "两众建设",
-    "两重领域": "两众领域",
-    "重创": "众创",
-    "调拨": "掉拨",
-    "胴体": "洞体",
-    "倒损": "倒塌受损",
-    "互扇": "互山",
-}
-
-_PRONUNCIATION_CACHE: dict[str, tuple[str, dict[str, str]]] = {}
-
-
-def _resolve_pronunciation_dict_path(dict_path: Optional[str | Path] = None) -> Optional[Path]:
-    cand_raw = dict_path if dict_path is not None else DEFAULT_TTS_PRONUNCIATION_PATH
-    s = str(cand_raw or "").strip()
-    if not s:
-        return None
-    p = Path(s)
-    if p.is_file():
-        return p
-    if not p.is_absolute():
-        repo_cand = Path(__file__).resolve().parents[3] / p
-        if repo_cand.is_file():
-            return repo_cand
-    return None
-
-
-def load_tts_pronunciation_map(dict_path: Optional[str | Path] = None) -> dict[str, str]:
-    """Load configurable TTS polyphone/term replacement dictionary from YAML (cached by content SHA-1)."""
-    resolved = _resolve_pronunciation_dict_path(dict_path)
-    if resolved is None:
-        return dict(_DEFAULT_TTS_PRONUNCIATION_MAP)
-    cache_key = str(resolved.resolve())
-    try:
-        raw_bytes = resolved.read_bytes()
-        content_sha = hashlib.sha1(raw_bytes).hexdigest()
-    except OSError:
-        return dict(_DEFAULT_TTS_PRONUNCIATION_MAP)
-    cached = _PRONUNCIATION_CACHE.get(cache_key)
-    if cached is not None and cached[0] == content_sha:
-        return dict(cached[1])
-
-    merged = dict(_DEFAULT_TTS_PRONUNCIATION_MAP)
-    try:
-        raw = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
-        entries = raw.get("replacements") if isinstance(raw, dict) and "replacements" in raw else raw
-        if isinstance(entries, dict):
-            user_keys = {str(k or "").strip() for k in entries if str(k or "").strip()}
-            if user_keys:
-                merged = {
-                    dk: dv
-                    for dk, dv in merged.items()
-                    if not any((uk in dk or dk in uk) for uk in user_keys)
-                }
-            for k, v in entries.items():
-                ks = str(k or "").strip()
-                vs = str(v or "").strip()
-                if ks and vs:
-                    merged[ks] = vs
-    except Exception:
-        pass
-    _PRONUNCIATION_CACHE[cache_key] = (content_sha, merged)
-    return dict(merged)
-
-
-_DEFAULT_TTS_WATCHWORDS: tuple[str, ...] = (
-    "重创", "调拨", "行长", "单于", "胴体", "倒损", "互扇", "秘鲁", "两重",
-    "罚没", "莒县", "已退还", "未退还", "差额", "应国内", "佛山", "混剪",
-    "从价计征", "鸿蒙智行", "飞行检查",
+from citeline.shared.audio_utils import (
+    DEFAULT_TTS_PRONUNCIATION_MAP as _DEFAULT_TTS_PRONUNCIATION_MAP,
+    DEFAULT_TTS_PRONUNCIATION_PATH,
+    DEFAULT_TTS_WATCHWORDS as _DEFAULT_TTS_WATCHWORDS,
+    _PRONUNCIATION_CACHE,
+    apply_tts_pronunciation_map,
+    load_tts_pronunciation_map,
+    load_tts_watchwords,
+    resolve_pronunciation_dict_path as _resolve_pronunciation_dict_path,
 )
-
-
-def load_tts_watchwords(dict_path: Optional[str | Path] = None) -> tuple[str, ...]:
-    """Merge built-in watchwords with YAML `replacements` keys and `watchwords` list."""
-    words: list[str] = list(_DEFAULT_TTS_WATCHWORDS)
-    seen = set(words)
-
-    def _add(w: str) -> None:
-        ws = str(w or "").strip()
-        if ws and ws not in seen:
-            seen.add(ws)
-            words.append(ws)
-
-    resolved = _resolve_pronunciation_dict_path(dict_path)
-    if resolved is not None:
-        try:
-            raw = yaml.safe_load(resolved.read_bytes().decode("utf-8")) or {}
-            if isinstance(raw, dict):
-                repl = raw.get("replacements")
-                if isinstance(repl, dict):
-                    for k in repl.keys():
-                        _add(str(k))
-                wl = raw.get("watchwords")
-                if isinstance(wl, list):
-                    for item in wl:
-                        _add(str(item))
-        except Exception:
-            pass
-    return tuple(words)
-
-
-def apply_tts_pronunciation_map(
-    text: str,
-    *,
-    pronunciation_dict_path: Optional[str | Path] = None,
-    pronunciation_map: Optional[dict[str, str]] = None,
-) -> str:
-    """Apply longest-match-first TTS polyphone/term replacements to spoken text."""
-    s = text or ""
-    if not s:
-        return s
-    mapping = (
-        dict(pronunciation_map)
-        if pronunciation_map is not None
-        else load_tts_pronunciation_map(pronunciation_dict_path)
-    )
-    for raw_word, spoken_word in sorted(mapping.items(), key=lambda kv: len(kv[0]), reverse=True):
-        if raw_word and raw_word in s:
-            s = s.replace(raw_word, spoken_word)
-    return s
 
 
 def _int_under_10000_to_cn(num: int, *, use_liang: bool = True) -> str:

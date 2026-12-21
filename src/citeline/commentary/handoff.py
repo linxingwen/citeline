@@ -17,56 +17,26 @@ from typing import Any, Optional
 
 import yaml
 
-from citeline.produce.handoff import (
-    _render_template,
+from citeline.shared.audio_utils import (
+    DEFAULT_GLOBAL_PRON_YAML,
+    _ASCII_CODE_RE,
+    load_pronunciation_meta as _load_pronunciation_meta,
+    scan_watchwords_in_text as _shared_scan_watchwords,
+)
+from citeline.shared.handoff_utils import (
     format_mm_ss,
+    load_handoff_template,
     load_locked_items_summary,
+    render_handoff_template as _render_template,
 )
 
 DEFAULT_COMMENTARY_TEMPLATE_DIR = (
     Path(__file__).resolve().parents[3] / "config" / "handoff_templates" / "commentary"
 )
-DEFAULT_GLOBAL_PRON_YAML = (
-    Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
-)
 
 
 def _load_tpl(name: str, template_dir: Optional[Path] = None) -> str:
-    return ((template_dir or DEFAULT_COMMENTARY_TEMPLATE_DIR) / name).read_text(encoding="utf-8")
-
-
-_ASCII_CODE_RE = re.compile(r"\b(?:[A-Za-z]{2,}|\d+[A-Za-z]|[A-Za-z]\d+)(?:-[A-Za-z0-9]+)?\b")
-
-
-def _load_pronunciation_meta(
-    pron_yaml_path: Optional[Path] = None,
-    episode_pron_path: Optional[Path] = None,
-) -> tuple[list[str], list[str]]:
-    """Return ``(watchwords, replacement_keys)`` from global YAML + optional episode dict."""
-    p = pron_yaml_path or DEFAULT_GLOBAL_PRON_YAML
-    watchwords: list[str] = []
-    repl_keys: list[str] = []
-    if p.is_file():
-        try:
-            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-            watchwords = [str(w).strip() for w in (data.get("watchwords") or []) if str(w).strip()]
-            repl = data.get("replacements") or {}
-            if isinstance(repl, dict):
-                repl_keys.extend(str(k).strip() for k in repl.keys() if str(k).strip())
-        except Exception:
-            pass
-    if episode_pron_path is not None and episode_pron_path.is_file():
-        try:
-            ep_data = json.loads(episode_pron_path.read_text(encoding="utf-8"))
-            if isinstance(ep_data, dict):
-                for k in ep_data.keys():
-                    ks = str(k).strip()
-                    # Skip pure numeric comma entries like "32,432" to avoid noisy table rows
-                    if ks and not re.fullmatch(r"[\d,.\-%]+", ks):
-                        repl_keys.append(ks)
-        except Exception:
-            pass
-    return list(dict.fromkeys(watchwords)), list(dict.fromkeys(repl_keys))
+    return load_handoff_template(name, template_dir=template_dir or DEFAULT_COMMENTARY_TEMPLATE_DIR)
 
 
 def _load_watchwords(pron_yaml_path: Optional[Path] = None) -> list[str]:
@@ -124,30 +94,15 @@ def _scan_watchwords_in_text(
     from citeline.commentary.audio import strip_script_anchors
 
     scan_text = strip_script_anchors(_strip_references_section(text))
-    hits: list[str] = []
-    seen: set[str] = set()
-    for w in watchwords:
-        cnt = scan_text.count(w)
-        if cnt > 0 and w not in seen:
-            seen.add(w)
-            hits.append(f"| `{w}` | {cnt} | 高危多音词 · 核对声调与连读 |")
-    for rk in replacement_keys or []:
-        cnt = scan_text.count(rk)
-        if cnt > 0 and rk not in seen:
-            seen.add(rk)
-            hits.append(f"| `{rk}` | {cnt} | 词典替字 · 核对替换自然度 |")
-    code_counts: dict[str, int] = {}
-    for m in _ASCII_CODE_RE.finditer(scan_text):
-        tok = m.group(0)
-        if tok in seen:
-            continue
-        code_counts[tok] = code_counts.get(tok, 0) + 1
-    for tok, cnt in sorted(code_counts.items(), key=lambda kv: (-kv[1], kv[0])):
-        if len(hits) >= max_rows:
-            break
-        hits.append(f"| `{tok}` | {cnt} | 英文/代号 · 核对字母发音 |")
-    if not hits:
+    found = _shared_scan_watchwords(
+        scan_text,
+        watchwords,
+        replacement_keys=replacement_keys,
+        max_rows=max_rows,
+    )
+    if not found:
         return "（未检出高危读音或英文代号）"
+    hits = [f"| `{row['term']}` | {row['count']} | {row['note']} |" for row in found]
     header = "| 词 / 代号 | 出现次数 | 风险与建议 |\n| --- | --- | --- |"
     return "\n".join([header] + hits[:max_rows])
 

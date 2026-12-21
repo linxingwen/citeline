@@ -1,0 +1,313 @@
+"""Stateless audio, pronunciation dictionary, watchword scanning, and EBU R128 helpers.
+
+Shared across 《引线简报》 (`produce/`) and 《引线观察》 (`commentary/`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import yaml
+
+DEFAULT_TTS_PRONUNCIATION_PATH = Path("config/tts_pronunciation.yaml")
+DEFAULT_GLOBAL_PRON_YAML = Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
+
+DEFAULT_TTS_PRONUNCIATION_MAP: dict[str, str] = {
+    "两重两新": "两众两新",
+    "两重项目": "两众项目",
+    "两重政策": "两众政策",
+    "两重建设": "两众建设",
+    "两重领域": "两众领域",
+    "重创": "众创",
+    "调拨": "掉拨",
+    "胴体": "洞体",
+    "倒损": "倒塌受损",
+    "互扇": "互山",
+}
+
+DEFAULT_TTS_WATCHWORDS: tuple[str, ...] = (
+    "重创", "调拨", "行长", "单于", "胴体", "倒损", "互扇", "秘鲁", "两重",
+    "罚没", "莒县", "已退还", "未退还", "差额", "应国内", "佛山", "混剪",
+    "从价计征", "鸿蒙智行", "飞行检查",
+)
+
+_PRONUNCIATION_CACHE: dict[str, tuple[str, dict[str, str]]] = {}
+_ASCII_CODE_RE = re.compile(r"\b(?:[A-Za-z]{2,}|\d+[A-Za-z]|[A-Za-z]\d+)(?:-[A-Za-z0-9]+)?\b")
+_LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
+_EBUR128_I_RE = re.compile(r"Integrated loudness:\s*[\r\n]+\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.IGNORECASE)
+_EBUR128_LRA_RE = re.compile(r"Loudness range:\s*[\r\n]+\s*LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.IGNORECASE)
+_EBUR128_TP_RE = re.compile(r"True peak:\s*[\r\n]+\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.IGNORECASE)
+
+
+def resolve_pronunciation_dict_path(dict_path: Optional[str | Path] = None) -> Optional[Path]:
+    """Resolve a pronunciation YAML path (relative to CWD or repo root)."""
+    cand_raw = dict_path if dict_path is not None else DEFAULT_TTS_PRONUNCIATION_PATH
+    s = str(cand_raw or "").strip()
+    if not s:
+        return None
+    p = Path(s)
+    if p.is_file():
+        return p
+    if not p.is_absolute():
+        repo_cand = Path(__file__).resolve().parents[3] / p
+        if repo_cand.is_file():
+            return repo_cand
+    return None
+
+
+def load_pronunciation_dict_file(path: Optional[Path]) -> dict[str, str]:
+    """Load optional pronunciation overrides from JSON or YAML (supports ``replacements`` wrapper)."""
+    if path is None or not path.is_file():
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    data = json.loads(raw) if path.suffix.lower() == ".json" else (yaml.safe_load(raw) or {})
+    if not isinstance(data, dict):
+        raise ValueError(f"Pronunciation dictionary must be a key-value mapping: {path}")
+    if "replacements" in data and isinstance(data["replacements"], dict):
+        data = data["replacements"]
+    return {str(k): str(v) for k, v in data.items() if isinstance(v, (str, int, float))}
+
+
+def load_merged_pronunciation_dict(
+    episode_pron_path: Optional[Path] = None,
+    *,
+    global_pron_path: Optional[Path] = DEFAULT_GLOBAL_PRON_YAML,
+) -> dict[str, str]:
+    """Load global ``config/tts_pronunciation.yaml`` and layer episode overrides on top."""
+    merged: dict[str, str] = {}
+    if global_pron_path is not None and global_pron_path.is_file():
+        merged.update(load_pronunciation_dict_file(global_pron_path))
+    if episode_pron_path is not None and episode_pron_path.is_file():
+        merged.update(load_pronunciation_dict_file(episode_pron_path))
+    return merged
+
+
+def load_tts_pronunciation_map(dict_path: Optional[str | Path] = None) -> dict[str, str]:
+    """Load configurable TTS polyphone/term replacement dictionary from YAML (cached by content SHA-1)."""
+    resolved = resolve_pronunciation_dict_path(dict_path)
+    if resolved is None:
+        return dict(DEFAULT_TTS_PRONUNCIATION_MAP)
+    cache_key = str(resolved.resolve())
+    try:
+        raw_bytes = resolved.read_bytes()
+        content_sha = hashlib.sha1(raw_bytes).hexdigest()
+    except OSError:
+        return dict(DEFAULT_TTS_PRONUNCIATION_MAP)
+    cached = _PRONUNCIATION_CACHE.get(cache_key)
+    if cached is not None and cached[0] == content_sha:
+        return dict(cached[1])
+
+    merged = dict(DEFAULT_TTS_PRONUNCIATION_MAP)
+    try:
+        raw = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+        entries = raw.get("replacements") if isinstance(raw, dict) and "replacements" in raw else raw
+        if isinstance(entries, dict):
+            user_keys = {str(k or "").strip() for k in entries if str(k or "").strip()}
+            if user_keys:
+                merged = {
+                    dk: dv
+                    for dk, dv in merged.items()
+                    if not any((uk in dk or dk in uk) for uk in user_keys)
+                }
+            for k, v in entries.items():
+                ks = str(k or "").strip()
+                vs = str(v or "").strip()
+                if ks and vs:
+                    merged[ks] = vs
+    except Exception:
+        pass
+    _PRONUNCIATION_CACHE[cache_key] = (content_sha, merged)
+    return dict(merged)
+
+
+def load_tts_watchwords(dict_path: Optional[str | Path] = None) -> tuple[str, ...]:
+    """Merge built-in watchwords with YAML ``replacements`` keys and ``watchwords`` list."""
+    words: list[str] = list(DEFAULT_TTS_WATCHWORDS)
+    seen = set(words)
+
+    def _add(w: str) -> None:
+        ws = str(w or "").strip()
+        if ws and ws not in seen:
+            seen.add(ws)
+            words.append(ws)
+
+    resolved = resolve_pronunciation_dict_path(dict_path)
+    if resolved is not None:
+        try:
+            raw = yaml.safe_load(resolved.read_bytes().decode("utf-8")) or {}
+            if isinstance(raw, dict):
+                repl = raw.get("replacements")
+                if isinstance(repl, dict):
+                    for k in repl.keys():
+                        _add(str(k))
+                wl = raw.get("watchwords")
+                if isinstance(wl, list):
+                    for item in wl:
+                        _add(str(item))
+        except Exception:
+            pass
+    return tuple(words)
+
+
+def load_pronunciation_meta(
+    pron_yaml_path: Optional[Path] = None,
+    episode_pron_path: Optional[Path] = None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(watchwords, replacement_keys)`` from global YAML + optional episode JSON dict."""
+    p = pron_yaml_path or DEFAULT_GLOBAL_PRON_YAML
+    watchwords: list[str] = []
+    repl_keys: list[str] = []
+    if p.is_file():
+        try:
+            data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+            watchwords = [str(w).strip() for w in (data.get("watchwords") or []) if str(w).strip()]
+            repl = data.get("replacements") or {}
+            if isinstance(repl, dict):
+                repl_keys.extend(str(k).strip() for k in repl.keys() if str(k).strip())
+        except Exception:
+            pass
+    if episode_pron_path is not None and episode_pron_path.is_file():
+        try:
+            ep_data = json.loads(episode_pron_path.read_text(encoding="utf-8"))
+            if isinstance(ep_data, dict):
+                for k in ep_data.keys():
+                    ks = str(k).strip()
+                    if ks and not re.fullmatch(r"[\d,.\-%]+", ks):
+                        repl_keys.append(ks)
+        except Exception:
+            pass
+    return list(dict.fromkeys(watchwords)), list(dict.fromkeys(repl_keys))
+
+
+def apply_tts_pronunciation_map(
+    text: str,
+    *,
+    pronunciation_dict_path: Optional[str | Path] = None,
+    pronunciation_map: Optional[dict[str, str]] = None,
+) -> str:
+    """Apply longest-match-first TTS polyphone/term replacements to spoken text."""
+    s = text or ""
+    if not s:
+        return s
+    mapping = (
+        dict(pronunciation_map)
+        if pronunciation_map is not None
+        else load_tts_pronunciation_map(pronunciation_dict_path)
+    )
+    for raw_word, spoken_word in sorted(mapping.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if raw_word and raw_word in s:
+            s = s.replace(raw_word, spoken_word)
+    return s
+
+
+def scan_watchwords_in_text(
+    text: str,
+    watchwords: Sequence[str],
+    *,
+    replacement_keys: Optional[Sequence[str]] = None,
+    max_rows: int = 24,
+) -> list[dict[str, Any]]:
+    """Scan text for high-risk polyphone watchwords, dict replacements, and ASCII codes."""
+    if not text:
+        return []
+    hits: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for w in watchwords:
+        cnt = text.count(w)
+        if cnt > 0 and w not in seen:
+            seen.add(w)
+            hits.append({"term": w, "count": cnt, "kind": "watchword", "note": "高危多音词 · 核对声调与连读"})
+    for rk in replacement_keys or ():
+        cnt = text.count(rk)
+        if cnt > 0 and rk not in seen:
+            seen.add(rk)
+            hits.append({"term": rk, "count": cnt, "kind": "replacement", "note": "词典替字 · 核对替换自然度"})
+    code_counts: dict[str, int] = {}
+    for m in _ASCII_CODE_RE.finditer(text):
+        tok = m.group(0)
+        if tok in seen:
+            continue
+        code_counts[tok] = code_counts.get(tok, 0) + 1
+    for tok, cnt in sorted(code_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if len(hits) >= max_rows:
+            break
+        hits.append({"term": tok, "count": cnt, "kind": "ascii_code", "note": "英文/代号 · 核对字母发音"})
+    return hits[:max_rows]
+
+
+def build_loudnorm_pass1_filter(
+    *,
+    target_lufs: float = -16.0,
+    true_peak: float = -1.5,
+    lra: float = 11.0,
+) -> str:
+    """Build FFmpeg EBU R128 pass-1 loudnorm measurement filter string."""
+    return f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:print_format=json"
+
+
+def build_loudnorm_pass2_filter(
+    metrics: dict[str, float],
+    *,
+    target_lufs: float = -16.0,
+    true_peak: float = -1.5,
+    lra: float = 11.0,
+) -> str:
+    """Build FFmpeg EBU R128 pass-2 linear loudnorm filter string from pass-1 metrics."""
+    return (
+        f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:"
+        f"measured_I={float(metrics['input_i']):.4f}:"
+        f"measured_TP={float(metrics['input_tp']):.4f}:"
+        f"measured_LRA={float(metrics['input_lra']):.4f}:"
+        f"measured_thresh={float(metrics['input_thresh']):.4f}:"
+        f"offset={float(metrics['target_offset']):.4f}:linear=true:print_format=summary"
+    )
+
+
+def parse_loudnorm_pass1_json(stderr_text: str) -> Optional[dict[str, float]]:
+    """Parse FFmpeg pass-1 loudnorm JSON metrics from stderr (returns None on invalid/NaN/Inf)."""
+    m = _LOUDNORM_JSON_RE.search(stderr_text or "")
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        metrics = {
+            "input_i": float(data["input_i"]),
+            "input_tp": float(data["input_tp"]),
+            "input_lra": float(data["input_lra"]),
+            "input_thresh": float(data["input_thresh"]),
+            "target_offset": float(data["target_offset"]),
+        }
+        if any(math.isnan(v) or math.isinf(v) for v in metrics.values()):
+            return None
+        return metrics
+    except Exception:
+        return None
+
+
+def parse_ebur128_summary(stderr_text: str, *, target_lufs: float = -16.0) -> Optional[dict[str, Any]]:
+    """Parse final FFmpeg ``ebur128=peak=true`` Summary block into structured loudness metrics."""
+    txt = stderr_text or ""
+    idx = txt.rfind("Summary:")
+    block = txt[idx:] if idx != -1 else txt
+    m_i = _EBUR128_I_RE.search(block)
+    m_lra = _EBUR128_LRA_RE.search(block)
+    m_tp = _EBUR128_TP_RE.search(block)
+    if not m_i:
+        return None
+    val_i = float(m_i.group(1))
+    val_lra = float(m_lra.group(1)) if m_lra else 0.0
+    val_tp = float(m_tp.group(1)) if m_tp else 0.0
+    if any(math.isnan(v) or math.isinf(v) for v in (val_i, val_lra, val_tp)):
+        return None
+    return {
+        "integrated_lufs": round(val_i, 2),
+        "lra_lu": round(val_lra, 2),
+        "true_peak_dbfs": round(val_tp, 2),
+        "target_lufs": round(float(target_lufs), 2),
+        "within_1lu": abs(val_i - float(target_lufs)) <= 1.0,
+    }

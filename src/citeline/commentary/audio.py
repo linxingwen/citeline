@@ -86,34 +86,11 @@ def load_commentary_profile(profile_path: Path | None = None) -> dict[str, Any]:
     return merged
 
 
-DEFAULT_GLOBAL_PRON_DICT = Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
-
-
-def load_pronunciation_dict(path: Path | None) -> dict[str, str]:
-    """Load optional pronunciation overrides from JSON or YAML (supports ``replacements`` wrapper)."""
-    if path is None or not path.is_file():
-        return {}
-    raw = path.read_text(encoding="utf-8")
-    data = json.loads(raw) if path.suffix.lower() == ".json" else (yaml.safe_load(raw) or {})
-    if not isinstance(data, dict):
-        raise ValueError(f"Pronunciation dictionary must be a key-value mapping: {path}")
-    if "replacements" in data and isinstance(data["replacements"], dict):
-        data = data["replacements"]
-    return {str(k): str(v) for k, v in data.items() if isinstance(v, (str, int, float))}
-
-
-def load_merged_pronunciation_dict(
-    episode_pron_path: Path | None = None,
-    *,
-    global_pron_path: Path | None = DEFAULT_GLOBAL_PRON_DICT,
-) -> dict[str, str]:
-    """Load global ``config/tts_pronunciation.yaml`` and layer episode overrides on top."""
-    merged: dict[str, str] = {}
-    if global_pron_path is not None and global_pron_path.is_file():
-        merged.update(load_pronunciation_dict(global_pron_path))
-    if episode_pron_path is not None and episode_pron_path.is_file():
-        merged.update(load_pronunciation_dict(episode_pron_path))
-    return merged
+from citeline.shared.audio_utils import (
+    DEFAULT_GLOBAL_PRON_YAML as DEFAULT_GLOBAL_PRON_DICT,
+    load_merged_pronunciation_dict,
+    load_pronunciation_dict_file as load_pronunciation_dict,
+)
 
 
 def _float_wave_to_pcm16(wave: np.ndarray) -> bytes:
