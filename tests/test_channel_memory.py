@@ -240,3 +240,146 @@ def test_memory_bitemporal_non_destructive_invalidation_and_migration(tmp_path: 
     assert st["claims_superseded"] == 1
     assert st["metrics"] == 2
     assert st["metrics_active"] == 1
+
+
+def test_item_level_brief_ingest_idempotency_batch_bvid_and_migration(tmp_path: Path):
+    import sqlite3
+
+    # 1. Legacy DB with 2 existing guancha episodes (no item_index/item_title/parent_episode_key)
+    db = tmp_path / "legacy_two_guancha.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE episodes (
+            episode_id TEXT PRIMARY KEY, show_type TEXT NOT NULL DEFAULT 'guancha',
+            episode_num INTEGER, title TEXT NOT NULL, published_at TEXT NOT NULL,
+            bvid TEXT NOT NULL DEFAULT '', duration_sec REAL NOT NULL DEFAULT 0.0,
+            summary TEXT NOT NULL DEFAULT '', chapters_json TEXT NOT NULL DEFAULT '[]',
+            source_dir TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        INSERT INTO episodes VALUES
+          ('guancha_ep01', 'guancha', 1, '消费税改革', '2026-12-15', 'BV1EP01', 1200.0, '消费税后移', '[]', '', '2026-12-15', '2026-12-15'),
+          ('guancha_ep02', 'guancha', 2, '哈尔滨濒死病猪案', '2026-12-20', 'BV1EP02', 1100.0, '病猪胴体流向山东', '[]', '', '2026-12-20', '2026-12-20');
+        """
+    )
+    conn.close()
+
+    store = ChannelMemoryStore(db)
+    ep1 = store.get_episode("guancha_ep01")
+    ep2 = store.get_episode("guancha_ep02")
+    assert ep1 is not None and ep1["item_index"] == 0 and ep1["bvid"] == "BV1EP01"
+    assert ep2 is not None and ep2["item_index"] == 0 and ep2["bvid"] == "BV1EP02"
+
+    # 2. Multi-item brief episode ingested at single-news-item granularity (without bvid)
+    ep_dir = tmp_path / "yinxian7"
+    (ep_dir / "briefs").mkdir(parents=True)
+    for idx, (title, stmt) in enumerate(
+        [
+            ("国务院食安办约谈哈尔滨市政府：涉事屠宰厂向山东供应900余吨猪胴体", "哈尔滨涉事屠宰厂4个月发往山东900余吨猪胴体"),
+            ("武汉降雪刷新65年极值三大站停运85个车次", "武汉汉口武昌站受降雪影响停运85车次"),
+            ("塞尔维亚军工厂连环爆炸致11死超1700人就医", "爆炸波及周边中资企业"),
+        ],
+        start=1,
+    ):
+        (ep_dir / "briefs" / f"t{idx}_brief.json").write_text(
+            json.dumps({"topic_id": f"yinxian7_t{idx}", "title": title, "claims": [{"statement": stmt}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    r1 = ingest_brief_episode(store, ep_dir)
+    assert r1["ok"] is True
+    assert r1["show_type"] == "jianbao"
+    assert r1["episode_num"] == 7
+    assert r1["topics_count"] == 3
+    assert r1["episode_ids"] == ["jianbao_yinxian7_t01", "jianbao_yinxian7_t02", "jianbao_yinxian7_t03"]
+
+    st1 = store.stats()
+    assert st1["episodes"] == 5  # 2 guancha + 3 jianbao items
+    assert st1["missing_bvid_episodes_count"] == 1  # yinxian7 missing bvid
+
+    # 3. Idempotent re-ingest must not duplicate rows or claims
+    r2 = ingest_brief_episode(store, ep_dir)
+    assert r2["topics_count"] == 3
+    assert store.stats()["episodes"] == 5
+
+    # 4. Batch set-bvid by (show_type, episode_num) updates all 3 items at once
+    updated = store.set_episode_bvid_by_show_num("jianbao", 7, "BV1YINXIAN07")
+    assert updated == 3
+    for eid in r1["episode_ids"]:
+        row = store.get_episode(eid)
+        assert row is not None and row["bvid"] == "BV1YINXIAN07"
+    assert store.stats()["missing_bvid_episodes_count"] == 0
+
+
+def test_general_news_entity_extractor_jieba_regex_denoise_and_caps():
+    from citeline.memory.ingest import extract_entities
+
+    text = (
+        "记者今日报道，国务院食安办依据国务院令第742号与财建〔2011〕599号，"
+        "对哈尔滨市政府及《生猪屠宰管理条例》落实情况启动“飞行检查”。"
+        "涉事企业雨润食品在哈尔滨经开区涉嫌违规屠宰病害猪胴体，流向山东省三家加工厂。"
+        "2026年12月20日，相关部门表示情况正在调查中，网友高度关注，记者持续跟踪。"
+        "此外，国家药监局、最高人民检察院、国家医保局、深圳市卫健委、成都市教育局、"
+        "杭州市文旅局、广州市财政局、南京市税务局、苏州市人社局、合肥市发改委、"
+        "郑州铁路局、武汉地铁集团、长沙市市场监管局、青岛港集团、宁德时代、比亚迪均在讨论之列。"
+    )
+    brief_ents = extract_entities(text, title="国务院食安办约谈哈尔滨市政府：飞行检查涉事屠宰厂", max_entities=10)
+    guancha_ents = extract_entities(text, title="国务院食安办约谈哈尔滨市政府：飞行检查涉事屠宰厂", max_entities=18)
+
+    assert len(brief_ents) <= 10
+    assert len(guancha_ents) <= 18
+    names_g = {n for n, _, _ in guancha_ents}
+    assert "国务院令第742号" in names_g or "财建〔2011〕599号" in names_g
+    assert "飞行检查" in names_g or "哈尔滨" in names_g or "哈尔滨市" in names_g
+    # Generic stopwords and pure dates/numbers must be filtered out
+    for forbidden in ("记者", "报道", "网友", "部门", "情况", "2026年", "12月", "20日", "大维", "小夏"):
+        assert forbidden not in names_g
+
+
+def test_cross_show_bidirectional_recall_undiluted_and_handoff_notes(tmp_path: Path):
+    from types import SimpleNamespace
+    from citeline.produce.handoff import build_continuity_notes_section
+
+    db = tmp_path / "memory.db"
+    store = ChannelMemoryStore(db)
+
+    # Ingest 1 guancha episode + 1 multi-item jianbao episode with 1 matching item + 4 unrelated items
+    ep_dir = _make_sample_commentary_dir(tmp_path)
+    ingest_commentary_episode(store, ep_dir, episode_num=1, bvid="BV1GC01")
+
+    jb_dir = tmp_path / "yinxian7"
+    (jb_dir / "briefs").mkdir(parents=True)
+    stories = [
+        ("国务院食安办约谈哈尔滨市政府：涉事屠宰厂向山东供应900余吨猪胴体", "哈尔滨涉事屠宰厂4个月发往山东900余吨猪胴体"),
+        ("武汉降雪刷新65年同期极值三大站停运85个车次", "武汉铁路局应急停运85趟列车"),
+        ("塞尔维亚军工厂连环爆炸致11死超1700人就医", "贝尔格莱德附近工厂发生爆炸"),
+        ("甘肃会宁5.8级地震两部门紧急拨付1.4亿元救灾资金", "财政部应急管理部下拨1.4亿元"),
+        ("欧盟通过新一轮人工智能监管细则", "布鲁塞尔发布AI算力合规指引"),
+    ]
+    for i, (t, s) in enumerate(stories, start=1):
+        (jb_dir / "briefs" / f"t{i}_brief.json").write_text(
+            json.dumps({"topic_id": f"yinxian7_t{i}", "title": t, "claims": [{"statement": s}]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    ingest_brief_episode(store, jb_dir, bvid="BV1JB07")
+
+    # Query about Harbin sick pig -> must hit jianbao_yinxian7_t01 with high undiluted score
+    hits = recall_related_memory(store, "哈尔滨涉事屠宰厂向山东供应猪胴体被国务院食安办约谈后续通报", top_k=3)
+    assert len(hits) >= 1
+    assert hits[0]["episode_id"] == "jianbao_yinxian7_t01"
+    assert hits[0]["source_badge"] == "[引线简报·第7期]"
+    assert hits[0]["score"] >= 0.45
+
+    # Cross-show recall: brief query hitting guancha episode + jianbao item via produce/handoff.py
+    fake_script = SimpleNamespace(
+        title="引线简报 第8期",
+        chapters=[
+            {"chapter_id": "t1", "label": "哈尔滨病猪追踪", "title": "哈尔滨涉事屠宰厂病猪胴体流向山东案提级调查最新通报"},
+            {"chapter_id": "t2", "label": "汽车消费税后续", "title": "2027年小汽车消费税后移4S店零售端征管配套细则落地"},
+        ],
+    )
+    notes_md = build_continuity_notes_section(fake_script, memory_db=db, exclude_episode_id="yinxian8")
+    assert "[引线简报·第7期]" in notes_md
+    assert "[引线观察·第1期]" in notes_md
+    assert "channel_memory.db" in notes_md
+

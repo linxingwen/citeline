@@ -45,6 +45,9 @@ class ChannelMemoryStore:
                     episode_id TEXT PRIMARY KEY,
                     show_type TEXT NOT NULL DEFAULT 'guancha',
                     episode_num INTEGER,
+                    item_index INTEGER NOT NULL DEFAULT 0,
+                    item_title TEXT NOT NULL DEFAULT '',
+                    parent_episode_key TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
                     published_at TEXT NOT NULL,
                     bvid TEXT NOT NULL DEFAULT '',
@@ -123,7 +126,22 @@ class ChannelMemoryStore:
 
     @staticmethod
     def _migrate_schema(conn: sqlite3.Connection) -> None:
-        """Idempotently add bi-temporal invalidation columns to legacy SQLite databases."""
+        """Idempotently migrate legacy SQLite databases (item granularity + bi-temporal columns)."""
+        ep_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(episodes)").fetchall()}
+        if "item_index" not in ep_cols:
+            conn.execute("ALTER TABLE episodes ADD COLUMN item_index INTEGER NOT NULL DEFAULT 0")
+        if "item_title" not in ep_cols:
+            conn.execute("ALTER TABLE episodes ADD COLUMN item_title TEXT NOT NULL DEFAULT ''")
+        if "parent_episode_key" not in ep_cols:
+            conn.execute("ALTER TABLE episodes ADD COLUMN parent_episode_key TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_show_num_item
+            ON episodes(show_type, episode_num, item_index)
+            WHERE episode_num IS NOT NULL
+            """
+        )
+
         claim_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(claims_predictions)").fetchall()}
         if "invalidated_at" not in claim_cols:
             conn.execute("ALTER TABLE claims_predictions ADD COLUMN invalidated_at TEXT NOT NULL DEFAULT ''")
@@ -136,6 +154,13 @@ class ChannelMemoryStore:
         if "superseded_by_metric_id" not in metric_cols:
             conn.execute("ALTER TABLE metrics ADD COLUMN superseded_by_metric_id INTEGER")
 
+    @staticmethod
+    def normalize_show_type(show_type: str) -> str:
+        raw = (show_type or "guancha").strip().lower()
+        if raw in ("brief", "jianbao"):
+            return "jianbao"
+        return raw or "guancha"
+
     def upsert_episode(
         self,
         *,
@@ -144,6 +169,9 @@ class ChannelMemoryStore:
         title: str,
         published_at: str,
         episode_num: int | None = None,
+        item_index: int = 0,
+        item_title: str = "",
+        parent_episode_key: str = "",
         bvid: str = "",
         duration_sec: float = 0.0,
         summary: str = "",
@@ -151,8 +179,12 @@ class ChannelMemoryStore:
         source_dir: str = "",
         clear_children: bool = True,
     ) -> dict[str, Any]:
-        """Idempotently upsert an episode. Preserves existing non-empty bvid if caller passes empty."""
+        """Idempotently upsert an episode or single brief item. Preserves existing non-empty bvid."""
         now = _utc_now_iso()
+        norm_show = self.normalize_show_type(show_type)
+        clean_title = title.strip()
+        clean_item_title = (item_title or clean_title).strip()
+        clean_parent = (parent_episode_key or episode_id).strip()
         with self._connect() as conn:
             prev = conn.execute(
                 "SELECT bvid, created_at FROM episodes WHERE episode_id = ?",
@@ -163,12 +195,16 @@ class ChannelMemoryStore:
             conn.execute(
                 """
                 INSERT INTO episodes (
-                    episode_id, show_type, episode_num, title, published_at, bvid,
-                    duration_sec, summary, chapters_json, source_dir, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    episode_id, show_type, episode_num, item_index, item_title, parent_episode_key,
+                    title, published_at, bvid, duration_sec, summary, chapters_json, source_dir,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(episode_id) DO UPDATE SET
                     show_type = excluded.show_type,
                     episode_num = excluded.episode_num,
+                    item_index = excluded.item_index,
+                    item_title = excluded.item_title,
+                    parent_episode_key = excluded.parent_episode_key,
                     title = excluded.title,
                     published_at = excluded.published_at,
                     bvid = excluded.bvid,
@@ -180,9 +216,12 @@ class ChannelMemoryStore:
                 """,
                 (
                     episode_id,
-                    show_type,
+                    norm_show,
                     episode_num,
-                    title.strip(),
+                    int(item_index),
+                    clean_item_title,
+                    clean_parent,
+                    clean_title,
                     published_at,
                     final_bvid,
                     float(duration_sec),
@@ -197,6 +236,7 @@ class ChannelMemoryStore:
                 conn.execute("DELETE FROM episode_entities WHERE episode_id = ?", (episode_id,))
                 conn.execute("DELETE FROM claims_predictions WHERE episode_id = ?", (episode_id,))
                 conn.execute("DELETE FROM metrics WHERE episode_id = ?", (episode_id,))
+                conn.execute("DELETE FROM memory_fts WHERE episode_id = ?", (episode_id,))
         return self.get_episode(episode_id) or {"episode_id": episode_id}
 
     def set_episode_bvid(self, episode_id: str, bvid: str) -> bool:
@@ -207,6 +247,19 @@ class ChannelMemoryStore:
                 (bvid.strip(), now, episode_id),
             )
             return cur.rowcount > 0
+
+    def set_episode_bvid_by_show_num(self, show_type: str, episode_num: int, bvid: str) -> int:
+        """Batch-update bvid for all items belonging to `(show_type, episode_num)`."""
+        now = _utc_now_iso()
+        norm_show = self.normalize_show_type(show_type)
+        aliases = ("jianbao", "brief") if norm_show == "jianbao" else (norm_show,)
+        placeholders = ",".join("?" for _ in aliases)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE episodes SET bvid = ?, updated_at = ? WHERE show_type IN ({placeholders}) AND episode_num = ?",
+                (bvid.strip(), now, *aliases, int(episode_num)),
+            )
+            return int(cur.rowcount)
 
     def upsert_entity(
         self,
@@ -418,7 +471,7 @@ class ChannelMemoryStore:
     def rebuild_fts_for_episode(self, episode_id: str) -> None:
         """Refresh the FTS5 index row for one episode from its live tables."""
         with self._connect() as conn:
-            ep = conn.execute("SELECT title, summary FROM episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            ep = conn.execute("SELECT title, item_title, summary FROM episodes WHERE episode_id = ?", (episode_id,)).fetchone()
             if not ep:
                 return
             ent_rows = conn.execute(
@@ -440,11 +493,12 @@ class ChannelMemoryStore:
                 (episode_id,),
             ).fetchall()
             claims_text = " ".join(f"{r['statement']} {r['falsifiable_condition']}" for r in claim_rows)
+            fts_title = str(ep["item_title"] or ep["title"] or "")
 
             conn.execute("DELETE FROM memory_fts WHERE episode_id = ?", (episode_id,))
             conn.execute(
                 "INSERT INTO memory_fts (episode_id, title, summary, entities_text, claims_text) VALUES (?, ?, ?, ?, ?)",
-                (episode_id, str(ep["title"]), str(ep["summary"]), " ".join(ent_tokens), claims_text),
+                (episode_id, fts_title, str(ep["summary"]), " ".join(ent_tokens), claims_text),
             )
 
     def get_episode(self, episode_id: str) -> dict[str, Any] | None:
@@ -548,9 +602,38 @@ class ChannelMemoryStore:
 
     def stats(self) -> dict[str, Any]:
         with self._connect() as conn:
+            by_show_rows = conn.execute(
+                "SELECT show_type, COUNT(*) AS cnt FROM episodes GROUP BY show_type"
+            ).fetchall()
+            episodes_by_show = {str(r["show_type"]): int(r["cnt"]) for r in by_show_rows}
+            missing_rows = conn.execute(
+                """
+                SELECT show_type, episode_num,
+                       CASE WHEN parent_episode_key != '' THEN parent_episode_key ELSE episode_id END AS ep_key,
+                       COUNT(*) AS item_count,
+                       MAX(published_at) AS published_at
+                FROM episodes
+                WHERE TRIM(COALESCE(bvid, '')) = ''
+                GROUP BY show_type, episode_num, ep_key
+                ORDER BY published_at DESC, ep_key ASC
+                """
+            ).fetchall()
+            missing_bvid = [
+                {
+                    "show_type": str(r["show_type"]),
+                    "episode_num": r["episode_num"],
+                    "parent_episode_key": str(r["ep_key"]),
+                    "item_count": int(r["item_count"]),
+                    "published_at": str(r["published_at"] or ""),
+                }
+                for r in missing_rows
+            ]
             return {
                 "db_path": str(self.db_path),
                 "episodes": int(conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]),
+                "episodes_by_show": episodes_by_show,
+                "missing_bvid_episodes_count": len(missing_bvid),
+                "missing_bvid_episodes": missing_bvid,
                 "entities": int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]),
                 "claims_total": int(conn.execute("SELECT COUNT(*) FROM claims_predictions").fetchone()[0]),
                 "claims_open": int(

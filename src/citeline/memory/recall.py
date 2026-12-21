@@ -29,24 +29,28 @@ def recall_related_memory(
     query: str,
     *,
     exclude_episode_id: str = "",
+    exclude_parent_key: str = "",
     top_k: int = 3,
     min_score: float = 0.14,
 ) -> list[dict[str, Any]]:
-    """Retrieve top-K prior episodes related to a new topic/news query."""
+    """Retrieve top-K prior episodes/items related to a new topic/news query."""
     q_clean = (query or "").strip()
     if not q_clean:
         return []
 
-    q_entities = {name for name, _, _ in extract_entities(q_clean)}
+    q_entities = {name for name, _, _ in extract_entities(q_clean, title=q_clean, max_entities=12)}
     q_bigrams = _salient_bigrams(q_clean)
-    fts_scores = store.fts_search_episode_ids(_query_terms(q_clean), limit=20)
+    fts_scores = store.fts_search_episode_ids(_query_terms(q_clean), limit=24)
 
     episodes = store.list_episodes()
     ranked: list[dict[str, Any]] = []
 
     for ep in episodes:
         ep_id = str(ep["episode_id"])
+        parent_key = str(ep.get("parent_episode_key") or "")
         if exclude_episode_id and ep_id == exclude_episode_id:
+            continue
+        if exclude_parent_key and (parent_key == exclude_parent_key or ep_id == exclude_parent_key):
             continue
 
         ep_ent_map = {str(e["name"]): float(e.get("weight", 1.0)) for e in (ep.get("entities") or [])}
@@ -56,10 +60,13 @@ def recall_related_memory(
         )
         ent_score = min(1.0, sum(ep_ent_map[n] for n in matched_entities) / 3.5) if matched_entities else 0.0
 
-        ep_text = f"{ep.get('title', '')} {ep.get('summary', '')} " + " ".join(
+        ep_title = str(ep.get("item_title") or ep.get("title") or "")
+        ep_summary = str(ep.get("summary") or "")
+        ep_text = f"{ep_title} {ep_summary} " + " ".join(
             str(c.get("statement", "")) for c in (ep.get("claims") or [])[:6]
         )
-        bg_score = _jaccard(q_bigrams, _salient_bigrams(ep_text))
+        title_jaccard = round(_jaccard(q_bigrams, _salient_bigrams(ep_title)), 4)
+        bg_score = max(title_jaccard, _jaccard(q_bigrams, _salient_bigrams(ep_text)))
         fts_score = float(fts_scores.get(ep_id, 0.0))
 
         # Check matching open predictions / warnings
@@ -86,21 +93,33 @@ def recall_related_memory(
         if not matched_metrics:
             matched_metrics = (ep.get("metrics") or [])[:3]
 
-        show_label = "引线观察" if ep.get("show_type") == "guancha" else "引线简报"
+        show_type = str(ep.get("show_type") or "guancha")
+        show_label = "引线观察" if show_type == "guancha" else "引线简报"
         ep_num = ep.get("episode_num")
         ep_label = f"《{show_label}》第{ep_num}期" if ep_num else f"《{show_label}》({ep_id})"
+        source_badge = f"[{show_label}·第{ep_num}期]" if ep_num else f"[{show_label}·{parent_key or ep_id}]"
         badge = "[合订本可核验]" if matched_claims else "[往期背景对照]"
 
         ranked.append(
             {
                 "episode_id": ep_id,
-                "show_type": ep.get("show_type"),
+                "show_type": show_type,
+                "show_label": show_label,
+                "source_badge": source_badge,
                 "episode_num": ep_num,
+                "item_index": int(ep.get("item_index") or 0),
+                "item_title": ep_title,
+                "parent_episode_key": parent_key,
                 "episode_label": ep_label,
-                "title": ep.get("title"),
-                "published_at": ep.get("published_at"),
+                "title": ep_title,
+                "summary": ep_summary,
+                "published_at": ep.get("published_at") or "",
                 "bvid": ep.get("bvid") or "",
                 "score": total_score,
+                "title_jaccard": title_jaccard,
+                "entity_score": round(ent_score, 4),
+                "bigram_score": round(bg_score, 4),
+                "fts_score": round(fts_score, 4),
                 "badge": badge,
                 "matched_entities": matched_entities,
                 "matched_open_claims": matched_claims[:3],

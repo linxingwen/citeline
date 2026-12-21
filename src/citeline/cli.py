@@ -317,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_mem.add_argument("--db", type=Path, default=None, help="Path to SQLite memory DB (default: data/memory/channel_memory.db)")
     p_mem.add_argument("--episode-dir", type=Path, default=None, help="Episode directory to ingest")
-    p_mem.add_argument("--show", choices=("guancha", "brief"), default="guancha", help="Show type for ingest")
+    p_mem.add_argument("--show", choices=("guancha", "jianbao", "brief"), default="guancha", help="Show type for ingest / set-bvid")
     p_mem.add_argument("--episode-id", default=None, help="Episode ID (for ingest / set-bvid / exclude)")
     p_mem.add_argument("--episode-num", type=int, default=None, help="Issue number (for ingest)")
     p_mem.add_argument("--bvid", default="", help="Bilibili BV ID (for ingest / set-bvid)")
@@ -1621,8 +1621,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.episode_dir is None or not args.episode_dir.is_dir():
                 print(json.dumps({"ok": False, "error": "ingest 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
                 return 2
-            if args.show == "brief":
-                res = ingest_brief_episode(mstore, args.episode_dir, bvid=args.bvid)
+            if args.show in ("brief", "jianbao"):
+                res = ingest_brief_episode(
+                    mstore,
+                    args.episode_dir,
+                    episode_num=args.episode_num,
+                    bvid=args.bvid,
+                )
             else:
                 res = ingest_commentary_episode(
                     mstore,
@@ -1687,12 +1692,30 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": True, "claim": updated}, ensure_ascii=False, indent=2))
             return 0
         if args.memory_action == "set-bvid":
-            if not args.episode_id or not args.bvid.strip():
-                print(json.dumps({"ok": False, "error": "set-bvid 需要 --episode-id 与 --bvid"}, ensure_ascii=False))
+            if not args.bvid.strip():
+                print(json.dumps({"ok": False, "error": "set-bvid 需要提供 --bvid"}, ensure_ascii=False))
                 return 2
-            ok = mstore.set_episode_bvid(args.episode_id, args.bvid)
-            print(json.dumps({"ok": ok, "episode_id": args.episode_id, "bvid": args.bvid}, ensure_ascii=False))
-            return 0 if ok else 1
+            if args.episode_id:
+                ok = mstore.set_episode_bvid(args.episode_id, args.bvid)
+                print(json.dumps({"ok": ok, "episode_id": args.episode_id, "bvid": args.bvid}, ensure_ascii=False))
+                return 0 if ok else 1
+            if args.episode_num is not None:
+                updated_rows = mstore.set_episode_bvid_by_show_num(args.show, args.episode_num, args.bvid)
+                print(
+                    json.dumps(
+                        {
+                            "ok": updated_rows > 0,
+                            "show_type": mstore.normalize_show_type(args.show),
+                            "episode_num": args.episode_num,
+                            "updated_items": updated_rows,
+                            "bvid": args.bvid,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0 if updated_rows > 0 else 1
+            print(json.dumps({"ok": False, "error": "set-bvid 需要提供 --episode-id，或同时提供 --show 与 --episode-num"}, ensure_ascii=False))
+            return 2
 
     if args.command == "run":
         if not (cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model):
