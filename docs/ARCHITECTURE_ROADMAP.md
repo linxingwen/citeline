@@ -1,14 +1,14 @@
 # Citeline 4 阶段架构演进路线图
 
 > **基线快照**：`main @ 244178e`（`src/citeline/` 共 75 个 `.py` 文件、35,961 行；全量离线回归 `279 passed`）。  
-> **演进原则**：小步原子分支、零放宽旧断言、不打断日常双节目出片节奏；每完成一阶段经终审合入 `main` 后，在此文档勾选销账。
+> **演进状态**：**4 阶段架构演进全部完成**（收官于 `main @ 0178b38`，全量离线回归 `280 passed`，`src/citeline/` 净瘦身至 35,737 行）。
 
 ## 进度总览
 
 - [x] **Phase 1（`maint/p1-asr-audit-cleanup`）**：音频 ASR 落盘闭环 + 废弃依赖清理（已合入 `main @ db217fc`，原提交 `629e5a7`）
 - [x] **Phase 2（`maint/p2-shared-utils`）**：双节目无状态公共工具抽取至 `src/citeline/shared/`（已合入 `main @ fa80f9d`，原提交 `6393b1e`）
 - [x] **Phase 3（`maint/p3-modularize-cli-tts`）**：拆分 `cli.py` 与 TTS 模块 + 固化 `studio/` 选品契约（已合入 `main @ 411dd01`，原提交 `7a4facc` / `e0a84f8` / `4ba58b4`）
-- [ ] **Phase 4（`maint/p4-retire-legacy`）**：分两笔原子提交下线 `continuity.py` 与冻结的 `live_web` 分支（含 `investigate/llm.py` 剩余 7 处调用方及测试迁走退场）
+- [x] **Phase 4（`maint/p4-retire-legacy`）**：分三笔原子提交下线 `continuity.py`、冻结的 `live_web` 分支与 `investigate/llm.py`（已合入 `main @ 0178b38`，原提交 `e9bd3a1` / `8c3c4ed` / `4c8c2df`）
 
 ---
 
