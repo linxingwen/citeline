@@ -655,41 +655,52 @@ def create_studio_app(
 
     @app.get("/api/episodes/{episode_id}/selected-topics")
     def get_selected_topics(episode_id: str) -> dict[str, Any]:
+        from citeline.studio.selection_contract import SELECTION_CONTRACT_FILENAME, read_selection_contract
+
         try:
             detail = workspaces.get_episode_detail(episode_id)
             paths = workspaces.get_paths(episode_id)
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        out_path = paths["ep_dir"] / "selected_topics.json"
-        if not out_path.is_file():
+        out_path = paths["ep_dir"] / SELECTION_CONTRACT_FILENAME
+        try:
+            contract = read_selection_contract(paths["ep_dir"], fallback_episode_id=episode_id)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"读取 selected_topics.json 失败：{exc}") from exc
+        if contract is None:
             meta_topics = (detail.get("meta") or {}).get("selected_topics") or []
             return {
                 "exists": False,
                 "path": str(out_path),
+                "schema_version": "1.0",
                 "count": len(meta_topics),
                 "topics": meta_topics,
+                "selected_items": meta_topics,
                 "note": "",
+                "exported_at": "",
                 "confirmed_at": "",
                 "handoff_command": "",
             }
-        try:
-            payload = json.loads(out_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"读取 selected_topics.json 失败：{exc}") from exc
-        topics = payload.get("topics") or []
         return {
             "exists": True,
             "path": str(out_path),
-            "count": len(topics),
-            "topics": topics,
-            "note": str(payload.get("note") or ""),
-            "confirmed_at": str(payload.get("confirmed_at") or ""),
-            "handoff_command": str(payload.get("handoff_command") or f"{episode_id} 选好了，共 {len(topics)} 条"),
+            "schema_version": contract.schema_version,
+            "episode_id": contract.episode_id,
+            "track": contract.track,
+            "count": contract.count,
+            "topics": contract.topics,
+            "selected_items": [it.model_dump() for it in contract.selected_items],
+            "note": contract.note,
+            "exported_at": contract.exported_at,
+            "confirmed_at": contract.confirmed_at,
+            "handoff_command": contract.handoff_command,
         }
 
     @app.post("/api/episodes/{episode_id}/confirm-topics")
     def confirm_selected_topics(episode_id: str, req: ConfirmTopicsRequest) -> dict[str, Any]:
-        if episode_id in {"yinxian7", "ep01_consumption_tax"}:
+        from citeline.studio.selection_contract import PROTECTED_READONLY_EPISODES, write_selection_contract
+
+        if episode_id in PROTECTED_READONLY_EPISODES:
             raise HTTPException(status_code=403, detail=f"{episode_id} 为只读验效样本，禁止写入。")
         try:
             detail = workspaces.get_episode_detail(episode_id)
@@ -697,59 +708,31 @@ def create_studio_app(
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        cleaned: list[dict[str, Any]] = []
-        for idx, item in enumerate(req.topics, start=1):
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title") or "").strip()
-            if not title:
-                continue
-            entry = {
-                "order": idx,
-                "title": title,
-                "keyword": str(item.get("keyword") or "").strip(),
-                "urls": [str(u).strip() for u in (item.get("urls") or []) if str(u).strip()],
-                "sources": [str(s).strip() for s in (item.get("sources") or []) if str(s).strip()],
-                "topic_bucket": str(item.get("topic_bucket") or "").strip(),
-                "score": item.get("score"),
-                "note": str(item.get("note") or "").strip(),
-                "summary": str(item.get("summary") or "").strip(),
-                "compliance_warning": str(item.get("compliance_warning") or "").strip(),
-                "history_match": item.get("history_match"),
-            }
-            cleaned.append(entry)
-
-        if not cleaned:
-            raise HTTPException(status_code=400, detail="请至少勾选 1 条选题后再保存。")
-
-        from datetime import datetime, timezone
-
-        confirmed_at = datetime.now(timezone.utc).isoformat()
         meta = detail.get("meta") or {}
-        handoff_command = f"{episode_id} 选好了，共 {len(cleaned)} 条"
-        payload = {
-            "episode_id": episode_id,
-            "title": str(meta.get("title") or episode_id),
-            "track": str(meta.get("track") or "reference"),
-            "archive_dir": str(paths["archive_dir"]),
-            "confirmed_at": confirmed_at,
-            "count": len(cleaned),
-            "note": req.note.strip(),
-            "handoff_command": handoff_command,
-            "topics": cleaned,
-        }
-        out_path = paths["ep_dir"] / "selected_topics.json"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            out_path, contract = write_selection_contract(
+                paths["ep_dir"],
+                episode_id=episode_id,
+                title=str(meta.get("title") or episode_id),
+                track=str(meta.get("track") or "reference"),
+                archive_dir=str(paths["archive_dir"]),
+                raw_items=req.topics,
+                note=req.note,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        workspaces.update_meta(episode_id, {"selected_topics": cleaned})
+        workspaces.update_meta(episode_id, {"selected_topics": contract.topics})
         return {
             "saved": True,
             "path": str(out_path),
-            "count": len(cleaned),
-            "confirmed_at": confirmed_at,
-            "handoff_command": handoff_command,
-            "episode_id": episode_id,
+            "schema_version": contract.schema_version,
+            "count": contract.count,
+            "exported_at": contract.exported_at,
+            "confirmed_at": contract.confirmed_at,
+            "handoff_command": contract.handoff_command,
+            "episode_id": contract.episode_id,
+            "track": contract.track,
         }
 
     @app.get("/api/episodes/{episode_id}/shortlist")
