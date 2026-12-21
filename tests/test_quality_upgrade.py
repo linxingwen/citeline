@@ -174,7 +174,7 @@ def test_handoff_difflib_round_diff_shows_old_to_new_on_display_text() -> None:
     diff_md = _compute_round_diff_summary(_script_snapshot(s1), _script_snapshot(s2))
     assert "基层风腐集中整治" in diff_md
     assert "集中整治以来全国查处" in diff_md
-    assert "→" in diff_md
+    assert "原：" in diff_md
 
 
 def test_pronunciation_dict_bank_replacements_do_not_harm_xing_words() -> None:

@@ -154,21 +154,21 @@ def _compute_round_diff_summary(prev_snap: dict[str, Any], curr_snap: dict[str, 
                 if old_k and new_k:
                     ch = new_k[0]
                     if old_k[1] != new_k[1]:
-                        diffs.append(f">   - [修改 #{j1 + k} · {ch}] 「{_short(old_k[1])}」→「{_short(new_k[1])}」")
+                        diffs.append(f">   - [修改 #{j1 + k} · {ch}] {_short(new_k[1], 44)}（原：{_short(old_k[1])}）")
                     else:
-                        diffs.append(f">   - [口播改 #{j1 + k} · {ch}] 「{_short(old_k[2])}」→「{_short(new_k[2])}」")
+                        diffs.append(f">   - [口播改 #{j1 + k} · {ch}] {_short(new_k[2], 44)}（原：{_short(old_k[2])}）")
                 elif new_k:
-                    diffs.append(f">   - [新增 #{j1 + k} · {new_k[0]}] 「{_short(new_k[1], 44)}」")
+                    diffs.append(f">   - [新增 #{j1 + k} · {new_k[0]}] {_short(new_k[1], 48)}")
                 elif old_k:
-                    diffs.append(f">   - [删除 #{i1 + k} · {old_k[0]}] 「{_short(old_k[1], 44)}」")
+                    diffs.append(f">   - [删除 #{i1 + k} · {old_k[0]}] {_short(old_k[1], 48)}")
         elif tag == "insert":
             for j in range(j1, j2):
                 ch, txt, _ = curr_keys[j]
-                diffs.append(f">   - [新增 #{j} · {ch}] 「{_short(txt, 44)}」")
+                diffs.append(f">   - [新增 #{j} · {ch}] {_short(txt, 48)}")
         elif tag == "delete":
             for i in range(i1, i2):
                 ch, txt, _ = prev_keys[i]
-                diffs.append(f">   - [删除 #{i} · {ch}] 「{_short(txt, 44)}」")
+                diffs.append(f">   - [删除 #{i} · {ch}] {_short(txt, 48)}")
 
     if not diffs:
         return ">   - （内容与上一轮相同，无实质改动）"
