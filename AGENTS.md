@@ -20,7 +20,7 @@
 ### 模式二：集中维护模式（仅当用户明确要求“修 bug / 执行工程工单 / 重构”时进入）
 1. 读取 `data/bugs_todo.md` 或工单在独立分支做最小范围改动，禁止无故重构无关模块。
 2. 每修复一条真实脏文本/错音/视觉 bug，必须补写入 `tests/` 回归单测，**严禁为过测放宽既有断言或门禁**，全量 `.venv\Scripts\python.exe -m pytest -q` 通过后，运行 `citeline handoff audit --base main --head HEAD --out <path>` 生成 `04_code_audit.md` 验收单供独立复核，确认后再合并回 `main`。
-3. **特性冻结（Feature Freeze）与只读验效样本**：`evidence_shot.py` 内旧版 `live_web` 实时网页裁切分支处于**维护冻结**——保留代码不删，日常引擎迭代默认不触碰。`src/citeline/studio/`（本地 Web 选品工作台）已解除冻结，按需做选品与交接相关维护。`data/studio_episodes/yinxian7/` 与 `data/commentary/ep01_consumption_tax/` 为**只读验效样本**——严禁写入或覆盖，仅允许只读回放。
+3. **只读验效样本**：`evidence_shot.py` 旧版 `live_web` 实时网页裁切分支已正式退场，统一使用离线 `editorial_html` 证据卡。`data/studio_episodes/yinxian7/`、`data/studio_episodes/yinxian8/`、`data/commentary/ep01_consumption_tax/` 与 `data/commentary/harbin_sick_pig/` 为**只读验效样本**——严禁写入或覆盖，仅允许只读回放。
 
 ## 3. 全局不可违背红线
 - **零外部云端 LLM 与闭卷核验**：《引线简报》选品、核验、撰稿与分镜全程由当前对话主模型闭卷完成，严禁调用云端 DeepSeek 等外部 LLM API；`ArchiveStore` 已归档文件只读不可修改。

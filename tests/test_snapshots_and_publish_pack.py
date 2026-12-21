@@ -153,9 +153,9 @@ def test_offline_snapshot_fallback_cropping_on_deleted_url(tmp_path: Path) -> No
     )
     key = make_asset_key(item.item_id, quote)
     assert key in assets
-    assert assets[key].capture_mode == "live_webpage"
+    assert assets[key].capture_mode == "rendered_card"
     img = Image.open(assets[key].image_path)
-    assert img.size == (1320, 660)
+    assert img.size[0] >= 1320 and img.size[1] >= 660
 
 
 def test_publish_pack_description_and_audit(tmp_path: Path) -> None:

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 from citeline.produce.evidence_shot import (
     EvidenceCardAsset,
-    _isolate_crop_group_script,
     build_clean_card_html,
     capture_evidence_cards,
     make_asset_key,
@@ -64,17 +63,6 @@ def test_make_clean_card_key_and_build_clean_card_html() -> None:
     assert "<mark" not in card_html
     assert "#e11d48" not in card_html
     assert "border-bottom" not in card_html
-
-
-def test_isolate_crop_group_script_suppresses_embedded_charts_for_text_blocks() -> None:
-    quote_js = _isolate_crop_group_script(["quote"])
-    assert '[data-citeline-keep="quote"] figure' in quote_js
-    assert '[data-citeline-keep="quote"] [class*="chart"]' in quote_js
-    assert "display: none !important;" in quote_js
-
-    clean_js = _isolate_crop_group_script(["header", "clean"])
-    assert '[data-citeline-keep="clean"] figure' in clean_js
-    assert '[data-citeline-keep="clean"] img' in clean_js
 
 
 def test_capture_evidence_cards_generates_clean_card_without_playwright(tmp_path: Path) -> None:
