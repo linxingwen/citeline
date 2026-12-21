@@ -383,6 +383,73 @@ def test_cloud_llm_status_hides_key_and_env_routing(tmp_path: Path) -> None:
     assert env["CITELINE_LLM_API_KEY"] == "sk-secret-do-not-leak"
 
 
+def test_confirm_topics_persists_handoff_file_and_blocks_readonly_sample(tmp_path: Path) -> None:
+    import json
+
+    client = _make_client(tmp_path)
+    r_new = client.post(
+        "/api/episodes",
+        json={"episode_id": "yinxian8", "title": "引线简报 第8期", "track": "reference"},
+    )
+    assert r_new.status_code == 200
+
+    # Empty selection rejected
+    r_empty = client.post("/api/episodes/yinxian8/confirm-topics", json={"topics": [], "note": ""})
+    assert r_empty.status_code == 400
+
+    # Initial status before confirm
+    r_get0 = client.get("/api/episodes/yinxian8/selected-topics")
+    assert r_get0.status_code == 200
+    assert r_get0.json()["exists"] is False
+
+    # Confirm valid topics
+    payload = {
+        "note": "优先核查两条民生政策",
+        "topics": [
+            {
+                "title": "国家发改委发布新规",
+                "keyword": "发改委 新规",
+                "urls": ["https://www.ndrc.gov.cn/a"],
+                "sources": ["国家发改委"],
+                "topic_bucket": "民生政策",
+                "score": 8.6,
+            },
+            {
+                "title": "某车企披露季报数据",
+                "keyword": "车企 季报",
+                "urls": ["https://example.com/b"],
+                "sources": ["财新网"],
+                "topic_bucket": "宏观产业",
+                "score": 7.9,
+            },
+        ],
+    }
+    r_save = client.post("/api/episodes/yinxian8/confirm-topics", json=payload)
+    assert r_save.status_code == 200
+    saved = r_save.json()
+    assert saved["saved"] is True
+    assert saved["count"] == 2
+    assert saved["handoff_command"] == "yinxian8 选好了，共 2 条"
+
+    out_file = Path(saved["path"])
+    assert out_file.is_file()
+    disk = json.loads(out_file.read_text(encoding="utf-8"))
+    assert disk["episode_id"] == "yinxian8"
+    assert disk["note"] == "优先核查两条民生政策"
+    assert [t["order"] for t in disk["topics"]] == [1, 2]
+
+    # Reload via GET
+    r_get1 = client.get("/api/episodes/yinxian8/selected-topics")
+    assert r_get1.status_code == 200
+    assert r_get1.json()["exists"] is True
+    assert r_get1.json()["count"] == 2
+    assert r_get1.json()["handoff_command"] == "yinxian8 选好了，共 2 条"
+
+    # Read-only sample protection
+    r_ro = client.post("/api/episodes/yinxian7/confirm-topics", json=payload)
+    assert r_ro.status_code == 403
+
+
 def test_inverted_pyramid_narrative_order_and_no_hanging_quote(tmp_path: Path) -> None:
     from datetime import datetime, timezone
 

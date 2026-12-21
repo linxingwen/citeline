@@ -64,11 +64,16 @@ class UpdateEpisodeRequest(BaseModel):
 
 class ShortlistRequest(BaseModel):
     collect: bool = True
-    llm_judge: bool = True
+    llm_judge: bool = False
     synthesize: bool = False
     top_k: int = 18
     model: str = ""
     extra_args: str = ""
+
+
+class ConfirmTopicsRequest(BaseModel):
+    topics: list[dict[str, Any]] = Field(default_factory=list)
+    note: str = Field(default="")
 
 
 class SynthExportRequest(BaseModel):
@@ -633,6 +638,105 @@ def create_studio_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/episodes/{episode_id}/selected-topics")
+    def get_selected_topics(episode_id: str) -> dict[str, Any]:
+        try:
+            detail = workspaces.get_episode_detail(episode_id)
+            paths = workspaces.get_paths(episode_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        out_path = paths["ep_dir"] / "selected_topics.json"
+        if not out_path.is_file():
+            meta_topics = (detail.get("meta") or {}).get("selected_topics") or []
+            return {
+                "exists": False,
+                "path": str(out_path),
+                "count": len(meta_topics),
+                "topics": meta_topics,
+                "note": "",
+                "confirmed_at": "",
+                "handoff_command": "",
+            }
+        try:
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"读取 selected_topics.json 失败：{exc}") from exc
+        topics = payload.get("topics") or []
+        return {
+            "exists": True,
+            "path": str(out_path),
+            "count": len(topics),
+            "topics": topics,
+            "note": str(payload.get("note") or ""),
+            "confirmed_at": str(payload.get("confirmed_at") or ""),
+            "handoff_command": str(payload.get("handoff_command") or f"{episode_id} 选好了，共 {len(topics)} 条"),
+        }
+
+    @app.post("/api/episodes/{episode_id}/confirm-topics")
+    def confirm_selected_topics(episode_id: str, req: ConfirmTopicsRequest) -> dict[str, Any]:
+        if episode_id in {"yinxian7", "ep01_consumption_tax"}:
+            raise HTTPException(status_code=403, detail=f"{episode_id} 为只读验效样本，禁止写入。")
+        try:
+            detail = workspaces.get_episode_detail(episode_id)
+            paths = workspaces.get_paths(episode_id)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        cleaned: list[dict[str, Any]] = []
+        for idx, item in enumerate(req.topics, start=1):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            entry = {
+                "order": idx,
+                "title": title,
+                "keyword": str(item.get("keyword") or "").strip(),
+                "urls": [str(u).strip() for u in (item.get("urls") or []) if str(u).strip()],
+                "sources": [str(s).strip() for s in (item.get("sources") or []) if str(s).strip()],
+                "topic_bucket": str(item.get("topic_bucket") or "").strip(),
+                "score": item.get("score"),
+                "note": str(item.get("note") or "").strip(),
+                "summary": str(item.get("summary") or "").strip(),
+                "compliance_warning": str(item.get("compliance_warning") or "").strip(),
+                "history_match": item.get("history_match"),
+            }
+            cleaned.append(entry)
+
+        if not cleaned:
+            raise HTTPException(status_code=400, detail="请至少勾选 1 条选题后再保存。")
+
+        from datetime import datetime, timezone
+
+        confirmed_at = datetime.now(timezone.utc).isoformat()
+        meta = detail.get("meta") or {}
+        handoff_command = f"{episode_id} 选好了，共 {len(cleaned)} 条"
+        payload = {
+            "episode_id": episode_id,
+            "title": str(meta.get("title") or episode_id),
+            "track": str(meta.get("track") or "reference"),
+            "archive_dir": str(paths["archive_dir"]),
+            "confirmed_at": confirmed_at,
+            "count": len(cleaned),
+            "note": req.note.strip(),
+            "handoff_command": handoff_command,
+            "topics": cleaned,
+        }
+        out_path = paths["ep_dir"] / "selected_topics.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        workspaces.update_meta(episode_id, {"selected_topics": cleaned})
+        return {
+            "saved": True,
+            "path": str(out_path),
+            "count": len(cleaned),
+            "confirmed_at": confirmed_at,
+            "handoff_command": handoff_command,
+            "episode_id": episode_id,
+        }
 
     @app.get("/api/episodes/{episode_id}/shortlist")
     def get_shortlist(episode_id: str) -> dict[str, Any]:

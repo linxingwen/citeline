@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Citeline Studio · 本地新闻制片工作台</title>
-  <link rel="stylesheet" href="/static/studio.css?v=20261210e" />
+  <title>Citeline Studio · 本地选题工作台</title>
+  <link rel="stylesheet" href="/static/studio.css?v=20261221a" />
 </head>
 <body>
   <header class="topbar">
@@ -12,7 +12,7 @@
       <span class="brand-rule"></span>
       <div>
         <div class="brand-title">CITELINE STUDIO</div>
-        <div class="brand-sub">证据先行 · 本地全流程制片工作台</div>
+        <div class="brand-sub">证据先行 · 网页端选品交接台</div>
       </div>
     </div>
 
@@ -21,15 +21,15 @@
       <span class="pill hidden" id="pill-llm"><span class="dot"></span>本地 LLM</span>
       <a class="link-btn hidden" id="link-llm-monitor" href="http://127.0.0.1:8080/" target="_blank" rel="noopener">8080 监控</a>
 
-      <label class="model-picker" title="选择云端主力大模型（支持并发核查与长上下文）">
-        <span>云端模型</span>
+      <label class="model-picker hidden" title="模型选择">
+        <span>模型</span>
         <select id="select-model">
-          <option value="">默认（按 .env）</option>
+          <option value="">默认</option>
         </select>
       </label>
 
       <button class="btn btn-dark hidden" id="btn-up">拉起服务</button>
-      <button class="btn btn-ghost-dark" id="btn-refresh-status" title="刷新服务与模型状态">刷新</button>
+      <button class="btn btn-ghost-dark" id="btn-refresh-status" title="刷新采集服务状态">刷新</button>
     </div>
   </header>
 
@@ -41,8 +41,8 @@
       </div>
       <div class="episode-list" id="episode-list"></div>
       <div class="sidebar-foot">
-        <div class="hint-line">云端 3 路并发核查已启用</div>
-        <div class="hint-line" id="hint-model-tip">主力云端模型 · 128K 长上下文直出</div>
+        <div class="hint-line">网页端仅负责选品与交接</div>
+        <div class="hint-line" id="hint-model-tip">写稿、审稿与交付门禁均在对话内进行</div>
       </div>
     </aside>
 
@@ -74,18 +74,19 @@
             <span class="step-num">01</span>
             <span>选品台</span>
           </button>
-          <button class="step-tab" data-step="investigate">
+          <button class="step-tab hidden legacy-tab" data-step="investigate">
             <span class="step-num">02</span>
             <span>核查台</span>
           </button>
-          <button class="step-tab" data-step="review">
+          <button class="step-tab hidden legacy-tab" data-step="review">
             <span class="step-num">03</span>
             <span>审稿与审图</span>
           </button>
-          <button class="step-tab" data-step="publish">
+          <button class="step-tab hidden legacy-tab" data-step="publish">
             <span class="step-num">04</span>
             <span>出片与发布</span>
           </button>
+          <button class="btn btn-ghost-dark btn-sm tab-toggle-legacy" id="btn-toggle-legacy-tabs" type="button" title="展开或隐藏旧流程页面">展开其他旧步骤</button>
         </nav>
 
         <!-- Step 1: Shortlist -->
@@ -93,27 +94,41 @@
           <div class="toolbar-card">
             <div class="toolbar-row">
               <label class="chk"><input type="checkbox" id="sl-collect" checked /> 先抓取最新信源</label>
-              <label class="chk"><input type="checkbox" id="sl-judge" checked /> AI 评审打分</label>
-              <label class="chk" id="wrap-sl-synth"><input type="checkbox" id="sl-synth" /> Stage 3 跨条深度综合</label>
+              <label class="chk hidden"><input type="checkbox" id="sl-judge" /> AI 评审打分</label>
+              <label class="chk hidden" id="wrap-sl-synth"><input type="checkbox" id="sl-synth" /> Stage 3 跨条深度综合</label>
               <label class="inline-field">Top-K <input type="number" id="sl-topk" value="18" min="1" max="30" /></label>
               <button class="btn btn-accent" id="btn-run-shortlist">运行采集与选品</button>
-            </div>
-            <div class="toolbar-row secondary">
-              <button class="btn btn-outline btn-sm" id="btn-ref-ai-pick">借力网页 AI：挑 5–7 条简报拼盘（默认 6 条）</button>
-              <button class="btn btn-outline btn-sm hidden" id="btn-synth-export">借力网页 AI：导出深度候选包</button>
-              <button class="btn btn-outline btn-sm hidden" id="btn-synth-import-open">导入深度提案 JSON</button>
               <details class="adv-details">
                 <summary>高级附加参数</summary>
                 <input type="text" id="sl-extra-args" placeholder="例如：--window-hours 120 --max-age-days 30" />
               </details>
             </div>
+            <div class="toolbar-row secondary hidden">
+              <button class="btn btn-outline btn-sm hidden" id="btn-ref-ai-pick">挑 5–7 条简报拼盘（默认 6 条）</button>
+              <button class="btn btn-outline btn-sm hidden" id="btn-synth-export">导出深度候选包</button>
+              <button class="btn btn-outline btn-sm hidden" id="btn-synth-import-open">导入深度提案 JSON</button>
+            </div>
+          </div>
+
+          <div class="handoff-status-bar hidden" id="handoff-status-bar">
+            <div class="handoff-info">
+              <strong id="handoff-status-title">已保存选题交接文件</strong>
+              <span class="mono muted" id="handoff-status-path"></span>
+              <span class="muted" id="handoff-status-time"></span>
+            </div>
+            <div class="inline-actions">
+              <code class="handoff-cmd" id="handoff-cmd-preview"></code>
+              <button class="btn btn-dark btn-sm" id="btn-copy-handoff" type="button">复制交接口令</button>
+            </div>
           </div>
 
           <div class="split-header">
-            <h3>候选选题列表（勾选后进入第 2 步核查）</h3>
+            <h3>候选选题列表（勾选 5–6 条后确认保存，回对话交接）</h3>
             <div class="inline-actions">
               <span class="capacity-badge muted" id="selected-count">已勾选 0 条</span>
-              <button class="btn btn-dark btn-sm" id="btn-go-investigate">带所选进入核查 →</button>
+              <input type="text" id="handoff-note-input" class="handoff-note-input" placeholder="可选：给对话留一句当期备注" />
+              <button class="btn btn-accent btn-sm" id="btn-confirm-topics" type="button">确认选题并保存</button>
+              <button class="btn btn-dark btn-sm hidden" id="btn-go-investigate">带所选进入核查 →</button>
             </div>
           </div>
 
@@ -316,7 +331,7 @@
       </div>
       <div class="inline-actions" onclick="event.stopPropagation()">
         <button class="btn btn-ghost-dark btn-sm hidden" id="btn-cancel-job">停止当前任务</button>
-        <button class="btn btn-ghost-dark btn-sm" id="btn-copy-error">复制报错给网页 AI</button>
+        <button class="btn btn-ghost-dark btn-sm" id="btn-copy-error">复制报错日志</button>
         <button class="btn btn-ghost-dark btn-sm" id="btn-toggle-log">展开/收起</button>
       </div>
     </div>
@@ -374,6 +389,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="/static/app.js?v=20261213a"></script>
+  <script type="module" src="/static/app.js?v=20261221a"></script>
 </body>
 </html>

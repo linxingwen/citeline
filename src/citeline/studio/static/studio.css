@@ -900,6 +900,47 @@ body {
   font-weight: 800;
   letter-spacing: 0.03em;
 }
+
+/* Topic-picker handoff bar */
+.tab-toggle-legacy {
+  margin-left: auto;
+  font-size: 12px;
+  opacity: 0.72;
+}
+.handoff-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  border-left: 4px solid #16a34a;
+  font-size: 13px;
+}
+.handoff-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.handoff-cmd {
+  background: #dcfce7;
+  color: #14532d;
+  padding: 3px 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  border: 1px solid #bbf7d0;
+}
+.handoff-note-input {
+  width: 210px;
+  padding: 5px 8px;
+  font-size: 12px;
+  border: 1px solid var(--rule-strong);
+  background: var(--card);
+}
 .tier-badge.ts { background: var(--accent); color: #fff; }
 .tier-badge.t1 { background: #1c1917; color: #fff; }
 .tier-badge.t2 { background: #44403c; color: #fff; }

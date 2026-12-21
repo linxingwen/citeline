@@ -170,16 +170,16 @@ async function selectEpisode(episodeId) {
   $("ep-maturity-tag").textContent = spec.maturity === "verified" ? "已实战闭环" : "可扩展轨道";
   $("ep-id-label").textContent = detail.meta.episode_id;
   $("ep-title").textContent = detail.meta.title || detail.meta.episode_id;
-  $("ep-tagline").textContent = `${spec.tagline || ""} · ${spec.recommended_model_hint || ""}`;
-  $("hint-model-tip").textContent = spec.recommended_model_hint || "";
+  $("ep-tagline").textContent = `${spec.tagline || ""} · 网页端选完保存后回对话交接`;
+  $("hint-model-tip").textContent = "写稿、审稿与交付门禁均在对话内进行";
 
-  // Dynamically toggle track-specific controls (TrackSchema driven)
+  // Keep Step 1 focused on topic selection & handoff
   const isDeep = Boolean(spec.supports_synthesize);
-  $("wrap-sl-synth").classList.toggle("hidden", !isDeep);
-  $("sl-synth").checked = isDeep;
-  $("btn-ref-ai-pick").classList.toggle("hidden", isDeep);
-  $("btn-synth-export").classList.toggle("hidden", !isDeep);
-  $("btn-synth-import-open").classList.toggle("hidden", !isDeep);
+  $("wrap-sl-synth").classList.add("hidden");
+  $("sl-synth").checked = false;
+  $("btn-ref-ai-pick").classList.add("hidden");
+  $("btn-synth-export").classList.add("hidden");
+  $("btn-synth-import-open").classList.add("hidden");
 
   renderTopicQueue();
   updateSelectedCount();
@@ -189,6 +189,7 @@ async function selectEpisode(episodeId) {
   renderVoEditor(detail.vo || {});
   renderCards(detail.cards || []);
   renderPublish(detail);
+  await loadSelectedTopicsStatus();
   await loadShortlist();
 }
 
@@ -444,6 +445,78 @@ function renderShortlistCards(sl) {
   updateSelectedCount();
 }
 
+async function loadSelectedTopicsStatus() {
+  const bar = $("handoff-status-bar");
+  if (!bar || !state.currentEpisodeId) return;
+  try {
+    const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/selected-topics`);
+    if (res && res.exists) {
+      renderHandoffBanner(res);
+      if ($("handoff-note-input")) $("handoff-note-input").value = res.note || "";
+    } else {
+      bar.classList.add("hidden");
+    }
+  } catch {
+    bar.classList.add("hidden");
+  }
+}
+
+function renderHandoffBanner(info) {
+  const bar = $("handoff-status-bar");
+  if (!bar) return;
+  bar.classList.remove("hidden");
+  $("handoff-status-title").textContent = `已保存选题交接文件（${info.count || 0} 条）`;
+  $("handoff-status-path").textContent = info.path || "";
+  $("handoff-status-time").textContent = info.confirmed_at ? `· ${info.confirmed_at.replace("T", " ").slice(0, 19)} UTC` : "";
+  $("handoff-cmd-preview").textContent = info.handoff_command || `${state.currentEpisodeId} 选好了，共 ${info.count || 0} 条`;
+}
+
+async function confirmTopicsAndSave() {
+  if (!state.currentEpisodeId) return;
+  if (!state.selectedTopics.length) {
+    showToast("请先勾选至少 1 条选题（推荐 5–6 条）");
+    return;
+  }
+  const btn = $("btn-confirm-topics");
+  const prevLabel = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "保存中...";
+  }
+  try {
+    const enriched = state.selectedTopics.map((t) => {
+      const rich = findCardDataByTitle(t.title);
+      return {
+        title: t.title,
+        keyword: t.keyword || rich?.search_keyword || rich?.keyword || "",
+        urls: (t.urls && t.urls.length ? t.urls : (rich?.links || []).map((l) => l && l.url).filter(Boolean)),
+        sources: t.sources || rich?.sources || [],
+        topic_bucket: t.topic_bucket || rich?.topic_bucket || "",
+        score: t.score ?? rich?.score ?? null,
+        summary: t.summary || rich?.summary || "",
+        compliance_warning: t.compliance_warning || rich?.compliance_warning || "",
+        history_match: t.history_match || rich?.history_match || null,
+        note: t.note || "",
+      };
+    });
+    const note = ($("handoff-note-input")?.value || "").trim();
+    const res = await api(`/api/episodes/${encodeURIComponent(state.currentEpisodeId)}/confirm-topics`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topics: enriched, note }),
+    });
+    renderHandoffBanner(res);
+    showToast(`已保存 ${res.count} 条选题到 selected_topics.json`);
+  } catch (err) {
+    showToast(`保存失败：${err.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevLabel || "确认选题并保存";
+    }
+  }
+}
+
 async function toggleTopicSelection(item, checked, cardEl) {
   if (checked) {
     if (!state.selectedTopics.some((t) => t.title === item.title)) {
@@ -452,6 +525,12 @@ async function toggleTopicSelection(item, checked, cardEl) {
         title: item.title,
         keyword: item.search_keyword || item.keyword || "",
         urls,
+        sources: item.sources || [],
+        topic_bucket: item.topic_bucket || "",
+        score: item.score ?? null,
+        summary: item.summary || "",
+        compliance_warning: item.compliance_warning || "",
+        history_match: item.history_match || null,
       });
     }
     cardEl.classList.add("selected");
@@ -1154,6 +1233,24 @@ function wireEvents() {
   });
 
   $("btn-go-investigate").addEventListener("click", () => switchStep("investigate"));
+  $("btn-confirm-topics")?.addEventListener("click", confirmTopicsAndSave);
+  $("btn-copy-handoff")?.addEventListener("click", async () => {
+    const cmd = ($("handoff-cmd-preview")?.textContent || "").trim();
+    if (!cmd) return showToast("尚未生成交接口令，请先点击「确认选题并保存」");
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast(`已复制：${cmd}`);
+    } catch {
+      showToast("复制失败，请手动选中口令复制");
+    }
+  });
+  $("btn-toggle-legacy-tabs")?.addEventListener("click", () => {
+    const btn = $("btn-toggle-legacy-tabs");
+    const legacyTabs = document.querySelectorAll(".step-tab.legacy-tab");
+    const shouldShow = [...legacyTabs].some((el) => el.classList.contains("hidden"));
+    legacyTabs.forEach((el) => el.classList.toggle("hidden", !shouldShow));
+    if (btn) btn.textContent = shouldShow ? "隐藏其他旧步骤" : "展开其他旧步骤";
+  });
   $("btn-add-manual-topic").addEventListener("click", () => {
     state.selectedTopics.push({ title: "", keyword: "" });
     renderTopicQueue();
