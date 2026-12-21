@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from citeline.investigate.continuity import ChannelHistoryIndex, is_temp_episode_dir
+from citeline.memory.history import ChannelHistoryIndex, is_temp_episode_dir
 from citeline.produce.handoff import build_continuity_notes_section, write_script_handoff
 
 

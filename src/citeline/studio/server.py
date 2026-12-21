@@ -748,7 +748,7 @@ def create_studio_app(
 
         hist_idx = None
         try:
-            from citeline.investigate.continuity import ChannelHistoryIndex
+            from citeline.memory.history import ChannelHistoryIndex
 
             hist_idx = ChannelHistoryIndex.from_episodes_root(
                 workspaces.studio_root,
@@ -885,7 +885,7 @@ def create_studio_app(
         import re as _re
         from datetime import timedelta
 
-        from citeline.investigate.continuity import ChannelHistoryIndex
+        from citeline.memory.history import ChannelHistoryIndex
         from citeline.investigate.funnel import _headline_for_item, detect_platform_compliance_warnings
         from citeline.storage.archive import ArchiveStore
         from citeline.studio.workspaces import _guess_keyword

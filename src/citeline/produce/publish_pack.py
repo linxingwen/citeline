@@ -376,7 +376,7 @@ def generate_publish_pack(
 
     related_prior: list[dict[str, str]] = []
     try:
-        from citeline.investigate.continuity import collect_related_prior_episodes
+        from citeline.memory.history import collect_related_prior_episodes
 
         if out_dir.parent.parent.name == "studio_episodes":
             related_prior = collect_related_prior_episodes(

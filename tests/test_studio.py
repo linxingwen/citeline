@@ -682,7 +682,7 @@ def test_reference_five_to_seven_capacity_prompt_and_studio_assets(tmp_path: Pat
 def test_cloud_speedup_label_cleanup_tts_pause_and_channel_continuity(tmp_path: Path) -> None:
     import json
     from datetime import datetime, timedelta, timezone
-    from citeline.investigate.continuity import ChannelHistoryIndex
+    from citeline.memory.history import ChannelHistoryIndex
     from citeline.produce.scriptwriter import (
         ChapterSpec,
         ScriptLine,

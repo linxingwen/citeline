@@ -367,7 +367,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
                 prior_map: dict[str, str] = {}
                 try:
-                    from citeline.investigate.continuity import build_prior_coverage_map
+                    from citeline.memory.history import build_prior_coverage_map
 
                     episodes_root = out_dir.parent.parent if out_dir.parent.parent.name == "studio_episodes" else (data_dir.parent / "studio_episodes")
                     cur_ep = out_dir.parent.name if out_dir.parent.parent.name == "studio_episodes" else ""

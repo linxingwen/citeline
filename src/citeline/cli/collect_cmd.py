@@ -419,7 +419,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                     hist_root = default_hist
             if hist_root is not None and hist_root.is_dir():
                 try:
-                    from citeline.investigate.continuity import ChannelHistoryIndex
+                    from citeline.memory.history import ChannelHistoryIndex
 
                     hist_idx = ChannelHistoryIndex.from_episodes_root(
                         hist_root,
