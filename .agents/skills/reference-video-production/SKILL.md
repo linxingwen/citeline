@@ -29,7 +29,10 @@ description: >-
 2. **时效与 B 站跨境合规红线**：
    - **72 小时时效红线**：核心事件发生超过 `72` 小时的旧闻，仅在当日有新披露/通报/判决/回访时可选入，且**口播前两句必须交代当日触发点**。
    - **跨境信源双轨制**：允许用 `BBC中文`、`NYT中文`、`Bloomberg` 等核验事实，但**严禁 `restricted_visual_sources`**（`BBC中文`/`NYT中文`/`纽约时报`/`VOA`/`美国之音`/`自由亚洲`）露出在 B 站画面或角标中，跨境议题须优先绑定国内权威转引源。
-   - **频道连续性**：借助只读 `ChannelHistoryIndex` 防近 3 天撞车；仅在确有前后进展对照价值时用 ≤10 字轻描淡写带过，跨期导流统一放 B 站简介底部。
+   - **频道连续性与防冷饭闭环（`channel_memory.db` 单一真相源）**：
+     - `citeline shortlist` 自动查询 `data/memory/channel_memory.db`（跨《引线简报》与《引线观察》），按三态标出 `NEW` / `FOLLOWUP_CANDIDATE`（`[续集候选]`，附 1 行往期关联）/ `DUPLICATE_SUSPECT`（降权折叠至文末，不删除）；
+     - 凡命中高危冷饭或续集的条目，须在 `brief` 中显式填写 `continuity_status`（`followup` / `distinct_same_entity`）、`continuity_ref` 与实质增量 `delta_fact`，由 `script_eval.py` 确定性门禁把关并同步渲染进 `01_script_review.md`。
+     - 仅在确有前后进展对照价值时用 ≤10 字轻描淡写带过，跨期导流统一放 B 站简介底部。
 
 ---
 
@@ -98,5 +101,7 @@ description: >-
   ```powershell
   .venv\Scripts\python.exe -m citeline export-jianying --out-dir data/studio_episodes/<ep>/video --draft-name citeline_<ep>
   ```
-- **B 站托管**：`citeline ops check` / `login` / `publish` / `analytics`（单进程去代理直连；遵守 `PublishGuard` 防重发锁与真实 `bvid` 核验）。
+- **B 站托管与双阶段记忆入库闭环**：`citeline ops check` / `login` / `publish` / `analytics`（单进程去代理直连；遵守 `PublishGuard` 防重发锁与真实 `bvid` 核验）。
+  - 阶段一（成片预入库）：`produce` 生成 `02_video_review.md` 时自动将本期按单条新闻粒度预入库 `channel_memory.db`（`bvid` 先留空），次日 `shortlist` 立即生效防重；
+  - 阶段二（发片补录 BV）：拿到 B 站真实 BV 号后执行 `.venv\Scripts\python.exe -m citeline memory set-bvid --show jianbao --episode-num <N> --bvid <BV...>` 一次批量补录全期条目，并用 `citeline memory stats` 确认零缺失 BV 号期次。
 - **参考文稿基准库**：`bedtimenews/bedtimenews-archive-contents`（一键刷新：`python -m citeline sync-benchmark --show reference --reference-episodes 150`）。

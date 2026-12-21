@@ -362,6 +362,15 @@ def write_script_handoff(
         exclude_episode_id=eff_exclude_id,
         exclude_episode_ids=exclude_episode_ids,
     )
+    c_issues = list(getattr(eval_report, "continuity_issues", None) or []) if eval_report is not None else []
+    if c_issues:
+        gate_lines = ["", "### 连续性防冷饭门禁与 `delta_fact` 对照"]
+        for ci in c_issues:
+            lvl = str(ci.get("level") or "INFO")
+            prior_ref = f"{ci.get('prior_badge', '')}《{str(ci.get('prior_title', ''))[:24]}》(`{ci.get('prior_id', '')}`)" if ci.get("prior_id") else ""
+            df = f"｜`delta_fact`：「{ci['delta_fact']}」" if ci.get("delta_fact") else ""
+            gate_lines.append(f"- **[{lvl}]** `{ci.get('topic_id', '')}` {prior_ref} — {ci.get('message', '')}{df}")
+        continuity_notes = continuity_notes + "\n" + "\n".join(gate_lines)
 
     tpl = _load_template("01_script_review.md", template_dir)
     rendered = _render_template(
@@ -503,6 +512,8 @@ def write_video_handoff(
     high_risk_wavs: Optional[list[dict[str, Any]]] = None,
     audio_lock_note: str = "复用本期现有 tts_cache",
     template_dir: Optional[Path] = None,
+    auto_ingest_memory: bool = False,
+    memory_db: Optional[Path] = None,
 ) -> Path:
     """Write ``02_video_review.md`` splitting AI visual audit and human 30s listen checklist."""
     handoff_dir.mkdir(parents=True, exist_ok=True)
@@ -551,8 +562,33 @@ def write_video_handoff(
             "human_listen_rows": human_rows,
         },
     )
+    ep_dir_cand = video_dir.parent
+    pre_ingest_note = ""
+    if auto_ingest_memory and (ep_dir_cand / "briefs").is_dir():
+        try:
+            from citeline.memory.ingest import ingest_brief_episode
+            from citeline.memory.store import ChannelMemoryStore, DEFAULT_MEMORY_DB
+
+            eff_db = Path(memory_db) if memory_db is not None else DEFAULT_MEMORY_DB
+            mstore = ChannelMemoryStore(eff_db)
+            ing = ingest_brief_episode(mstore, ep_dir_cand, bvid="")
+            if ing.get("ok"):
+                pre_ingest_note = f"（已自动预入库 `{ing.get('topics_count', 0)}` 条新闻至 `{eff_db}`，次日 `shortlist` 立即生效）"
+        except Exception:
+            pre_ingest_note = ""
+
+    ep_num_m = re.search(r"(\d+)$", ep_dir_cand.name or episode_id)
+    ep_num_hint = ep_num_m.group(1) if ep_num_m else "<N>"
+    bvid_footer = (
+        "\n\n---\n\n"
+        f"## 发布后 BV 号补录{pre_ingest_note}\n"
+        "- B 站发布拿到真实 BV 号后，执行以下命令一键补录本期全部条目：\n"
+        "```powershell\n"
+        f".venv\\Scripts\\python.exe -m citeline memory set-bvid --show jianbao --episode-num {ep_num_hint} --bvid <BV...>\n"
+        "```\n"
+    )
     out_path = handoff_dir / "02_video_review.md"
-    out_path.write_text(rendered, encoding="utf-8")
+    out_path.write_text(rendered + bvid_footer, encoding="utf-8")
     return out_path
 
 

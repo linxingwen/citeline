@@ -129,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--history-root", type=Path, default=None, help="Optional studio_episodes directory for anti-duplicate demotion (auto-detects data/studio_episodes)")
     p_short.add_argument("--exclude-episode", default=None, help="Optional current episode_id to exclude from history anti-duplicate matching")
     p_short.add_argument("--out-md", type=Path, default=None, help="Optional output Markdown path (default: <data_dir>/shortlist.md or shortlist_deep_dive.md)")
+    p_short.add_argument("--memory-db", type=Path, default=None, help="Optional SQLite channel memory DB path (default: data/memory/channel_memory.db)")
     p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama editorial judge on Stage 1 Top 20")
     p_short.add_argument("--synthesize", action="store_true", help="Run Stage 3 cross-story deep-dive proposal synthesis (uses CITELINE_SYNTH_LLM_* if configured, else primary LLM)")
     p_short.add_argument("--export-synth-pack", type=Path, default=None, help="Export compact Stage-3 candidate JSON pack for external strong models (e.g. subq-savant-1.4)")
@@ -931,23 +932,34 @@ def main(argv: list[str] | None = None) -> int:
             eff_top_k = max(18, eff_top_k) if args.top_k is None else max(1, eff_top_k)
         stage1_floor = 28 if track == "deep_dive" else 20
         stage1_k = max(stage1_floor, eff_top_k * 2) if (args.llm_judge or args.synthesize) else max(18 if track == "reference" else 1, eff_top_k)
-        hist_idx = None
-        hist_root = args.history_root
-        if hist_root is None:
-            default_hist = Path("data/studio_episodes")
-            if default_hist.is_dir():
-                hist_root = default_hist
-        if hist_root is not None and hist_root.is_dir():
-            try:
-                from citeline.investigate.continuity import ChannelHistoryIndex
+        mem_store = None
+        from citeline.memory.store import ChannelMemoryStore, DEFAULT_MEMORY_DB
 
-                hist_idx = ChannelHistoryIndex.from_episodes_root(
-                    hist_root,
-                    exclude_episode_id=args.exclude_episode,
-                    produced_only=True,
-                )
+        eff_mem_db = args.memory_db if args.memory_db is not None else DEFAULT_MEMORY_DB
+        if eff_mem_db is not None and Path(eff_mem_db).is_file():
+            try:
+                mem_store = ChannelMemoryStore(Path(eff_mem_db))
             except Exception:
-                hist_idx = None
+                mem_store = None
+
+        hist_idx = None
+        if mem_store is None:
+            hist_root = args.history_root
+            if hist_root is None:
+                default_hist = Path("data/studio_episodes")
+                if default_hist.is_dir():
+                    hist_root = default_hist
+            if hist_root is not None and hist_root.is_dir():
+                try:
+                    from citeline.investigate.continuity import ChannelHistoryIndex
+
+                    hist_idx = ChannelHistoryIndex.from_episodes_root(
+                        hist_root,
+                        exclude_episode_id=args.exclude_episode,
+                        produced_only=True,
+                    )
+                except Exception:
+                    hist_idx = None
         candidates = build_event_shortlist(
             store.list_all(),
             store=store,
@@ -956,6 +968,7 @@ def main(argv: list[str] | None = None) -> int:
             max_age_days=args.max_age_days,
             top_k=stage1_k,
             history_index=hist_idx,
+            memory_store=mem_store,
         )
         if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
             llm_chk = ensure_local_llm(cfg, auto_start=not args.no_auto_start)
@@ -1906,11 +1919,22 @@ def main(argv: list[str] | None = None) -> int:
             write_script_approval,
         )
 
+        prod_mem_store = None
+        try:
+            from citeline.memory.store import ChannelMemoryStore, DEFAULT_MEMORY_DB
+
+            if DEFAULT_MEMORY_DB.is_file():
+                prod_mem_store = ChannelMemoryStore(DEFAULT_MEMORY_DB)
+        except Exception:
+            prod_mem_store = None
+
         eval_report = evaluate_episode_script(
             script,
             [b for b, _ in briefs_and_stores],
             stores=[s for _, s in briefs_and_stores],
             profile=profile,
+            memory_store=prod_mem_store,
+            exclude_parent_key=out_dir.parent.name,
         )
         review_pack_path = write_review_pack(
             script,
@@ -2370,6 +2394,10 @@ def main(argv: list[str] | None = None) -> int:
             cover_path=cover_path,
             cover_4x3_path=cover_4x3_path,
             high_risk_findings=eval_report.high_risk_pronunciations,
+            auto_ingest_memory=(
+                out_dir.parent.parent.name == "studio_episodes"
+                and (out_dir.parent / "briefs").is_dir()
+            ),
         )
         engine_retro_path = init_engine_retro(
             handoff_dir=handoff_dir,

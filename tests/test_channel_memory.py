@@ -383,3 +383,289 @@ def test_cross_show_bidirectional_recall_undiluted_and_handoff_notes(tmp_path: P
     assert "[引线观察·第1期]" in notes_md
     assert "channel_memory.db" in notes_md
 
+
+def test_shortlist_three_state_classification_and_markdown_rendering(tmp_path: Path):
+    from datetime import datetime, timezone
+    from citeline.investigate.funnel import build_event_shortlist, render_shortlist_markdown
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+
+    store = ChannelMemoryStore(tmp_path / "mem.db")
+    # Seed 2 prior items in channel_memory.db (Dec 18 and Dec 01)
+    jb_dir = tmp_path / "yinxian7"
+    (jb_dir / "briefs").mkdir(parents=True)
+    (jb_dir / "episode.json").write_text(
+        json.dumps({"title": "引线简报 第7期", "created_at": "2026-12-18", "episode_num": 7}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (jb_dir / "briefs" / "t1_brief.json").write_text(
+        json.dumps(
+            {
+                "topic_id": "yinxian7_t1",
+                "title": "哈尔滨涉事屠宰厂4个月向山东供应900余吨猪胴体",
+                "claims": [{"statement": "涉事屠宰厂发往山东900余吨猪胴体，检疫流程存重大隐患"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (jb_dir / "briefs" / "t2_brief.json").write_text(
+        json.dumps(
+            {
+                "topic_id": "yinxian7_t2",
+                "title": "武汉降雪刷新65年来同期极值三大站停运85个车次",
+                "claims": [{"statement": "武汉汉口武昌站受降雪影响停运85车次"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    ingest_brief_episode(store, jb_dir, bvid="BV1JB07")
+
+    # Seed an older item (>14 days ago: Dec 01) to test time-window -> FOLLOWUP_CANDIDATE (not DUPLICATE_SUSPECT)
+    jb_old = tmp_path / "yinxian1"
+    (jb_old / "briefs").mkdir(parents=True)
+    (jb_old / "episode.json").write_text(
+        json.dumps({"title": "引线简报 第1期", "created_at": "2026-12-01", "episode_num": 1}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (jb_old / "briefs" / "t1_brief.json").write_text(
+        json.dumps(
+            {
+                "topic_id": "yinxian1_t1",
+                "title": "塞尔维亚军工厂连环爆炸致11死超1700人就医",
+                "claims": [{"statement": "塞尔维亚军工厂爆炸波及周边中资企业"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    ingest_brief_episode(store, jb_old, bvid="BV1JB01")
+
+    now = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
+    def _mk_item(iid: str, title: str, summary: str) -> UnifiedItem:
+        return UnifiedItem.create(
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.LOCAL_MEDIA,
+            source_name="澎湃新闻",
+            published_at=now,
+            collected_at=now,
+            url=f"https://www.thepaper.cn/{iid}",
+            title=title,
+            raw_text=summary,
+        )
+
+    items = [
+        # 1. Duplicate suspect (within 14d, high similarity, NO progress cue)
+        _mk_item("i_dup", "武汉降雪刷新65年来同期极值三大站停运85个车次", "武汉三大站受暴雪影响停运85个车次"),
+        # 2. Followup candidate (progress cue: 提级 / 留置 / 通报)
+        _mk_item("i_fup", "哈尔滨涉事屠宰厂向山东供应猪胴体案提级调查通报：5人被留置", "黑龙江提级调查并留置5名公职人员"),
+        # 3. Older >14d topic -> FOLLOWUP_CANDIDATE (not DUPLICATE_SUSPECT)
+        _mk_item(
+            "i_old",
+            "塞尔维亚军工厂连环爆炸事故伤员救治情况更新",
+            "塞尔维亚军工厂连环爆炸事故造成11人死亡、超1700人就医，当地政府与中资企业正开展联合善后与安全评估。",
+        ),
+        # 4. Brand new unrelated topic -> NEW
+        _mk_item(
+            "i_new",
+            "全国多地试点中小学春秋假引发家长与学校托育讨论",
+            "浙江、广东、四川等多省市教育与文旅部门发布中小学春秋假试点安排，引发双职工家庭托管与休假讨论。",
+        ),
+    ]
+
+    cands = build_event_shortlist(items, track="reference", top_k=10, memory_store=store, ref_date=now)
+    by_title = {c.title: c for c in cands}
+
+    assert by_title["武汉降雪刷新65年来同期极值三大站停运85个车次"].continuity_status == "DUPLICATE_SUSPECT"
+    assert by_title["哈尔滨涉事屠宰厂向山东供应猪胴体案提级调查通报：5人被留置"].continuity_status == "FOLLOWUP_CANDIDATE"
+    assert by_title["塞尔维亚军工厂连环爆炸事故伤员救治情况更新"].continuity_status == "FOLLOWUP_CANDIDATE"
+    assert by_title["全国多地试点中小学春秋假引发家长与学校托育讨论"].continuity_status == "NEW"
+
+    # DUPLICATE_SUSPECT must be demoted to bottom in markdown, NEVER deleted; FOLLOWUP_CANDIDATE gets [续集候选] + 1-line link
+    md = render_shortlist_markdown(cands, generated_at=now)
+    assert "[续集候选] 哈尔滨涉事屠宰厂向山东供应猪胴体案提级调查通报：5人被留置" in md
+    assert "↳ 往期关联：[引线简报·第7期]" in md
+    assert "⚠️ 疑似冷饭 / 近期已报" in md
+    dup_pos = md.index("⚠️ 疑似冷饭 / 近期已报")
+    assert "武汉降雪刷新65年来同期极值三大站停运85个车次" in md[dup_pos:]
+
+
+def test_investigation_brief_compat_and_delta_fact_gate_matrix(tmp_path: Path):
+    from citeline.produce.script_eval import evaluate_continuity_delta_gate
+    from citeline.schema.models import CitationSpan, FactClaim, InvestigationBrief, InvestigationDepth
+
+    # 1. Backward compatibility: legacy InvestigationBrief dict without continuity fields validates cleanly
+    legacy = InvestigationBrief.model_validate(
+        {
+            "topic_id": "t_old",
+            "title": "旧版简报结构",
+            "claims": [
+                {
+                    "claim_id": "c1",
+                    "statement": "旧版断言内容",
+                    "depth_level": "L1_timeline",
+                    "citations": [{"item_id": "item_legacy_000001", "char_start": 0, "char_end": 6, "quote": "旧版断言内容"}],
+                }
+            ],
+        }
+    )
+    assert legacy.continuity_status is None
+    assert legacy.continuity_ref is None
+    assert legacy.delta_fact is None
+
+    # 2. Seed recent memory item (2026-12-18)
+    store = ChannelMemoryStore(tmp_path / "gate.db")
+    jb_dir = tmp_path / "yinxian7"
+    (jb_dir / "briefs").mkdir(parents=True)
+    (jb_dir / "episode.json").write_text(
+        json.dumps({"title": "引线简报 第7期", "created_at": "2026-12-18", "episode_num": 7}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (jb_dir / "briefs" / "t1_brief.json").write_text(
+        json.dumps(
+            {
+                "topic_id": "yinxian7_t1",
+                "title": "哈尔滨涉事屠宰厂4个月向山东供应900余吨猪胴体",
+                "claims": [{"statement": "哈尔滨涉事屠宰厂4个月向山东供应900余吨猪胴体，四部门约谈市政府"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    ingest_brief_episode(store, jb_dir, bvid="BV1JB07")
+
+    def _mk_brief(tid: str, title: str, stmt: str, **kw) -> InvestigationBrief:
+        return InvestigationBrief(
+            topic_id=tid,
+            title=title,
+            claims=[
+                FactClaim(
+                    claim_id="c1",
+                    statement=stmt,
+                    depth_level=InvestigationDepth.L1_TIMELINE,
+                    citations=[CitationSpan(item_id="item_sample_000001", char_start=0, char_end=max(1, len(stmt)), quote=stmt)],
+                )
+            ],
+            **kw,
+        )
+
+    # Case A: High-risk duplicate within 14d, undeclared -> FAIL
+    b_fail_un = _mk_brief("t_a", "哈尔滨涉事屠宰厂4个月向山东供应900余吨猪胴体", "四部门约谈哈尔滨市政府")
+    recs, fails, _ = evaluate_continuity_delta_gate([b_fail_un], store, ref_date="2026-12-20")
+    assert len(fails) == 1 and recs[0]["level"] == "FAIL"
+
+    # Case B: Declared followup with missing ref / too-short delta_fact / rehashed delta_fact -> FAIL
+    b_fail_short = _mk_brief(
+        "t_b1", "哈尔滨病猪后续", "涉事屠宰厂后续",
+        continuity_status="followup", continuity_ref="jianbao_yinxian7_t01", delta_fact="今天有新进展",
+    )
+    _, fails_b1, _ = evaluate_continuity_delta_gate([b_fail_short], store, ref_date="2026-12-20")
+    assert len(fails_b1) == 1
+
+    b_fail_rehash = _mk_brief(
+        "t_b2", "哈尔滨病猪后续", "涉事屠宰厂后续",
+        continuity_status="followup", continuity_ref="jianbao_yinxian7_t01",
+        delta_fact="哈尔滨涉事屠宰厂4个月向山东供应900余吨猪胴体，四部门约谈市政府",
+    )
+    _, fails_b2, _ = evaluate_continuity_delta_gate([b_fail_rehash], store, ref_date="2026-12-20")
+    assert len(fails_b2) == 1 and "重合度过高" in fails_b2[0]
+
+    # Case C: Valid followup with substantive delta_fact -> PASS
+    b_pass_fup = _mk_brief(
+        "t_c", "哈尔滨病猪案提级调查：5名公职人员被留置", "省纪委监委对5名监管人员采取留置措施",
+        continuity_status="followup", continuity_ref="jianbao_yinxian7_t01",
+        delta_fact="黑龙江省联合调查组提级查办，已对5名公职人员采取留置措施并封存涉事冷库",
+    )
+    recs_c, fails_c, _ = evaluate_continuity_delta_gate([b_pass_fup], store, ref_date="2026-12-20")
+    assert len(fails_c) == 0 and recs_c[0]["level"] == "PASS"
+
+    # Case D: distinct_same_entity with >=8 CJK chars -> PASS (INFO); empty -> FAIL
+    b_distinct_ok = _mk_brief(
+        "t_d1", "哈尔滨冰雪大世界正式开园", "冰雪旅游季启动",
+        continuity_status="distinct_same_entity",
+        delta_fact="同属哈尔滨地域但系冬季文旅开园报道，与屠宰食安案完全无关",
+    )
+    recs_d1, fails_d1, _ = evaluate_continuity_delta_gate([b_distinct_ok], store, ref_date="2026-12-20")
+    assert len(fails_d1) == 0 and recs_d1[0]["level"] == "INFO"
+
+    b_distinct_bad = _mk_brief(
+        "t_d2", "哈尔滨冰雪大世界正式开园", "冰雪旅游季启动",
+        continuity_status="distinct_same_entity", delta_fact="",
+    )
+    _, fails_d2, _ = evaluate_continuity_delta_gate([b_distinct_bad], store, ref_date="2026-12-20")
+    assert len(fails_d2) == 1
+
+    # Case E: Medium-score (0.35 <= score < 0.55) undeclared -> WARN (non-blocking)
+    b_warn = _mk_brief("t_e", "哈尔滨生猪屠宰行业冬季合规抽查启动", "黑龙江省开展生猪屠宰检疫排查")
+    recs_e, fails_e, warns_e = evaluate_continuity_delta_gate([b_warn], store, ref_date="2026-12-20")
+    assert len(fails_e) == 0 and len(warns_e) == 1 and recs_e[0]["level"] == "WARN"
+
+
+def test_e2e_pre_ingest_without_bvid_next_day_shortlist_and_set_bvid(tmp_path: Path):
+    from datetime import datetime, timezone
+    from citeline.investigate.funnel import build_event_shortlist
+    from citeline.produce.handoff import write_video_handoff
+    from citeline.schema.models import ActorLevel, Channel, UnifiedItem
+
+    db = tmp_path / "channel_memory.db"
+    ep_dir = tmp_path / "yinxian8"
+    (ep_dir / "briefs").mkdir(parents=True)
+    (ep_dir / "video").mkdir(parents=True)
+    (ep_dir / "episode.json").write_text(
+        json.dumps({"title": "引线简报 第8期", "created_at": "2026-12-20", "episode_num": 8}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (ep_dir / "briefs" / "t1_brief.json").write_text(
+        json.dumps(
+            {
+                "topic_id": "yinxian8_t1",
+                "title": "名创优品分层社保引发加盟商合规风波",
+                "claims": [{"statement": "内地4726家门店逾九成由合伙人运营"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Step 1: Video handoff triggers pre-ingest WITHOUT bvid
+    vh = write_video_handoff(
+        handoff_dir=ep_dir / "handoff",
+        video_dir=ep_dir / "video",
+        episode_id="yinxian8",
+        manifest={"duration": 360.0, "visual_audit": {"passed": True}},
+        auto_ingest_memory=True,
+        memory_db=db,
+    )
+    vh_txt = vh.read_text(encoding="utf-8")
+    assert "set-bvid --show jianbao --episode-num 8 --bvid" in vh_txt
+
+    store = ChannelMemoryStore(db)
+    assert store.stats()["missing_bvid_episodes_count"] == 1
+
+    # Step 2: Next-day shortlist immediately flags duplicate without waiting for BV ID
+    next_day = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+    cand = build_event_shortlist(
+        [
+            UnifiedItem.create(
+                channel=Channel.NEWS_APP,
+                actor_level=ActorLevel.LOCAL_MEDIA,
+                source_name="财新网",
+                published_at=next_day,
+                collected_at=next_day,
+                url="https://www.caixin.com/next_1",
+                title="名创优品分层社保引发加盟商合规风波",
+                raw_text="内地4726家门店合伙人社保缴纳情况",
+            )
+        ],
+        track="reference",
+        memory_store=store,
+        ref_date=next_day,
+    )
+    assert cand[0].continuity_status == "DUPLICATE_SUSPECT"
+
+    # Step 3: Batch set-bvid closes the loop
+    n_upd = store.set_episode_bvid_by_show_num("jianbao", 8, "BV1YINXIAN08")
+    assert n_upd == 1
+    assert store.stats()["missing_bvid_episodes_count"] == 0
+
+

@@ -222,3 +222,15 @@ class InvestigationBrief(BaseModel):
         default="L1-L3 fact loop closed with primary public rules/data",
         description="Why deeper investigation stopped (never enters L5 non-public probing).",
     )
+    continuity_status: Optional[Literal["new", "followup", "distinct_same_entity"]] = Field(
+        default=None,
+        description="Optional continuity declaration against channel_memory.db ('new' | 'followup' | 'distinct_same_entity').",
+    )
+    continuity_ref: Optional[str] = Field(
+        default=None,
+        description="Referenced prior episode_id in channel_memory.db when continuity_status='followup'.",
+    )
+    delta_fact: Optional[str] = Field(
+        default=None,
+        description="Substantive new fact/progress since prior coverage (or explanation of distinct entity).",
+    )

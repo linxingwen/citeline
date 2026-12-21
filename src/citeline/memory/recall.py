@@ -69,14 +69,14 @@ def recall_related_memory(
         bg_score = max(title_jaccard, _jaccard(q_bigrams, _salient_bigrams(ep_text)))
         fts_score = float(fts_scores.get(ep_id, 0.0))
 
-        # Check matching open predictions / warnings
+        # Check matching open predictions / warnings (require bigram overlap or >=2 matched entities to avoid single-word noise)
         open_claims = [c for c in (ep.get("claims") or []) if c.get("status") == "open"]
         matched_claims: list[dict[str, Any]] = []
         for c in open_claims:
             st = str(c.get("statement", ""))
             c_ov = _jaccard(q_bigrams, _salient_bigrams(st))
-            ent_hit = any(n in st for n in matched_entities)
-            if c_ov >= 0.08 or ent_hit:
+            ent_hits = [n for n in matched_entities if n in st]
+            if c_ov >= 0.08 or len(ent_hits) >= 2 or (len(ent_hits) == 1 and bg_score >= 0.05):
                 matched_claims.append(c)
         open_boost = 0.16 if matched_claims else 0.0
 
@@ -168,3 +168,136 @@ def render_callback_brief(query: str, matches: list[dict[str, Any]]) -> str:
         lines.append(f"- **克制口播建议**：{m['callback_hint']}")
         lines.append("")
     return "\n".join(lines)
+
+
+PROGRESS_TRIGGER_WORDS: tuple[str, ...] = (
+    "约谈", "通报", "批捕", "留置", "起诉", "宣判", "提级", "立案",
+    "回应", "道歉", "整改", "落地", "生效", "实施", "新规", "二审",
+    "最新", "进展", "后续", "反转", "辟谣", "复查", "暂停", "恢复",
+)
+
+
+def _days_between_iso(prior_date: str, ref_date: Any = None) -> int:
+    from datetime import date, datetime, timezone
+
+    if isinstance(ref_date, datetime):
+        ref_d = ref_date.date()
+    elif isinstance(ref_date, date):
+        ref_d = ref_date
+    elif isinstance(ref_date, str) and len(ref_date.strip()) >= 10:
+        try:
+            ref_d = date.fromisoformat(ref_date.strip()[:10])
+        except ValueError:
+            ref_d = datetime.now(timezone.utc).date()
+    else:
+        ref_d = datetime.now(timezone.utc).date()
+
+    s = (prior_date or "").strip()[:10]
+    if len(s) == 10:
+        try:
+            return max(0, (ref_d - date.fromisoformat(s)).days)
+        except ValueError:
+            pass
+    return 0
+
+
+def classify_continuity(
+    title: str,
+    summary: str,
+    store: ChannelMemoryStore,
+    *,
+    ref_date: Any = None,
+    exclude_episode_id: str = "",
+    exclude_parent_key: str = "",
+) -> tuple[str, dict[str, Any] | None]:
+    """Three-factor continuity classifier (`NEW` | `FOLLOWUP_CANDIDATE` | `DUPLICATE_SUSPECT`).
+
+    Combines hybrid recall score + time delta (<=7d / 8-14d / >14d) + progress trigger words
+    and open `claims_predictions` without silently dropping candidates.
+    """
+    query = f"{(title or '').strip()}\n{(summary or '').strip()}".strip()
+    if not query:
+        return "NEW", None
+
+    hits = recall_related_memory(
+        store,
+        query,
+        exclude_episode_id=exclude_episode_id,
+        exclude_parent_key=exclude_parent_key,
+        top_k=3,
+        min_score=0.25,
+    )
+    if not hits:
+        return "NEW", None
+
+    top = hits[0]
+    score = float(top.get("score") or 0.0)
+    if score < 0.30:
+        return "NEW", None
+
+    title_j = float(top.get("title_jaccard") or 0.0)
+    prior_title_str = str(top.get("item_title") or top.get("title") or "")
+    days_since = _days_between_iso(str(top.get("published_at") or ""), ref_date=ref_date)
+    probe_text = f"{title or ''} {summary or ''}"
+    # Only treat progress trigger words as NEW progress if not already verbatim in the prior title
+    # (prevents an identical copy of an "约谈/通报" headline from bypassing DUPLICATE_SUSPECT)
+    matched_cues = [
+        w for w in PROGRESS_TRIGGER_WORDS
+        if w in probe_text and (w not in prior_title_str or days_since > 2)
+    ]
+    if title_j >= 0.75 and days_since <= 14:
+        matched_cues = []
+    has_progress_cue = bool(matched_cues)
+    has_open_claim = bool(top.get("matched_open_claims"))
+
+    # Build compact 1-line baseline / open claim preview
+    open_claims = top.get("matched_open_claims") or []
+    metrics = top.get("baseline_metrics") or []
+    if open_claims:
+        baseline_preview = str(open_claims[0].get("statement") or "")[:64]
+    elif metrics:
+        m0 = metrics[0]
+        baseline_preview = f"{m0.get('metric_key', '')}: {m0.get('raw_value', '')}"[:64]
+    else:
+        baseline_preview = str(top.get("summary") or top.get("item_title") or "")[:64]
+
+    if (
+        days_since <= 14
+        and not has_progress_cue
+        and (score >= 0.55 or (score >= 0.45 and title_j >= 0.35))
+    ):
+        status = "DUPLICATE_SUSPECT"
+        reason = f"近{days_since}天内高重合(score={score:.2f}, title_j={title_j:.2f})且无进展触发词"
+    elif has_progress_cue or has_open_claim or days_since > 7:
+        status = "FOLLOWUP_CANDIDATE"
+        reasons: list[str] = []
+        if has_progress_cue:
+            reasons.append(f"进展词:{'/'.join(matched_cues[:2])}")
+        if has_open_claim:
+            reasons.append("命中未决悬念")
+        if days_since > 7:
+            reasons.append(f"距上次{days_since}天")
+        reason = "、".join(reasons)
+    else:
+        status = "FOLLOWUP_CANDIDATE"
+        reason = f"跨期实体重合(score={score:.2f})"
+
+    match_info: dict[str, Any] = {
+        "episode_id": str(top.get("episode_id") or ""),
+        "show_type": str(top.get("show_type") or ""),
+        "show_label": str(top.get("show_label") or ""),
+        "source_badge": str(top.get("source_badge") or top.get("episode_label") or ""),
+        "episode_num": top.get("episode_num"),
+        "item_index": int(top.get("item_index") or 0),
+        "item_title": str(top.get("item_title") or top.get("title") or ""),
+        "published_at": str(top.get("published_at") or ""),
+        "days_since": days_since,
+        "score": round(score, 4),
+        "title_jaccard": round(title_j, 4),
+        "matched_entities": list(top.get("matched_entities") or [])[:5],
+        "baseline_or_claim": baseline_preview,
+        "reason": reason,
+        "bvid": str(top.get("bvid") or ""),
+    }
+    return status, match_info
+
