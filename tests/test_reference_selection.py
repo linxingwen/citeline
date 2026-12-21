@@ -372,7 +372,7 @@ def test_freshness_history_demotion_compliance_warnings_and_dailyhot_ts() -> Non
     from datetime import timedelta
 
     from citeline.collect.http_adapters import parse_timestamp
-    from citeline.investigate.continuity import ChannelHistoryIndex, HistoricalTopicEntry
+    from citeline.memory.history import ChannelHistoryIndex, HistoricalTopicEntry
     from citeline.investigate.editorial_judge import pick_diverse_episode_pack
     from citeline.investigate.funnel import build_event_shortlist, detect_platform_compliance_warnings
 

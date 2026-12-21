@@ -1412,7 +1412,7 @@ def evaluate_continuity_delta_gate(
          / 2-gram overlap >= 0.70 with matched prior summary -> FAIL; else PASS
       5. declared `distinct_same_entity`: delta_fact >= 8 CJK chars -> PASS (INFO); else FAIL
     """
-    from citeline.investigate.continuity import _jaccard, _salient_bigrams
+    from citeline.memory.history import _jaccard, _salient_bigrams
     from citeline.memory.recall import _days_between_iso, recall_related_memory
 
     records: list[dict[str, Any]] = []

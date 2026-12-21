@@ -15,8 +15,7 @@ from citeline.investigate.funnel import (
     detect_resonance,
     prefilter_items,
 )
-from citeline.investigate.investigator import InvestigationOutcome, Investigator
-from citeline.investigate.llm import LLMClient, OpenAICompatibleClient
+from citeline.investigate.investigator import InvestigationOutcome, Investigator, LLMClient
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import (
     BingHtmlSearchProvider,
@@ -43,7 +42,6 @@ __all__ = [
     "InvestigationOutcome",
     "Investigator",
     "LLMClient",
-    "OpenAICompatibleClient",
     "ResonanceCluster",
     "RuleBasedTopicScorer",
     "SearchProvider",

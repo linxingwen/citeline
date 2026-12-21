@@ -174,7 +174,7 @@ def build_continuity_notes_section(
         lines.append("- 本期暂无高相关往期记录")
         return "\n".join(lines)
 
-    from citeline.investigate.continuity import ChannelHistoryIndex
+    from citeline.memory.history import ChannelHistoryIndex
 
     idx = ChannelHistoryIndex.from_episodes_root(
         Path(episodes_root),

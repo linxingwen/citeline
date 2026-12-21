@@ -504,7 +504,6 @@ def test_v2_show_profiles_cover_and_wpm_audit(tmp_path: Path) -> None:
 
 
 def test_v21_ugc_source_filter_and_bilibili_clean_script() -> None:
-    from citeline.produce.evidence_shot import _highlight_live_page_script
     from citeline.produce.scriptwriter import is_low_credibility_ugc_source
 
     # Personal unverified Bilibili uploader -> blocked generically
@@ -514,11 +513,6 @@ def test_v21_ugc_source_filter_and_bilibili_clean_script() -> None:
     assert is_low_credibility_ugc_source("B站-央视新闻", "https://www.bilibili.com/video/BV3xx") is False
     # Regular news site -> allowed
     assert is_low_credibility_ugc_source("澎湃新闻", "https://www.thepaper.cn/newsDetail_forward_1") is False
-
-    js = _highlight_live_page_script("测试高亮句子", is_bilibili=True)
-    assert "white-space: normal !important" in js
-    assert ".recommend-list-v1" in js
-    assert "getBoundingClientRect" in js
 
 
 def test_v21_tts_incremental_cache_delta_only(tmp_path: Path) -> None:
@@ -1584,17 +1578,6 @@ def test_write_vo_lines_respects_explicit_tts_group_and_periods(tmp_path: Path) 
     vo_auto = write_vo_lines(script_auto, tmp_path / "vo_auto.txt")
     body_auto = [ln for ln in vo_auto.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.startswith("#")]
     assert len(body_auto) == 2
-
-
-def test_highlight_script_prefers_body_over_headline_prefix() -> None:
-    from citeline.produce.evidence_shot import _highlight_live_page_script
-
-    js = _highlight_live_page_script("辛德豪瑟材料有限公司在被列单后，主动采取措施，消除危害后果，按要求作出并履行承诺。")
-    # Outer loop iterates targets (exact/inner clause first) before textNodes, and skips headline elements in Pass 1
-    assert "for (const skipHeadline of skipHeadlinePasses)" in js
-    assert "for (const t of targets)" in js
-    assert js.index("for (const t of targets)") < js.index("for (const node of textNodes)")
-    assert "skipHeadline && isHeadline(node.parentElement)" in js
 
 
 def test_script_eval_catches_midline_period_and_ungrounded_quote(tmp_path: Path) -> None:

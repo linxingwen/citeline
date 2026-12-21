@@ -100,27 +100,12 @@ def test_real_webpage_splice_and_stock_guard(tmp_path: Path) -> None:
     from citeline.schema.models import ActorLevel, Channel, UnifiedItem
     from citeline.produce.evidence_shot import (
         _cleanup_webpage_script,
-        _isolate_crop_group_script,
         build_evidence_card_html,
-        compose_spliced_card,
         is_commercial_stock_photo,
     )
 
     assert is_commercial_stock_photo("图：视觉中国【财新网】") is True
     assert is_commercial_stock_photo("现场监控截图", "https://example.com/a.jpg") is False
-
-    # Verify 1-crop and 2-crop vertical splice with source_footer produce crisp 1320x660 PNGs
-    buf1, buf2 = io.BytesIO(), io.BytesIO()
-    Image.new("RGB", (800, 180), (245, 245, 248)).save(buf1, format="PNG")
-    Image.new("RGB", (800, 260), (252, 252, 252)).save(buf2, format="PNG")
-    out1 = compose_spliced_card(
-        [buf1.getvalue()], tmp_path / "single.png", source_footer="信源：测试媒体 · 2026-12-05"
-    )
-    out2 = compose_spliced_card(
-        [buf1.getvalue(), buf2.getvalue()], tmp_path / "spliced.png", source_footer="信源：测试媒体 · 2026-12-05"
-    )
-    assert Image.open(out1).size == (1320, 660)
-    assert Image.open(out2).size == (1320, 660)
 
     # Verify Bilibili keeps UP panel visible while hiding recommendations, and article cleanup strips paywall prompts
     bili_js = _cleanup_webpage_script(is_bilibili=True)
@@ -128,9 +113,6 @@ def test_real_webpage_splice_and_stock_guard(tmp_path: Path) -> None:
     assert ".recommend-list-v1" in bili_js
     art_js = _cleanup_webpage_script(is_bilibili=False)
     assert "订阅后继续阅读" in art_js
-    iso_js = _isolate_crop_group_script(["header", "quote"])
-    assert "visibility: hidden !important" in iso_js
-    assert '[data-citeline-keep="quote"]' in iso_js
 
     # Fallback card must be clean white-paper red-underline with zero fabricated media badges
     now = datetime(2026, 12, 5, tzinfo=timezone.utc)

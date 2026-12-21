@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from citeline.investigate.continuity import _jaccard, _salient_bigrams
+from citeline.memory.history import _jaccard, _salient_bigrams
 
 from .ingest import extract_entities
 from .store import ChannelMemoryStore

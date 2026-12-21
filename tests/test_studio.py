@@ -10,7 +10,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from citeline.config import CitelineConfig
-from citeline.investigate.llm import OpenAICompatibleClient
 from citeline.studio.jobs import JobBusyError, JobManager
 from citeline.studio.server import create_studio_app
 from citeline.studio.workspaces import parse_shortlist_markdown
@@ -199,24 +198,6 @@ def test_shortlist_deduplicates_same_url_and_penalizes_routine_reverse_repo() ->
     assert repo_cand.item_count == 1
     assert cands[0].title == "最高检发布金融领域职务犯罪典型案例"
     assert cands[0].score > repo_cand.score
-
-
-def test_llm_reasoning_effort_accepts_none_and_rejects_medium() -> None:
-    c = OpenAICompatibleClient(
-        base_url="http://127.0.0.1:8080/v1",
-        api_key="local-atomic-engine",
-        model="auto",
-        reasoning_effort="none",
-    )
-    assert c.reasoning_effort == "none"
-
-    with pytest.raises(ValueError):
-        OpenAICompatibleClient(
-            base_url="http://127.0.0.1:8080/v1",
-            api_key="local-atomic-engine",
-            model="auto",
-            reasoning_effort="medium",
-        )
 
 
 def test_gov_and_commercial_media_cluster_alignment() -> None:
@@ -682,7 +663,7 @@ def test_reference_five_to_seven_capacity_prompt_and_studio_assets(tmp_path: Pat
 def test_cloud_speedup_label_cleanup_tts_pause_and_channel_continuity(tmp_path: Path) -> None:
     import json
     from datetime import datetime, timedelta, timezone
-    from citeline.investigate.continuity import ChannelHistoryIndex
+    from citeline.memory.history import ChannelHistoryIndex
     from citeline.produce.scriptwriter import (
         ChapterSpec,
         ScriptLine,

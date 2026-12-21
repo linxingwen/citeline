@@ -24,7 +24,23 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from citeline.config import CitelineConfig
-from citeline.investigate.llm import list_openai_models
+def list_openai_models(base_url: str, *, api_key: str = "", timeout_sec: float = 2.5) -> list[str]:
+    """Query optional local OpenAI-compatible ``GET <base_url>/models`` via httpx (zero openai SDK)."""
+    url = f"{(base_url or '').rstrip('/')}/models"
+    if not url.startswith("http"):
+        return []
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        resp = httpx.get(url, headers=headers, timeout=timeout_sec)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        items = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return []
+        return [str(m.get("id")).strip() for m in items if isinstance(m, dict) and m.get("id")]
+    except Exception:
+        return []
 from citeline.runtime_deps import probe_agent_reach, probe_ytdlp
 from citeline.schema.models import ActorLevel, UnifiedItem
 from citeline.storage.archive import ArchiveStore
@@ -748,7 +764,7 @@ def create_studio_app(
 
         hist_idx = None
         try:
-            from citeline.investigate.continuity import ChannelHistoryIndex
+            from citeline.memory.history import ChannelHistoryIndex
 
             hist_idx = ChannelHistoryIndex.from_episodes_root(
                 workspaces.studio_root,
@@ -885,7 +901,7 @@ def create_studio_app(
         import re as _re
         from datetime import timedelta
 
-        from citeline.investigate.continuity import ChannelHistoryIndex
+        from citeline.memory.history import ChannelHistoryIndex
         from citeline.investigate.funnel import _headline_for_item, detect_platform_compliance_warnings
         from citeline.storage.archive import ArchiveStore
         from citeline.studio.workspaces import _guess_keyword
