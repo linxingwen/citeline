@@ -22,9 +22,6 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
-llm = [
-    "openai>=1.40.0",
-]
 browser = [
     "playwright>=1.45.0",
 ]
@@ -50,7 +47,6 @@ citeline = "citeline.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"citeline.review" = ["index.html"]
 "citeline.studio" = ["static/*"]
 
 [tool.pytest.ini_options]

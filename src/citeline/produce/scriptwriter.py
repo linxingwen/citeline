@@ -11,7 +11,7 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Any, Callable, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -2894,6 +2894,9 @@ def synthesize_voiceover(
     pause_ms: int = 260,
     cache_dir: Optional[Path] = None,
     pronunciation_dict_path: Optional[str | Path] = None,
+    enable_asr_audit: bool = False,
+    asr_auditor: Optional[Callable[[Path, str], dict[str, Any]]] = None,
+    asr_model_size: str = "base",
 ) -> tuple[Path, Path]:
     """Run local OmniVoice TTS CLI with per-utterance incremental WAV caching."""
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON")
@@ -2956,6 +2959,9 @@ def synthesize_voiceover(
         if not out_wav.exists() or not out_tl.exists():
             raise RuntimeError("TTS exited 0 but output audio or timeline.json was not created.")
 
+    ephemeral_pcm: dict[str, tuple[int, int, int, bytes]] = {}
+    audit_warnings: list[dict[str, Any]] = []
+
     if missing_unique and entries:
         with tempfile.TemporaryDirectory(prefix="citeline_tts_delta_") as tmp_dir:
             tmp_root = Path(tmp_dir)
@@ -2984,9 +2990,6 @@ def synthesize_voiceover(
                 return out_audio_path, timeline_path
 
             from citeline.produce.audio_audit import detect_audio_dropout
-
-            ephemeral_pcm: dict[str, tuple[int, int, int, bytes]] = {}
-            audit_warnings: list[dict[str, Any]] = []
 
             for (key, disp_u, spk_u), sent in zip(missing_unique, sents):
                 a_idx = max(0, int(round(float(sent["a"]) * sr)))
@@ -3074,17 +3077,6 @@ def synthesize_voiceover(
                 else:
                     ephemeral_pcm[key] = (nch, sw, sr, slice_bytes)
 
-            audit_path = out_audio_path.parent / "audio_audit.json"
-            try:
-                audit_path.write_text(
-                    json.dumps({"flagged_count": len(audit_warnings), "items": audit_warnings}, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-            except Exception:
-                pass
-    else:
-        ephemeral_pcm = {}
-
     # Stitch all cached utterances in exact order with pause_ms silence
     if entries:
         stitched_chunks: list[bytes] = []
@@ -3120,6 +3112,100 @@ def synthesize_voiceover(
             json.dumps({"duration": total_dur, "sentences": timeline_sents}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+        # Enrich dropout/rate audit items with stitched timestamps and optionally run toneless-pinyin ASR audit
+        ts_by_key: dict[str, dict[str, Any]] = {}
+        for key, sent_obj in zip(keys, timeline_sents):
+            if key not in ts_by_key:
+                ts_by_key[key] = sent_obj
+        for warn_item in audit_warnings:
+            w_key = str(warn_item.get("key") or "")
+            sent_obj = ts_by_key.get(w_key)
+            if sent_obj:
+                a_s = float(sent_obj.get("a") or 0.0)
+                b_s = float(sent_obj.get("b") or a_s)
+                warn_item["a"] = round(a_s, 3)
+                warn_item["b"] = round(b_s, 3)
+                warn_item["mm_ss"] = f"{int(round(a_s)) // 60:02d}:{int(round(a_s)) % 60:02d}"
+            cand_wav = effective_cache / f"{w_key}.wav"
+            if w_key and cand_wav.is_file():
+                warn_item["wav_path"] = str(cand_wav)
+
+        asr_status = "disabled"
+        asr_audited_count = 0
+        asr_anomalies: list[dict[str, Any]] = []
+        asr_by_key: dict[str, dict[str, Any]] = {}
+        if enable_asr_audit or (asr_auditor is not None):
+            from citeline.produce.audio_audit import run_pinyin_asr_audit_for_utterances
+
+            with tempfile.TemporaryDirectory(prefix="citeline_asr_audit_") as asr_tmp:
+                asr_tmp_root = Path(asr_tmp)
+                utt_records: list[dict[str, Any]] = []
+                for idx, (key, (disp, spk), sent_obj) in enumerate(zip(keys, entries, timeline_sents)):
+                    wav_p = effective_cache / f"{key}.wav"
+                    if not wav_p.is_file() and key in ephemeral_pcm:
+                        e_nch, e_sw, e_sr, e_bytes = ephemeral_pcm[key]
+                        wav_p = asr_tmp_root / f"{key}.wav"
+                        _write_pcm_wav(wav_p, e_nch, e_sw, e_sr, e_bytes)
+                    if wav_p.is_file():
+                        utt_records.append(
+                            {
+                                "i": idx,
+                                "key": key,
+                                "text": disp,
+                                "spoken_text": spk,
+                                "wav_path": wav_p,
+                                "a": float(sent_obj.get("a") or 0.0),
+                                "b": float(sent_obj.get("b") or 0.0),
+                            }
+                        )
+                asr_res = run_pinyin_asr_audit_for_utterances(
+                    utt_records,
+                    asr_auditor=asr_auditor,
+                    model_size=asr_model_size,
+                )
+                asr_status = str(asr_res.get("status") or "completed")
+                asr_audited_count = int(asr_res.get("audited_count") or 0)
+                asr_anomalies = list(asr_res.get("asr_anomalies") or [])
+                asr_by_key = dict(asr_res.get("by_key") or {})
+                for row in asr_anomalies:
+                    # Keep cache wav path when present; avoid leaking deleted temp dir paths
+                    r_key = str(row.get("key") or "")
+                    cache_wav = effective_cache / f"{r_key}.wav"
+                    if r_key and cache_wav.is_file():
+                        row["wav_path"] = str(cache_wav)
+                        row["wav_name"] = cache_wav.name
+                    elif r_key:
+                        row["wav_name"] = f"{r_key}.wav"
+                for warn_item in audit_warnings:
+                    w_key = str(warn_item.get("key") or "")
+                    if w_key in asr_by_key:
+                        warn_item["asr"] = asr_by_key[w_key]
+
+        audit_path = out_audio_path.parent / "audio_audit.json"
+        if missing_unique or enable_asr_audit or (asr_auditor is not None) or not audit_path.is_file():
+            try:
+                existing_prosody: list[dict[str, Any]] = []
+                if audit_path.is_file():
+                    prev_obj = json.loads(audit_path.read_text(encoding="utf-8"))
+                    if isinstance(prev_obj, dict) and isinstance(prev_obj.get("prosody_splits"), list):
+                        existing_prosody = prev_obj["prosody_splits"]
+                audit_payload: dict[str, Any] = {
+                    "flagged_count": len(audit_warnings),
+                    "items": audit_warnings,
+                    "asr_status": asr_status,
+                    "asr_audited_count": asr_audited_count,
+                    "asr_flagged_count": len(asr_anomalies),
+                    "asr_anomalies": asr_anomalies,
+                }
+                if existing_prosody:
+                    audit_payload["prosody_splits"] = existing_prosody
+                audit_path.write_text(
+                    json.dumps(audit_payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
         return out_audio_path, timeline_path
 
     _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)

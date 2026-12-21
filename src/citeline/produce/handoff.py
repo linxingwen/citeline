@@ -496,25 +496,64 @@ def _collect_human_listen_rows(
             text = str(item.get("text") or "")
             drop = item.get("dropout") or {}
             cps = item.get("cps")
-            ts = _find_timestamp_for_text(text, timeline_sents, manifest_sents)
+            ts = (
+                str(item.get("mm_ss") or "").strip()
+                or (format_mm_ss(float(item["a"])) if isinstance(item.get("a"), (int, float)) else "")
+                or _find_timestamp_for_text(text, timeline_sents, manifest_sents)
+            )
+            wav_name = (
+                Path(str(item["wav_path"])).name
+                if item.get("wav_path")
+                else (f"{key}.wav" if key else "-")
+            )
             if drop.get("flagged"):
                 reason = str(drop.get("reason") or "RMS 断拍")
-                _add(ts, text, "RMS 断拍", f"疑似断拍/停顿异常（{reason}）", f"{key}.wav" if key else "-")
+                _add(ts, text, "RMS 断拍", f"疑似断拍/停顿异常（{reason}）", wav_name)
             elif isinstance(cps, (int, float)) and (cps < 2.1 or cps > 8.5):
-                _add(ts, text, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", f"{key}.wav" if key else "-")
+                _add(ts, text, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", wav_name)
             asr_info = item.get("asr")
             if isinstance(asr_info, dict) and asr_info.get("flagged"):
-                detail = str(asr_info.get("reason") or asr_info.get("diff") or "拼音差异")
-                _add(ts, text, "拼音 ASR 提示", f"对账差异：{detail}（仍须人耳确认声调）", f"{key}.wav" if key else "-")
+                detail = str(asr_info.get("reason") or asr_info.get("diff") or "").strip()
+                if not detail and isinstance(asr_info.get("mismatches"), list):
+                    from citeline.produce.audio_audit import format_pinyin_mismatches
+
+                    detail = format_pinyin_mismatches(asr_info["mismatches"])
+                detail = detail or "拼音差异"
+                _add(ts, text, "拼音 ASR 提示", f"对账差异：{detail}（仍须人耳确认声调）", wav_name)
 
         for asr_row in (audit_data.get("asr_anomalies") or audit_data.get("asr_items") or []):
             if not isinstance(asr_row, dict):
                 continue
             key = str(asr_row.get("key") or "")
             text = str(asr_row.get("text") or "")
-            detail = str(asr_row.get("reason") or asr_row.get("diff") or "拼音差异")
-            ts = _find_timestamp_for_text(text, timeline_sents, manifest_sents)
-            _add(ts, text, "拼音 ASR 提示", f"对账差异：{detail}（仍须人耳确认声调）", f"{key}.wav" if key else "-")
+            detail = str(asr_row.get("reason") or asr_row.get("diff") or "").strip()
+            if not detail and isinstance(asr_row.get("mismatches"), list):
+                from citeline.produce.audio_audit import format_pinyin_mismatches
+
+                detail = format_pinyin_mismatches(asr_row["mismatches"])
+            detail = detail or "拼音差异"
+            ts = (
+                str(asr_row.get("mm_ss") or "").strip()
+                or (format_mm_ss(float(asr_row["a"])) if isinstance(asr_row.get("a"), (int, float)) else "")
+                or _find_timestamp_for_text(text, timeline_sents, manifest_sents)
+            )
+            wav_name = (
+                str(asr_row.get("wav_name") or "").strip()
+                or (Path(str(asr_row["wav_path"])).name if asr_row.get("wav_path") else "")
+                or (f"{key}.wav" if key else "-")
+            )
+            _add(ts, text, "拼音 ASR 提示", f"对账差异：{detail}（仍须人耳确认声调）", wav_name)
+
+        for ps_row in (audit_data.get("prosody_splits") or []):
+            if not isinstance(ps_row, dict):
+                continue
+            word = str(ps_row.get("word") or ps_row.get("pair") or "")
+            gap = ps_row.get("gap_sec")
+            gap_str = f"{float(gap):.2f}s" if isinstance(gap, (int, float)) else ""
+            a_val = ps_row.get("a") if isinstance(ps_row.get("a"), (int, float)) else ps_row.get("t")
+            ts = format_mm_ss(float(a_val)) if isinstance(a_val, (int, float)) else "--:--"
+            snippet = str(ps_row.get("text") or word or "句内停顿")
+            _add(ts, snippet, "句内劈词", f"词内异常停顿「{word}」({gap_str})，抽听是否劈词", "-")
 
     if not rows:
         rows.append("| `--:--` | （自动未检出高危项，建议抽听首尾及新增替字句） | 常规抽听 | 确认首尾咬字与自然度 | `-` |")
