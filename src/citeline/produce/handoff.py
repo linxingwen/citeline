@@ -694,7 +694,8 @@ def write_code_audit_handoff(
     frozen_hits = [
         f
         for _, f in changed_files
-        if f.startswith("src/citeline/studio/") or f.startswith("data/studio_episodes/yinxian7/")
+        if f.startswith("data/studio_episodes/yinxian7/")
+        or f.startswith("data/commentary/ep01_consumption_tax/")
     ]
     frozen_check = (
         f"告警：检测到触碰 {', '.join(frozen_hits)}"

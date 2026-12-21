@@ -302,3 +302,58 @@ def test_publish_ready_md_for_jianbao_and_guancha_all_7_blocks_and_clean_tags(tm
     assert "国务院食安办-全文" not in c_ready
     assert all(len(t) <= 8 for t in c_pack["recommended_tags"])
     assert "memory set-bvid --show guancha --episode-num 2" in c_ready
+
+
+def test_commentary_long_colon_title_no_double_punct_and_clean_tags(tmp_path: Path) -> None:
+    import json
+
+    from citeline.commentary.publish_pack import build_commentary_publish_pack
+
+    ep_dir = tmp_path / "harbin_demo"
+    (ep_dir / "audio").mkdir(parents=True)
+    (ep_dir / "storyboard.json").write_text(
+        json.dumps(
+            {
+                "episode_tag": "ep02",
+                "chapters": [
+                    {"id": 1, "label": "01 案情与反差", "turns": [1]},
+                    {"id": 2, "label": "04 平台哑巴与基层困境", "turns": [2]},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (ep_dir / "audio" / "vo_manifest.json").write_text(
+        json.dumps({"duration_sec": 900.0, "sentences": [{"turn_idx": 1, "a": 0.0, "b": 400.0}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (ep_dir / "verified_facts.json").write_text(
+        json.dumps(
+            {
+                "topic": "哈尔滨濒死病猪非法屠宰案：假耳标如何穿透六道关，把定点屠宰场变成洗白通道？",
+                "facts": [
+                    {"id": "F1", "source": "澎湃新闻", "claim": "黑龙江哈尔滨病死猪非法屠宰与假耳标检疫漏洞", "url": "https://www.thepaper.cn/1"},
+                    {"id": "F2", "source": "农业农村部", "claim": "生猪屠宰无害化处理财政补贴与兽医防疫监管", "url": "https://www.moa.gov.cn/1"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    pack = build_commentary_publish_pack(ep_dir, out_dir=tmp_path / "out", episode_num=2)
+    titles = [o["title"] for o in pack["title_options"]]
+    assert len(titles) == 3
+    for t in titles:
+        assert len(t) <= 45
+        for bad_punct in ("？：", "：：", "？！", "！？"):
+            assert bad_punct not in t
+        assert not t.endswith("与制度")
+
+    tags = pack["recommended_tags"]
+    assert 8 <= len(tags) <= 10
+    bad_tails = set("与和及的在被把从为")
+    for tg in tags:
+        assert 2 <= len(tg) <= 6
+        assert tg[-1] not in bad_tails
+        assert tg not in ("平台哑巴与", "案情与反差")

@@ -69,6 +69,171 @@ def compute_chapter_timestamps(
     return spans
 
 
+_TRAILING_PARTICLES = set("与和及的在被把从为了着过于向对等或而但却也都就还")
+_TAG_STOPWORDS = {
+    "问题", "情况", "部门", "有关", "方面", "工作", "制度", "机制", "事件", "报道",
+    "新闻", "消息", "通知", "公告", "文件", "内容", "时间", "方式", "地方", "人员",
+    "企业", "公司", "中国", "全国", "社会", "进行", "开展", "出现", "发生", "导致",
+    "通道", "变成", "如何", "为何", "什么", "穿透", "背后", "真实", "全面", "最新",
+}
+_COMMENTARY_DOMAIN_TAGS: tuple[tuple[str, str], ...] = (
+    ("濒死病猪", "食品安全"),
+    ("病死猪", "食品安全"),
+    ("病猪", "食品安全"),
+    ("食安", "食品安全"),
+    ("屠宰", "生猪屠宰"),
+    ("假耳标", "假耳标"),
+    ("耳标", "检疫监管"),
+    ("检疫", "检疫监管"),
+    ("兽医", "动物防疫"),
+    ("防疫", "动物防疫"),
+    ("哈尔滨", "哈尔滨"),
+    ("黑龙江", "黑龙江"),
+    ("山东", "跨省追责"),
+    ("无害化", "财政补贴"),
+    ("补贴", "财政补贴"),
+    ("监管", "行业监管"),
+    ("约谈", "行政问责"),
+    ("消费税", "消费税"),
+    ("财税", "财税改革"),
+    ("养老金", "养老金"),
+    ("医保", "医疗保障"),
+    ("基层", "基层治理"),
+    ("人工智能", "人工智能"),
+    ("房地产", "房地产"),
+)
+
+
+def _extract_commentary_main_stem(topic: str) -> str:
+    """Extract a clean event/topic stem without trailing punctuation or colon-glued clauses."""
+    import re
+
+    core = re.sub(r"^《[^》]+》\s*", "", (topic or "").strip())
+    core = re.sub(r"\s+", " ", core).strip()
+    # Split on colon first so "主事件名：长副标题？" yields clean "主事件名"
+    if "：" in core:
+        stem = core.split("：", 1)[0].strip()
+    elif ":" in core:
+        stem = core.split(":", 1)[0].strip()
+    else:
+        stem = core
+    stem = re.split(r"[？?！!。；;]", stem, maxsplit=1)[0].strip()
+    stem = stem.rstrip("，,、：: ")
+    if len(stem) > 20:
+        # Trim at a comma if available, otherwise clean trim without dangling particle
+        if "，" in stem[:20]:
+            stem = stem.split("，", 1)[0].strip()
+        else:
+            stem = stem[:18].rstrip("".join(_TRAILING_PARTICLES) + "，,、 ")
+    return stem or "本期深度观察"
+
+
+def _build_commentary_title_options(
+    *,
+    show_name: str,
+    topic: str,
+    override_titles: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build 3 fluent, <=45-char Chinese title options with zero double-punctuation or mid-word truncation."""
+    import re
+
+    if override_titles:
+        cleaned = [t.strip() for t in override_titles if t and t.strip()][:3]
+        if cleaned:
+            labels = ["精修主推", "备选风格二", "备选风格三"]
+            return [
+                {"style": labels[i] if i < len(labels) else f"备选{i+1}", "title": t, "chars": len(t)}
+                for i, t in enumerate(cleaned)
+            ]
+
+    core = re.sub(r"^《[^》]+》\s*", "", (topic or "").strip())
+    stem = _extract_commentary_main_stem(core)
+
+    # Option 1: full topic if <=45 chars, otherwise stem + crisp hook
+    cand1 = f"【{show_name}】{core}"
+    if len(cand1) > 45:
+        cand1 = f"【{show_name}】{stem}：一层层拆透背后的真实账本"
+        if len(cand1) > 45:
+            cand1 = f"【{show_name}】{stem}深度复盘"
+
+    # Option 2: macro + institutional analysis (strictly <=45 chars, never hard-chopped)
+    cand2 = f"{stem}：真实账本与制度漏洞全复盘｜{show_name}"
+    if len(cand2) > 45:
+        cand2 = f"{stem}：真实账本与制度漏洞｜{show_name}"
+    if len(cand2) > 45:
+        cand2 = f"{stem}：深度账本拆解｜{show_name}"
+
+    # Option 3: natural question hook (no colon collision, strictly <=45 chars)
+    cand3 = f"复盘{stem}：监管漏洞究竟出在哪个环节？｜{show_name}"
+    if len(cand3) > 45:
+        cand3 = f"{stem}，漏洞究竟出在哪个环节？｜{show_name}"
+    if len(cand3) > 45:
+        cand3 = f"{stem}，问题出在哪？｜{show_name}"
+
+    return [
+        {"style": "核心反差 / 热点直击", "title": cand1, "chars": len(cand1)},
+        {"style": "宏观 + 制度拆解", "title": cand2, "chars": len(cand2)},
+        {"style": "悬念提问式", "title": cand3, "chars": len(cand3)},
+    ]
+
+
+def _build_commentary_tags(
+    *,
+    show_name: str,
+    topic: str,
+    facts_bundle: dict[str, Any],
+    max_tags: int = 10,
+) -> list[str]:
+    """Extract 8-10 clean 2-6 char search tags from topic & verified_facts (never chopping chapter titles)."""
+    import re
+
+    tags: list[str] = []
+
+    def _add(t: str) -> None:
+        s = re.sub(r"[\s#【】《》“”\"'：:，,。！？?!0-9A-Za-z._-]+", "", (t or "").strip())
+        if not (2 <= len(s) <= 6):
+            return
+        if s in _TAG_STOPWORDS or s[-1] in _TRAILING_PARTICLES or s[0] in _TRAILING_PARTICLES:
+            return
+        if s not in tags:
+            tags.append(s)
+
+    for seed in (show_name, "深度评述", "社会观察", "社科"):
+        _add(seed)
+
+    fact_texts = [
+        f"{f.get('source', '')} {f.get('claim', '')} {f.get('text', '')} {f.get('summary', '')}"
+        for f in (facts_bundle.get("facts") or [])
+        if isinstance(f, dict)
+    ]
+    corpus = f"{topic} " + " ".join(fact_texts)
+
+    for kw, tag in _COMMENTARY_DOMAIN_TAGS:
+        if kw in corpus:
+            _add(tag)
+        if len(tags) >= max_tags:
+            return tags[:max_tags]
+
+    # Use jieba POS tagging on topic + facts to pull clean 2-5 char noun/entity terms
+    try:
+        import jieba.posseg as pseg
+
+        for word, flag in pseg.cut(topic + " " + " ".join(fact_texts[:12])):
+            if flag in ("ns", "nt", "nz", "n", "vn") and 2 <= len(word) <= 5:
+                _add(word)
+            if len(tags) >= max_tags:
+                break
+    except Exception:
+        pass
+
+    for fallback in ("公共治理", "制度分析", "财经观察", "时事评论", "深度解析"):
+        if len(tags) >= 8:
+            break
+        _add(fallback)
+
+    return tags[:max_tags]
+
+
 def build_commentary_publish_pack(
     episode_dir: Path,
     *,
@@ -84,8 +249,6 @@ def build_commentary_publish_pack(
 ) -> dict[str, Any]:
     """Generate Bilibili description text (timestamps + verified references), publish_ready.md (7 blocks), and JSON pack."""
     from citeline.produce.publish_pack import (
-        _build_recommended_tags,
-        _build_title_options,
         _clean_article_title,
         _clean_source_name,
         render_publish_ready_md,
@@ -154,18 +317,15 @@ def build_commentary_publish_pack(
     desc_path.write_text(desc_text, encoding="utf-8")
 
     recommended_zone = "知识 · 社科·法律·心理"
-    recommended_tags = _build_recommended_tags(
+    recommended_tags = _build_commentary_tags(
         show_name=show_name,
-        chapters=chapters,
-        extra_texts=[topic],
-        default_seeds=("深度评述", "社会观察", "社科"),
+        topic=topic,
+        facts_bundle=facts_bundle,
     )
-    title_opts = _build_title_options(
+    title_opts = _build_commentary_title_options(
         show_name=show_name,
-        base_title=topic,
-        chapters=chapters,
+        topic=topic,
         override_titles=title_options_override,
-        is_commentary=True,
     )
 
     mp4_cands = sorted(episode_dir.glob("*1080p*.mp4")) or sorted(episode_dir.glob("*.mp4"))
