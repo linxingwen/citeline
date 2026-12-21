@@ -21,8 +21,7 @@ from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
-from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
-from citeline.investigate.llm import LLMClient, OpenAICompatibleClient, build_llm_client, build_synth_llm_client
+from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator, LLMClient
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -159,17 +158,11 @@ def _probe_llm_endpoints(cfg: CitelineConfig, *, deep: bool = False) -> dict[str
         entry: dict[str, Any] = {"base_url": base_url, "model": model}
         if deep:
             try:
-                OpenAICompatibleClient(
-                    base_url=base_url,
-                    api_key=api_key,
-                    model=model,
-                    timeout_sec=cfg.llm_timeout_sec,
-                    reasoning_effort=cfg.llm_reasoning_effort if label == "primary" else "",
-                ).complete_json(
-                    system_prompt='Reply with JSON {"ok": true}.',
-                    user_prompt="ping",
-                )
-                entry["reachable"] = True
+                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+                resp = httpx.get(f"{base_url.rstrip('/')}/models", headers=headers, timeout=min(5.0, cfg.llm_timeout_sec))
+                entry["reachable"] = resp.status_code < 400
+                if not entry["reachable"]:
+                    entry["error"] = f"HTTP {resp.status_code}"
             except Exception as exc:  # noqa: BLE001
                 entry["reachable"] = False
                 entry["error"] = str(exc)[:200]

@@ -12,7 +12,12 @@ from typing import Any, Literal, Protocol
 from pydantic import BaseModel, Field
 
 from citeline.investigate.factgate import FactGate, GateResult
-from citeline.investigate.llm import LLMClient
+
+
+class LLMClient(Protocol):
+    """Minimal protocol for optional pluggable JSON-completion clients (e.g. test doubles)."""
+
+    def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]: ...
 from citeline.schema.models import (
     ActorLevel,
     FactClaim,

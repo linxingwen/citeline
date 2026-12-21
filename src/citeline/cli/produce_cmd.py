@@ -22,7 +22,6 @@ from citeline.config import CitelineConfig, load_keyword_pools, load_sources_con
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
-from citeline.investigate.llm import LLMClient, OpenAICompatibleClient, build_llm_client, build_synth_llm_client
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -363,7 +362,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 )
 
             if args.polish_llm and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
-                llm = build_llm_client(cfg)
+                llm = None
                 all_claims = [c for b, _ in briefs_and_stores for c in b.claims]
                 prior_map: dict[str, str] = {}
                 try:

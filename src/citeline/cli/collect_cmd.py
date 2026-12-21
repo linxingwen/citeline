@@ -22,7 +22,6 @@ from citeline.config import CitelineConfig, load_keyword_pools, load_sources_con
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
-from citeline.investigate.llm import LLMClient, OpenAICompatibleClient, build_llm_client, build_synth_llm_client
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -311,7 +310,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
             llm_chk = _cli_pkg().ensure_local_llm(cfg, auto_start=not args.no_auto_start)
             if llm_chk.ready or cfg.llm_fallback_base_url:
-                llm = build_llm_client(cfg)
+                llm = None
 
         def _eval_one_track(track_name: str, show_filter: str) -> dict[str, Any]:
             def _rank(mixed_items, k):
@@ -441,7 +440,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
             llm_chk = _cli_pkg().ensure_local_llm(cfg, auto_start=not args.no_auto_start)
             if llm_chk.ready or cfg.llm_fallback_base_url:
-                llm = build_llm_client(cfg)
+                llm = None
                 ref_golden: list[str] = []
                 if track == "reference":
                     ref_bm_path = Path("data/benchmark/reference_golden_topics.json")
@@ -514,7 +513,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         elif args.synthesize:
             if cfg.llm_base_url and not cfg.synth_llm_base_url:
                 _cli_pkg().ensure_local_llm(cfg, auto_start=not args.no_auto_start)
-            synth_llm = build_synth_llm_client(cfg)
+            synth_llm = None
             if synth_llm is not None:
                 golden_refs: list[str] = []
                 if args.benchmark and args.benchmark.is_file():
@@ -646,7 +645,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 )
             )
             return 1
-        llm = build_llm_client(cfg)
+        llm = None
         return _cli_pkg().run_investigate_command(
             store=store,
             llm=llm,
@@ -685,7 +684,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 )
             )
             return 1
-        llm = build_llm_client(cfg)
+        llm = None
         briefs_dir = args.briefs_dir or (data_dir / "briefs")
         kw_tuple: tuple[str, ...] | None = None
         if args.keywords is not None:
