@@ -11,7 +11,8 @@ description: >-
 # 《引线简报》制作 SOP（方向 B + 方案 A 标准）
 
 > **核心定位**：当前对话主模型担任总编导（闭卷选品、通读一手原文、撰写 `script.json`），Citeline 负责确定性采集、质检、离线报刊卡、`data_cards.py` 图表、OmniVoice GPU 配音、强制对齐与 NVENC 渲染。
-> **体量基准（方案 A）**：单期 **5–6 条**（最多 7 条）、单条 **320–480 字**、总长 **6–9 分钟**；极简报幕开/闭场、正文纯干声无 BGM、静态右侧看板娘。
+> **体量基准（紧凑快讯）**：单期 **5–6 条**（最多 7 条）、单条 **220–420 字**、总长 **5–7 分钟**；极简报幕开/闭场、正文纯干声无 BGM、静态右侧看板娘。
+> **写稿最高优先级**：`自然口播人话 > 信息密度 > 形式字数`——严禁为凑字数注水，也严禁为压字数砍主谓宾或造电报词。
 > **脚本格式样板**：直接参照 [docs/script_example.json](file:///c:/Users/jinx/Desktop/proj/citeline/docs/script_example.json)（≤40 行最小合法契约，无需通读往期整份脚本）。
 
 ---
@@ -25,6 +26,7 @@ description: >-
      --data-dir data/brief_live --track reference
    ```
    - 从 28 条实测活跃免登录源中精选 **5–6 条**跨题材新闻（覆盖民生政策、宏观产业、公司财报、司法问责、公共安全、国际与跨国科技），主题相关条目相邻排布便于短句软串联。
+   - **选品停顿门禁**：`shortlist` 完成后默认立即停顿，交由制片人（对话或本地 Studio 选品台）拍板当期选题后再进入补抓与写稿（除非用户已明确指定全部选题）。
    - 对归档 `raw_text` 不足 150 字的免费权威网页补抓正文入库，主模型通读一手全文并落盘 `data/studio_episodes/<ep>/briefs/t*_brief.json`；**严格闭卷**，严禁编造库外事实。
 2. **时效与 B 站跨境合规红线**：
    - **72 小时时效红线**：核心事件发生超过 `72` 小时的旧闻，仅在当日有新披露/通报/判决/回访时可选入，且**口播前两句必须交代当日触发点**。
@@ -40,7 +42,7 @@ description: >-
 
 ### 1. 叙事与「参考信息四件套」写作标准
 - **极简首尾 + 去播音腔**：开场仅 1 句 `"欢迎收看本期引线简报。"`（`host_center`），结尾仅 1 句 `"好的，本期引线简报就是这些，我们下期再见。"`；**严禁过渡水句**（`先来看`/`再看`/`最后来看`/`产经市场关注`/`宏观面来看`/`引发热议`/`备受关注`/`最新进展`）。相邻条目有关联时用 **5–15 字自然短句**软串联，无关联时直接抛硬数字冷切。
-- **单条 320–480 字多源拼图**：每条优先聚合 **2–3 个不同归档信源**，落实四件套：
+- **单条 220–420 字多源拼图**：遵循 `自然口播人话 > 信息密度 > 形式字数`，每条优先聚合 **2–3 个不同归档信源**，落实四件套：
   1. **硬事实与关键条款**：直奔核心数字、生效时间点与关键约束；
   2. **高比例原话直引（≥70% 章节）**：引用一线从业者、当事人、专家或权威评论原话立意；
   3. **纵向/横向正反对照**：补历史时间线、同行案例或冷热温差，严禁单边报喜通稿；
@@ -53,6 +55,10 @@ description: >-
 - **开场实景图选源规范**：绑定 `news_photo` 时，**必须选用归档正文 ≥300 字、配图规范的同题主报道源**，严禁绑定几十宇标题的短讯聚合条目（`script_eval.py` 自动告警拦截）；商业图库（`视觉中国`/`VCG`/`Getty` 等）自动熔断降级。
 - **克制标红 + 首卡/续卡透明浮卡**：每条仅挑 **2–3 处**逐字拷贝自 `raw_text` 的 `highlight_quote` 做 `editorial_clipping` 红下划线卡，其余用 `context_clean`；同章节同文章首张文字卡带完整报头，后续续卡自动输出透明底 RGBA 浮卡；严禁把官方通报挂在评论稿标题下，口播点名媒体与绑定信源须 100% 一致。
 - **启用 `data_cards.py` 静态图卡**：全期为数字最密集的 **1–2 条**新闻在 `brief.visual_cards` 构造 `VisualDataCardSpec`（`bar_chart` / `line_chart` / `comparison_table`）并绑定 `visual_card_id`。
+  - **`series` 唯一合法扁平格式**（严禁嵌套 `{"name":..., "labels":[...], "values":[...]}`，否则将被 `validate_visual_card_spec()` 与 `visual_audit` 硬拦截）：
+    ```json
+    [{"label": "2026年9月", "value": 123.4, "unit": "亿元", "style": "muted"}, {"label": "2026年11月", "value": 234.5, "unit": "亿元", "style": "highlight"}]
+    ```
 - **整句原子性与自然断句**：同一 `tts_group` 锁定单一画面；严禁中置句号（`。`）、顿号（`、`）行尾劈行、闭合标点（`》”’）】」』`）前切分；每卡驻留 ≥4.5s。
 - **TTS 口语正则与多音字台账**：`_normalize_spoken_text` 自动加载 `config/tts_pronunciation.yaml` 并转换 3–8 位整数/小数/百分比/四位年份；日常出片发现新多音字或生僻读音时仅在本期 `spoken_text` 绕过并记入 `data/bugs_todo.md`，期后统一维护词典。
 
@@ -91,7 +97,7 @@ description: >-
 2. **指标核验与成片交接单**：
    - `wpm_audit.within_target == true`（目标 `240–300` 字/分）；
    - 核对 `manifest.json["loudness_audit"]`（EBU R128 整合响度约 `-16.0 LUFS`、真峰值 `≤ -1.0 dBFS`）；
-   - 交付回复中必须原样贴出 `visual_audit`、`wpm_audit`、`loudness_audit`，并附上自动生成的 `handoff/02_video_review.md`（B 栏已汇入 `audio_audit.json` 与高危读音秒点）；封版后按需补充 `handoff/03_engine_retro.md`（已存在不覆盖）。
+   - 交付回复中必须原样贴出 `visual_audit`、`wpm_audit`、`loudness_audit`，附上自动生成的 `handoff/02_video_review.md`（B 栏已汇入 `audio_audit.json` 与高危读音秒点），并**验收且直接贴出 `publish_pack/publish_ready.md` 核心可复制发布块（备选标题/分区/标签/简介/置顶评论/动态）**；封版后按需补充 `handoff/03_engine_retro.md`（已存在不覆盖）。
 3. **原生直读审片**：直接调用 `read_file` 原生读取最终 `.mp4` 与封面 PNG，核验音画同步、红线与口播 1:1 对位、透明浮卡网格透出、底部章节对齐、封面双安全区无裁切。
 
 ---
@@ -102,7 +108,7 @@ description: >-
   ```powershell
   .venv\Scripts\python.exe -m citeline export-jianying --out-dir data/studio_episodes/<ep>/video --draft-name citeline_<ep>
   ```
-- **B 站托管与双阶段记忆入库闭环**：`citeline ops check` / `login` / `publish` / `analytics`（单进程去代理直连；遵守 `PublishGuard` 防重发锁与真实 `bvid` 核验）。
+- **B 站一键发布包与双阶段记忆入库闭环**：`produce` 自动产出 `publish_pack/publish_ready.md`（7 区块一键复制发布包）；B 站直连走 `citeline ops check` / `login` / `publish` / `analytics`（单进程去代理直连；遵守 `PublishGuard` 防重发锁与真实 `bvid` 核验）。
   - 阶段一（成片预入库）：`produce` 生成 `02_video_review.md` 时自动将本期按单条新闻粒度预入库 `channel_memory.db`（`bvid` 先留空），次日 `shortlist` 立即生效防重；
   - 阶段二（发片补录 BV）：拿到 B 站真实 BV 号后执行 `.venv\Scripts\python.exe -m citeline memory set-bvid --show jianbao --episode-num <N> --bvid <BV...>` 一次批量补录全期条目，并用 `citeline memory stats` 确认零缺失 BV 号期次。
 - **参考文稿基准库**：`bedtimenews/bedtimenews-archive-contents`（一键刷新：`python -m citeline sync-benchmark --show reference --reference-episodes 150`）。
