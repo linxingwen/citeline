@@ -160,13 +160,96 @@ def build_continuity_notes_section(
     script: Any,
     *,
     episodes_root: Optional[Path] = None,
+    memory_db: Optional[Path] = None,
+    memory_store: Optional[Any] = None,
     exclude_episode_id: str = "",
     exclude_episode_ids: Optional[set[str]] = None,
     max_per_topic: int = 2,
     max_total: int = 6,
 ) -> str:
-    """Build a restrained, read-only ``## 往期关联纸条`` section placed below ``---``."""
+    """Build a restrained, read-only ``## 往期关联纸条`` section placed below ``---``.
+
+    Uses unified `channel_memory.db` as the primary single source of truth (labeling
+    `[引线简报·第X期]` / `[引线观察·第Y期]`), with fallback to legacy `ChannelHistoryIndex`
+    only for isolated temporary `episodes_root` directories without a memory DB.
+    """
     lines: list[str] = ["## 往期关联纸条"]
+
+    # Extract per-chapter titles (fall back to script title if single-topic without chapters)
+    topics: list[tuple[str, str]] = []
+    for ch in getattr(script, "chapters", None) or []:
+        cid = str(ch.get("chapter_id") if isinstance(ch, dict) else getattr(ch, "chapter_id", "") or "").strip()
+        title = str(ch.get("title") if isinstance(ch, dict) else getattr(ch, "title", "") or "").strip()
+        label = str(ch.get("label") if isinstance(ch, dict) else getattr(ch, "label", "") or cid or title[:10]).strip()
+        if title:
+            topics.append((label, title))
+    if not topics:
+        st = str(getattr(script, "title", "") or "").strip()
+        if st:
+            topics.append(("本期", st))
+    if not topics:
+        lines.append("- 本期暂无高相关往期记录")
+        return "\n".join(lines)
+
+    from citeline.memory.recall import recall_related_memory
+    from citeline.memory.store import ChannelMemoryStore, DEFAULT_MEMORY_DB
+
+    # Decide whether to use unified channel_memory.db (SSOT)
+    eff_store = memory_store
+    if eff_store is None:
+        if memory_db is not None and Path(memory_db).is_file():
+            eff_store = ChannelMemoryStore(Path(memory_db))
+        elif episodes_root is None and DEFAULT_MEMORY_DB.is_file():
+            eff_store = ChannelMemoryStore(DEFAULT_MEMORY_DB)
+        elif (
+            episodes_root is not None
+            and Path(episodes_root).resolve() == Path("data/studio_episodes").resolve()
+            and DEFAULT_MEMORY_DB.is_file()
+        ):
+            eff_store = ChannelMemoryStore(DEFAULT_MEMORY_DB)
+
+    if eff_store is not None:
+        excluded_set = set(exclude_episode_ids or set())
+        if exclude_episode_id:
+            excluded_set.add(exclude_episode_id)
+        notes: list[str] = []
+        for label, title in topics:
+            if len(notes) >= max_total:
+                break
+            matches = recall_related_memory(
+                eff_store,
+                title,
+                exclude_episode_id=exclude_episode_id,
+                exclude_parent_key=exclude_episode_id,
+                top_k=max_per_topic + len(excluded_set),
+                min_score=0.22,
+            )
+            kept_for_topic = 0
+            for m in matches:
+                if len(notes) >= max_total or kept_for_topic >= max_per_topic:
+                    break
+                if m.get("episode_id") in excluded_set or m.get("parent_episode_key") in excluded_set:
+                    continue
+                badge = str(m.get("source_badge") or m.get("episode_label") or m.get("episode_id"))
+                pub_dt = str(m.get("published_at") or "")
+                bvid_tag = f" `{m['bvid']}`" if m.get("bvid") else ""
+                ents = "、".join((m.get("matched_entities") or [])[:4]) or "语义相近"
+                open_c = m.get("matched_open_claims") or []
+                hint = f"｜未决悬念：「{str(open_c[0].get('statement', ''))[:42]}」" if open_c else ""
+                notes.append(
+                    f"- `{label}` → **{badge}** 《{m.get('item_title') or m.get('title')}》({pub_dt}){bvid_tag}"
+                    f"{hint}｜重合：`{ents}`｜召回分 `{float(m.get('score') or 0.0):.2f}`"
+                )
+                kept_for_topic += 1
+
+        if not notes:
+            lines.append("- 本期暂无高相关往期记录")
+        else:
+            lines.append("> 仅作“翻旧账、递纸条”参考（来源：`channel_memory.db`），是否呼应或转给深度栏目由内容总编拍板。")
+            lines.extend(notes)
+        return "\n".join(lines)
+
+    # Fallback: isolated temporary episodes_root without memory DB (legacy compatibility)
     if episodes_root is None or not Path(episodes_root).is_dir():
         lines.append("- 本期暂无高相关往期记录")
         return "\n".join(lines)
@@ -183,39 +266,26 @@ def build_continuity_notes_section(
         lines.append("- 本期暂无高相关往期记录")
         return "\n".join(lines)
 
-    # Extract per-chapter titles (fall back to script title if single-topic without chapters)
-    topics: list[tuple[str, str]] = []
-    for ch in getattr(script, "chapters", None) or []:
-        cid = str(ch.get("chapter_id") if isinstance(ch, dict) else getattr(ch, "chapter_id", "") or "").strip()
-        title = str(ch.get("title") if isinstance(ch, dict) else getattr(ch, "title", "") or "").strip()
-        label = str(ch.get("label") if isinstance(ch, dict) else getattr(ch, "label", "") or cid or title[:10]).strip()
-        if title:
-            topics.append((label, title))
-    if not topics:
-        st = str(getattr(script, "title", "") or "").strip()
-        if st:
-            topics.append(("本期", st))
-
-    notes: list[str] = []
+    notes_legacy: list[str] = []
     for label, title in topics:
-        if len(notes) >= max_total:
+        if len(notes_legacy) >= max_total:
             break
         matches = idx.match_topic_candidates(title, max_matches=max_per_topic)
         for m in matches:
-            if len(notes) >= max_total:
+            if len(notes_legacy) >= max_total:
                 break
             overlap = "、".join(m.shared_terms[:4]) if m.shared_terms else "语义相近"
             key_part = f"｜摘句：「{m.key_line}」" if m.key_line else ""
-            notes.append(
+            notes_legacy.append(
                 f"- `{label}` → **`{m.episode_id}` {m.published_status}** 《{m.prior_topic_title}》"
                 f"{key_part}｜重叠：`{overlap}`｜相似度 `{m.similarity:.2f}`"
             )
 
-    if not notes:
+    if not notes_legacy:
         lines.append("- 本期暂无高相关往期记录")
     else:
         lines.append("> 仅作“翻旧账、递纸条”参考，是否呼应或转给深度栏目由内容总编拍板。")
-        lines.extend(notes)
+        lines.extend(notes_legacy)
     return "\n".join(lines)
 
 
@@ -228,6 +298,8 @@ def write_script_handoff(
     eval_report: Optional[Any] = None,
     date_str: Optional[str] = None,
     episodes_root: Optional[Path] = None,
+    memory_db: Optional[Path] = None,
+    memory_store: Optional[Any] = None,
     exclude_episode_ids: Optional[set[str]] = None,
     template_dir: Optional[Path] = None,
 ) -> tuple[Path, int]:
@@ -285,9 +357,20 @@ def write_script_handoff(
     continuity_notes = build_continuity_notes_section(
         script,
         episodes_root=eff_episodes_root,
+        memory_db=memory_db,
+        memory_store=memory_store,
         exclude_episode_id=eff_exclude_id,
         exclude_episode_ids=exclude_episode_ids,
     )
+    c_issues = list(getattr(eval_report, "continuity_issues", None) or []) if eval_report is not None else []
+    if c_issues:
+        gate_lines = ["", "### 连续性防冷饭门禁与 `delta_fact` 对照"]
+        for ci in c_issues:
+            lvl = str(ci.get("level") or "INFO")
+            prior_ref = f"{ci.get('prior_badge', '')}《{str(ci.get('prior_title', ''))[:24]}》(`{ci.get('prior_id', '')}`)" if ci.get("prior_id") else ""
+            df = f"｜`delta_fact`：「{ci['delta_fact']}」" if ci.get("delta_fact") else ""
+            gate_lines.append(f"- **[{lvl}]** `{ci.get('topic_id', '')}` {prior_ref} — {ci.get('message', '')}{df}")
+        continuity_notes = continuity_notes + "\n" + "\n".join(gate_lines)
 
     tpl = _load_template("01_script_review.md", template_dir)
     rendered = _render_template(
@@ -429,6 +512,8 @@ def write_video_handoff(
     high_risk_wavs: Optional[list[dict[str, Any]]] = None,
     audio_lock_note: str = "复用本期现有 tts_cache",
     template_dir: Optional[Path] = None,
+    auto_ingest_memory: bool = False,
+    memory_db: Optional[Path] = None,
 ) -> Path:
     """Write ``02_video_review.md`` splitting AI visual audit and human 30s listen checklist."""
     handoff_dir.mkdir(parents=True, exist_ok=True)
@@ -477,8 +562,33 @@ def write_video_handoff(
             "human_listen_rows": human_rows,
         },
     )
+    ep_dir_cand = video_dir.parent
+    pre_ingest_note = ""
+    if auto_ingest_memory and (ep_dir_cand / "briefs").is_dir():
+        try:
+            from citeline.memory.ingest import ingest_brief_episode
+            from citeline.memory.store import ChannelMemoryStore, DEFAULT_MEMORY_DB
+
+            eff_db = Path(memory_db) if memory_db is not None else DEFAULT_MEMORY_DB
+            mstore = ChannelMemoryStore(eff_db)
+            ing = ingest_brief_episode(mstore, ep_dir_cand, bvid="")
+            if ing.get("ok"):
+                pre_ingest_note = f"（已自动预入库 `{ing.get('topics_count', 0)}` 条新闻至 `{eff_db}`，次日 `shortlist` 立即生效）"
+        except Exception:
+            pre_ingest_note = ""
+
+    ep_num_m = re.search(r"(\d+)$", ep_dir_cand.name or episode_id)
+    ep_num_hint = ep_num_m.group(1) if ep_num_m else "<N>"
+    bvid_footer = (
+        "\n\n---\n\n"
+        f"## 发布后 BV 号补录{pre_ingest_note}\n"
+        "- B 站发布拿到真实 BV 号后，执行以下命令一键补录本期全部条目：\n"
+        "```powershell\n"
+        f".venv\\Scripts\\python.exe -m citeline memory set-bvid --show jianbao --episode-num {ep_num_hint} --bvid <BV...>\n"
+        "```\n"
+    )
     out_path = handoff_dir / "02_video_review.md"
-    out_path.write_text(rendered, encoding="utf-8")
+    out_path.write_text(rendered + bvid_footer, encoding="utf-8")
     return out_path
 
 

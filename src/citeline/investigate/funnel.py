@@ -317,6 +317,8 @@ class ShortlistCandidate:
     search_keyword: str = ""
     compliance_warnings: list[str] = field(default_factory=list)
     history_match: Optional[dict[str, Any]] = None
+    continuity_status: Literal["NEW", "FOLLOWUP_CANDIDATE", "DUPLICATE_SUSPECT"] = "NEW"
+    continuity_match: Optional[dict[str, Any]] = None
 
     def to_summary_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -332,11 +334,14 @@ class ShortlistCandidate:
             "has_free_authoritative": self.has_free_authoritative,
             "silence_gaps": self.silence_gaps,
             "sample_links": self.sample_links,
+            "continuity_status": self.continuity_status,
         }
         if self.compliance_warnings:
             out["compliance_warnings"] = self.compliance_warnings
         if self.history_match:
             out["history_match"] = self.history_match
+        if self.continuity_match:
+            out["continuity_match"] = self.continuity_match
         if self.editorial_score is not None:
             out["editorial_score"] = self.editorial_score
         if self.topic_bucket:
@@ -362,6 +367,8 @@ def build_event_shortlist(
     title_jaccard: float = 0.28,
     top_k: Optional[int] = None,
     history_index: Optional[Any] = None,
+    memory_store: Optional[Any] = None,
+    ref_date: Optional[Any] = None,
 ) -> list[ShortlistCandidate]:
     """Cluster recent items into real-world events (without fixed keyword blind spots) and rank by editorial value."""
     from citeline.investigate.events import detect_silence_gaps, extract_strong_entities
@@ -646,6 +653,25 @@ def build_event_shortlist(
         gaps = detect_silence_gaps(g_items)
         if is_hotlist_fuse:
             gaps = ["热榜引信：需补采权威一手报道核实", *gaps]
+        cont_status: Literal["NEW", "FOLLOWUP_CANDIDATE", "DUPLICATE_SUSPECT"] = "NEW"
+        cont_match: Optional[dict[str, Any]] = None
+        if memory_store is not None:
+            from citeline.memory.recall import classify_continuity
+
+            summary_probe = " ".join(
+                str(getattr(it, "summary", "") or getattr(it, "title", "") or "")[:120]
+                for it in g_items[:2]
+            )
+            eff_ref = ref_date or max((it.published_at for it in g_items), default=datetime.now(timezone.utc))
+            c_status, c_match = classify_continuity(
+                title,
+                summary_probe,
+                memory_store,
+                ref_date=eff_ref,
+            )
+            cont_status = c_status  # type: ignore[assignment]
+            cont_match = c_match
+
         candidates.append(
             ShortlistCandidate(
                 event_id=eid,
@@ -663,12 +689,19 @@ def build_event_shortlist(
                 track=track,
                 compliance_warnings=comp_warnings,
                 history_match=hist_match_dict,
+                continuity_status=cont_status,
+                continuity_match=cont_match,
             )
         )
 
     candidates.sort(
         key=lambda c: (
-            0 if (c.history_match and c.history_match.get("relation") == "duplicate_recent") else 1,
+            0
+            if (
+                c.continuity_status == "DUPLICATE_SUSPECT"
+                or (c.history_match and c.history_match.get("relation") == "duplicate_recent")
+            )
+            else 1,
             c.score,
             c.item_count,
         ),
@@ -736,11 +769,21 @@ def render_shortlist_markdown(
         lines.append("---")
         lines.append("")
 
-    for idx, c in enumerate(candidates, start=1):
+    active_cands = [c for c in candidates if c.continuity_status != "DUPLICATE_SUSPECT"]
+    dup_cands = [c for c in candidates if c.continuity_status == "DUPLICATE_SUSPECT"]
+
+    for idx, c in enumerate(active_cands, start=1):
         auth_tag = "含免费权威源" if c.has_free_authoritative else "需补一手免费源"
         fmt_tag = "深度专题 (`deep_dive`)" if c.recommended_format == "deep_dive" else "简报快讯 (`reference`)"
         bkt_tag = f" ｜ **题材桶**：`{c.topic_bucket}`" if c.topic_bucket else ""
-        lines.append(f"## {idx}. {c.title}")
+        followup_badge = "[续集候选] " if c.continuity_status == "FOLLOWUP_CANDIDATE" else ""
+        lines.append(f"## {idx}. {followup_badge}{c.title}")
+        if c.continuity_status == "FOLLOWUP_CANDIDATE" and c.continuity_match:
+            cm = c.continuity_match
+            lines.append(
+                f"↳ 往期关联：{cm.get('source_badge', '')}《{cm.get('item_title', '')}》({cm.get('published_at', '')})"
+                f"｜上次基线/未决悬念：{cm.get('baseline_or_claim', '')}"
+            )
         lines.append(
             f"- **综合评分**：`{c.score}`{bkt_tag} ｜ **建议形态**：{fmt_tag} ｜ **信源状态**：{auth_tag}（{c.item_count} 条 / {len(c.distinct_sources)} 源）"
         )
@@ -763,4 +806,23 @@ def render_shortlist_markdown(
         for lk in c.sample_links:
             lines.append(f"  - {lk['source_name']}（{lk['published_at']}）：[{lk['title']}]({lk['url']})")
         lines.append("")
+
+    if dup_cands:
+        lines.extend(
+            [
+                "---",
+                "",
+                "## ⚠️ 疑似冷饭 / 近期已报（默认降权，确有新进展请在 Brief 补 delta_fact 放行）",
+                "",
+            ]
+        )
+        for idx, c in enumerate(dup_cands, start=1):
+            cm = c.continuity_match or {}
+            lines.append(f"{idx}. **{c.title}**（原评分 `{c.score}`）")
+            lines.append(
+                f"   ↳ 往期关联：{cm.get('source_badge', '')}《{cm.get('item_title', '')}》({cm.get('published_at', '')})"
+                f"｜召回分 `{float(cm.get('score') or 0.0):.2f}`｜原因：{cm.get('reason', '近期已报')}"
+            )
+        lines.append("")
+
     return "\n".join(lines).strip() + "\n"

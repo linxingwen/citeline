@@ -122,7 +122,7 @@ description: >
 
 > **最高红线（绝对零容忍）**：
 > 1. **事实错误 = 0，逻辑错误 = 0**；
-> 2. **人工审稿未放行严禁渲染（已升级为代码级硬拦截）**：在用户明确表示“文稿通过 / 同意开始配音和渲染”之前，**绝不允许擅自启动 TTS 配音或视频渲染**；即使外部审校或门禁全部通过，也必须先停下来询问用户确认，拿到明确授权后先运行 `python -m citeline commentary approve --episode-dir <episode_dir> --stage script` 写入绑定当前文稿 SHA-256 的 `approval.json`，再推进音视频阶段（支持 `--external-audio <wav/mp3>` 真人录音接力、`--align-backend auto|qwen3|whisper` 对齐切换、以及 `motion_cards.py` 离线动态数据卡与 `visual_gate` 6 维防 PPT 评分）。
+> 2. **人工审稿未放行严禁渲染（已升级为代码级硬拦截）**：在用户明确表示“文稿通过 / 同意开始配音和渲染”之前，**绝不允许擅自启动 TTS 配音或视频渲染**；即使外部审校或门禁全部通过，也必须先停下来询问用户确认，拿到明确授权后先运行 `python -m citeline commentary approve --episode-dir <episode_dir> --approval-stage script` 写入绑定当前文稿 SHA-256 的 `approval.json`，再推进音视频阶段（支持 `--external-audio <wav/mp3>` 真人录音接力、`--align-backend auto|qwen3|whisper` 对齐切换、以及 `motion_cards.py` 离线动态数据卡与 `visual_gate` 6 维防 PPT 评分）。
 
 0. **步骤零（跨期记忆召回 / 合订本前置检查）**：动笔或进 6 维调研前，先执行 `citeline memory recall --query "<选题与核心实体>" --out <episode_dir>/callback_brief.md` 检索往期《引线观察》与《引线简报》的基线数据与待核验预测；若命中高相关往期记录，仅在确有前后数据对照或预测兑现/证伪价值时于口播克制带过 1 句，同时将往期 BV 号挂入简介区底部的 `【相关往期回顾】`。
 1. **步骤一（情报与算账）**：完成 6 维异构情报采集 + Python 现场算账与图表生成，暂不动笔。
@@ -140,7 +140,7 @@ description: >
      - **保留原稿不覆盖**：在执行去 AI 味改写前，必须保留原版 `script_final.md` 不动，复制出一份新稿 `script_final_deai.md` 在副本上局部微创，并向用户呈报《原句 → 病灶 → 改写》对照表；
      - **反降智铁律**：去 AI 味只删咨询大词、假两难对仗、废话过渡路标、内部方法论黑话和书面嵌套破折号，**绝不允许为了“像人话”把严谨的财税/法律术语、限定口径（如“不含税90万元”）或论证密度降级为廉价口水话**；严禁整篇推倒重写。
    - **4c. 改后复跑 `fact_gate.py` + 导出审稿交接单 + 预留制片人人工润色节点**：对 `script_final_deai.md` 再次跑通 `fact_gate.py`（`fail_count == 0`），并运行 `citeline commentary handoff --episode-dir <episode_dir> --handoff-stage script` 生成 `handoff/01_script_review.md`（含引导头、已剥离参考文献的高危读音扫描、**近 3 期跨期高频套语 Top 10 提醒**、`verified_facts.json` 证据摘要及完整正文）。**在 `commentary approve` 签锁前，预留制片人 15 分钟人工润色口播感节点**（重点调整开头、转场与结尾的活人语气）；润色后须复跑 `fact_gate.py` 确认未引入数字或口径偏差，再由用户授权签锁。
-5. **步骤五（发布后沉淀进合订本记忆库）**：成片发布拿到 BV 号后，执行 `citeline memory ingest --episode-dir <episode_dir> --show guancha --episode-num <N> --bvid <BV...>` 自动将本期实体、基线数据与可证伪预测入库，并用 `citeline memory resolve` 核销本期已兑现/证伪的往期预测。
+5. **步骤五（发布后沉淀进合订本记忆库）**：成片发布拿到 BV 号后，执行 `citeline memory ingest --episode-dir <episode_dir> --show guancha --episode-num <N> --bvid <BV...>` 自动将本期实体、基线数据与可证伪预测入库（若先前已无 BV 预入库，可用 `citeline memory set-bvid --show guancha --episode-num <N> --bvid <BV...>` 补录），并用 `citeline memory resolve` 核销本期已兑现/证伪的往期预测、`citeline memory stats` 核查待补录 BV 号期次。
 
 ---
 

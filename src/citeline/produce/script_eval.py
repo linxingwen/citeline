@@ -45,6 +45,7 @@ class ScriptEvalReport(BaseModel):
     compliance_warnings: list[str] = Field(default_factory=list)
     news_photo_warnings: list[str] = Field(default_factory=list)
     high_risk_pronunciations: list[str] = Field(default_factory=list)
+    continuity_issues: list[dict[str, Any]] = Field(default_factory=list)
     ai_cliche_hits: int = Field(default=0)
     depth_ammo_coverage: float = Field(default=1.0)
     direct_quote_ratio: float = Field(default=0.0)
@@ -1319,11 +1320,122 @@ def _scan_high_risk_pronunciations(
     return findings
 
 
+def evaluate_continuity_delta_gate(
+    briefs: list[InvestigationBrief],
+    memory_store: Any,
+    *,
+    ref_date: Optional[Any] = None,
+    exclude_parent_key: str = "",
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Deterministic anti-rehash gate checking `continuity_status`, `continuity_ref`, and `delta_fact`.
+
+    Matrix:
+      1. recall score < 0.35 -> PASS
+      2. 0.35 <= score < 0.55 and undeclared -> WARN (non-blocking)
+      3. days_since <= 14 and score >= 0.55 and undeclared -> FAIL (blocking)
+      4. declared `followup`: missing continuity_ref / empty or <12 CJK chars delta_fact
+         / 2-gram overlap >= 0.70 with matched prior summary -> FAIL; else PASS
+      5. declared `distinct_same_entity`: delta_fact >= 8 CJK chars -> PASS (INFO); else FAIL
+    """
+    from citeline.investigate.continuity import _jaccard, _salient_bigrams
+    from citeline.memory.recall import _days_between_iso, recall_related_memory
+
+    records: list[dict[str, Any]] = []
+    blocking_fails: list[str] = []
+    warnings: list[str] = []
+
+    if memory_store is None or not briefs:
+        return records, blocking_fails, warnings
+
+    def _cjk_len(s: str) -> int:
+        return len(re.findall(r"[\u4e00-\u9fff]", s or ""))
+
+    for brief in briefs:
+        claims_preview = " ".join(c.statement for c in (brief.claims or [])[:2])
+        query = f"{brief.title}\n{claims_preview}".strip()
+        hits = recall_related_memory(
+            memory_store,
+            query,
+            exclude_parent_key=exclude_parent_key,
+            top_k=3,
+            min_score=0.25,
+        )
+        top = hits[0] if hits else None
+        score = float(top.get("score") or 0.0) if top else 0.0
+        days_since = _days_between_iso(str(top.get("published_at") or ""), ref_date=ref_date) if top else 999
+        prior_id = str(top.get("episode_id") or "") if top else ""
+        prior_badge = str(top.get("source_badge") or "") if top else ""
+        prior_title = str(top.get("item_title") or top.get("title") or "") if top else ""
+        prior_summary = str(top.get("summary") or prior_title) if top else ""
+
+        c_status = brief.continuity_status
+        c_ref = (brief.continuity_ref or "").strip()
+        d_fact = (brief.delta_fact or "").strip()
+        d_cjk = _cjk_len(d_fact)
+
+        # Case 4: explicit followup
+        if c_status == "followup":
+            ref_ep = memory_store.get_episode(c_ref) if c_ref else None
+            ref_text = (
+                f"{ref_ep.get('item_title') or ref_ep.get('title') or ''} {ref_ep.get('summary') or ''}"
+                if ref_ep
+                else f"{prior_title} {prior_summary}"
+            )
+            ov = _jaccard(_salient_bigrams(d_fact), _salient_bigrams(ref_text)) if d_fact and ref_text else 0.0
+            if not c_ref:
+                msg = f"[{brief.title[:14]}] 连续性门禁 FAIL：声明 followup 但缺少 continuity_ref"
+                blocking_fails.append(msg)
+                records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "FAIL", "status": "followup", "prior_id": prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": msg})
+            elif d_cjk < 12:
+                msg = f"[{brief.title[:14]}] 连续性门禁 FAIL：声明 followup 但 delta_fact 有效汉字不足12字（当前{d_cjk}字）"
+                blocking_fails.append(msg)
+                records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "FAIL", "status": "followup", "prior_id": c_ref or prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": msg})
+            elif ov >= 0.70:
+                msg = f"[{brief.title[:14]}] 连续性门禁 FAIL：delta_fact 与往期摘要重合度过高（{ov:.2f}>=0.70，疑似复述旧闻）"
+                blocking_fails.append(msg)
+                records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "FAIL", "status": "followup", "prior_id": c_ref or prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": msg})
+            else:
+                records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "PASS", "status": "followup", "prior_id": c_ref, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": f"有效续集放行（关联 {c_ref}）"})
+            continue
+
+        # Case 5: explicit distinct_same_entity
+        if c_status == "distinct_same_entity":
+            if d_cjk < 8:
+                msg = f"[{brief.title[:14]}] 连续性门禁 FAIL：声明 distinct_same_entity 但差异说明(delta_fact)不足8个汉字（当前{d_cjk}字）"
+                blocking_fails.append(msg)
+                records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "FAIL", "status": "distinct_same_entity", "prior_id": prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": msg})
+            else:
+                records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "INFO", "status": "distinct_same_entity", "prior_id": prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": f"同名实体不同事件放行：{d_fact}"})
+            continue
+
+        # Cases 1-3: undeclared or 'new'
+        if score < 0.35:
+            continue
+        if days_since <= 14 and score >= 0.55:
+            msg = (
+                f"[{brief.title[:14]}] 连续性门禁 FAIL：与近{days_since}天往期 {prior_badge}《{prior_title[:24]}》"
+                f"({prior_id})高重合(score={score:.2f})且未声明 continuity_status/delta_fact"
+            )
+            blocking_fails.append(msg)
+            records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "FAIL", "status": c_status or "undeclared", "prior_id": prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": msg})
+        elif score >= 0.35:
+            msg = (
+                f"[{brief.title[:14]}] 连续性门禁 WARN：命中往期 {prior_badge}《{prior_title[:24]}》"
+                f"({prior_id}, score={score:.2f})，建议核对是否需声明 followup 与 delta_fact"
+            )
+            warnings.append(msg)
+            records.append({"topic_id": brief.topic_id, "title": brief.title, "level": "WARN", "status": c_status or "undeclared", "prior_id": prior_id, "prior_badge": prior_badge, "prior_title": prior_title, "score": round(score, 3), "delta_fact": d_fact, "message": msg})
+
+    return records, blocking_fails, warnings
+
+
 def evaluate_episode_script(
     script: VideoScript,
     briefs: list[InvestigationBrief],
     stores: Optional[list] = None,
     profile: Optional[Any] = None,
+    memory_store: Optional[Any] = None,
+    exclude_parent_key: str = "",
 ) -> ScriptEvalReport:
     """Evaluate a multi-topic or single-topic VideoScript on a 100-point rubric."""
     topics = _group_lines_by_topic(script, briefs)
@@ -1641,6 +1753,27 @@ def evaluate_episode_script(
     depth_ammo_coverage = round(depth_hit / depth_eligible, 3) if depth_eligible > 0 else 1.0
     de_template_score = round(max(0.0, 100.0 - 15.0 * ai_cliche_hits), 1)
 
+    continuity_issues: list[dict[str, Any]] = []
+    if memory_store is not None and briefs:
+        ref_d = _infer_episode_reference_date(topics, script=script)
+        c_records, c_fails, c_warns = evaluate_continuity_delta_gate(
+            briefs,
+            memory_store,
+            ref_date=ref_d,
+            exclude_parent_key=exclude_parent_key,
+        )
+        continuity_issues.extend(c_records)
+        for cf in c_fails:
+            if cf not in blocking_issues:
+                blocking_issues.append(cf)
+            if cf not in all_issues:
+                all_issues.insert(0, cf)
+            if cf not in top_issues:
+                top_issues.insert(0, cf)
+        for cw in c_warns:
+            if cw not in all_issues:
+                all_issues.append(cw)
+
     return ScriptEvalReport(
         total_score=total_score,
         grade=grade,
@@ -1653,6 +1786,7 @@ def evaluate_episode_script(
         compliance_warnings=compliance_warnings,
         news_photo_warnings=news_photo_warnings,
         high_risk_pronunciations=high_risk_pronunciations,
+        continuity_issues=continuity_issues,
         ai_cliche_hits=ai_cliche_hits,
         depth_ammo_coverage=depth_ammo_coverage,
         direct_quote_ratio=direct_quote_ratio,
@@ -1689,6 +1823,12 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         lines.extend(["", "### 高优先级合规告警", ""])
         for cw in report.compliance_warnings:
             lines.append(f"- {cw}")
+
+    if report.continuity_issues:
+        lines.extend(["", "### 连续性防冷饭门禁（`delta_fact` 核验）", ""])
+        for ci in report.continuity_issues:
+            df = f"｜delta_fact：「{ci['delta_fact']}」" if ci.get("delta_fact") else ""
+            lines.append(f"- **[{ci.get('level', 'INFO')}]** {ci.get('message', '')}{df}")
 
     if report.top_issues:
         lines.extend(["", "### 优先修复项", ""])

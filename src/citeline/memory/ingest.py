@@ -9,6 +9,7 @@ predictions/judgments from existing episode artifacts:
 from __future__ import annotations
 
 import json
+import logging
 import re
 from collections import Counter
 from pathlib import Path
@@ -16,24 +17,43 @@ from typing import Any
 
 from .store import ChannelMemoryStore
 
-# Policy / document identifier patterns
+_DEFAULT_PRON_YAML = Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
+_PURE_CJK_WORD_RE = re.compile(r"^[\u4e00-\u9fff]{2,}$")
+_JIEBA_POSSEG_READY = False
+
+# Layer 1: High-confidence policy/doc identifiers, 《laws/titles》, and short “quoted entities”
 _POLICY_DOC_RE = re.compile(
-    r"(?:20\d{2}年第\d+号(?:配套征管)?公告|国发(?:〔\d{4}〕)?\d+号文?|"
-    r"财税(?:字)?(?:〔\d{4}〕)?\d+号|二十届三中全会|金税四期|韦费尔案|Wayfair)"
+    r"(?:[\u4e00-\u9fff]{1,8}[〔\[（(]20\d{2}[〕\]）)]\d{1,5}号|"
+    r"国务院令第\d+号|20\d{2}年第\d+号(?:配套征管)?公告|第\d+号公告|"
+    r"国发(?:〔\d{4}〕)?\d+号文?|财税(?:字)?(?:〔\d{4}〕)?\d+号|"
+    r"二十届三中全会|金税四期|韦费尔案|Wayfair)"
 )
-# Region & major institution patterns
-_REGION_ORG_RE = re.compile(
-    r"(?:财政部(?:税政司)?|海关总署|国家税务总局|国家发改委|国家统计局|国家卫健委|最高人民法院|"
-    r"中国汽车流通协会|日本总务省|日本国税厅|东京都(?:特别区长会)?|加州公共政策研究所|美国政府问责局|美国最高法院|"
-    r"北京|上海|重庆|广东|江苏|浙江|山东|安徽|吉林|湖北|云南|贵州|内蒙古|江西|抚州|美国|日本)"
+_BOOK_TITLE_RE = re.compile(r"《([^《》\n]{2,24})》")
+_QUOTED_ENTITY_RE = re.compile(r"[“「]([^“”「」\n，。！？；：、]{2,12})[”」]")
+_ALNUM_ENTITY_RE = re.compile(r"\b(?:\d+[A-Za-z][\u4e00-\u9fff]{0,4}|[A-Z]{2,8}(?:-\d+)?|[A-Za-z]+-\d+)\b")
+_PURE_NUM_DATE_RE = re.compile(
+    r"^(?:\d+(?:[.,]\d+)?(?:年|月|日|天|时|分|秒|岁|人|次|家|个|条|项|起|例|头|吨|斤|公斤|公里|米|元|万元|亿元|万亿元|美元|亿美元|%|‰|倍)?|"
+    r"[一二三四五六七八九十百千万亿零两]+(?:年|月|日|天|个|条|项|次|家|省|市|县|区|人|元|万|亿)?)$"
 )
-# Domain concept / sector keywords (universal policy/economic/legal terms)
-_CONCEPT_RE = re.compile(
-    r"(?:消费税|增值税|企业所得税|土地出让收入|土地财政|地方附加税|城建税|教育费附加|"
-    r"4S店|价格倒挂|零公里二手车|新能源(?:汽车)?|纯电(?:动车)?|超豪华小汽车|"
-    r"烟草|成品油|白酒|珠宝玉石|游艇|产销错配|转移支付|跨区清算|分税制|"
-    r"医疗事故罪|防御性医疗|医责险|医保支付|基层医院|民营医院)"
-)
+
+# Layer 3: Strict Chinese news generic stopword table
+_NEWS_STOPWORDS = {
+    "记者", "报道", "消息", "网友", "部门", "方面", "相关", "目前", "今年", "日前", "近日", "近期",
+    "中国", "全国", "国家", "地方", "政府", "问题", "工作", "情况", "发布", "表示", "显示",
+    "大维", "小夏", "引线简报", "引线观察", "参考信息", "本期", "上期", "下期", "观众",
+    "视频", "新闻", "媒体", "社会", "市场", "企业", "公司", "人员", "时间", "数据", "政策",
+    "办法", "规定", "标准", "行业", "领域", "发展", "推动", "加强", "落实", "进行", "开展",
+    "进一步", "以及", "同时", "此外", "但是", "因为", "所以", "如果", "这个", "那个", "我们",
+    "他们", "大家", "今天", "昨天", "明天", "同比", "环比", "上涨", "下降", "增长", "亿元",
+    "万元", "美元", "人民币", "专家", "人士", "机构", "平台", "系统", "机制", "模式", "方案",
+    "措施", "意见", "通知", "公告", "文件", "报告", "案例", "事件", "调查", "处理", "回应",
+    "内容", "结果", "过程", "范围", "条件", "要求", "目标", "重点", "核心", "关键", "基础",
+    "部分", "全部", "主要", "具体", "实际", "现实", "可能", "需要", "应该", "已经", "正在",
+    "全国范围", "有关", "有关部门", "工作人员", "负责人", "消费者", "老百姓", "普通人",
+    "第一", "第二", "第三", "第四", "第五", "之一", "其中", "包括", "属于", "认为", "指出",
+    "强调", "提出", "公布", "通报", "披露", "曝光", "引发", "关注", "热议", "争议", "背后",
+}
+
 # Quantitative metric extractor
 _METRIC_RE = re.compile(
     r"(20\d{2}年(?:1[到\-—]10月|全年|12月)?)?[^，。！？；\n]{0,22}?"
@@ -47,29 +67,135 @@ _PREDICTION_CUE_RE = re.compile(
 )
 
 
-def extract_entities(text: str) -> list[tuple[str, str, int]]:
-    """Extract canonical (name, category, mention_count) tuples deterministically."""
-    counts: Counter[tuple[str, str]] = Counter()
-    for m in _POLICY_DOC_RE.finditer(text):
-        counts[(m.group(0), "policy")] += 1
-    for m in _REGION_ORG_RE.finditer(text):
-        val = m.group(0)
-        cat = "org" if any(k in val for k in ("部", "署", "局", "委", "院", "会", "省", "厅")) else "region"
-        counts[(val, cat)] += 1
-    for m in _CONCEPT_RE.finditer(text):
-        val = m.group(0)
-        if val == "纯电":
-            val = "纯电动车"
-        elif val == "新能源":
-            val = "新能源汽车"
-        counts[(val, "sector")] += 1
+def _ensure_jieba_posseg() -> Any:
+    """Lazily initialize `jieba.posseg` with custom words from `config/tts_pronunciation.yaml`."""
+    global _JIEBA_POSSEG_READY
+    try:
+        import jieba  # type: ignore[import-not-found]
+        import jieba.posseg as pseg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    if not _JIEBA_POSSEG_READY:
+        jieba.setLogLevel(logging.WARNING)
+        if _DEFAULT_PRON_YAML.is_file():
+            try:
+                import yaml
 
-    # Keep policy & high-signal domain concepts even at cnt >= 1; region/org at >= 2
+                data = yaml.safe_load(_DEFAULT_PRON_YAML.read_text(encoding="utf-8")) or {}
+                custom_words: list[str] = []
+                repl = data.get("replacements") or {}
+                if isinstance(repl, dict):
+                    custom_words.extend(str(k).strip() for k in repl.keys())
+                custom_words.extend(str(w).strip() for w in (data.get("watchwords") or []))
+                for w in custom_words:
+                    if _PURE_CJK_WORD_RE.match(w):
+                        jieba.add_word(w, freq=10000, tag="nz")
+            except Exception:
+                pass
+        _JIEBA_POSSEG_READY = True
+    return pseg
+
+
+def _is_valid_entity(tok: str) -> bool:
+    s = (tok or "").strip()
+    if len(s) < 2 or len(s) > 24:
+        return False
+    if s in _NEWS_STOPWORDS:
+        return False
+    if _PURE_NUM_DATE_RE.match(s):
+        return False
+    if re.search(r"[\s，。！？；：、/\\|]", s):
+        return False
+    return True
+
+
+def extract_entities(
+    text: str,
+    *,
+    title: str = "",
+    max_entities: int = 18,
+) -> list[tuple[str, str, int]]:
+    """Deterministic 3-layer general-news entity extractor (Regex + jieba.posseg + denoise/rank)."""
+    src = str(text or "")
+    title_str = str(title or "")
+    if not src.strip() and not title_str.strip():
+        return []
+    combined = f"{title_str}\n{src}" if title_str else src
+
+    # Track counts and highest-priority category per entity name
+    counts: Counter[str] = Counter()
+    best_cat: dict[str, str] = {}
+    cat_priority = {"policy": 5, "org": 4, "proper": 4, "person": 4, "region": 3, "concept": 2}
+
+    def _record(name: str, cat: str, inc: int = 1) -> None:
+        clean = name.strip()
+        if not _is_valid_entity(clean):
+            return
+        counts[clean] += inc
+        prev = best_cat.get(clean)
+        if prev is None or cat_priority.get(cat, 0) > cat_priority.get(prev, 0):
+            best_cat[clean] = cat
+
+    # Layer 1: High-confidence regex (policy doc IDs, 《laws/titles》, short “quoted entities”, alnum)
+    for m in _POLICY_DOC_RE.finditer(combined):
+        _record(m.group(0), "policy", 1)
+    for m in _BOOK_TITLE_RE.finditer(combined):
+        cand = m.group(1).strip()
+        if _is_valid_entity(cand) and cand not in ("引线简报", "引线观察", "睡前消息"):
+            _record(cand, "policy", 1)
+    for m in _QUOTED_ENTITY_RE.finditer(combined):
+        cand = m.group(1).strip()
+        # Filter out colloquial verb phrases / short exclamations; keep proper names/projects
+        if 2 <= len(cand) <= 12 and _is_valid_entity(cand) and not any(ch in cand for ch in "是不了在有要会就也都很把被"):
+            _record(cand, "proper", 1)
+    for m in _ALNUM_ENTITY_RE.finditer(combined):
+        cand = m.group(0).strip()
+        if cand.upper() not in ("HTTP", "HTTPS", "HTML", "JSON", "YAML", "UTF", "URL", "PDF", "PNG", "MP4", "WAV", "TTS"):
+            _record(cand, "proper", 1)
+
+    # Layer 2: jieba.posseg general-news extraction
+    pseg = _ensure_jieba_posseg()
+    noun_counts: Counter[str] = Counter()
+    if pseg is not None:
+        for pair in pseg.cut(combined):
+            w = str(pair.word).strip()
+            flag = str(pair.flag)
+            if not _is_valid_entity(w):
+                continue
+            if flag.startswith("nt"):
+                _record(w, "org", 1)
+            elif flag.startswith("nz"):
+                _record(w, "proper", 1)
+            elif flag.startswith("nr"):
+                _record(w, "person", 1)
+            elif flag.startswith("ns"):
+                _record(w, "region", 1)
+            elif flag in ("n", "vn") and len(w) >= 2:
+                noun_counts[w] += 1
+        # Keep core n/vn domain terms only if in title OR mentioned >= 2 times
+        for w, cnt in noun_counts.items():
+            if w in best_cat:
+                counts[w] = max(counts[w], cnt)
+            elif (title_str and w in title_str) or cnt >= 2:
+                _record(w, "concept", cnt)
+
+    # Layer 3: Rank by title hit + POS weight + frequency, then cap at max_entities
+    pos_weight_map = {"policy": 3.0, "org": 2.3, "proper": 2.2, "person": 2.1, "region": 1.5, "concept": 1.0}
+    scored: list[tuple[float, int, str, str]] = []
+    for name, cnt in counts.items():
+        cat = best_cat.get(name, "concept")
+        in_title = bool(title_str and name in title_str)
+        # Drop single-mention generic concepts not in title
+        if cat == "concept" and cnt < 2 and not in_title:
+            continue
+        score = (3.0 if in_title else 0.0) + pos_weight_map.get(cat, 1.0) + min(cnt, 8) * 0.45
+        scored.append((score, cnt, name, cat))
+
+    scored.sort(key=lambda x: (-x[0], -x[1], -len(x[2]), x[2]))
     out: list[tuple[str, str, int]] = []
-    for (name, cat), cnt in counts.most_common(50):
-        if cat in ("policy", "sector") or cnt >= 2:
-            out.append((name, cat, cnt))
-    return out[:36]
+    for _score, cnt, name, cat in scored[: max(1, int(max_entities))]:
+        out.append((name, cat, cnt))
+    return out
 
 
 def _parse_float(raw_num: str) -> float | None:
@@ -260,6 +386,9 @@ def ingest_commentary_episode(
         episode_id=ep_id,
         show_type="guancha",
         episode_num=episode_num if episode_num is not None else sidecar.get("episode_num"),
+        item_index=0,
+        item_title=title,
+        parent_episode_key=ep_dir.name,
         title=title,
         published_at=published_at,
         bvid=bvid or str(sidecar.get("bvid") or ""),
@@ -270,11 +399,15 @@ def ingest_commentary_episode(
         clear_children=True,
     )
 
-    # 1. Entities
-    ent_list = extract_entities(f"{title}\n{summary}\n{script_text.split('## 参考文献')[0]}")
+    # 1. Entities (Top 18 for long-form commentary)
+    ent_list = extract_entities(
+        f"{summary}\n{script_text.split('## 参考文献')[0]}",
+        title=title,
+        max_entities=18,
+    )
     for name, cat, cnt in ent_list:
         eid = store.upsert_entity(name=name, category=cat, seen_at=published_at)
-        weight = 2.0 if cat == "policy" else (1.4 if cat in ("org", "region") else 1.1)
+        weight = 2.0 if cat == "policy" else (1.5 if cat in ("org", "proper", "person") else 1.1)
         store.link_episode_entity(ep_id, eid, weight=weight, mention_count=cnt)
 
     # 2. Claims / Predictions (sidecar overrides if provided, else deterministic extractor)
@@ -318,74 +451,218 @@ def ingest_commentary_episode(
     }
 
 
+def _brief_sort_key(path: Path) -> tuple[int, str]:
+    m = re.search(r"(\d+)", path.stem)
+    return (int(m.group(1)) if m else 999, path.name)
+
+
+def _infer_brief_episode_num(meta: dict[str, Any], ep_dir: Path, explicit: int | None) -> int | None:
+    if explicit is not None:
+        return int(explicit)
+    if meta.get("episode_num") is not None:
+        try:
+            return int(meta["episode_num"])
+        except (TypeError, ValueError):
+            pass
+    m = re.search(r"(?:yinxian|brief_ep|ep)(\d+)$", ep_dir.name, re.I)
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def _infer_brief_published_at(meta: dict[str, Any], pub_meta: dict[str, Any], script_data: dict[str, Any], ep_dir: Path) -> str:
+    for cand in (
+        pub_meta.get("published_at"),
+        pub_meta.get("date"),
+        meta.get("published_at"),
+        meta.get("created_at"),
+        meta.get("date"),
+    ):
+        s = str(cand or "").strip()
+        if len(s) >= 10 and re.match(r"20\d{2}-\d{2}-\d{2}", s):
+            return s[:10]
+    title_str = str(script_data.get("title") or meta.get("title") or "")
+    dm = re.search(r"(20\d{2})年(\d{1,2})月(\d{1,2})日", title_str)
+    if dm:
+        return f"{dm.group(1)}-{int(dm.group(2)):02d}-{int(dm.group(3)):02d}"
+    # Fallback to mtime of script.json or directory (read-only)
+    ref_p = ep_dir / "video" / "script.json"
+    if not ref_p.is_file():
+        ref_p = ep_dir
+    try:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(ref_p.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        return "2026-12-01"
+
+
 def ingest_brief_episode(
     store: ChannelMemoryStore,
     episode_dir: Path,
     *,
+    episode_num: int | None = None,
     bvid: str = "",
 ) -> dict[str, Any]:
-    """Ingest a 《引线简报》 Studio episode (`episode.json` + `briefs/*_brief.json`)."""
+    """Read-only item-level ingestion for a 《引线简报》 episode (`briefs/*_brief.json` + `video/script.json`).
+
+    Each news item is stored as an independent row in `episodes` (`show_type='jianbao'`,
+    `item_index=1..N`, `item_title=<news title>`, `parent_episode_key=<ep_dir.name>`)
+    so cross-episode recall and duplicate detection are never diluted by unrelated stories.
+    """
     ep_dir = Path(episode_dir)
     meta_p = ep_dir / "episode.json"
     if not meta_p.is_file():
         meta_p = ep_dir / "meta.json"
     meta = json.loads(meta_p.read_text(encoding="utf-8-sig")) if meta_p.is_file() else {}
-    ep_id = f"brief_{ep_dir.name}"
-    title = str(meta.get("title") or ep_dir.name).strip()
-    published_at = str(meta.get("created_at") or "2026-12-01")[:10]
+
+    pub_meta_p = ep_dir / "video" / "publish_pack" / "publish_meta.json"
+    pub_meta = json.loads(pub_meta_p.read_text(encoding="utf-8-sig")) if pub_meta_p.is_file() else {}
+
+    script_p = ep_dir / "video" / "script.json"
+    if not script_p.is_file():
+        script_p = ep_dir / "script.json"
+    script_data = json.loads(script_p.read_text(encoding="utf-8-sig")) if script_p.is_file() else {}
+
+    ep_num = _infer_brief_episode_num(meta, ep_dir, episode_num)
+    published_at = _infer_brief_published_at(meta, pub_meta, script_data, ep_dir)
+    final_bvid = (bvid or str(pub_meta.get("bvid") or meta.get("bvid") or "")).strip()
+
+    # Map chapter_id / topic_id -> spoken body lines from script.json (read-only enrichment)
+    chapter_lines_map: dict[str, list[str]] = {}
+    for ln in script_data.get("lines") or []:
+        if not isinstance(ln, dict):
+            continue
+        cid = str(ln.get("chapter_id") or "").strip()
+        txt = str(ln.get("text") or "").strip()
+        if cid and txt:
+            chapter_lines_map.setdefault(cid, []).append(txt)
 
     briefs_dir = ep_dir / "briefs"
-    topic_titles: list[str] = []
-    combined_text_parts: list[str] = [title]
-    if briefs_dir.is_dir():
-        for bp in sorted(briefs_dir.glob("*_brief.json")):
-            try:
-                raw = json.loads(bp.read_text(encoding="utf-8-sig"))
-            except Exception:
-                continue
-            t = str(raw.get("title") or "").strip()
-            if t:
-                topic_titles.append(t)
-                combined_text_parts.append(t)
-            for cl in raw.get("claims") or []:
+    brief_paths = sorted(briefs_dir.glob("*_brief.json"), key=_brief_sort_key) if briefs_dir.is_dir() else []
+
+    ingested_items: list[dict[str, Any]] = []
+    total_entities = 0
+
+    for idx, bp in enumerate(brief_paths, start=1):
+        try:
+            raw = json.loads(bp.read_text(encoding="utf-8-sig"))
+        except Exception:
+            continue
+        item_title = str(raw.get("title") or "").strip()
+        if not item_title:
+            continue
+        topic_id = str(raw.get("topic_id") or "").strip()
+        item_ep_id = f"jianbao_{ep_dir.name}_t{idx:02d}"
+
+        body_parts: list[str] = []
+        claim_statements: list[str] = []
+        for cl in raw.get("claims") or []:
+            if isinstance(cl, dict):
                 st = str(cl.get("statement") or "").strip()
                 if st:
-                    combined_text_parts.append(st)
+                    claim_statements.append(st)
+                    body_parts.append(st)
+        for extra_k in ("core_question", "opening_hook", "closing_synthesis", "depth_ammo_summary"):
+            val = str(raw.get(extra_k) or "").strip()
+            if val:
+                body_parts.append(val)
+        for ch_key in (topic_id, f"{ep_dir.name}_t{idx}", f"{ep_dir.name}_t{idx:02d}", f"t{idx}", f"t{idx:02d}"):
+            if ch_key and ch_key in chapter_lines_map:
+                body_parts.extend(chapter_lines_map[ch_key])
+                break
 
-    summary = "；".join(topic_titles[:7])
-    store.upsert_episode(
-        episode_id=ep_id,
-        show_type="brief",
-        episode_num=meta.get("episode_num"),
-        title=title,
-        published_at=published_at,
-        bvid=bvid or str(meta.get("bvid") or ""),
-        summary=summary,
-        source_dir=str(ep_dir),
-        clear_children=True,
-    )
+        item_body = "\n".join(body_parts)
+        item_summary = "；".join(claim_statements[:2])[:240] or (item_body[:240].replace("\n", " "))
 
-    combined = "\n".join(combined_text_parts)
-    for name, cat, cnt in extract_entities(combined):
-        eid = store.upsert_entity(name=name, category=cat, seen_at=published_at)
-        store.link_episode_entity(ep_id, eid, weight=1.2 if cat == "policy" else 1.0, mention_count=cnt)
-
-    for t in topic_titles[:7]:
-        store.add_claim_prediction(
-            episode_id=ep_id,
-            statement=t,
-            kind="judgment",
-            valid_at=published_at,
-            status="open",
+        store.upsert_episode(
+            episode_id=item_ep_id,
+            show_type="jianbao",
+            episode_num=ep_num,
+            item_index=idx,
+            item_title=item_title,
+            parent_episode_key=ep_dir.name,
+            title=item_title,
+            published_at=published_at,
+            bvid=final_bvid,
+            summary=item_summary,
+            source_dir=str(ep_dir),
+            clear_children=True,
         )
 
-    store.rebuild_fts_for_episode(ep_id)
-    ep = store.get_episode(ep_id) or {}
+        ent_list = extract_entities(item_body, title=item_title, max_entities=10)
+        for name, cat, cnt in ent_list:
+            eid = store.upsert_entity(name=name, category=cat, seen_at=published_at)
+            weight = 2.0 if cat == "policy" else (1.5 if cat in ("org", "proper", "person") else 1.1)
+            store.link_episode_entity(item_ep_id, eid, weight=weight, mention_count=cnt)
+        total_entities += len(ent_list)
+
+        # Store 1-2 open claims/watchpoints per item (prefer inquiry_points / closing_synthesis / title)
+        open_notes: list[str] = []
+        for iq in raw.get("inquiry_points") or []:
+            s = str(iq).strip()
+            if len(s) >= 8:
+                open_notes.append(s)
+        cs = str(raw.get("closing_synthesis") or "").strip()
+        if len(cs) >= 12:
+            open_notes.append(cs)
+        if not open_notes:
+            open_notes.append(item_title)
+        for note in open_notes[:2]:
+            store.add_claim_prediction(
+                episode_id=item_ep_id,
+                statement=note[:220],
+                kind="judgment",
+                valid_at=published_at,
+                status="open",
+            )
+
+        # Extract quantitative baseline metrics from item claims/body
+        seen_m: set[tuple[str, str]] = set()
+        for m in _METRIC_RE.finditer(f"{item_title}\n{item_body}"):
+            period = (m.group(1) or "").strip()
+            num_str = m.group(2)
+            unit = m.group(3)
+            raw_val = f"{num_str}{unit}"
+            ctx_left = f"{item_title}\n{item_body}"[max(0, m.start() - 16) : m.start()].strip()
+            ctx_left = re.sub(r"^.*[，。！？；：、\n]", "", ctx_left).strip()
+            mkey = (ctx_left or item_title[:16])[:24]
+            dedup = (mkey, raw_val)
+            if dedup in seen_m or len(seen_m) >= 3:
+                continue
+            seen_m.add(dedup)
+            store.add_metric(
+                episode_id=item_ep_id,
+                metric_key=mkey,
+                raw_value=raw_val,
+                value_num=_parse_float(num_str),
+                unit=unit,
+                entity_name=ent_list[0][0] if ent_list else "",
+                period_label=period,
+                valid_at=published_at,
+            )
+
+        store.rebuild_fts_for_episode(item_ep_id)
+        ingested_items.append(
+            {
+                "episode_id": item_ep_id,
+                "item_index": idx,
+                "item_title": item_title,
+                "entities_count": len(ent_list),
+                "entities": [e[0] for e in ent_list],
+            }
+        )
+
     return {
         "ok": True,
-        "episode_id": ep_id,
-        "show_type": "brief",
-        "title": title,
-        "topics_count": len(topic_titles),
-        "entities_count": len(ep.get("entities") or []),
+        "episode_id": ingested_items[0]["episode_id"] if len(ingested_items) == 1 else f"jianbao_{ep_dir.name}",
+        "show_type": "jianbao",
+        "parent_episode_key": ep_dir.name,
+        "episode_num": ep_num,
+        "published_at": published_at,
+        "bvid": final_bvid,
+        "topics_count": len(ingested_items),
+        "episode_ids": [it["episode_id"] for it in ingested_items],
+        "entities_count": total_entities,
+        "items": ingested_items,
     }
