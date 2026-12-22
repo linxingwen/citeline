@@ -39,12 +39,51 @@ def load_cards_spec(spec_path: Path) -> dict[str, Any]:
 def _card_asset_relpath(spec_entry: dict[str, Any]) -> str:
     ctype = str(spec_entry.get("type") or "").strip().lower()
     cid = str(spec_entry.get("id") or "").strip()
+    if ctype == "motion_clip":
+        src = str(spec_entry.get("src") or spec_entry.get("motion_clip") or f"motion/{cid}.mp4").strip()
+        return src.replace("\\", "/")
     if ctype == "custom_png":
         src = str(spec_entry.get("src") or "").strip()
         return src.replace("\\", "/")
     if ctype == "bar_chart":
         return str(spec_entry.get("out") or f"charts/{cid}.png").replace("\\", "/")
     return str(spec_entry.get("out") or f"cards/{cid}.png").replace("\\", "/")
+
+
+def _build_shot_entry(
+    from_s: int,
+    to_s: int,
+    card_entry: dict[str, Any],
+    focus: bool,
+) -> dict[str, Any]:
+    ctype = str(card_entry.get("type") or "").strip().lower()
+    rel_path = _card_asset_relpath(card_entry)
+    if ctype == "motion_clip":
+        shot: dict[str, Any] = {
+            "from_s": from_s,
+            "to_s": to_s,
+            "motion_clip": rel_path,
+            "stage_mode": str(card_entry.get("stage_mode") or "fullbleed"),
+            "focus": focus,
+        }
+        fallback_asset = str(card_entry.get("fallback_asset") or "").strip()
+        if fallback_asset:
+            shot["asset"] = fallback_asset.replace("\\", "/")
+        motion_kind = str(card_entry.get("motion_kind") or "").strip()
+        if motion_kind:
+            shot["motion_kind"] = motion_kind
+        return shot
+    shot = {
+        "from_s": from_s,
+        "to_s": to_s,
+        "asset": rel_path,
+        "focus": focus,
+    }
+    extra_clip = str(card_entry.get("motion_clip") or "").strip()
+    if extra_clip:
+        shot["motion_clip"] = extra_clip.replace("\\", "/")
+        shot["stage_mode"] = str(card_entry.get("stage_mode") or "fullbleed")
+    return shot
 
 
 def _resolve_card_map(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -128,26 +167,12 @@ def compile_storyboard_from_script(
             cur_focus = eff_focus
             cur_from = idx
         elif cid != cur_card or eff_focus != cur_focus:
-            shots.append(
-                {
-                    "from_s": cur_from,
-                    "to_s": idx - 1,
-                    "asset": _card_asset_relpath(card_map[cur_card]),
-                    "focus": cur_focus,
-                }
-            )
+            shots.append(_build_shot_entry(cur_from, idx - 1, card_map[cur_card], cur_focus))
             cur_card = cid
             cur_focus = eff_focus
             cur_from = idx
 
-    shots.append(
-        {
-            "from_s": cur_from,
-            "to_s": len(chunks),
-            "asset": _card_asset_relpath(card_map[cur_card]),
-            "focus": cur_focus,
-        }
-    )
+    shots.append(_build_shot_entry(cur_from, len(chunks), card_map[cur_card], cur_focus))
 
     warnings: list[str] = []
     for defined_id in card_map:
@@ -173,6 +198,9 @@ def compile_storyboard_from_script(
         "chapters": chapters,
         "shots": shots,
     }
+    raw_fps = meta.get("fps") if meta.get("fps") is not None else cards_spec.get("fps")
+    if raw_fps is not None:
+        storyboard["fps"] = int(raw_fps)
 
     if out_storyboard is not None:
         out_storyboard.parent.mkdir(parents=True, exist_ok=True)
@@ -216,14 +244,14 @@ def build_cards_from_spec(
         rel_path = _card_asset_relpath(entry)
         target_path = out_root / rel_path
 
-        if ctype == "custom_png":
+        if ctype in ("custom_png", "motion_clip"):
             cand = Path(rel_path) if Path(rel_path).is_absolute() else (src_root / rel_path)
             if not cand.is_file():
                 cand_out = out_root / rel_path
                 if cand_out.is_file():
                     cand = cand_out
                 else:
-                    raise FileNotFoundError(f"custom_png 源文件缺失（card_id='{cid}'）: {cand}")
+                    raise FileNotFoundError(f"{ctype} 源文件缺失（card_id='{cid}'）: {cand}")
             custom_checked.append(str(cand))
             continue
 

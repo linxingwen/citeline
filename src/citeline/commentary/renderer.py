@@ -1,10 +1,12 @@
-"""Generic 1080p30 dual-host commentary renderer (《引线观察》) driven by storyboard JSON/YAML.
+"""Generic 1080p30/1080p60 dual-host commentary renderer (《引线观察》) driven by storyboard JSON/YAML.
 
 Features:
 - Level-4 muted purple-gray 48px editorial grid (#7f7499 / #6d6287, overridable via config)
 - Dual permanent big-head round avatars (left/right, height-aligned, active glow / dim listener, clean name pill)
 - Focus Mode: dense charts (marked `focus: true` or filename starting with `chart`) glide smoothly
   to native 1560x796 (60.2% screen, 1.000x zero stretch) while avatars glide to compact lower corners
+- Optional fullscreen external motion MP4 clip slot (`motion_clip` / `stage_mode: "fullbleed"`) for Remotion scenes
+- Configurable `fps` (default 30 for preview/review, supports 60 for final master) with fps-scaled transitions
 - Restrained broadcast motion: 0.33s Focus Mode glide, 0.23s slide-up fade, 0.20s speaker light transition
 - 100% strict single-line broadcast subtitles + <0.18s micro-gap anti-flicker bridge
 - h264_nvenc encoding (auto fallback libx264) with ffmpeg stderr redirected to log file
@@ -298,6 +300,104 @@ def _fit_chapter_label(
     return ell, fnt, float(bb[2] - bb[0]), float(bb[3] - bb[1])
 
 
+def _resolve_fps(fps: int | None, sb: dict[str, Any], prof: dict[str, Any]) -> int:
+    """Resolve effective output FPS (explicit arg > storyboard > profile > default 30)."""
+    raw = fps
+    if raw is None:
+        raw = sb.get("fps")
+    if raw is None:
+        render_cfg = prof.get("render")
+        if isinstance(render_cfg, dict) and render_cfg.get("fps") is not None:
+            raw = render_cfg.get("fps")
+    if raw is None:
+        raw = prof.get("fps")
+    if raw is None:
+        return FPS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid fps value: {raw!r}") from exc
+    if val <= 0:
+        raise ValueError(f"fps must be a positive integer, got {val}")
+    return val
+
+
+class _MotionClipReader:
+    """Streaming ffmpeg decoder for fullscreen external motion MP4 clips (O(1) RAM at 1080p60)."""
+
+    def __init__(self, clip_path: Path, *, width: int = W, height: int = H, fps: int = FPS) -> None:
+        self.clip_path = Path(clip_path)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = int(fps)
+        self._frame_bytes = self.width * self.height * 3
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._last_frame: Image.Image | None = None
+        self._eof = False
+
+    def _start(self) -> None:
+        if self._proc is not None or self._eof:
+            return
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(self.clip_path),
+            "-vf",
+            (
+                f"fps={self.fps},"
+                f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+                f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2"
+            ),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def read_frame(self) -> Image.Image | None:
+        if self._eof:
+            return self._last_frame
+        self._start()
+        if self._proc is None or self._proc.stdout is None:
+            self._eof = True
+            return self._last_frame
+        try:
+            chunk = self._proc.stdout.read(self._frame_bytes)
+        except Exception:
+            chunk = b""
+        if len(chunk) < self._frame_bytes:
+            self._eof = True
+            self.close()
+            return self._last_frame
+        self._last_frame = Image.frombytes("RGB", (self.width, self.height), chunk).convert("RGBA")
+        return self._last_frame
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def render_commentary_episode(
     *,
     episode_dir: Path,
@@ -310,6 +410,7 @@ def render_commentary_episode(
     duration_sec: float | None = None,
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
     skip_approval_check: bool = False,
+    fps: int | None = None,
 ) -> Path:
     """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
     if not skip_approval_check and duration_sec is None and resolve_episode_script_path(episode_dir) is not None:
@@ -317,6 +418,7 @@ def render_commentary_episode(
     prof = load_commentary_profile(profile_path)
     sb_path = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
+    eff_fps = _resolve_fps(fps, sb, prof)
 
     m_path = manifest_path or (episode_dir / sb.get("manifest", "audio/vo_manifest.json"))
     if not m_path.is_file():
@@ -345,7 +447,7 @@ def render_commentary_episode(
         for k, default_rgb in DEFAULT_PALETTE.items()
     }
 
-    # Resolve shot bindings
+    # Resolve shot bindings (supports standard studio/focus cards and fullscreen `motion_clip` MP4 slots)
     shots = sb["shots"]
     for s in sentences:
         m = re.match(r"S(\d+)", s.get("tts_group", ""))
@@ -355,11 +457,32 @@ def render_commentary_episode(
             if int(sh["from_s"]) <= snum <= int(sh["to_s"]):
                 matched = sh
                 break
-        asset_p = Path(matched["asset"])
-        if not asset_p.is_absolute():
-            asset_p = episode_dir / asset_p
-        s["asset_path"] = str(asset_p)
-        s["focus_mode"] = bool(matched.get("focus", asset_p.name.startswith("chart")))
+        raw_asset = str(matched.get("asset") or "").strip()
+        if raw_asset:
+            asset_p = Path(raw_asset)
+            if not asset_p.is_absolute():
+                asset_p = episode_dir / asset_p
+            s["asset_path"] = str(asset_p)
+            default_focus = asset_p.name.startswith("chart")
+        else:
+            s["asset_path"] = ""
+            default_focus = False
+
+        raw_clip = str(matched.get("motion_clip") or "").strip()
+        if raw_clip:
+            clip_p = Path(raw_clip)
+            if not clip_p.is_absolute():
+                clip_p = episode_dir / clip_p
+            if not clip_p.is_file() and not s["asset_path"]:
+                raise FileNotFoundError(f"motion_clip not found: {clip_p}")
+            s["motion_clip_path"] = str(clip_p)
+        else:
+            s["motion_clip_path"] = ""
+
+        s["stage_mode"] = str(matched.get("stage_mode") or ("fullbleed" if s["motion_clip_path"] else "studio")).strip().lower()
+        s["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
+        s["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
+        s["focus_mode"] = bool(matched.get("focus", default_focus))
 
     # Chapter spans
     chapters_cfg = sb.get("chapters") or [{"id": 1, "label": "正文", "turns": [1]}]
@@ -482,7 +605,7 @@ def render_commentary_episode(
                     "-i",
                     path_str,
                     "-vf",
-                    f"fps={FPS},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+                    f"fps={eff_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
                     "-f",
                     "rawvideo",
                     "-pix_fmt",
@@ -494,7 +617,7 @@ def render_commentary_episode(
             )
             assert proc.stdout is not None
             frame_bytes = w * h * 3
-            max_frames = FPS * 12  # cap safety at 12s per motion card
+            max_frames = eff_fps * 12  # cap safety at 12s per motion card
             while len(frames) < max_frames:
                 chunk = proc.stdout.read(frame_bytes)
                 if len(chunk) < frame_bytes:
@@ -599,12 +722,17 @@ def render_commentary_episode(
 
     end_sec = min(full_duration, start_sec + duration_sec) if duration_sec else full_duration
     clip_dur = max(0.5, end_sec - start_sec)
-    start_f = int(round(start_sec * FPS))
-    total_frames = int(round(clip_dur * FPS))
+    start_f = int(round(start_sec * eff_fps))
+    total_frames = int(round(clip_dur * eff_fps))
+    fps_scale = eff_fps / float(FPS)
+    focus_frames = max(1, int(round(10 * fps_scale)))
+    card_frames = max(1, int(round(7 * fps_scale)))
+    spk_frames = max(1, int(round(6 * fps_scale)))
+    grow_frames = max(1, int(round(21 * fps_scale)))
     encoder = "h264_nvenc" if _has_nvenc() else "libx264"
 
     cmd = [
-        "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
+        "ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(eff_fps),
         "-i", "pipe:0", "-ss", f"{start_sec:.3f}", "-t", f"{clip_dur:.3f}", "-i", str(eff_audio_path),
         "-c:v", encoder,
     ]
@@ -626,6 +754,8 @@ def render_commentary_episode(
 
     last_key: tuple[Any, ...] | None = None
     last_bytes = b""
+    active_clip_path: str | None = None
+    active_clip_reader: _MotionClipReader | None = None
 
     with log_path.open("w", encoding="utf-8") as logf:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=logf)
@@ -633,7 +763,7 @@ def render_commentary_episode(
         try:
             for rel_f in range(total_frames):
                 f_idx = start_f + rel_f
-                t = f_idx / FPS
+                t = f_idx / eff_fps
                 while sent_idx + 1 < n_sent and t >= float(sentences[sent_idx]["b"]):
                     sent_idx += 1
                 cur = sentences[sent_idx]
@@ -642,6 +772,33 @@ def render_commentary_episode(
                 sub_text = cur["text"] if (float(cur["a"]) <= t < bridge_b) else ""
                 cid = cur["chapter_id"]
                 cur_asset, cur_spk, cur_focus = cur["asset_path"], cur["speaker"], cur["focus_mode"]
+                cur_clip = cur.get("motion_clip_path") or ""
+
+                # Fullscreen external motion MP4 clip slot (fullbleed Remotion scene)
+                if cur_clip and Path(cur_clip).is_file():
+                    if cur_clip != active_clip_path:
+                        if active_clip_reader is not None:
+                            active_clip_reader.close()
+                        active_clip_reader = _MotionClipReader(Path(cur_clip), width=W, height=H, fps=eff_fps)
+                        active_clip_path = cur_clip
+                    assert active_clip_reader is not None
+                    clip_frame = active_clip_reader.read_frame()
+                    if clip_frame is not None:
+                        last_key = None
+                        last_spk = cur_spk
+                        prev_spk = cur_spk
+                        canvas = clip_frame.copy()
+                        if cur.get("overlay_subtitles", True):
+                            _draw_sub(canvas, sub_text)
+                        if cur.get("overlay_chapters", True):
+                            _draw_chapters(canvas, cid, t)
+                        last_bytes = canvas.convert("RGB").tobytes()
+                        proc.stdin.write(last_bytes)
+                        continue
+                elif active_clip_reader is not None:
+                    active_clip_reader.close()
+                    active_clip_reader = None
+                    active_clip_path = None
 
                 if cur_asset != last_asset:
                     prev_asset, prev_focus, asset_change_f = last_asset, last_focus, f_idx
@@ -650,11 +807,11 @@ def render_commentary_episode(
                     prev_spk, spk_change_f, last_spk = last_spk, f_idx, cur_spk
 
                 ae, se = f_idx - asset_change_f, f_idx - spk_change_f
-                in_focus = (prev_focus != cur_focus) and (0 <= ae < 10)
-                in_card = (prev_asset is not None) and (0 <= ae < 7)
-                in_spk = (prev_spk != cur_spk) and (0 <= se < 6)
+                in_focus = (prev_focus != cur_focus) and (0 <= ae < focus_frames)
+                in_card = (prev_asset is not None) and bool(prev_asset) and (0 <= ae < card_frames)
+                in_spk = (prev_spk != cur_spk) and (0 <= se < spk_frames)
                 aname = Path(cur_asset).name
-                in_grow = (aname in builders) and (0 <= ae < 21)
+                in_grow = (aname in builders) and (0 <= ae < grow_frames)
                 is_motion_mp4 = cur_asset.lower().endswith(".mp4")
                 mframes_len = len(_get_motion_frames(cur_asset, cur_focus)) if is_motion_mp4 else 0
                 in_motion = is_motion_mp4 and (0 <= ae < mframes_len)
@@ -676,17 +833,17 @@ def render_commentary_episode(
 
                 last_key = None
                 if in_focus:
-                    canvas = Image.blend(host_bases[(cur_spk, prev_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((ae + 1) / 10))
+                    canvas = Image.blend(host_bases[(cur_spk, prev_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((ae + 1) / focus_frames))
                 elif in_spk:
-                    canvas = Image.blend(host_bases[(prev_spk, cur_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((se + 1) / 6))
+                    canvas = Image.blend(host_bases[(prev_spk, cur_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((se + 1) / spk_frames))
                 else:
                     canvas = host_bases[(cur_spk, cur_focus)].copy()
 
                 cx, cy = (180, 56) if cur_focus else (330, 96)
                 cw, ch = (1560, 796) if cur_focus else (1260, 708)
-                card_im = _round_card_image(builders[aname]((ae + 1) / 21), cw, ch) if in_grow else _get_card(cur_asset, cur_focus, rel_frame=ae)
+                card_im = _round_card_image(builders[aname]((ae + 1) / grow_frames), cw, ch) if in_grow else _get_card(cur_asset, cur_focus, rel_frame=ae)
                 if in_card and prev_asset:
-                    tp = _ease_out((ae + 1) / 7)
+                    tp = _ease_out((ae + 1) / card_frames)
                     if prev_focus == cur_focus:
                         canvas.alpha_composite(_get_card(prev_asset, prev_focus), (cx, cy))
                     dy = int((1.0 - tp) * 16)
@@ -702,6 +859,8 @@ def render_commentary_episode(
                 last_bytes = canvas.convert("RGB").tobytes()
                 proc.stdin.write(last_bytes)
         finally:
+            if active_clip_reader is not None:
+                active_clip_reader.close()
             proc.stdin.close()
         ret = proc.wait()
     if tmp_norm_audio is not None:
@@ -716,7 +875,7 @@ def render_commentary_episode(
         if loud is not None:
             audit_p = target_out.parent / "render_audit.json"
             audit_p.write_text(
-                json.dumps({"video": str(target_out), "loudness_audit": loud}, ensure_ascii=False, indent=2),
+                json.dumps({"video": str(target_out), "fps": eff_fps, "loudness_audit": loud}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
     except Exception:

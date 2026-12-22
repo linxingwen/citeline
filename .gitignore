@@ -30,6 +30,8 @@ venv/
 dist/
 build/
 *.egg-info/
+motion_studio/node_modules/
+motion_studio/out/
 
 # === IDE 与系统文件 ===
 .DS_Store

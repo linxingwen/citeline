@@ -158,11 +158,12 @@ def audit_storyboard_rhythm(
     # Merge consecutive identical assets into visual runs
     runs: list[dict[str, Any]] = []
     for item in storyboard_items:
-        asset = str(item.get("asset_path") or item.get("asset") or item.get("card") or "")
+        motion_clip = str(item.get("motion_clip") or "")
+        asset = str(item.get("asset_path") or item.get("asset") or item.get("card") or motion_clip or "")
         a = float(item.get("a", item.get("start", 0.0)))
         b = float(item.get("b", item.get("end", a)))
         cid = item.get("chapter_id", 0)
-        is_motion = asset.lower().endswith(".mp4") or bool(item.get("motion"))
+        is_motion = asset.lower().endswith(".mp4") or bool(motion_clip) or bool(item.get("motion"))
         if runs and runs[-1]["asset"] == asset and runs[-1]["chapter_id"] == cid:
             runs[-1]["b"] = max(runs[-1]["b"], b)
         else:
@@ -273,6 +274,17 @@ def audit_rendered_video(video_path: Path) -> dict[str, Any]:
             meta["width"] = int(vs.get("width") or 0)
             meta["height"] = int(vs.get("height") or 0)
             meta["video_codec"] = vs.get("codec_name")
+            rfr = str(vs.get("r_frame_rate") or "").strip()
+            if rfr:
+                try:
+                    if "/" in rfr:
+                        num, den = rfr.split("/", 1)
+                        if float(den) > 0:
+                            meta["fps"] = round(float(num) / float(den), 2)
+                    else:
+                        meta["fps"] = round(float(rfr), 2)
+                except ValueError:
+                    pass
             if (meta["width"], meta["height"]) != (1920, 1080):
                 issues.append(f"unexpected_resolution={meta['width']}x{meta['height']}")
         if not a_streams:
