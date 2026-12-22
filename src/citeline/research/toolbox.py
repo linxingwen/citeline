@@ -18,6 +18,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from citeline.research.evidence_gap import audit_episode_evidence_gaps
+
 OFFICIAL_DATA_DOMAINS: tuple[str, ...] = (
     "gov.cn",
     "mof.gov.cn",
@@ -308,6 +310,17 @@ def _cli(argv: list[str] | None = None) -> int:
     p_c.add_argument("--spec", required=True, help="Path to JSON spec file")
     p_c.add_argument("--out", required=True, help="Output PNG path")
 
+    p_eg = sub.add_parser(
+        "evidence-gap",
+        help="Scan research_brief.md + verified_facts.json and output a compact 《证据缺口清单》",
+    )
+    p_eg.add_argument("--episode-dir", default=None, help="Episode directory containing research_brief.md & verified_facts.json")
+    p_eg.add_argument("--brief", default=None, help="Explicit path to research_brief.md")
+    p_eg.add_argument("--facts", default=None, help="Explicit path to verified_facts.json")
+    p_eg.add_argument("--format", choices=["markdown", "json"], default="markdown", help="Output format")
+    p_eg.add_argument("--out", default=None, help="Optional output file path")
+    p_eg.add_argument("--strict", action="store_true", help="Exit with code 2 when any FAIL gap is found")
+
     args = parser.parse_args(argv)
     if args.cmd == "queries":
         print(json.dumps(build_research_query_matrix(args.topic, args.keywords), ensure_ascii=False, indent=2))
@@ -327,6 +340,25 @@ def _cli(argv: list[str] | None = None) -> int:
         out = render_broadcast_chart(spec, args.out)
         print(json.dumps({"chart_path": str(out)}, ensure_ascii=False))
         return 0
+    if args.cmd == "evidence-gap":
+        if not args.episode_dir and not args.brief:
+            parser.error("evidence-gap requires --episode-dir or --brief")
+        report = audit_episode_evidence_gaps(
+            episode_dir=args.episode_dir,
+            brief_path=args.brief,
+            facts_path=args.facts,
+        )
+        rendered = (
+            json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+            if args.format == "json"
+            else report.to_markdown()
+        )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+        print(rendered)
+        return 2 if (args.strict and not report.passed) else 0
     return 1
 
 
