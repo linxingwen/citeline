@@ -11,6 +11,8 @@ description: >
 
 # 《引线观察》（大维 × 小夏）全栈调研与双人社论 SOP
 
+> **选品准则（SSOT）**：动笔选品与双题并置前，先按 [docs/editorial_selection_principles.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/editorial_selection_principles.md) 执行一票否决与 7 条硬尺子评估（7–21 天发酵窗口，不追 24 小时快讯）。
+
 ## 1. 核心分析范式（4 把刀）
 不预设教条、不靠煽情换认同，把公共事件还原为可拆解、可验算的社会系统问题：
 1. **政治经济学**：看清生产力阶段与成本/收益分配格局——成本被谁转嫁给了谁？
@@ -41,6 +43,7 @@ description: >
 ---
 
 ## 2.5 动笔前思考协议（仅限内部底稿，严禁照搬进口播）
+> **论证与叙事结构（SSOT）**：完整方法（问题树/MECE、证据层级、过程追踪、钢人反驳、四幕反论文弧线、10 条动笔前门禁与升级版 `research_brief.md` 模板）见 [docs/commentary_argument_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_argument_guide.md)。
 1. **ACH 竞争性假设证伪**：列 4–5 个对立假设，用一手硬事实做证伪淘汰，仅锁定幸存的 1–2 个主矛盾占全篇 60%–70% 篇幅。
 2. **因果链与辩证推进**：顺着主矛盾拆解上游考核/利益如何锁死系统，寻找低成本高杠杆干预点，不做和稀泥式“各打五十大板”。
 3. **事前验尸（Pre-Mortem）**：每条改良建议先假设“一年后彻底失败最可能死在哪”，提前堵死合规、反向作弊与地方财力死穴；无真实抽样时禁用“网上呼声最高”等伪量化词。
@@ -48,6 +51,8 @@ description: >
 ---
 
 ## 3. 《引线观察》双人单核文稿规范（L3–L4 对标《睡前消息》）
+
+> **口播写稿与听觉清晰度（SSOT）**：单主干右分支、数字尺度翻译、90 秒注意力重置与 `fact_gate` 口播 `STYLE WARN` 细则见 [docs/commentary_spoken_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_spoken_guide.md)。
 
 - **节目名称与体量**：**《引线观察》**（开场“各位观众好，欢迎收看《引线观察》”，结尾“本期《引线观察》就到这里，我们下期见”）；单主深题 **5,000–7,500 字（12–18 分钟）**，全期 **12–18 轮**，按题材自然组织结构。
 - **85:15 单核主讲结构**：
@@ -65,7 +70,9 @@ description: >
 
 > **最高红线**：① **事实错误 = 0，逻辑错误 = 0**；② **未经用户明确授权严禁启动配音或渲染**（获批后运行 `citeline commentary approve --episode-dir <dir> --approval-stage script` 写入 SHA-256 审批锁）。
 
-0. **步骤零（跨期记忆召回）**：先跑 `citeline memory recall --query "<选题>" --out <dir>/callback_brief.md`；确有前后对照价值时口播克制带过 1 句，往期 BV 挂入简介底部。
+0. **步骤零（高信号待选池 + 跨期记忆召回）**：
+   - 若尚未确定选题，先跑确定性粗筛导出 40 条待选池：` .venv\Scripts\python.exe -m citeline shortlist --sources config/sources.editorial.example.yaml --data-dir data/brief_live --track deep_dive --export-editor-pool data/brief_live/editor_pool.md`（若当日已采集可去掉 `--sources` 并加 `--no-auto-start`）；主模型按 `docs/editorial_selection_principles.md` 的 7 条硬尺子给出 2–3 组单题或双题并置提案供拍板。
+   - 定题后先跑 `citeline memory recall --query "<选题>" --out <dir>/callback_brief.md`；确有前后对照价值时口播克制带过 1 句，往期 BV 挂入简介底部。
 1. **步骤一（6 维采集与算账）**：完成情报采集 + Python 验算与图表，暂不动笔。
 2. **步骤二（底稿预审 + 制片人定调停顿门）**：完成 `research_brief.md` 后派 1 个只读 `research` 子智能体核查分母口径与逻辑漏洞；通过后**显式停顿**，汇报核心事实与矛盾点，由制片人拍板结构与取舍再动笔。
 3. **步骤三（单核起草 + 文章级直达 URL）**：起草 `script_final.md`，关键数字与法条带连续角标（`[1]`、`[2]`…），`verified_facts.json` 与文末参考文献必须提供文章级直达 URL（严禁域名首页）。
@@ -74,7 +81,7 @@ description: >
    - 派 1 个只读新闻主编子智能体审校；保留 `script_final.md` 不覆盖，在副本 `script_final_deai.md` 局部去 AI 味并附《原句 → 病灶 → 改写》表；
    - 复跑 `fact_gate.py`（`fail_count == 0`）并导出 `handoff/01_script_review.md`（含高危读音与跨期套语 Top 10），预留制片人人工润色节点后再签锁。
 5. **步骤五（一键发布包 + 记忆库沉淀）**：
-   - 渲染完成后自动生成 `publish_pack/publish_ready.md`（7 区块一键复制发布包：3 个备选标题/分区/标签/简介/置顶评论/动态/交付资产与补录命令），**结案回复中必须直接展示核心可复制文案**；
+   - 渲染完成后自动生成 `publish_pack/publish_ready.md`（7 区块一键复制发布包：3 个备选标题/分区/标签/简介/置顶评论/动态/交付资产与补录命令；标题、封面、简介与置顶评论准则见 [docs/commentary_packaging_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_packaging_guide.md)），**结案回复中必须直接展示核心可复制文案**；
    - 拿到真实 BV 号后执行 `citeline memory ingest --episode-dir <dir> --show guancha --episode-num <N> --bvid <BV...>`（或 `set-bvid` 补录），配合 `memory resolve` 与 `memory stats` 闭环。
 
 ---
@@ -85,6 +92,7 @@ description: >
 - **视觉基线**：4 档沉稳紫灰 48px 网格（`#7f7499` / `#6d6287`）；角标放左上角、**右上角 100% 留白避让 B 站水印**；底部真实时间轴进度条；左小夏 / 右大维圆框常驻，名牌极简只写 `小夏` / `大维`。
 - **锚点驱动分镜**：定稿中用独占行注释 `<!-- CHAPTER: ... -->` 与 `<!-- CARD: card_id [focus=true|false] -->` 标切点（须在 `commentary approve` 签锁前写入）；在 `cards_spec.yaml` 定义图卡后跑 `citeline commentary build-assets --episode-dir <dir>`。
 - **双规格画布与克制动效**：常规卡 `1920×1080` 贴合居中 `1260×708`；密集数据/机制图 Focus Mode 平滑放大至 `1560×796`（**原生 1:1 像素绘制，严禁拉扁**），头像缩至左下/右下角；保留 Focus 缩放、柱图生长、轻上浮切卡、发言态切换 4 种克制动效。
+- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md)——默认锁定 `brand_purple` 沉稳紫灰演播室色系（预留多主题拓展）；执行 **「预演 `1080p30` → 终版 `1080p60`」**、去冗余原则（画面不是字幕）、纯干声友好（禁用慢推图表）；优先使用 `doc_scroll_highlight`、`progressive_ledger`、`timeline_progression`、`flow_diagram` 四大连续插值积木（独立工坊位于 `data/motion_studio/`，零额外 LLM 额度）。
 
 ### 5.2 去播客化节奏与真图索引红绿灯
 - **切卡节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡），多要点总表拆为递进式多卡，单卡只留 1 个核心数字 / 红线原句 / 结构图；纯文字 PPT 卡（`dark_chapter` / `two_col_contrast`）占比 **≤30%**，常规自制卡 `≤35` 字、零套娃。

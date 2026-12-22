@@ -3,8 +3,10 @@
 Audits every storyboard card (standard 1920x1080 or native Focus Mode 1560x796) for:
 1. Exact resolution & zero aspect-ratio distortion
 2. Zero edge-clipping (safe margins free of truncated text/foreground strokes)
-3. Effective content occupancy ratio (dark_title >= 28%, editorial >= 68%, dense_chart >= 75%)
-4. WCAG text luminance contrast (>= 7.0:1 broadcast gold standard)
+3. Effective content occupancy ratio (dark_title >= 18%, editorial >= 68%, dense_chart >= 75%)
+4. WCAG 2.1 text luminance contrast (>= 7.0:1 broadcast AAA gold standard)
+5. Non-breaking advisory diagnostics: pixel-level ink density / whitespace sanity (Tufte Data-Ink)
+   and top-right Bilibili watermark safe-zone clearance on 1920x1080 cards.
 """
 from __future__ import annotations
 
@@ -60,6 +62,17 @@ def audit_card(path: Path, *, is_dense_chart: bool = False) -> dict[str, Any]:
     else:
         occ_area = 0.0
 
+    # Pixel-level foreground ink density & whitespace ratio (Tufte Data-Ink / clutter diagnostic)
+    ink_density = float(fg_mask.mean()) if fg_mask.size > 0 else 0.0
+    whitespace_ratio = 1.0 - ink_density
+
+    # Top-right watermark safe-zone diagnostic (top 8% height x right 12% width on full 1920x1080 cards)
+    tr_h = max(1, int(h * 0.08) - 8)
+    tr_x = int(w * 0.88)
+    tr_region = fg_mask[:tr_h, tr_x:]
+    tr_ink_pct = float(tr_region.mean()) * 100.0 if tr_region.size > 0 else 0.0
+    top_right_clear = tr_ink_pct < 2.0
+
     bg_lum = rel_luminance(tuple(float(v) for v in bg_rgb))
     is_dark_title = bg_lum < 0.15
     fg_pixels = arr[8 : h - 4, :][fg_mask]
@@ -71,6 +84,10 @@ def audit_card(path: Path, *, is_dense_chart: bool = False) -> dict[str, Any]:
         contrast = wcag_contrast(tuple(float(v) for v in bg_rgb), ink_rgb)
     else:
         contrast = 1.0
+
+    contrast_grade = (
+        "AAA" if contrast >= 7.0 else ("AA" if contrast >= 4.5 else ("AA_large" if contrast >= 3.0 else "fail"))
+    )
 
     allowed_sizes = FOCUS_CHART_SIZES if is_dense_chart else STANDARD_SIZES
     min_occ = 0.75 if is_dense_chart else (0.18 if is_dark_title else 0.68)
@@ -86,15 +103,29 @@ def audit_card(path: Path, *, is_dense_chart: bool = False) -> dict[str, Any]:
     if contrast < 7.0:
         issues.append(f"low_contrast={contrast:.1f}:1 < 7.0:1")
 
+    # Non-breaking advisory warnings (never alter `passed` or loosen hard gates)
+    warnings: list[str] = []
+    if ink_density > 0.65:
+        warnings.append(f"high_ink_density={ink_density*100:.1f}% (whitespace={whitespace_ratio*100:.1f}%)")
+    if occ_area >= min_occ and ink_density < 0.01:
+        warnings.append(f"sparse_ink={ink_density*100:.2f}% despite occupancy={occ_area*100:.1f}%")
+    if (w, h) == (1920, 1080) and not top_right_clear:
+        warnings.append(f"top_right_watermark_zone_ink={tr_ink_pct:.1f}%")
+
     return {
         "file": path.name,
         "size": f"{w}x{h}",
         "type": card_type,
         "occupancy_pct": round(occ_area * 100, 1),
+        "ink_density_pct": round(ink_density * 100, 1),
+        "whitespace_pct": round(whitespace_ratio * 100, 1),
         "contrast": round(contrast, 2),
+        "contrast_grade": contrast_grade,
         "edge_clipped": bool(clipped),
+        "top_right_clear": bool(top_right_clear),
         "passed": len(issues) == 0,
         "issues": issues,
+        "warnings": warnings,
     }
 
 
@@ -291,13 +322,21 @@ def run_visual_gate(
 
     results = [audit_card(p, is_dense_chart=is_dense) for p, is_dense in targets]
     fails = [r for r in results if not r["passed"]]
+    warned = [r for r in results if r.get("warnings")]
     dense_rows = [r for r in results if r["type"] == "dense_chart"]
     report: dict[str, Any] = {
         "total_cards": len(results),
         "passed_count": len(results) - len(fails),
         "fail_count": len(fails),
+        "warning_count": len(warned),
         "avg_dense_chart_occupancy_pct": round(
             sum(r["occupancy_pct"] for r in dense_rows) / max(1, len(dense_rows)), 1
+        ),
+        "avg_ink_density_pct": round(
+            sum(r["ink_density_pct"] for r in results) / max(1, len(results)), 1
+        ),
+        "avg_whitespace_pct": round(
+            sum(r["whitespace_pct"] for r in results) / max(1, len(results)), 1
         ),
         "min_contrast": min((r["contrast"] for r in results), default=0.0),
         "fails": fails,

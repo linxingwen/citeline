@@ -87,6 +87,52 @@ AI_CLICHE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # Chinese double-quoted spans
 QUOTE_RE = re.compile(r"“([^”]+)”")
 
+# Spoken-clarity STYLE WARN helpers (non-blocking, low false positive)
+_REFERENCES_HEADING_RE = re.compile(r"^\s*#{1,6}\s*(?:参考(?:文献|资料|来源)|References)\b", re.IGNORECASE)
+_SPEAKER_PREFIX_RE = re.compile(r"^\s*\*{0,2}(?:大维|小夏)\*{0,2}[：:]\s*")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_CITATION_TAG_RE = re.compile(r"\[\d+\]")
+_CLAUSE_SPLIT_RE = re.compile(r"[，。！？；：、…\n,.;:!?—]+")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？\n]+")
+_SPOKEN_PAREN_RE = re.compile(r"（([^（）\n]{6,})）")
+_DATE_OR_ORDINAL_UNITS: frozenset[str] = frozenset({"年", "月", "日", "号令", "号", "条"})
+
+SPOKEN_MAX_UNPUNCTUATED_CLAUSE_CHARS = 38
+SPOKEN_MAX_NUMBERS_PER_SENTENCE = 3
+
+
+def _iter_spoken_lines(script_text: str) -> list[tuple[int, str]]:
+    """Return (body_line_no, cleaned_spoken_line) pairs for spoken-clarity checks.
+
+    Mirrors body_lines numbering while skipping headings, blockquotes, HTML comments,
+    markdown tables/rules, URL-only/bibliography lines, and everything under a
+    References heading.
+    """
+    spoken: list[tuple[int, str]] = []
+    body_line_no = 0
+    in_references = False
+    for raw_ln in script_text.splitlines():
+        stripped = raw_ln.strip()
+        if _REFERENCES_HEADING_RE.match(stripped):
+            in_references = True
+            continue
+        if stripped.startswith("#") or stripped.startswith(">"):
+            continue
+        body_line_no += 1
+        if in_references or not stripped:
+            continue
+        if stripped.startswith("<!--") or stripped.startswith("---") or stripped.startswith("|"):
+            continue
+        if "http://" in stripped or "https://" in stripped:
+            continue
+        cleaned = _SPEAKER_PREFIX_RE.sub("", stripped)
+        cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+        cleaned = _CITATION_TAG_RE.sub("", cleaned)
+        cleaned = cleaned.replace("**", "").strip()
+        if cleaned:
+            spoken.append((body_line_no, cleaned))
+    return spoken
+
 # Safe AST evaluator for arithmetic assertions
 _SAFE_BINOPS: dict[type[ast.AST], Any] = {
     ast.Add: operator.add,
@@ -449,6 +495,55 @@ def run_fact_gate(
                     turn_body.strip()[:48].replace("\n", " "),
                 )
             )
+
+    # 5f–5h. Spoken-clarity checks ("Writing for the Ear", WARN only, low false positive)
+    for line_no, spoken_ln in _iter_spoken_lines(script_text):
+        # Strip verbatim quotes for clause-length & parenthetical checks so required legal quotes do not false-positive
+        non_quote_ln = QUOTE_RE.sub("", spoken_ln)
+
+        # 5f. Overly long unpunctuated spoken clause (>= 38 chars without any pause punctuation)
+        for seg in _CLAUSE_SPLIT_RE.split(non_quote_ln):
+            compact = re.sub(r"\s+", "", seg)
+            if len(compact) >= SPOKEN_MAX_UNPUNCTUATED_CLAUSE_CHARS:
+                issues.append(
+                    GateIssue(
+                        "WARN",
+                        "STYLE",
+                        f"L{line_no} 检测到超长无停顿分句（{len(compact)} 字，建议单分句 ≤ 28–35 字），口播易断气且加重听觉记忆负担，请拆成短句或补停顿标点",
+                        compact[:48],
+                    )
+                )
+
+        # 5g. Print-style parenthetical aside in spoken prose (>= 6 chars inside Chinese parentheses)
+        for pm in _SPOKEN_PAREN_RE.finditer(non_quote_ln):
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"L{line_no} 检测到书面括号插话：`{pm.group(0)}`（听众无法“听见”括号，建议拆成独立短句直说）",
+                    pm.group(0)[:48],
+                )
+            )
+
+        # 5h. Dense raw statistical numbers in a single sentence (>= 4 non-date/non-ordinal metrics)
+        for sent in _SENTENCE_SPLIT_RE.split(spoken_ln):
+            sent = sent.strip()
+            if not sent:
+                continue
+            metric_tokens = [
+                f"{m.group(1)}{m.group(2)}"
+                for m in NUMBER_WITH_UNIT_RE.finditer(sent)
+                if m.group(2) not in _DATE_OR_ORDINAL_UNITS
+            ]
+            if len(metric_tokens) > SPOKEN_MAX_NUMBERS_PER_SENTENCE:
+                issues.append(
+                    GateIssue(
+                        "WARN",
+                        "STYLE",
+                        f"L{line_no} 单句内连续堆砌 {len(metric_tokens)} 个统计数字（{'、'.join(metric_tokens[:5])}），超出听觉工作记忆负荷，建议拆句或保留 1–2 个核心数、其余移交视觉图卡",
+                        sent[:48],
+                    )
+                )
 
     passed = all(i.severity != "FAIL" for i in issues)
     return GateReport(

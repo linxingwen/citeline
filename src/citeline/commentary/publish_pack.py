@@ -107,17 +107,92 @@ _COMMENTARY_DOMAIN_TAGS: tuple[tuple[str, str], ...] = (
 )
 
 
+_CLICKBAIT_PATTERNS: tuple[str, ...] = (
+    "震惊",
+    "突发",
+    "全网怒了",
+    "彻底凉了",
+    "细思极恐",
+    "真相曝光",
+    "万万没想到",
+    "不转不是",
+    "炸锅",
+    "看哭了",
+    "泪目",
+    "居然",
+)
+
+_BUREAUCRATIC_PATTERNS: tuple[str, ...] = (
+    r"关于.+的通知",
+    r"工作综述",
+    r"相关问题研究",
+    r"全面贯彻落实",
+    r"运行总体平稳",
+)
+
+_DOUBLE_PUNCT_TOKENS: tuple[str, ...] = ("？：", "：：", "？！", "！？", "，，", "。。")
+
+
+def _sanitize_title_text(text: str) -> str:
+    """Normalize whitespace and collapse malformed double punctuation without altering core meaning."""
+    import re
+
+    s = re.sub(r"\s+", " ", (text or "").strip())
+    s = re.sub(r"^《[^》]+》\s*", "", s).strip()
+    s = re.sub(r"[？?]\s*[：:]", "：", s)
+    s = re.sub(r"[：:]\s*[：:]", "：", s)
+    s = re.sub(r"[？?]\s*[！!]|[！!]\s*[？?]", "？", s)
+    s = re.sub(r"[，,]{2,}", "，", s)
+    s = re.sub(r"。{2,}", "。", s)
+    return s.strip()
+
+
+def _fit_stem_with_suffix(stem: str, suffix: str, *, max_chars: int = 45) -> str:
+    """Fit ``stem + suffix`` within ``max_chars`` without mid-particle chops or dangling punctuation."""
+    cand = f"{stem}{suffix}"
+    if len(cand) <= max_chars:
+        return cand
+    budget = max(2, max_chars - len(suffix))
+    trimmed = stem[:budget].rstrip("".join(_TRAILING_PARTICLES) + "，,、：:？?！!。；; ")
+    if not trimmed:
+        trimmed = stem[:budget]
+    return f"{trimmed}{suffix}"
+
+
+def audit_packaging_title(title: str, *, max_chars: int = 45) -> dict[str, Any]:
+    """Audit a commentary title against packaging rules (length, no clickbait, no bureaucratic filler, no double punct)."""
+    import re
+
+    t = (title or "").strip()
+    clickbait_hits = [w for w in _CLICKBAIT_PATTERNS if w in t]
+    bureaucratic_hits = [pat for pat in _BUREAUCRATIC_PATTERNS if re.search(pat, t)]
+    double_punct_hits = [tok for tok in _DOUBLE_PUNCT_TOKENS if tok in t]
+    within_limit = 0 < len(t) <= max_chars
+    front_loaded_ok = bool(t) and not bool(re.match(r"^[【《\[][^】》\]]{2,}[】》\]]", t))
+    passed = within_limit and not clickbait_hits and not bureaucratic_hits and not double_punct_hits
+    return {
+        "title": t,
+        "chars": len(t),
+        "within_limit": within_limit,
+        "front_loaded_ok": front_loaded_ok,
+        "clickbait_hits": clickbait_hits,
+        "bureaucratic_hits": bureaucratic_hits,
+        "double_punct_hits": double_punct_hits,
+        "passed": passed,
+    }
+
+
 def _build_commentary_title_options(
     *,
     show_name: str,
     topic: str,
     override_titles: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build 3 fluent, <=45-char Chinese title options with zero double-punctuation or mid-word truncation."""
+    """Build 3 concrete, issue-driven, <=45-char Chinese title options (inverted-pyramid, non-clickbait)."""
     import re
 
     if override_titles:
-        cleaned = [t.strip() for t in override_titles if t and t.strip()][:3]
+        cleaned = [_sanitize_title_text(t) for t in override_titles if t and t.strip()][:3]
         if cleaned:
             labels = ["精修主推", "备选风格二", "备选风格三"]
             return [
@@ -125,34 +200,68 @@ def _build_commentary_title_options(
                 for i, t in enumerate(cleaned)
             ]
 
-    core = re.sub(r"^《[^》]+》\s*", "", (topic or "").strip())
+    core = _sanitize_title_text(topic)
     stem = _extract_commentary_main_stem(core)
+    tail = f"｜{show_name}"
 
-    # Option 1: full topic if <=45 chars, otherwise stem + crisp hook
-    cand1 = f"【{show_name}】{core}"
+    detail = ""
+    if "：" in core:
+        detail = core.split("：", 1)[1].strip()
+    elif ":" in core:
+        detail = core.split(":", 1)[1].strip()
+
+    # Option 1: Core contrast / issue-first (front-loaded concrete anchor, show_name at tail)
+    cand1 = f"{core}{tail}" if core else f"{stem}{tail}"
+    if len(cand1) > 45 and detail:
+        first_clause = re.split(r"[，,；;。]", detail, maxsplit=1)[0].strip()
+        if first_clause and len(f"{stem}：{first_clause}{tail}") <= 45:
+            cand1 = f"{stem}：{first_clause}{tail}"
     if len(cand1) > 45:
-        cand1 = f"【{show_name}】{stem}：一层层拆透背后的真实账本"
-        if len(cand1) > 45:
-            cand1 = f"【{show_name}】{stem}深度复盘"
+        for tpl in (
+            f"{stem}：一手证据与核心账本{tail}",
+            f"{stem}：核心事实复盘{tail}",
+            f"{stem}深度复盘{tail}",
+        ):
+            if len(tpl) <= 45:
+                cand1 = tpl
+                break
+        else:
+            cand1 = _fit_stem_with_suffix(stem, f"深度复盘{tail}")
 
-    # Option 2: macro + institutional analysis (strictly <=45 chars, never hard-chopped)
-    cand2 = f"{stem}：真实账本与制度漏洞全复盘｜{show_name}"
-    if len(cand2) > 45:
-        cand2 = f"{stem}：真实账本与制度漏洞｜{show_name}"
-    if len(cand2) > 45:
-        cand2 = f"{stem}：深度账本拆解｜{show_name}"
+    # Option 2: Mechanism & cost/incentive breakdown (declarative, domain-neutral, no clickbait)
+    cand2 = ""
+    for tpl in (
+        f"{stem}：利益链条与制度边界全复盘{tail}",
+        f"{stem}：利益链与制度边界{tail}",
+        f"{stem}：机制与账本拆解{tail}",
+    ):
+        if len(tpl) <= 45:
+            cand2 = tpl
+            break
+    if not cand2:
+        cand2 = _fit_stem_with_suffix(stem, f"：机制拆解{tail}")
 
-    # Option 3: natural question hook (no colon collision, strictly <=45 chars)
-    cand3 = f"复盘{stem}：监管漏洞究竟出在哪个环节？｜{show_name}"
-    if len(cand3) > 45:
-        cand3 = f"{stem}，漏洞究竟出在哪个环节？｜{show_name}"
-    if len(cand3) > 45:
-        cand3 = f"{stem}，问题出在哪？｜{show_name}"
+    # Option 3: Ethical information-gap question (concrete anchor + causal bottleneck, no hardcoded "监管漏洞")
+    cand3 = ""
+    for tpl in (
+        f"{stem}，关键卡点究竟出在哪一环？{tail}",
+        f"{stem}，症结究竟卡在哪？{tail}",
+        f"{stem}，卡点出在哪？{tail}",
+    ):
+        if len(tpl) <= 45:
+            cand3 = tpl
+            break
+    if not cand3:
+        cand3 = _fit_stem_with_suffix(stem, f"，卡点在哪？{tail}")
+
+    cand1 = _sanitize_title_text(cand1)
+    cand2 = _sanitize_title_text(cand2)
+    cand3 = _sanitize_title_text(cand3)
 
     return [
-        {"style": "核心反差 / 热点直击", "title": cand1, "chars": len(cand1)},
-        {"style": "宏观 + 制度拆解", "title": cand2, "chars": len(cand2)},
-        {"style": "悬念提问式", "title": cand3, "chars": len(cand3)},
+        {"style": "核心反差 / 议题直击", "title": cand1, "chars": len(cand1)},
+        {"style": "机制与账本拆解", "title": cand2, "chars": len(cand2)},
+        {"style": "伦理悬念提问", "title": cand3, "chars": len(cand3)},
     ]
 
 
