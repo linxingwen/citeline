@@ -74,7 +74,7 @@ description: >
    - 若尚未确定选题，先跑确定性粗筛导出 40 条待选池：` .venv\Scripts\python.exe -m citeline shortlist --sources config/sources.editorial.example.yaml --data-dir data/brief_live --track deep_dive --export-editor-pool data/brief_live/editor_pool.md`（若当日已采集可去掉 `--sources` 并加 `--no-auto-start`）；主模型按 `docs/editorial_selection_principles.md` 的 7 条硬尺子给出 2–3 组单题或双题并置提案供拍板。
    - 定题后先跑 `citeline memory recall --query "<选题>" --out <dir>/callback_brief.md`；确有前后对照价值时口播克制带过 1 句，往期 BV 挂入简介底部。
 1. **步骤一（6 维采集与算账）**：完成情报采集 + Python 验算与图表，暂不动笔。
-2. **步骤二（底稿预审 + 制片人定调停顿门）**：完成 `research_brief.md` 后派 1 个只读 `research` 子智能体核查分母口径与逻辑漏洞；通过后**显式停顿**，汇报核心事实与矛盾点，由制片人拍板结构与取舍再动笔。
+2. **步骤二（底稿预审 + 制片人定调停顿门）**：完成 `research_brief.md` 后先跑 `.venv\Scripts\python.exe -m citeline.research.toolbox evidence-gap --episode-dir <dir>` 输出《证据缺口清单》补齐 6 维/直达 URL/口径缺口，再派 1 个只读 `research` 子智能体核查分母口径与逻辑漏洞；通过后**显式停顿**，汇报核心事实与矛盾点，由制片人拍板结构与取舍再动笔。
 3. **步骤三（单核起草 + 文章级直达 URL）**：起草 `script_final.md`，关键数字与法条带连续角标（`[1]`、`[2]`…），`verified_facts.json` 与文末参考文献必须提供文章级直达 URL（严禁域名首页）。
 4. **步骤四（`fact_gate` + 非破坏性去 AI 味 + 人工润色门）**：
    - 运行 `.venv\Scripts\python.exe -m citeline.research.fact_gate --script <script_final.md> --facts <verified_facts.json>`，要求 `fail_count == 0`；
@@ -82,7 +82,7 @@ description: >
    - 复跑 `fact_gate.py`（`fail_count == 0`）并导出 `handoff/01_script_review.md`（含高危读音与跨期套语 Top 10），预留制片人人工润色节点后再签锁。
 5. **步骤五（一键发布包 + 记忆库沉淀）**：
    - 渲染完成后自动生成 `publish_pack/publish_ready.md`（7 区块一键复制发布包：3 个备选标题/分区/标签/简介/置顶评论/动态/交付资产与补录命令；标题、封面、简介与置顶评论准则见 [docs/commentary_packaging_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_packaging_guide.md)），**结案回复中必须直接展示核心可复制文案**；
-   - 拿到真实 BV 号后执行 `citeline memory ingest --episode-dir <dir> --show guancha --episode-num <N> --bvid <BV...>`（或 `set-bvid` 补录），配合 `memory resolve` 与 `memory stats` 闭环。
+   - 拿到真实 BV 号后执行 `citeline memory ingest --episode-dir <dir> --show guancha --episode-num <N> --bvid <BV...>`（或按 `memory stats` 提示的 `set-bvid` 命令补录），后续运行 `citeline ops analytics` 可自动将真实播放/留存摘要同步写入 `channel_memory.db` 并供 `commentary retro` 复盘调用。
 
 ---
 
@@ -92,7 +92,7 @@ description: >
 - **视觉基线**：4 档沉稳紫灰 48px 网格（`#7f7499` / `#6d6287`）；角标放左上角、**右上角 100% 留白避让 B 站水印**；底部真实时间轴进度条；左小夏 / 右大维圆框常驻，名牌极简只写 `小夏` / `大维`。
 - **锚点驱动分镜**：定稿中用独占行注释 `<!-- CHAPTER: ... -->` 与 `<!-- CARD: card_id [focus=true|false] -->` 标切点（须在 `commentary approve` 签锁前写入）；在 `cards_spec.yaml` 定义图卡后跑 `citeline commentary build-assets --episode-dir <dir>`。
 - **双规格画布与克制动效**：常规卡 `1920×1080` 贴合居中 `1260×708`；密集数据/机制图 Focus Mode 平滑放大至 `1560×796`（**原生 1:1 像素绘制，严禁拉扁**），头像缩至左下/右下角；保留 Focus 缩放、柱图生长、轻上浮切卡、发言态切换 4 种克制动效。
-- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md)——默认锁定 `brand_purple` 沉稳紫灰演播室色系（预留多主题拓展）；执行 **「预演 `1080p30` → 终版 `1080p60`」**、去冗余原则（画面不是字幕）、纯干声友好（禁用慢推图表）；优先使用 `doc_scroll_highlight`、`progressive_ledger`、`timeline_progression`、`flow_diagram` 四大连续插值积木（独立工坊位于 `data/motion_studio/`，零额外 LLM 额度）。
+- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md)——默认锁定 `brand_purple` 沉稳紫灰演播室色系（预留多主题拓展）；执行 **「预演 `1080p30` → 终版 `1080p60`」**（`renderer.py` 已原生支持可选 `fps: 60` 与全屏 `motion_clip` 槽位）、去冗余原则（画面不是字幕）、纯干声友好（禁用慢推图表）；优先使用 `doc_scroll_highlight`、`progressive_ledger`、`timeline_progression`、`flow_diagram` 四大连续插值积木（受版本管理的独立工坊位于 `motion_studio/`，零额外 LLM 额度）。
 
 ### 5.2 去播客化节奏与真图索引红绿灯
 - **切卡节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡），多要点总表拆为递进式多卡，单卡只留 1 个核心数字 / 红线原句 / 结构图；纯文字 PPT 卡（`dark_chapter` / `two_col_contrast`）占比 **≤30%**，常规自制卡 `≤35` 字、零套娃。
