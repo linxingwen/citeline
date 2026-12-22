@@ -212,3 +212,76 @@ def test_publish_pack_generates_clean_recommended_tags(tmp_path: Path) -> None:
     meta = json.loads(Path(pack.meta_path).read_text(encoding="utf-8"))
     assert meta["recommended_zone"] == "资讯"
     assert meta["recommended_tags"] == pack.recommended_tags
+
+
+def test_deep_dive_does_not_merge_unrelated_beijing_meetings() -> None:
+    items = [
+        _mk(
+            url="https://www.nhsa.gov.cn/m1",
+            source_name="国家医保局",
+            title="2026年全国医疗保障工作会议在北京召开",
+            raw_text="2026年全国医疗保障工作会议在北京召开，会议总结年度工作并研究部署明年重点任务。",
+            channel=Channel.GOV,
+            actor_level=ActorLevel.CENTRAL_GOV,
+            hours_ago=2,
+        ),
+        _mk(
+            url="https://www.ndrc.gov.cn/m2",
+            source_name="国家发改委",
+            title="支持澳门全面参与和助力“一带一路”建设第八次联席会议在北京召开",
+            raw_text="支持澳门全面参与和助力“一带一路”建设第八次联席会议在北京召开，部署下一步合作事项。",
+            channel=Channel.GOV,
+            actor_level=ActorLevel.CENTRAL_GOV,
+            hours_ago=1,
+        ),
+    ]
+    cands = build_event_shortlist(items, track="deep_dive", top_k=8)
+    assert len(cands) == 2
+
+
+def test_deep_dive_demotes_hollow_meetings_and_memorials_below_conflict_topics() -> None:
+    items = [
+        _mk(
+            url="https://www.nhsa.gov.cn/hollow",
+            source_name="国家医保局",
+            title="2026年全国医疗保障工作会议在北京召开",
+            raw_text="2026年全国医疗保障工作会议在北京召开，强调落实重点工作安排。",
+            channel=Channel.GOV,
+            actor_level=ActorLevel.CENTRAL_GOV,
+            hours_ago=1,
+        ),
+        _mk(
+            url="https://www.chinanews.com.cn/memorial",
+            source_name="中国新闻网",
+            title="沈阳“九·一八”历史博物馆公祭悼念南京大屠杀死难者",
+            raw_text="各界人士齐聚沈阳“九·一八”历史博物馆公祭悼念南京大屠杀死难者，现场提及历史争议与警示。",
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.CENTRAL_MEDIA,
+            hours_ago=1,
+        ),
+        _mk(
+            url="https://www.moe.gov.cn/study",
+            source_name="教育部",
+            title="教育部党组学习贯彻中央经济工作会议精神",
+            raw_text="教育部党组召开会议传达学习中央经济工作会议精神，研究贯彻落实措施。",
+            channel=Channel.GOV,
+            actor_level=ActorLevel.CENTRAL_GOV,
+            hours_ago=1,
+        ),
+        _mk(
+            url="https://www.yicai.com/car-inspect",
+            source_name="第一财经新闻",
+            title="起底汽检行业隐秘规则：两个月前的第三方报告为何与调查结果截然不同",
+            raw_text=(
+                "三部门联合调查组通报后，记者核实发现两个月前出具的第三方检测报告与调查结论存在明显反差。"
+                "行业人士受访指出，检测机构营收依赖车企委托，单次测试收费数十万元，标准边界模糊，引发市场广泛质疑。"
+            )
+            + " 对比此前类似车辆抽检争议与监管通报记录，" * 12,
+            channel=Channel.NEWS_APP,
+            actor_level=ActorLevel.COMMERCIAL_MEDIA,
+            hours_ago=2,
+        ),
+    ]
+    cands = build_event_shortlist(items, track="deep_dive", top_k=8)
+    assert cands[0].title.startswith("起底汽检行业隐秘规则")
+    assert cands[0].score > max(c.score for c in cands[1:])

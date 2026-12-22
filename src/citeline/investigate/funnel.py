@@ -118,11 +118,16 @@ _SHORTLIST_NOISE_RE = re.compile(
 _ROUTINE_MEETING_RE = re.compile(
     r"(举办.{0,16}(?:研讨会|座谈会|培训班|宣讲会|论坛|年会)|"
     r"(?:主持)?召开.{0,14}(?:学习|传达|部署|动员|视频|座谈|推进|专题)会|"
+    r"(?:工作会议|联席会议|全体会议)(?:在.{1,4})?(?:召开|举行)|"
+    r"党组(?:召开|学习|传达|部署)|(?:学习贯彻|传达学习).{0,22}精神|"
     r"(?:战略经济|宏观经济政策)对话(?:成功)?(?:召开|举行)|"
     r"开展.{0,10}调研考察|会见.{0,12}(?:一行|代表团)|出席.{0,12}(?:开幕式|闭幕式|峰会|论坛)|"
     r"致贺信|致慰问信|表彰大会|"
     r"开展.{0,16}(?:逆回购|正回购)操作|人民币(?:对美元)?汇率中间价报|"
     r"国内成品油价格不作调整|成品油调价搁浅)"
+)
+_CEREMONY_MEMORIAL_RE = re.compile(
+    r"(?:国家公祭日|公祭日|公祭|悼念|死难者|烈士纪念|纪念活动|缅怀|哀悼|祭奠)"
 )
 _SUBSTANTIVE_POLICY_RE = re.compile(
     r"(印发|施行|出台|修订|处罚|通报|调查组|典型案例|标准|补贴|增长\d|下降\d|遇难|事故|挂牌督办|并购|收购|采样|降息|降准|LPR|下调利率|上调利率)"
@@ -231,6 +236,7 @@ def _overlap_coeff(a: set[str], b: set[str]) -> float:
 
 _LCS_BOILERPLATE_RE = re.compile(
     r"(?:20\d{2}年|\d{1,2}月\d{1,2}日|记者|通报|发布|回应|最新|官方|关于|中国|我国|全国|独家|视频|现场|突发|快讯|"
+    r"在北京召开|在京召开|在北京举行|在京举行|召开|举行|工作会议|联席会议|全体会议|会议|党组|学习贯彻|传达学习|精神|公祭|悼念|"
     r"国家发展和改革委员会|国家发展改革委|国家发改委|国家统计局|市场监管总局|工业和信息化部|商务部|财政部|教育部|人社部|住建部|国家卫健委|国家医保局|应急管理部|中国人民银行|最高人民法院|最高人民检察院)"
 )
 
@@ -530,6 +536,26 @@ def build_event_shortlist(
         pub_bonus = 1.5 if any(_PUBLIC_INTEREST_RE.search(it.raw_text[:400]) for it in g_items) else 0.0
         deep_bonus = 0.0
         ref_detail_bonus = 0.0
+        has_quant = any(
+            _REF_QUANT_SIGNAL_RE.search(f"{it.title or ''} {(it.raw_text or '')[:800]}")
+            for it in g_items
+        )
+        has_multiparty = any(
+            _REF_MULTIPARTY_SIGNAL_RE.search((it.raw_text or "")[:800])
+            for it in g_items
+        )
+        has_friction = any(
+            _CONCRETE_FRICTION_RE.search(f"{_headline_for_item(it)} {(it.raw_text or '')[:700]}")
+            for it in g_items
+        )
+        has_depth_ammo = any(
+            re.search(
+                r"(?:《[^》]{2,20}(?:法|条例|规定|办法|标准|意见)》|国标|此前|去年|两年前|评论|刊文|专栏|受访|每斤|每天|每月|单月|工资|收入)",
+                (it.raw_text or "")[:1000],
+            )
+            for it in g_items
+        )
+        max_body_len = max(len((it.raw_text or "").strip()) for it in g_items)
         if track == "deep_dive":
             if any(_DEEP_DIVE_SIGNAL_RE.search(it.raw_text[:600]) for it in g_items):
                 deep_bonus += 2.0
@@ -539,27 +565,18 @@ def build_event_shortlist(
             span_hours = (max(it.published_at for it in g_items) - min(it.published_at for it in g_items)).total_seconds() / 3600.0
             if span_hours >= 24.0 or len(sources) >= 2:
                 deep_bonus += 0.8
+            # Reuse editorial writability signals proven in 《引线简报》 so hollow wire flashes don't outrank real conflicts
+            if has_friction:
+                deep_bonus += 1.8
+            if has_quant:
+                deep_bonus += 0.9
+            if has_multiparty:
+                deep_bonus += 0.8
+            if has_depth_ammo:
+                deep_bonus += 0.7
+            if max_body_len < 160 and not has_quant and not has_multiparty and not has_friction:
+                deep_bonus -= 2.5
         else:
-            has_quant = any(
-                _REF_QUANT_SIGNAL_RE.search(f"{it.title or ''} {(it.raw_text or '')[:800]}")
-                for it in g_items
-            )
-            has_multiparty = any(
-                _REF_MULTIPARTY_SIGNAL_RE.search((it.raw_text or "")[:800])
-                for it in g_items
-            )
-            has_friction = any(
-                _CONCRETE_FRICTION_RE.search(f"{_headline_for_item(it)} {(it.raw_text or '')[:700]}")
-                for it in g_items
-            )
-            has_depth_ammo = any(
-                re.search(
-                    r"(?:《[^》]{2,20}(?:法|条例|规定|办法|标准|意见)》|国标|此前|去年|两年前|评论|刊文|专栏|受访|每斤|每天|每月|单月|工资|收入)",
-                    (it.raw_text or "")[:1000],
-                )
-                for it in g_items
-            )
-            max_body_len = max(len((it.raw_text or "").strip()) for it in g_items)
             if has_quant:
                 ref_detail_bonus += 0.6
             if has_multiparty:
@@ -581,10 +598,21 @@ def build_event_shortlist(
         )
         pure_individual_penalty = -1.2 if is_hotlist_fuse else (-4.0 if level_enums == {ActorLevel.INDIVIDUAL} else 0.0)
         # Penalize routine ceremony/seminar/diplomatic-dialogue press releases lacking concrete policy/data deltas
-        is_routine = any(_ROUTINE_MEETING_RE.search(it.raw_text[:240]) for it in g_items) and not any(
+        is_routine = any(
+            _ROUTINE_MEETING_RE.search(f"{_headline_for_item(it)} {it.raw_text[:280]}")
+            for it in g_items
+        ) and not any(
             _SUBSTANTIVE_POLICY_RE.search(it.raw_text[:320]) for it in g_items
         )
-        routine_penalty = -5.0 if (is_routine and track == "deep_dive") else (-3.8 if is_routine else 0.0)
+        is_memorial = bool(_CEREMONY_MEMORIAL_RE.search(title)) or (
+            any(_CEREMONY_MEMORIAL_RE.search(_headline_for_item(it)) for it in g_items[:3])
+            and not has_friction
+        )
+        routine_penalty = 0.0
+        if is_routine:
+            routine_penalty = -6.5 if track == "deep_dive" else -3.8
+        if is_memorial and track == "deep_dive":
+            routine_penalty -= 6.5
         recency_adj = 0.0
         if track == "reference":
             latest_ts = max(it.published_at for it in g_items)
