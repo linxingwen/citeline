@@ -95,3 +95,24 @@ def test_fact_gate_catches_extended_units_homepage_redirect_and_ai_cliche():
     rep_agg = run_fact_gate("大维：测试。", facts_agg)
     assert rep_agg.passed is True
     assert any(i.category == "URL" and i.severity == "WARN" for i in rep_agg.issues)
+
+
+def test_fact_gate_full_script_density_style_warns_are_non_blocking():
+    facts = _sample_facts()
+    # Long script (>= 1,500 chars) with heavy written attribution cues and dense statistical numbers
+    filler_line = "大维：财政部公告写明了执行规则，地方在推进时需要核对每一笔账目和对应台账。\n"
+    heavy_line = "大维：根据报告指出，数据显示当年收入25.39亿元，支出70.86亿元，自给率35.8%。\n"
+    dense_script = (heavy_line * 12) + (filler_line * 35)
+    rep = run_fact_gate(dense_script, facts)
+    assert rep.passed is True
+    style_msgs = [i.message for i in rep.issues if i.category == "STYLE" and i.severity == "WARN"]
+    assert any("书面引证词" in m for m in style_msgs)
+    assert any("全篇口播统计数字密度" in m for m in style_msgs)
+
+    # Clean long script below both density thresholds triggers neither density warning
+    clean_script = (filler_line * 45) + "大维：2025年财政收入25.39亿元，支出70.86亿元。\n"
+    rep_clean = run_fact_gate(clean_script, facts)
+    assert rep_clean.passed is True
+    clean_msgs = [i.message for i in rep_clean.issues if i.category == "STYLE" and i.severity == "WARN"]
+    assert not any("书面引证词" in m for m in clean_msgs)
+    assert not any("全篇口播统计数字密度" in m for m in clean_msgs)

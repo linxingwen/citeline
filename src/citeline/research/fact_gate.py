@@ -96,9 +96,15 @@ _CLAUSE_SPLIT_RE = re.compile(r"[，。！？；：、…\n,.;:!?—]+")
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？\n]+")
 _SPOKEN_PAREN_RE = re.compile(r"（([^（）\n]{6,})）")
 _DATE_OR_ORDINAL_UNITS: frozenset[str] = frozenset({"年", "月", "日", "号令", "号", "条"})
+_WRITTEN_ATTRIBUTION_RE = re.compile(
+    r"(?:根据|数据显示|报告指出|报告显示|统计显示|资料显示|研究表明)"
+)
 
 SPOKEN_MAX_UNPUNCTUATED_CLAUSE_CHARS = 38
 SPOKEN_MAX_NUMBERS_PER_SENTENCE = 3
+SPOKEN_MIN_CHARS_FOR_DENSITY_CHECK = 1500
+SPOKEN_MAX_ATTRIBUTION_CUES_PER_1K = 1.5
+SPOKEN_MAX_NUMBERS_PER_1K = 14.0
 
 
 def _iter_spoken_lines(script_text: str) -> list[tuple[int, str]]:
@@ -497,9 +503,16 @@ def run_fact_gate(
             )
 
     # 5f–5h. Spoken-clarity checks ("Writing for the Ear", WARN only, low false positive)
-    for line_no, spoken_ln in _iter_spoken_lines(script_text):
+    spoken_lines = _iter_spoken_lines(script_text)
+    total_spoken_chars = 0
+    total_written_attributions = 0
+    total_spoken_metrics = 0
+
+    for line_no, spoken_ln in spoken_lines:
         # Strip verbatim quotes for clause-length & parenthetical checks so required legal quotes do not false-positive
         non_quote_ln = QUOTE_RE.sub("", spoken_ln)
+        total_spoken_chars += len(re.sub(r"\s+", "", spoken_ln))
+        total_written_attributions += len(_WRITTEN_ATTRIBUTION_RE.findall(non_quote_ln))
 
         # 5f. Overly long unpunctuated spoken clause (>= 38 chars without any pause punctuation)
         for seg in _CLAUSE_SPLIT_RE.split(non_quote_ln):
@@ -535,6 +548,7 @@ def run_fact_gate(
                 for m in NUMBER_WITH_UNIT_RE.finditer(sent)
                 if m.group(2) not in _DATE_OR_ORDINAL_UNITS
             ]
+            total_spoken_metrics += len(metric_tokens)
             if len(metric_tokens) > SPOKEN_MAX_NUMBERS_PER_SENTENCE:
                 issues.append(
                     GateIssue(
@@ -544,6 +558,28 @@ def run_fact_gate(
                         sent[:48],
                     )
                 )
+
+    # 5i & 5j. Full-script spoken density calibration (calibrated against 144 BedtimeNews transcripts; non-blocking WARN)
+    if total_spoken_chars >= SPOKEN_MIN_CHARS_FOR_DENSITY_CHECK:
+        k_chars = total_spoken_chars / 1000.0
+        attr_rate = total_written_attributions / k_chars
+        if attr_rate > SPOKEN_MAX_ATTRIBUTION_CUES_PER_1K:
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"全篇书面引证词（根据/数据显示/报告指出等）密度偏高（{attr_rate:.2f} 次/千字，共 {total_written_attributions} 次；建议 ≤ 1.0 次/千字，改用主体+动作直叙并将出处交由画面证据卡）",
+                )
+            )
+        num_rate = total_spoken_metrics / k_chars
+        if num_rate > SPOKEN_MAX_NUMBERS_PER_1K:
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"全篇口播统计数字密度偏高（{num_rate:.2f} 个/千字，共 {total_spoken_metrics} 个；建议控制在 ~10 个/千字以内，细碎小数移交视觉图卡）",
+                )
+            )
 
     passed = all(i.severity != "FAIL" for i in issues)
     return GateReport(
