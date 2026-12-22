@@ -77,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--llm-judge", action="store_true", help="Run Stage 2 local Ollama editorial judge on Stage 1 Top 20")
     p_short.add_argument("--synthesize", action="store_true", help="Run Stage 3 cross-story deep-dive proposal synthesis (uses CITELINE_SYNTH_LLM_* if configured, else primary LLM)")
     p_short.add_argument("--export-synth-pack", type=Path, default=None, help="Export compact Stage-3 candidate JSON pack for external strong models (e.g. subq-savant-1.4)")
+    p_short.add_argument("--export-editor-pool", type=Path, default=None, help="Fast O(N) export of high-signal veto-filtered candidates Markdown for 《引线观察》 editorial selection")
+    p_short.add_argument("--editor-pool-limit", type=int, default=40, help="Max candidates in --export-editor-pool Markdown (default: 40)")
     p_short.add_argument("--import-proposals", type=Path, default=None, help="Import externally synthesized Stage-3 proposals JSON and render into shortlist Markdown")
     p_short.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Optional golden benchmark JSON for Stage 2/3 style reference")
     p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")

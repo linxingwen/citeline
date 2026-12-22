@@ -394,6 +394,44 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                     print(f"[shortlist][WARN] {err_line}", file=sys.stderr)
 
         track = args.track
+        if getattr(args, "export_editor_pool", None) is not None:
+            from citeline.investigate.editor_pool import build_editor_pool, render_editor_pool_markdown
+
+            pool_days = args.max_age_days if args.max_age_days is not None else 21
+            pool_limit = max(5, int(getattr(args, "editor_pool_limit", 40) or 40))
+            entries = build_editor_pool(
+                store.list_all(),
+                max_age_days=pool_days,
+                limit=pool_limit,
+            )
+            pool_path: Path = args.export_editor_pool
+            pool_path.parent.mkdir(parents=True, exist_ok=True)
+            pool_path.write_text(
+                render_editor_pool_markdown(entries, max_age_days=pool_days),
+                encoding="utf-8",
+            )
+            out_pool: dict[str, object] = {
+                "ok": True,
+                "editor_pool_md": str(pool_path),
+                "count": len(entries),
+                "max_age_days": pool_days,
+                "top_titles": [e.title for e in entries[:10]],
+            }
+            if preflight is not None:
+                out_pool["collect_preflight"] = {
+                    "ready": preflight.ready,
+                    "started": preflight.started,
+                    "still_down": preflight.still_down,
+                }
+            if collect_stats is not None:
+                out_pool["collect_stats"] = {
+                    "total_sources": collect_stats.total_sources,
+                    "ok_sources": collect_stats.ok_sources,
+                    "failed_sources": collect_stats.failed_sources,
+                    "saved": collect_stats.saved,
+                }
+            print(json.dumps(out_pool, ensure_ascii=False, indent=2))
+            return 0
         eff_top_k = args.top_k if args.top_k is not None else (18 if track == "reference" else 8)
         if track == "reference":
             eff_top_k = max(18, eff_top_k) if args.top_k is None else max(1, eff_top_k)
