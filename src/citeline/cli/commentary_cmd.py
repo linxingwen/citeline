@@ -180,6 +180,11 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 print(json.dumps({"ok": False, "error": "retro 需要 --bootstrap 或提供有效的 --our-topics JSON 文件"}, ensure_ascii=False))
                 return 2
             our_list = load_our_topics_from_json(args.our_topics)
+            from citeline.memory.store import DEFAULT_MEMORY_DB
+
+            mem_db = getattr(args, "memory_db", None)
+            if mem_db is None and DEFAULT_MEMORY_DB.is_file():
+                mem_db = DEFAULT_MEMORY_DB
             res = run_commentary_retro(
                 our_list,
                 benchmark_path=args.benchmark,
@@ -187,6 +192,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 peer_count=args.peer_count,
                 apply_update=args.apply,
                 report_md_path=args.out,
+                memory_db=mem_db,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

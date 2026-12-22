@@ -272,6 +272,109 @@ def _token_overlap(tokens_a: list[str], tokens_b: list[str]) -> list[str]:
     return sorted(set(hits))
 
 
+def _fmt_rate_pct(value: float | None) -> str:
+    if value is None:
+        return "-"
+    pct = value * 100.0 if 0.0 <= value <= 1.0 else value
+    return f"{pct:.1f}%"
+
+
+def sync_episode_performance_to_memory(
+    memory_db: Path,
+    *,
+    episode_key: str = "",
+    bvid: str = "",
+    platform: str = "bilibili",
+    snapshot_date: str | None = None,
+    views: int = 0,
+    play: int | None = None,
+    likes: int = 0,
+    coins: int = 0,
+    favorites: int = 0,
+    danmaku: int = 0,
+    replies: int = 0,
+    shares: int = 0,
+    ctr: float | None = None,
+    retention: float | None = None,
+    avg_watch_sec: float | None = None,
+    extra: dict[str, Any] | None = None,
+    note: str = "",
+) -> dict[str, Any]:
+    """Record a single episode's real performance metrics summary into channel_memory.db."""
+    from citeline.memory import ChannelMemoryStore
+
+    store = ChannelMemoryStore(memory_db)
+    return store.record_episode_performance(
+        episode_key=episode_key,
+        bvid=bvid,
+        platform=platform,
+        snapshot_date=snapshot_date,
+        views=views,
+        play=play,
+        likes=likes,
+        coins=coins,
+        favorites=favorites,
+        danmaku=danmaku,
+        replies=replies,
+        shares=shares,
+        ctr=ctr,
+        retention=retention,
+        avg_watch_sec=avg_watch_sec,
+        extra=extra,
+        note=note,
+    )
+
+
+def build_performance_summary(performance_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate episode performance rows into a deterministic summary for retro reports."""
+    rows = [r for r in performance_rows if isinstance(r, dict)]
+    if not rows:
+        return {
+            "episodes_tracked": 0,
+            "total_views": 0,
+            "avg_views": 0.0,
+            "avg_ctr": None,
+            "avg_retention": None,
+            "episodes": [],
+        }
+
+    normalized: list[dict[str, Any]] = []
+    for r in rows:
+        views = int(r.get("views", r.get("view", r.get("play", 0))) or 0)
+        ctr_val = float(r["ctr"]) if r.get("ctr") is not None else None
+        ret_val = float(r["retention"]) if r.get("retention") is not None else None
+        extra = r.get("extra") if isinstance(r.get("extra"), dict) else {}
+        title = str(r.get("episode_title") or r.get("title") or extra.get("title") or r.get("episode_key") or "")
+        normalized.append(
+            {
+                "episode_key": str(r.get("episode_key") or r.get("episode_id") or r.get("bvid") or ""),
+                "title": title,
+                "bvid": str(r.get("bvid") or ""),
+                "platform": str(r.get("platform") or "bilibili"),
+                "snapshot_date": str(r.get("snapshot_date") or ""),
+                "views": views,
+                "likes": int(r.get("likes", r.get("like", 0)) or 0),
+                "coins": int(r.get("coins", r.get("coin", 0)) or 0),
+                "favorites": int(r.get("favorites", r.get("favorite", 0)) or 0),
+                "ctr": ctr_val,
+                "retention": ret_val,
+                "avg_watch_sec": float(r["avg_watch_sec"]) if r.get("avg_watch_sec") is not None else None,
+            }
+        )
+
+    total_views = sum(x["views"] for x in normalized)
+    ctrs = [x["ctr"] for x in normalized if x["ctr"] is not None]
+    rets = [x["retention"] for x in normalized if x["retention"] is not None]
+    return {
+        "episodes_tracked": len(normalized),
+        "total_views": total_views,
+        "avg_views": round(total_views / len(normalized), 1),
+        "avg_ctr": round(sum(ctrs) / len(ctrs), 4) if ctrs else None,
+        "avg_retention": round(sum(rets) / len(rets), 4) if rets else None,
+        "episodes": normalized,
+    }
+
+
 def run_commentary_retro(
     our_topics: list[dict[str, Any]],
     *,
@@ -281,6 +384,8 @@ def run_commentary_retro(
     show_type: str = "main",
     apply_update: bool = False,
     report_md_path: Path | None = None,
+    memory_db: Path | None = None,
+    performance_metrics: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compare our episode/candidate topics against the latest `peer_count` peer episodes.
 
@@ -401,6 +506,21 @@ def run_commentary_retro(
         rubric_path.parent.mkdir(parents=True, exist_ok=True)
         rubric_path.write_text(json.dumps(rubric, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    perf_rows: list[dict[str, Any]] = list(performance_metrics or [])
+    missing_bvid_fix_commands: list[str] = []
+    missing_bvid_reminder = ""
+    if memory_db is not None and Path(memory_db).is_file():
+        from citeline.memory import ChannelMemoryStore
+
+        mstore = ChannelMemoryStore(Path(memory_db))
+        if not perf_rows:
+            perf_rows = mstore.list_episode_performance(latest_per_episode=True)
+        mst = mstore.stats()
+        missing_bvid_fix_commands = list(mst.get("missing_bvid_fix_commands") or [])
+        missing_bvid_reminder = str(mst.get("missing_bvid_reminder") or "")
+
+    perf_summary = build_performance_summary(perf_rows) if (perf_rows or memory_db is not None) else None
+
     result = {
         "ok": True,
         "rubric_version": updated_version,
@@ -417,6 +537,11 @@ def run_commentary_retro(
             if old_weights.get(b) != proposed_weights.get(b)
         },
     }
+    if perf_summary is not None:
+        result["performance_summary"] = perf_summary
+    if missing_bvid_fix_commands:
+        result["missing_bvid_episodes_count"] = len(missing_bvid_fix_commands)
+        result["missing_bvid_fix_commands"] = missing_bvid_fix_commands
 
     if report_md_path is not None:
         lines = [
@@ -446,6 +571,30 @@ def run_commentary_retro(
                 lines.append(f"- **{w['our_title']}**（{w['bucket']} · 评分 `{w['score']}`）{stale_tag}")
         else:
             lines.append("- 无")
+
+        if perf_summary is not None and perf_summary["episodes_tracked"] > 0:
+            lines.append("\n## 4. 我方已发布期次真实表现复盘（B站数据）")
+            lines.append(
+                f"- 已入库复盘期次：**{perf_summary['episodes_tracked']}** 期 ｜ "
+                f"累计播放：**{perf_summary['total_views']}** ｜ "
+                f"场均播放：**{perf_summary['avg_views']}** ｜ "
+                f"平均 CTR：`{_fmt_rate_pct(perf_summary['avg_ctr'])}` ｜ "
+                f"平均留存：`{_fmt_rate_pct(perf_summary['avg_retention'])}`"
+            )
+            lines.append("")
+            lines.append("| 期次 / 标题 | BV号 | 快照日期 | 播放 | 点赞 | 投币 | 收藏 | CTR | 完播/留存 |")
+            lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|")
+            for ep in perf_summary["episodes"][:15]:
+                ep_title = str(ep["title"] or ep["episode_key"]).replace("|", "｜")[:34]
+                lines.append(
+                    f"| {ep_title} | `{ep['bvid'] or '-'}` | {ep['snapshot_date'] or '-'} | "
+                    f"{ep['views']} | {ep['likes']} | {ep['coins']} | {ep['favorites']} | "
+                    f"{_fmt_rate_pct(ep['ctr'])} | {_fmt_rate_pct(ep['retention'])} |"
+                )
+
+        if missing_bvid_reminder:
+            lines.append("\n## 5. 未补录 BV 号提醒")
+            lines.append(missing_bvid_reminder)
 
         report_md_path.parent.mkdir(parents=True, exist_ok=True)
         report_md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -46,7 +46,10 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
 
         mstore = ChannelMemoryStore(args.db)
         if args.memory_action == "stats":
-            print(json.dumps(mstore.stats(), ensure_ascii=False, indent=2))
+            st = mstore.stats()
+            print(json.dumps(st, ensure_ascii=False, indent=2))
+            if st.get("missing_bvid_episodes_count", 0) > 0 and st.get("missing_bvid_reminder"):
+                print(f"\n{st['missing_bvid_reminder']}", file=sys.stderr)
             return 0
         if args.memory_action == "ingest":
             if args.episode_dir is None or not args.episode_dir.is_dir():
@@ -147,6 +150,43 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 return 0 if updated_rows > 0 else 1
             print(json.dumps({"ok": False, "error": "set-bvid 需要提供 --episode-id，或同时提供 --show 与 --episode-num"}, ensure_ascii=False))
             return 2
+        if args.memory_action == "record-perf":
+            ep_key = str(getattr(args, "episode_id", "") or "").strip()
+            bvid_val = str(getattr(args, "bvid", "") or "").strip()
+            if not ep_key and not bvid_val:
+                print(json.dumps({"ok": False, "error": "record-perf 需要提供 --episode-id 或 --bvid"}, ensure_ascii=False))
+                return 2
+            rec = mstore.record_episode_performance(
+                episode_key=ep_key,
+                bvid=bvid_val,
+                platform=str(getattr(args, "platform", "bilibili") or "bilibili"),
+                snapshot_date=getattr(args, "snapshot_date", None),
+                views=int(getattr(args, "views", 0) or 0),
+                likes=int(getattr(args, "likes", 0) or 0),
+                coins=int(getattr(args, "coins", 0) or 0),
+                favorites=int(getattr(args, "favorites", 0) or 0),
+                danmaku=int(getattr(args, "danmaku", 0) or 0),
+                replies=int(getattr(args, "replies", 0) or 0),
+                shares=int(getattr(args, "shares", 0) or 0),
+                ctr=getattr(args, "ctr", None),
+                retention=getattr(args, "retention", None),
+                avg_watch_sec=getattr(args, "avg_watch_sec", None),
+                note=str(getattr(args, "note", "") or ""),
+            )
+            print(json.dumps({"ok": True, "performance": rec}, ensure_ascii=False, indent=2))
+            return 0
+        if args.memory_action == "sync-analytics":
+            analytics_file = getattr(args, "analytics_file", None)
+            if analytics_file is None or not Path(analytics_file).is_file():
+                print(json.dumps({"ok": False, "error": "sync-analytics 需要提供有效的 --analytics-file JSON 路径"}, ensure_ascii=False))
+                return 2
+            sync_res = mstore.sync_bilibili_analytics(
+                Path(analytics_file),
+                snapshot_date=getattr(args, "snapshot_date", None),
+                include_unmatched=bool(getattr(args, "include_unmatched", False)),
+            )
+            print(json.dumps(sync_res, ensure_ascii=False, indent=2))
+            return 0
 
 
     return None

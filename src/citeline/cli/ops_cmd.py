@@ -49,6 +49,23 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             res = bilibili_check_session(data_dir=ops_base)
         elif args.ops_action == "analytics":
             res = bilibili_pull_analytics(data_dir=ops_base)
+            if res.get("status") == "ok" and isinstance(res.get("archives"), list):
+                mem_db = getattr(args, "memory_db", None) or (ops_base / "memory" / "channel_memory.db")
+                if Path(mem_db).is_file():
+                    try:
+                        from citeline.memory import ChannelMemoryStore
+
+                        mstore = ChannelMemoryStore(Path(mem_db))
+                        sync_res = mstore.sync_bilibili_analytics(res)
+                        st = mstore.stats()
+                        res["memory_sync"] = sync_res
+                        res["missing_bvid_episodes_count"] = st["missing_bvid_episodes_count"]
+                        if st["missing_bvid_fix_commands"]:
+                            res["missing_bvid_fix_commands"] = st["missing_bvid_fix_commands"]
+                    except Exception as exc:
+                        res["memory_sync"] = {"ok": False, "error": str(exc)}
+            if res.get("status") == "ok" and "ok" not in res:
+                res["ok"] = True
         else:
             out_dir = args.out_dir
             if out_dir is None or not out_dir.is_dir():

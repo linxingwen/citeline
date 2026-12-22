@@ -118,6 +118,33 @@ class ChannelMemoryStore:
                     FOREIGN KEY (episode_id) REFERENCES episodes(episode_id) ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS episode_performance (
+                    perf_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    episode_key TEXT NOT NULL,
+                    bvid TEXT NOT NULL DEFAULT '',
+                    platform TEXT NOT NULL DEFAULT 'bilibili',
+                    snapshot_date TEXT NOT NULL,
+                    views INTEGER NOT NULL DEFAULT 0,
+                    likes INTEGER NOT NULL DEFAULT 0,
+                    coins INTEGER NOT NULL DEFAULT 0,
+                    favorites INTEGER NOT NULL DEFAULT 0,
+                    danmaku INTEGER NOT NULL DEFAULT 0,
+                    replies INTEGER NOT NULL DEFAULT 0,
+                    shares INTEGER NOT NULL DEFAULT 0,
+                    ctr REAL,
+                    retention REAL,
+                    avg_watch_sec REAL,
+                    extra_json TEXT NOT NULL DEFAULT '{}',
+                    note TEXT NOT NULL DEFAULT '',
+                    recorded_at TEXT NOT NULL,
+                    UNIQUE(episode_key, platform, snapshot_date)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_episode_performance_bvid
+                    ON episode_performance(bvid);
+                CREATE INDEX IF NOT EXISTS idx_episode_performance_ep_date
+                    ON episode_performance(episode_key, snapshot_date DESC);
+
                 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
                     episode_id UNINDEXED,
                     title,
@@ -159,6 +186,19 @@ class ChannelMemoryStore:
             conn.execute("ALTER TABLE metrics ADD COLUMN invalidated_at TEXT NOT NULL DEFAULT ''")
         if "superseded_by_metric_id" not in metric_cols:
             conn.execute("ALTER TABLE metrics ADD COLUMN superseded_by_metric_id INTEGER")
+
+        perf_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(episode_performance)").fetchall()}
+        if perf_cols:
+            if "ctr" not in perf_cols:
+                conn.execute("ALTER TABLE episode_performance ADD COLUMN ctr REAL")
+            if "retention" not in perf_cols:
+                conn.execute("ALTER TABLE episode_performance ADD COLUMN retention REAL")
+            if "avg_watch_sec" not in perf_cols:
+                conn.execute("ALTER TABLE episode_performance ADD COLUMN avg_watch_sec REAL")
+            if "extra_json" not in perf_cols:
+                conn.execute("ALTER TABLE episode_performance ADD COLUMN extra_json TEXT NOT NULL DEFAULT '{}'")
+            if "note" not in perf_cols:
+                conn.execute("ALTER TABLE episode_performance ADD COLUMN note TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def normalize_show_type(show_type: str) -> str:
@@ -541,7 +581,352 @@ class ChannelMemoryStore:
                     (episode_id,),
                 ).fetchall()
             ]
+            perf_key = str(ep.get("parent_episode_key") or ep["episode_id"])
+            perf_row = conn.execute(
+                """
+                SELECT * FROM episode_performance
+                WHERE episode_key = ? OR (bvid != '' AND bvid = ?)
+                ORDER BY snapshot_date DESC, recorded_at DESC
+                LIMIT 1
+                """,
+                (perf_key, str(ep.get("bvid") or "")),
+            ).fetchone()
+            ep["performance"] = self._hydrate_perf_row(perf_row) if perf_row else None
             return ep
+
+    @staticmethod
+    def _hydrate_perf_row(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        try:
+            item["extra"] = json.loads(item.pop("extra_json", "{}") or "{}")
+        except Exception:
+            item["extra"] = {}
+        return item
+
+    def record_episode_performance(
+        self,
+        *,
+        episode_key: str = "",
+        bvid: str = "",
+        platform: str = "bilibili",
+        snapshot_date: str | None = None,
+        views: int = 0,
+        play: int | None = None,
+        likes: int = 0,
+        coins: int = 0,
+        favorites: int = 0,
+        danmaku: int = 0,
+        replies: int = 0,
+        shares: int = 0,
+        ctr: float | None = None,
+        retention: float | None = None,
+        avg_watch_sec: float | None = None,
+        extra: dict[str, Any] | None = None,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Idempotently record/update an episode's real platform performance snapshot."""
+        clean_key = (episode_key or "").strip()
+        clean_bvid = (bvid or "").strip()
+        clean_platform = (platform or "bilibili").strip().lower() or "bilibili"
+        day = (snapshot_date or _utc_now_iso()[:10]).strip()[:10]
+        now = _utc_now_iso()
+        final_views = int(play) if (play is not None and views == 0) else int(views or 0)
+
+        with self._connect() as conn:
+            if clean_key:
+                ep_row = conn.execute(
+                    """
+                    SELECT episode_id, parent_episode_key, bvid
+                    FROM episodes
+                    WHERE episode_id = ? OR parent_episode_key = ?
+                    LIMIT 1
+                    """,
+                    (clean_key, clean_key),
+                ).fetchone()
+                if ep_row:
+                    parent = str(ep_row["parent_episode_key"] or "").strip()
+                    clean_key = parent or str(ep_row["episode_id"])
+                    if not clean_bvid and str(ep_row["bvid"] or "").strip():
+                        clean_bvid = str(ep_row["bvid"]).strip()
+            elif clean_bvid:
+                ep_row = conn.execute(
+                    """
+                    SELECT episode_id, parent_episode_key
+                    FROM episodes
+                    WHERE bvid = ?
+                    LIMIT 1
+                    """,
+                    (clean_bvid,),
+                ).fetchone()
+                if ep_row:
+                    clean_key = str(ep_row["parent_episode_key"] or ep_row["episode_id"]).strip()
+                else:
+                    clean_key = clean_bvid
+            else:
+                raise ValueError("record_episode_performance requires episode_key or bvid")
+
+            extra_json = json.dumps(extra or {}, ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO episode_performance (
+                    episode_key, bvid, platform, snapshot_date,
+                    views, likes, coins, favorites, danmaku, replies, shares,
+                    ctr, retention, avg_watch_sec, extra_json, note, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(episode_key, platform, snapshot_date) DO UPDATE SET
+                    bvid = CASE WHEN excluded.bvid != '' THEN excluded.bvid ELSE episode_performance.bvid END,
+                    views = excluded.views,
+                    likes = excluded.likes,
+                    coins = excluded.coins,
+                    favorites = excluded.favorites,
+                    danmaku = excluded.danmaku,
+                    replies = excluded.replies,
+                    shares = excluded.shares,
+                    ctr = COALESCE(excluded.ctr, episode_performance.ctr),
+                    retention = COALESCE(excluded.retention, episode_performance.retention),
+                    avg_watch_sec = COALESCE(excluded.avg_watch_sec, episode_performance.avg_watch_sec),
+                    extra_json = CASE WHEN excluded.extra_json != '{}' THEN excluded.extra_json ELSE episode_performance.extra_json END,
+                    note = CASE WHEN excluded.note != '' THEN excluded.note ELSE episode_performance.note END,
+                    recorded_at = excluded.recorded_at
+                """,
+                (
+                    clean_key,
+                    clean_bvid,
+                    clean_platform,
+                    day,
+                    final_views,
+                    int(likes or 0),
+                    int(coins or 0),
+                    int(favorites or 0),
+                    int(danmaku or 0),
+                    int(replies or 0),
+                    int(shares or 0),
+                    float(ctr) if ctr is not None else None,
+                    float(retention) if retention is not None else None,
+                    float(avg_watch_sec) if avg_watch_sec is not None else None,
+                    extra_json,
+                    note.strip(),
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT * FROM episode_performance
+                WHERE episode_key = ? AND platform = ? AND snapshot_date = ?
+                """,
+                (clean_key, clean_platform, day),
+            ).fetchone()
+            return self._hydrate_perf_row(row) if row else {"episode_key": clean_key, "snapshot_date": day}
+
+    def get_episode_performance(
+        self,
+        episode_key: str = "",
+        *,
+        bvid: str = "",
+        platform: str = "bilibili",
+        latest_only: bool = True,
+    ) -> dict[str, Any] | list[dict[str, Any]] | None:
+        clean_key = (episode_key or "").strip()
+        clean_bvid = (bvid or "").strip()
+        clean_platform = (platform or "bilibili").strip().lower() or "bilibili"
+        with self._connect() as conn:
+            if clean_key:
+                ep_row = conn.execute(
+                    "SELECT parent_episode_key, bvid FROM episodes WHERE episode_id = ? OR parent_episode_key = ? LIMIT 1",
+                    (clean_key, clean_key),
+                ).fetchone()
+                if ep_row:
+                    if str(ep_row["parent_episode_key"] or "").strip():
+                        clean_key = str(ep_row["parent_episode_key"]).strip()
+                    if not clean_bvid and str(ep_row["bvid"] or "").strip():
+                        clean_bvid = str(ep_row["bvid"]).strip()
+
+            if clean_key and clean_bvid:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM episode_performance
+                    WHERE platform = ? AND (episode_key = ? OR bvid = ?)
+                    ORDER BY snapshot_date DESC, recorded_at DESC
+                    """,
+                    (clean_platform, clean_key, clean_bvid),
+                ).fetchall()
+            elif clean_key:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM episode_performance
+                    WHERE platform = ? AND episode_key = ?
+                    ORDER BY snapshot_date DESC, recorded_at DESC
+                    """,
+                    (clean_platform, clean_key),
+                ).fetchall()
+            elif clean_bvid:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM episode_performance
+                    WHERE platform = ? AND bvid = ?
+                    ORDER BY snapshot_date DESC, recorded_at DESC
+                    """,
+                    (clean_platform, clean_bvid),
+                ).fetchall()
+            else:
+                return None if latest_only else []
+
+        hydrated = [self._hydrate_perf_row(r) for r in rows]
+        if latest_only:
+            return hydrated[0] if hydrated else None
+        return hydrated
+
+    def list_episode_performance(
+        self,
+        *,
+        platform: str | None = None,
+        latest_per_episode: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List recorded episode performance snapshots enriched with episode metadata."""
+        with self._connect() as conn:
+            params: list[Any] = []
+            where_clause = ""
+            if platform:
+                where_clause = "WHERE p.platform = ?"
+                params.append(platform.strip().lower())
+            rows = conn.execute(
+                f"""
+                SELECT p.*,
+                       (
+                           SELECT e.show_type FROM episodes e
+                           WHERE e.parent_episode_key = p.episode_key
+                              OR e.episode_id = p.episode_key
+                              OR (p.bvid != '' AND e.bvid = p.bvid)
+                           LIMIT 1
+                       ) AS show_type,
+                       (
+                           SELECT e.episode_num FROM episodes e
+                           WHERE e.parent_episode_key = p.episode_key
+                              OR e.episode_id = p.episode_key
+                              OR (p.bvid != '' AND e.bvid = p.bvid)
+                           LIMIT 1
+                       ) AS episode_num,
+                       (
+                           SELECT e.title FROM episodes e
+                           WHERE e.parent_episode_key = p.episode_key
+                              OR e.episode_id = p.episode_key
+                              OR (p.bvid != '' AND e.bvid = p.bvid)
+                           LIMIT 1
+                       ) AS episode_title
+                FROM episode_performance p
+                {where_clause}
+                ORDER BY p.snapshot_date DESC, p.recorded_at DESC
+                """,
+                params,
+            ).fetchall()
+
+        items = [self._hydrate_perf_row(r) for r in rows]
+        if not latest_per_episode:
+            return items
+        seen: set[tuple[str, str]] = set()
+        latest: list[dict[str, Any]] = []
+        for it in items:
+            k = (str(it["episode_key"]), str(it["platform"]))
+            if k in seen:
+                continue
+            seen.add(k)
+            latest.append(it)
+        return latest
+
+    def sync_bilibili_analytics(
+        self,
+        analytics_source: dict[str, Any] | Path,
+        *,
+        snapshot_date: str | None = None,
+        include_unmatched: bool = False,
+    ) -> dict[str, Any]:
+        """Sync a Bilibili analytics snapshot (dict or analytics_history.json path) into episode_performance."""
+        if isinstance(analytics_source, Path):
+            payload = json.loads(analytics_source.read_text(encoding="utf-8"))
+        else:
+            payload = analytics_source
+
+        day = snapshot_date
+        archives: list[dict[str, Any]] = []
+        if isinstance(payload, dict) and isinstance(payload.get("days"), dict):
+            days_map = payload["days"]
+            if day and day in days_map:
+                snap = days_map[day]
+            elif days_map:
+                day = sorted(days_map.keys())[-1]
+                snap = days_map[day]
+            else:
+                snap = {}
+            archives = list(snap.get("archives") or [])
+        elif isinstance(payload, dict):
+            archives = list(payload.get("archives") or [])
+            if not day:
+                pulled = str(payload.get("pulled_at") or "").strip()
+                day = pulled[:10] if len(pulled) >= 10 else _utc_now_iso()[:10]
+        day = (day or _utc_now_iso()[:10])[:10]
+
+        with self._connect() as conn:
+            ep_rows = conn.execute(
+                """
+                SELECT episode_id, parent_episode_key, bvid, show_type, episode_num, title
+                FROM episodes
+                WHERE TRIM(COALESCE(bvid, '')) != ''
+                """
+            ).fetchall()
+        bvid_to_ep: dict[str, dict[str, Any]] = {}
+        for r in ep_rows:
+            bv = str(r["bvid"]).strip()
+            if bv and bv not in bvid_to_ep:
+                bvid_to_ep[bv] = dict(r)
+
+        synced: list[dict[str, Any]] = []
+        unmatched: list[dict[str, Any]] = []
+        for arc in archives:
+            if not isinstance(arc, dict):
+                continue
+            bv = str(arc.get("bvid") or "").strip()
+            ep_meta = bvid_to_ep.get(bv) if bv else None
+            if ep_meta is None and not (include_unmatched and bv):
+                unmatched.append({"bvid": bv, "title": str(arc.get("title") or "")})
+                continue
+            ep_key = (
+                str(ep_meta["parent_episode_key"] or ep_meta["episode_id"])
+                if ep_meta is not None
+                else bv
+            )
+            views_val = arc.get("views", arc.get("view", arc.get("play", 0)))
+            extra_data: dict[str, Any] = {}
+            for k in ("title", "state_desc", "ptime"):
+                if arc.get(k) not in (None, ""):
+                    extra_data[k] = arc[k]
+            rec = self.record_episode_performance(
+                episode_key=ep_key,
+                bvid=bv,
+                platform="bilibili",
+                snapshot_date=day,
+                views=int(views_val or 0),
+                likes=int(arc.get("likes", arc.get("like", 0)) or 0),
+                coins=int(arc.get("coins", arc.get("coin", 0)) or 0),
+                favorites=int(arc.get("favorites", arc.get("favorite", 0)) or 0),
+                danmaku=int(arc.get("danmaku", 0) or 0),
+                replies=int(arc.get("replies", arc.get("reply", 0)) or 0),
+                shares=int(arc.get("shares", arc.get("share", 0)) or 0),
+                ctr=float(arc["ctr"]) if arc.get("ctr") is not None else None,
+                retention=float(arc["retention"]) if arc.get("retention") is not None else None,
+                avg_watch_sec=float(arc["avg_watch_sec"]) if arc.get("avg_watch_sec") is not None else None,
+                extra=extra_data,
+            )
+            synced.append(rec)
+
+        return {
+            "ok": True,
+            "snapshot_date": day,
+            "total_archives": len(archives),
+            "synced_count": len(synced),
+            "unmatched_count": len(unmatched),
+            "synced": synced,
+            "unmatched_archives": unmatched,
+        }
 
     def list_episodes(self, *, show_type: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -606,6 +991,37 @@ class ChannelMemoryStore:
             return {}
         return scores
 
+    @staticmethod
+    def build_set_bvid_command(
+        *,
+        show_type: str,
+        episode_num: int | None,
+        episode_id: str,
+        bvid_placeholder: str = "<BV号>",
+    ) -> str:
+        """Build an exact copy-pasteable `citeline memory set-bvid` command for a missing-bvid episode."""
+        if episode_num is not None:
+            norm_show = ChannelMemoryStore.normalize_show_type(show_type)
+            return f"citeline memory set-bvid --show {norm_show} --episode-num {int(episode_num)} --bvid {bvid_placeholder}"
+        return f"citeline memory set-bvid --episode-id {episode_id} --bvid {bvid_placeholder}"
+
+    @staticmethod
+    def format_missing_bvid_reminder(missing_bvid: list[dict[str, Any]]) -> str:
+        """Render a concise, copy-pasteable reminder block for episodes missing Bilibili BV IDs."""
+        if not missing_bvid:
+            return ""
+        lines = [
+            f"⚠️ 检测到 {len(missing_bvid)} 期尚未补录 B 站 BV 号，请复制执行以下命令补录：",
+        ]
+        for item in missing_bvid:
+            show_cn = "引线观察" if item.get("show_type") == "guancha" else "引线简报"
+            ep_num = item.get("episode_num")
+            label = f"{show_cn} 第{ep_num}期" if ep_num is not None else str(item.get("parent_episode_key") or item.get("episode_id"))
+            pub = item.get("published_at") or "-"
+            cnt = int(item.get("item_count", 1))
+            lines.append(f"  - [{label}] ({pub}, {cnt}条) -> {item['fix_command']}")
+        return "\n".join(lines)
+
     def stats(self) -> dict[str, Any]:
         with self._connect() as conn:
             by_show_rows = conn.execute(
@@ -616,6 +1032,8 @@ class ChannelMemoryStore:
                 """
                 SELECT show_type, episode_num,
                        CASE WHEN parent_episode_key != '' THEN parent_episode_key ELSE episode_id END AS ep_key,
+                       MIN(episode_id) AS sample_episode_id,
+                       MIN(title) AS sample_title,
                        COUNT(*) AS item_count,
                        MAX(published_at) AS published_at
                 FROM episodes
@@ -624,22 +1042,39 @@ class ChannelMemoryStore:
                 ORDER BY published_at DESC, ep_key ASC
                 """
             ).fetchall()
-            missing_bvid = [
-                {
-                    "show_type": str(r["show_type"]),
-                    "episode_num": r["episode_num"],
-                    "parent_episode_key": str(r["ep_key"]),
-                    "item_count": int(r["item_count"]),
-                    "published_at": str(r["published_at"] or ""),
-                }
-                for r in missing_rows
-            ]
+            missing_bvid: list[dict[str, Any]] = []
+            for r in missing_rows:
+                show_type = str(r["show_type"])
+                ep_num = r["episode_num"]
+                ep_key = str(r["ep_key"])
+                sample_eid = str(r["sample_episode_id"])
+                fix_cmd = self.build_set_bvid_command(
+                    show_type=show_type,
+                    episode_num=ep_num,
+                    episode_id=sample_eid,
+                )
+                missing_bvid.append(
+                    {
+                        "show_type": show_type,
+                        "episode_num": ep_num,
+                        "parent_episode_key": ep_key,
+                        "episode_id": sample_eid,
+                        "title": str(r["sample_title"] or ""),
+                        "item_count": int(r["item_count"]),
+                        "published_at": str(r["published_at"] or ""),
+                        "fix_command": fix_cmd,
+                    }
+                )
+            fix_commands = [item["fix_command"] for item in missing_bvid]
+            reminder_text = self.format_missing_bvid_reminder(missing_bvid)
             return {
                 "db_path": str(self.db_path),
                 "episodes": int(conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]),
                 "episodes_by_show": episodes_by_show,
                 "missing_bvid_episodes_count": len(missing_bvid),
                 "missing_bvid_episodes": missing_bvid,
+                "missing_bvid_fix_commands": fix_commands,
+                "missing_bvid_reminder": reminder_text,
                 "entities": int(conn.execute("SELECT COUNT(*) FROM entities").fetchone()[0]),
                 "claims_total": int(conn.execute("SELECT COUNT(*) FROM claims_predictions").fetchone()[0]),
                 "claims_open": int(
@@ -651,5 +1086,9 @@ class ChannelMemoryStore:
                 "metrics": int(conn.execute("SELECT COUNT(*) FROM metrics").fetchone()[0]),
                 "metrics_active": int(
                     conn.execute("SELECT COUNT(*) FROM metrics WHERE invalidated_at = ''").fetchone()[0]
+                ),
+                "performance_records": int(conn.execute("SELECT COUNT(*) FROM episode_performance").fetchone()[0]),
+                "performance_episodes": int(
+                    conn.execute("SELECT COUNT(DISTINCT episode_key) FROM episode_performance").fetchone()[0]
                 ),
             }
