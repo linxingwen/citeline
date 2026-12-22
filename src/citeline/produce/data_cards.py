@@ -66,7 +66,7 @@ def _common_series_unit(series: list[dict[str, Any]]) -> str:
     return html.escape(next(iter(units))) if len(units) == 1 else ""
 
 
-DATA_CARD_RENDER_VERSION = 3
+DATA_CARD_RENDER_VERSION = 4
 
 
 def make_visual_card_asset_key(card_id: str) -> str:
@@ -197,6 +197,46 @@ def _empty_chart_svg(tok: dict[str, str], w: int = 1196, h: int = 384) -> str:
     )
 
 
+def _resolve_bar_label_y(
+    *,
+    base_y: float,
+    bar_edge_y: float,
+    grid_ys: list[float],
+    val_font: int,
+    is_positive: bool,
+    min_y: float,
+    max_y: float,
+) -> float:
+    """Nudge a bar value label slightly away from any horizontal gridline slicing its glyph box."""
+    top_off = val_font * 0.88 + 2.0
+    bot_off = 4.0
+
+    def _collides(y_pos: float) -> Optional[float]:
+        for gy in grid_ys:
+            if (y_pos - top_off) <= gy <= (y_pos + bot_off):
+                return gy
+        return None
+
+    hit_gy = _collides(base_y)
+    if hit_gy is None:
+        return base_y
+
+    if is_positive:
+        # Prefer sitting cleanly above the colliding gridline without floating too far from bar top
+        cand_above = hit_gy - bot_off - 2.0
+        if cand_above >= min_y and (bar_edge_y - cand_above) <= 28.0 and _collides(cand_above) is None:
+            return cand_above
+        # Otherwise check if nudging slightly closer to the bar top clears the gridline
+        cand_below = hit_gy + top_off + 1.0
+        if cand_below <= bar_edge_y - 6.0 and _collides(cand_below) is None:
+            return cand_below
+    else:
+        cand_below = hit_gy + top_off + 2.0
+        if cand_below <= max_y and (cand_below - bar_edge_y) <= 34.0 and _collides(cand_below) is None:
+            return cand_below
+    return base_y
+
+
 def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
     w, h = 1196, 384
     if not series:
@@ -243,12 +283,14 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
         f'<line x1="{pad_l}" y1="{zero_y:.1f}" x2="{w - pad_r}" y2="{zero_y:.1f}" stroke="{tok["zero"]}" stroke-width="1.5"/>'
     )
 
+    grid_ys = [_y(gv) for gv in ticks]
     has_explicit_style = any(str(pt.get("style") or "").strip().lower() in ("lead", "highlight", "primary", "muted", "dashed") for pt in series)
     bar_w = min(84.0, slot * (0.56 if n >= 6 else 0.48))
     val_font = 17 if n >= 7 else 19
     for idx, pt in enumerate(series):
         v = float(pt.get("value", 0.0))
-        unit = html.escape(str(pt.get("unit") or ""))
+        raw_unit = str(pt.get("unit") or "")
+        unit = html.escape(raw_unit)
         style_tag = str(pt.get("style") or "").strip().lower()
         cx = pad_l + slot * (idx + 0.5)
         bx = cx - bar_w / 2.0
@@ -272,7 +314,26 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
             rect_attrs = f'fill="{fill}"'
         # Sharp architectural corners (rx=0)
         parts.append(f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" {rect_attrs}/>')
-        val_y = by - 10 if v >= 0 else by + bh + 22
+        val_y = _resolve_bar_label_y(
+            base_y=(by - 10.0) if v >= 0 else (by + bh + 22.0),
+            bar_edge_y=by if v >= 0 else (by + bh),
+            grid_ys=grid_ys,
+            val_font=val_font,
+            is_positive=(v >= 0),
+            min_y=float(val_font + 4),
+            max_y=float(h - pad_b + 24),
+        )
+        raw_val_str = f"{v:g}{raw_unit}"
+        val_units = _visual_text_units(raw_val_str)
+        pill_w = max(28.0, val_units * val_font * 0.58 + 12.0)
+        pill_h = float(val_font + 6)
+        pill_x = cx - pill_w / 2.0
+        pill_y = val_y - val_font * 0.86 - 2.0
+        parts.append(
+            f'<rect class="bar-val-bg" x="{pill_x:.1f}" y="{pill_y:.1f}" '
+            f'width="{pill_w:.1f}" height="{pill_h:.1f}" rx="3" '
+            f'fill="{tok["bg"]}" fill-opacity="0.94"/>'
+        )
         val_fill = tok["sub"] if (has_explicit_style and style_tag == "muted") else tok["title"]
         parts.append(
             f'<text x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{val_fill}" '

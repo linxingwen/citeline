@@ -819,38 +819,108 @@ def _is_related_neighbor_paragraph(focus_text: str, cand_para: str) -> bool:
     return len(f_bi & c_bi) >= 2
 
 
+_CLOSING_QUOTE_CHARS = "”’）」』》】\"'"
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?:(?<=[。！？])(?![”’）」』》】\"'])|(?<=[。！？][”’）」』》】\"']))"
+    r"|(?<![\d.])(?<=[.!?])(?![”’）」』》】\"'A-Za-z0-9.])\s+"
+)
+
+
+def _is_sentence_end_punct(text: str, idx: int) -> bool:
+    """Return True if text[idx] is sentence-ending punctuation (。！？； or non-decimal .!?;)."""
+    if idx < 0 or idx >= len(text):
+        return False
+    ch = text[idx]
+    if ch in "。！？；!?;":
+        return True
+    if ch == ".":
+        # Ignore decimal numbers (5.8), ellipses (...), and domain/version tokens (v1.2, bbc.com)
+        if idx > 0 and text[idx - 1].isdigit() and idx + 1 < len(text) and text[idx + 1].isdigit():
+            return False
+        if (idx > 0 and text[idx - 1] == ".") or (idx + 1 < len(text) and text[idx + 1] == "."):
+            return False
+        if idx + 1 < len(text) and text[idx + 1].isascii() and text[idx + 1].isalnum():
+            return False
+        return True
+    return False
+
+
 def _short_context_excerpt(para: str, *, from_end: bool, max_chars: int = 68) -> str:
-    """Take one concise lead or tail sentence from an adjacent paragraph snapped away from numbers/ASCII."""
+    """Take one concise lead or tail sentence from an adjacent paragraph, snapping preferentially to sentence-ending punctuation."""
     p = (para or "").strip()
     if not p:
         return ""
-    sents = [s.strip() for s in re.split(r"(?<=[。！？])(?![”’）」』》】\"'])", p) if s.strip()]
+    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(p) if s.strip()]
     chosen = (sents[-1] if from_end else sents[0]) if sents else p
     if len(chosen) <= max_chars:
         return chosen
     budget = max(12, max_chars - 2)
     if from_end:
-        start = len(chosen) - budget
-        # Step past a partially sliced ASCII/numeric token (never start mid-year like "26年")
+        raw_start = len(chosen) - budget
+        # 1. Preferentially snap to the nearest sentence-ending punctuation (。！？； / .!?;)
+        best_sent_cand: Optional[tuple[int, bool]] = None  # (new_start, needs_ellipsis)
+        for idx in range(0, len(chosen) - 8):
+            if not _is_sentence_end_punct(chosen, idx):
+                continue
+            new_start = idx + 1
+            while new_start < len(chosen) and chosen[new_start] in (_CLOSING_QUOTE_CHARS + " \t"):
+                new_start += 1
+            rem_len = len(chosen) - new_start
+            if rem_len < 8:
+                continue
+            is_semicolon = chosen[idx] in "；;"
+            limit = budget if is_semicolon else max_chars
+            if rem_len <= limit:
+                best_sent_cand = (new_start, is_semicolon)
+                break  # Earliest valid boundary preserves the most context within max_chars
+        if best_sent_cand is not None:
+            new_start, needs_ellipsis = best_sent_cand
+            tail = chosen[new_start:].lstrip("，、；：,; ")
+            return ("……" + tail) if needs_ellipsis else tail
+
+        start = raw_start
+        # 2. Step past a partially sliced ASCII/numeric token (never start mid-year like "26年")
         while start < len(chosen) - 8 and start > 0 and re.match(r"[A-Za-z0-9.%]", chosen[start]) and re.match(r"[A-Za-z0-9.%]", chosen[start - 1]):
             start += 1
-        # Snap to punctuation near the start edge when it keeps enough context
-        for idx in range(start, min(len(chosen) - 10, start + 14)):
-            if chosen[idx] in "，；：、。！？":
-                start = idx + 1
+        # 3. Fallback: snap to clause punctuation near the start edge when it keeps enough context
+        for idx in range(start, min(len(chosen) - 8, start + 16)):
+            if chosen[idx] in "，：、,:":
+                new_start = idx + 1
+                while new_start < len(chosen) and chosen[new_start] in (_CLOSING_QUOTE_CHARS + " \t"):
+                    new_start += 1
+                if len(chosen) - new_start >= 8:
+                    start = new_start
                 break
-        return "……" + chosen[start:].lstrip("，、；： ")
+        return "……" + chosen[start:].lstrip("，、；：,; ")
 
     end = budget
-    # Prefer cutting cleanly at punctuation near the tail budget
-    best_sep = max((chosen.rfind(sep, 10, end + 1) for sep in ("。", "！", "？", "；", "，", "、")), default=-1)
-    if best_sep >= max(10, budget // 2):
-        end = best_sep + 1
-        return chosen[:end].rstrip("，、；： ") + ("……" if end < len(chosen) else "")
-    # Never cut mid-word/mid-number (e.g. "20……" from "2026")
+    # 1. Preferentially snap to the nearest sentence-ending punctuation (。！？； / .!?;)
+    min_sent_pos = max(8, budget // 3)
+    for idx in range(min(len(chosen) - 1, max_chars - 1), min_sent_pos - 1, -1):
+        if not _is_sentence_end_punct(chosen, idx):
+            continue
+        end_pos = idx + 1
+        while end_pos < len(chosen) and end_pos < max_chars and chosen[end_pos] in _CLOSING_QUOTE_CHARS:
+            end_pos += 1
+        if chosen[idx] in "；;":
+            if idx <= budget:
+                return chosen[:idx].rstrip("，、；：,; ") + ("……" if end_pos < len(chosen) else chosen[idx:end_pos])
+        else:
+            if end_pos <= max_chars:
+                return chosen[:end_pos]
+
+    # 2. Fallback: cut cleanly at clause punctuation near the tail budget
+    best_clause = max(
+        (chosen.rfind(sep, max(10, budget // 2), end + 1) for sep in ("，", "、", "：", ",", ":")),
+        default=-1,
+    )
+    if best_clause >= max(10, budget // 2):
+        return chosen[:best_clause].rstrip("，、；：,; ") + "……"
+
+    # 3. Never cut mid-word/mid-number (e.g. "20……" from "2026")
     while end > 10 and end < len(chosen) and re.match(r"[A-Za-z0-9.%]", chosen[end - 1]) and re.match(r"[A-Za-z0-9.%]", chosen[end]):
         end -= 1
-    return chosen[:end].rstrip("，、；： ") + "……"
+    return chosen[:end].rstrip("，、；：,; ") + "……"
 
 
 def _find_exact_span_only(text: str, needle: str) -> Optional[tuple[int, int]]:

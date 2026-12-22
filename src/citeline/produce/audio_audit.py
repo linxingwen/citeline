@@ -59,11 +59,13 @@ def detect_audio_dropout(
     Default thresholds are calibrated against all 28 normal yinxian7 slices (where interior
     punctuation-adjusted excess dead-air max=0.090s and overall max=0.320s).
 
-    Known boundary: when a sentence contains commas whose real pauses are shorter than
-    ``0.11s`` dead-air AND ``n_punct >= 1``, a single mid-word ``0.25s`` dropout could fall
-    into a punctuation slot. The comma-only outlier heuristic catches the common case where
-    ``excess_gap >= 0.11s`` and ``max_gap >= 0.22s`` (0/28 false positives on yinxian7), while
-    keeping the rule lightweight without running forced alignment on every slice.
+    Known boundary: when a sentence contains multiple short comma pauses (``<= 0.16s``)
+    AND a single mid-word ``>= 0.25s`` dropout steals a punctuation slot, ``excess_gap``
+    drops to the short comma duration (``>= 0.12s``). The calibrated ``comma_slot_outlier``
+    heuristic requires ``n_punct >= 2``, ``max_gap >= 0.25s``, ``excess_gap >= 0.12s``,
+    ``second_gap <= 0.16s``, and ``max_gap >= 2.0 * second_gap``, cutting false positives on
+    normal comma breathing pauses without relaxing the hard ``max_gap >= 0.55s`` or
+    ``excess_gap >= 0.20s`` gates.
     """
     decoded = _decode_pcm_mono_float(wav_or_pcm)
     if decoded is None:
@@ -120,13 +122,16 @@ def detect_audio_dropout(
     n_punct = len(_INTERNAL_PUNCT_RE.findall(trimmed_text))
     n_major_punct = len(re.findall(r"[。；！？：]", trimmed_text))
     max_gap = runs[0] if runs else 0.0
+    second_gap = runs[1] if len(runs) > 1 else 0.0
     excess_gap = runs[n_punct] if len(runs) > n_punct else 0.0
     comma_slot_outlier = (
         n_major_punct == 0
-        and n_punct >= 1
+        and n_punct >= 2
         and len(runs) > n_punct
-        and max_gap >= 0.22
-        and excess_gap >= 0.11
+        and max_gap >= 0.25
+        and excess_gap >= 0.12
+        and 0.0 < second_gap <= 0.16
+        and max_gap >= 2.0 * second_gap
     )
     flagged = (excess_gap >= excess_gap_sec) or (max_gap >= max_gap_sec) or comma_slot_outlier
     reason = ""
