@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, insort
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -241,14 +242,16 @@ _LCS_BOILERPLATE_RE = re.compile(
 )
 
 
-def _longest_common_substantive_span(h1: str, h2: str) -> int:
-    """Length of the longest contiguous non-boilerplate substring shared by two headlines."""
-    s1 = _CLEAN_TOKEN_RE.sub("", _LCS_BOILERPLATE_RE.sub("", _COLUMN_PREFIX_RE.sub("", h1 or "")))
-    s2 = _CLEAN_TOKEN_RE.sub("", _LCS_BOILERPLATE_RE.sub("", _COLUMN_PREFIX_RE.sub("", h2 or "")))
+def _normalize_for_lcs(headline: str) -> str:
+    """Precompute cleaned non-boilerplate headline prefix for LCS comparison."""
+    return _CLEAN_TOKEN_RE.sub("", _LCS_BOILERPLATE_RE.sub("", _COLUMN_PREFIX_RE.sub("", headline or "")))[:64]
+
+
+def _lcs_span_normalized(s1: str, s2: str) -> int:
+    """Length of the longest contiguous substring shared by two pre-normalized headlines."""
     if len(s1) < 3 or len(s2) < 3:
         return 0
-    # Dynamic programming over short headlines (<= 60 chars) is sub-millisecond
-    s1, s2 = s1[:64], s2[:64]
+    # Dynamic programming over short headlines (<= 64 chars) is sub-millisecond
     prev = [0] * (len(s2) + 1)
     best = 0
     for c1 in s1:
@@ -263,6 +266,11 @@ def _longest_common_substantive_span(h1: str, h2: str) -> int:
     return best
 
 
+def _longest_common_substantive_span(h1: str, h2: str) -> int:
+    """Length of the longest contiguous non-boilerplate substring shared by two headlines."""
+    return _lcs_span_normalized(_normalize_for_lcs(h1), _normalize_for_lcs(h2))
+
+
 def _event_similarity_score(
     bg1: set[str],
     ent1: set[str],
@@ -273,12 +281,37 @@ def _event_similarity_score(
     *,
     eff_jaccard: float,
     min_strong_entities: int = 2,
+    lcs_s1: Optional[str] = None,
+    lcs_s2: Optional[str] = None,
 ) -> float:
     """Return >0 similarity score if two items/clusters describe the same real-world event, else 0.0."""
-    sim = _jaccard(bg1, bg2)
-    ov = _overlap_coeff(bg1, bg2)
-    shared_ent = len(ent1 & ent2)
-    lcs = _longest_common_substantive_span(hl1, hl2)
+    if bg1 and bg2:
+        inter_bg = len(bg1 & bg2)
+        if inter_bg:
+            n1, n2 = len(bg1), len(bg2)
+            sim = inter_bg / (n1 + n2 - inter_bg)
+            ov = inter_bg / (n1 if n1 < n2 else n2)
+        else:
+            sim = 0.0
+            ov = 0.0
+    else:
+        sim = 0.0
+        ov = 0.0
+
+    shared_ent = len(ent1 & ent2) if (ent1 and ent2) else 0
+
+    # Fast reject before running LCS DP when no branch can possibly match
+    if (
+        sim < eff_jaccard
+        and ov < 0.34
+        and not (shared_ent >= 1 and ov >= 0.18)
+        and shared_ent < min_strong_entities
+    ):
+        return 0.0
+
+    s1 = _normalize_for_lcs(hl1) if lcs_s1 is None else lcs_s1
+    s2 = _normalize_for_lcs(hl2) if lcs_s2 is None else lcs_s2
+    lcs = _lcs_span_normalized(s1, s2)
 
     if sim >= eff_jaccard:
         return sim + shared_ent * 0.15 + lcs * 0.03
@@ -296,6 +329,48 @@ def _event_similarity_score(
     if shared_ent >= min_strong_entities and (ov >= 0.18 or lcs >= 3):
         return 0.35 + shared_ent * 0.18 + ov * 0.5
     return 0.0
+
+
+def _index_add(index: dict[str, list[int]], tokens: Iterable[str], group_idx: int) -> None:
+    """Insert group_idx into sorted posting lists for each token (no duplicates)."""
+    for tok in tokens:
+        posting = index.get(tok)
+        if posting is None:
+            index[tok] = [group_idx]
+        elif not posting or group_idx > posting[-1]:
+            posting.append(group_idx)
+        else:
+            insort(posting, group_idx)
+
+
+def _collect_active_candidates(
+    bg: set[str],
+    ents: set[str],
+    bg_index: dict[str, list[int]],
+    ent_index: dict[str, list[int]],
+    min_active_idx: int,
+) -> set[int]:
+    """Gather candidate group indices sharing at least one bigram or strong entity within the active window."""
+    cands: set[int] = set()
+    for tok in bg:
+        posting = bg_index.get(tok)
+        if posting:
+            if posting[0] < min_active_idx:
+                cut = bisect_left(posting, min_active_idx)
+                if cut:
+                    del posting[:cut]
+            if posting:
+                cands.update(posting)
+    for tok in ents:
+        posting = ent_index.get(tok)
+        if posting:
+            if posting[0] < min_active_idx:
+                cut = bisect_left(posting, min_active_idx)
+                if cut:
+                    del posting[:cut]
+            if posting:
+                cands.update(posting)
+    return cands
 
 
 @dataclass
@@ -422,57 +497,106 @@ def build_event_shortlist(
     window = timedelta(hours=eff_window_hours)
 
     # Pass 1: Item-to-cluster assignment using Jaccard + Overlap/LCS + strong proper-entity convergence
+    # with inverted-index candidate pruning on title bigrams and strong entities.
     eff_jaccard = max(title_jaccard, 0.34) if track == "deep_dive" else title_jaccard
     min_strong_ents = 3 if track == "deep_dive" else 2
-    # Each group: [anchor_bg, strong_entities_union, anchor_headline, items_list]
+    use_index = eff_jaccard > 0.0 and min_strong_ents >= 1
+    # Each group: [anchor_bg, strong_entities_union, anchor_headline, items_list, anchor_lcs_str, anchor_ts]
     groups: list[list[Any]] = []
+    p1_bg_index: dict[str, list[int]] = {}
+    p1_ent_index: dict[str, list[int]] = {}
+    p1_min_active = 0
     for it in ordered:
         hl = _headline_for_item(it)
         bg = _title_bigrams(hl)
         ents = extract_strong_entities(it)
+        lcs_s = _normalize_for_lcs(hl)
+        it_ts = it.published_at
+        while p1_min_active < len(groups) and (it_ts - groups[p1_min_active][5]) > window:
+            p1_min_active += 1
+        cand_indices: Iterable[int] = (
+            _collect_active_candidates(bg, ents, p1_bg_index, p1_ent_index, p1_min_active)
+            if use_index
+            else range(p1_min_active, len(groups))
+        )
         best_idx = -1
         best_sim = 0.0
-        for idx, (g_bg, g_ents, g_hl, g_items) in enumerate(groups):
-            if abs(it.published_at - g_items[0].published_at) > window:
-                continue
+        for idx in cand_indices:
+            g = groups[idx]
             rank_val = _event_similarity_score(
-                bg, ents, hl, g_bg, g_ents, g_hl,
+                bg, ents, hl, g[0], g[1], g[2],
                 eff_jaccard=eff_jaccard,
                 min_strong_entities=min_strong_ents,
+                lcs_s1=lcs_s,
+                lcs_s2=g[4],
             )
-            if rank_val > best_sim:
+            if rank_val > best_sim or (rank_val > 0.0 and rank_val == best_sim and idx < best_idx):
                 best_sim = rank_val
                 best_idx = idx
         if best_idx >= 0:
-            groups[best_idx][1] |= ents
+            new_ents = ents - groups[best_idx][1]
+            if new_ents:
+                groups[best_idx][1] |= new_ents
+                if use_index:
+                    _index_add(p1_ent_index, new_ents, best_idx)
             groups[best_idx][3].append(it)
         else:
-            groups.append([set(bg), set(ents), hl, [it]])
+            new_idx = len(groups)
+            bg_copy = set(bg)
+            ents_copy = set(ents)
+            groups.append([bg_copy, ents_copy, hl, [it], lcs_s, it_ts])
+            if use_index:
+                _index_add(p1_bg_index, bg_copy, new_idx)
+                _index_add(p1_ent_index, ents_copy, new_idx)
 
     # Pass 2: Cluster-level agglomerative merge to eliminate order-dependent splits of multi-angle coverage
     merged_groups: list[list[Any]] = []
+    p2_bg_index: dict[str, list[int]] = {}
+    p2_ent_index: dict[str, list[int]] = {}
+    p2_min_active = 0
     for g in groups:
-        g_bg, g_ents, g_hl, g_items = g
-        g_ts = g_items[0].published_at
+        g_bg, g_ents, g_hl, g_items, g_lcs, g_ts = g
+        while p2_min_active < len(merged_groups) and (g_ts - merged_groups[p2_min_active][5]) > window:
+            p2_min_active += 1
+        cand_indices = (
+            _collect_active_candidates(g_bg, g_ents, p2_bg_index, p2_ent_index, p2_min_active)
+            if use_index
+            else range(p2_min_active, len(merged_groups))
+        )
         target_idx = -1
         best_score = 0.0
-        for m_idx, (m_bg, m_ents, m_hl, m_items) in enumerate(merged_groups):
-            if abs(g_ts - m_items[0].published_at) > window:
-                continue
+        for m_idx in cand_indices:
+            m = merged_groups[m_idx]
             sc = _event_similarity_score(
-                g_bg, g_ents, g_hl, m_bg, m_ents, m_hl,
+                g_bg, g_ents, g_hl, m[0], m[1], m[2],
                 eff_jaccard=eff_jaccard,
                 min_strong_entities=min_strong_ents,
+                lcs_s1=g_lcs,
+                lcs_s2=m[4],
             )
-            if sc > best_score:
+            if sc > best_score or (sc > 0.0 and sc == best_score and m_idx < target_idx):
                 best_score = sc
                 target_idx = m_idx
         if target_idx >= 0:
-            merged_groups[target_idx][0] |= g_bg
-            merged_groups[target_idx][1] |= g_ents
+            new_bgs = g_bg - merged_groups[target_idx][0]
+            if new_bgs:
+                merged_groups[target_idx][0] |= new_bgs
+                if use_index:
+                    _index_add(p2_bg_index, new_bgs, target_idx)
+            new_ents = g_ents - merged_groups[target_idx][1]
+            if new_ents:
+                merged_groups[target_idx][1] |= new_ents
+                if use_index:
+                    _index_add(p2_ent_index, new_ents, target_idx)
             merged_groups[target_idx][3].extend(g_items)
         else:
-            merged_groups.append([set(g_bg), set(g_ents), g_hl, list(g_items)])
+            new_idx = len(merged_groups)
+            bg_copy = set(g_bg)
+            ents_copy = set(g_ents)
+            merged_groups.append([bg_copy, ents_copy, g_hl, list(g_items), g_lcs, g_ts])
+            if use_index:
+                _index_add(p2_bg_index, bg_copy, new_idx)
+                _index_add(p2_ent_index, ents_copy, new_idx)
     groups_final = [g[3] for g in merged_groups]
 
     if track == "deep_dive":
