@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from citeline.commentary.spec_builder import build_cards_from_spec, compile_storyboard_from_script
+from citeline.commentary.spec_builder import (
+    build_cards_from_spec,
+    compile_storyboard_from_script,
+    render_remotion_clip,
+)
 from citeline.commentary.visual_gate import audit_storyboard_rhythm
 
 
@@ -85,3 +90,70 @@ def test_slideshow_risk_recognizes_research_visuals_assets() -> None:
     ]
     report = audit_storyboard_rhythm(timeline)
     assert not any("text_card_overreliance" in f for f in report["findings"])
+
+
+def test_build_cards_auto_renders_remotion_composition_and_skips_cached(tmp_path: Path) -> None:
+    fake_studio = tmp_path / "motion_studio"
+    remotion_bin = fake_studio / "node_modules" / ".bin" / "remotion.cmd"
+    remotion_bin.parent.mkdir(parents=True)
+    remotion_bin.write_text("@echo off\n", encoding="utf-8")
+
+    spec = {
+        "cards": [
+            {
+                "id": "mech_scene",
+                "type": "layered_svg_scene",
+                "src": "motion/mech_scene.mp4",
+                "remotion_composition": "LayeredSvgScene",
+                "props": {"heading": "资金传导"},
+            }
+        ]
+    }
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, cwd=None, **kwargs):
+        captured_cmds.append(list(cmd))
+        out_file = Path(cmd[4])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"mp4-bytes")
+
+        class _R:
+            returncode = 0
+            stdout = "ok"
+
+        return _R()
+
+    with patch("citeline.commentary.spec_builder.os.name", "nt"), patch(
+        "citeline.commentary.spec_builder.subprocess.run", side_effect=_fake_run
+    ):
+        res1 = build_cards_from_spec(
+            spec,
+            out_dir=tmp_path / "ep",
+            run_gate=False,
+            motion_studio_dir=fake_studio,
+        )
+        assert res1["ok"] is True
+        assert res1["generated"] == ["mech_scene"]
+        assert len(captured_cmds) == 1
+        assert "LayeredSvgScene" in captured_cmds[0]
+        assert any(a.startswith("--props=") for a in captured_cmds[0])
+
+        # Second run skips existing output unless force=True
+        res2 = build_cards_from_spec(
+            spec,
+            out_dir=tmp_path / "ep",
+            run_gate=False,
+            motion_studio_dir=fake_studio,
+        )
+        assert res2["skipped_redlines"] == ["mech_scene"]
+        assert len(captured_cmds) == 1
+
+
+def test_render_remotion_clip_raises_if_cli_missing(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        render_remotion_clip(
+            "LayeredSvgScene",
+            tmp_path / "out.mp4",
+            studio_dir=tmp_path / "nonexistent_studio",
+        )

@@ -8,7 +8,10 @@ existing ``renderer.py`` storyboards and ``visual_gate.py``.
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -222,6 +225,90 @@ def compile_storyboard_from_script(
     return storyboard, warnings
 
 
+def resolve_remotion_runtime(studio_dir: Optional[Path] = None) -> tuple[Path, Path]:
+    """Return ``(studio_source_dir, remotion_bin_path)`` keeping ``motion_studio/`` pure-source.
+
+    Prefers ``<studio_dir>/node_modules/.bin/remotion`` when explicitly present;
+    otherwise falls back to ``data/motion_studio/node_modules/.bin/remotion`` so the
+    tracked ``motion_studio/`` directory stays free of ``node_modules`` artifacts.
+    """
+    repo_root = Path(__file__).resolve().parents[3]
+    sdir = Path(studio_dir) if studio_dir is not None else (repo_root / "motion_studio")
+    bin_name = "remotion.cmd" if os.name == "nt" else "remotion"
+
+    candidates = [sdir / "node_modules" / ".bin" / bin_name]
+    if studio_dir is None:
+        candidates.append(repo_root / "data" / "motion_studio" / "node_modules" / ".bin" / bin_name)
+
+    for cand in candidates:
+        if cand.is_file():
+            return sdir, cand
+
+    raise FileNotFoundError(
+        f"Remotion CLI not found. Checked: {[str(c) for c in candidates]}"
+    )
+
+
+def render_remotion_clip(
+    composition_id: str,
+    out_mp4: Path,
+    *,
+    props: Optional[dict[str, Any]] = None,
+    studio_dir: Optional[Path] = None,
+    crf: int = 18,
+    timeout_sec: int = 300,
+) -> Path:
+    """Render a Remotion composition directly from canonical ``motion_studio/src/index.ts`` into ``out_mp4``."""
+    sdir, remotion_bin = resolve_remotion_runtime(studio_dir)
+
+    out_path = Path(out_mp4).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    entry_file = (sdir / "src" / "index.ts").resolve()
+    runtime_cwd = remotion_bin.parents[2]  # directory containing node_modules/
+
+    props_file: Optional[Path] = None
+    try:
+        cmd = [
+            str(remotion_bin),
+            "render",
+            str(entry_file),
+            composition_id,
+            str(out_path),
+            "--codec=h264",
+            f"--crf={crf}",
+            "--overwrite",
+        ]
+        if props is not None:
+            fd, tmp_name = tempfile.mkstemp(prefix="citeline_remotion_props_", suffix=".json")
+            os.close(fd)
+            props_file = Path(tmp_name)
+            props_file.write_text(json.dumps(props, ensure_ascii=False, indent=2), encoding="utf-8")
+            cmd.append(f"--props={props_file}")
+
+        proc = subprocess.run(
+            cmd,
+            cwd=str(runtime_cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0:
+            tail = "\n".join((proc.stdout or "").splitlines()[-15:])
+            raise RuntimeError(
+                f"Remotion render failed for composition '{composition_id}' (exit {proc.returncode}):\n{tail}"
+            )
+    finally:
+        if props_file is not None and props_file.is_file():
+            try:
+                props_file.unlink()
+            except OSError:
+                pass
+
+    return out_path
+
+
 def build_cards_from_spec(
     cards_spec: dict[str, Any],
     *,
@@ -230,6 +317,7 @@ def build_cards_from_spec(
     force: bool = False,
     only_id: Optional[str] = None,
     run_gate: bool = True,
+    motion_studio_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Render declarative commentary cards into ``out_dir`` and validate ``custom_png`` escape hatches.
 
@@ -256,6 +344,25 @@ def build_cards_from_spec(
         target_path = out_root / rel_path
 
         if ctype in ("custom_png", "motion_clip", "cutout_annotated", "layered_svg_scene", "html_svg"):
+            remotion_comp = str(entry.get("remotion_composition") or "").strip()
+            if remotion_comp and ctype in ("motion_clip", "layered_svg_scene", "cutout_annotated"):
+                should_skip = target_path.is_file() and (not force) and (only_id != cid)
+                if should_skip:
+                    skipped.append(cid)
+                    continue
+                props = entry.get("props")
+                if props is not None and not isinstance(props, dict):
+                    raise ValueError(f"Card '{cid}' props must be a mapping/dict, got {type(props).__name__}")
+                render_remotion_clip(
+                    remotion_comp,
+                    target_path,
+                    props=props,
+                    studio_dir=motion_studio_dir,
+                    crf=int(entry.get("crf") or 18),
+                )
+                generated.append(cid)
+                continue
+
             cand = Path(rel_path) if Path(rel_path).is_absolute() else (src_root / rel_path)
             if not cand.is_file():
                 cand_out = out_root / rel_path
