@@ -42,8 +42,11 @@ def _card_asset_relpath(spec_entry: dict[str, Any]) -> str:
     if ctype == "motion_clip":
         src = str(spec_entry.get("src") or spec_entry.get("motion_clip") or f"motion/{cid}.mp4").strip()
         return src.replace("\\", "/")
-    if ctype == "custom_png":
-        src = str(spec_entry.get("src") or "").strip()
+    if ctype == "layered_svg_scene":
+        src = str(spec_entry.get("src") or spec_entry.get("motion_clip") or f"motion/{cid}.mp4").strip()
+        return src.replace("\\", "/")
+    if ctype in ("custom_png", "cutout_annotated", "html_svg"):
+        src = str(spec_entry.get("src") or f"visuals/{cid}.png").strip()
         return src.replace("\\", "/")
     if ctype == "bar_chart":
         return str(spec_entry.get("out") or f"charts/{cid}.png").replace("\\", "/")
@@ -58,7 +61,7 @@ def _build_shot_entry(
 ) -> dict[str, Any]:
     ctype = str(card_entry.get("type") or "").strip().lower()
     rel_path = _card_asset_relpath(card_entry)
-    if ctype == "motion_clip":
+    if ctype in ("motion_clip", "layered_svg_scene"):
         shot: dict[str, Any] = {
             "from_s": from_s,
             "to_s": to_s,
@@ -69,9 +72,12 @@ def _build_shot_entry(
         fallback_asset = str(card_entry.get("fallback_asset") or "").strip()
         if fallback_asset:
             shot["asset"] = fallback_asset.replace("\\", "/")
-        motion_kind = str(card_entry.get("motion_kind") or "").strip()
+        motion_kind = str(card_entry.get("motion_kind") or ("layered_svg_scene" if ctype == "layered_svg_scene" else "")).strip()
         if motion_kind:
             shot["motion_kind"] = motion_kind
+        if ctype == "layered_svg_scene":
+            shot["illustrative"] = True
+            shot["diagram_badge"] = str(card_entry.get("diagram_badge") or "分层示意图").strip()
         return shot
     shot = {
         "from_s": from_s,
@@ -79,6 +85,11 @@ def _build_shot_entry(
         "asset": rel_path,
         "focus": focus,
     }
+    if ctype == "cutout_annotated":
+        shot["illustrative"] = True
+        shot["diagram_badge"] = str(card_entry.get("diagram_badge") or "示意图").strip()
+    elif ctype == "html_svg":
+        shot["render_engine"] = "html_svg_2x"
     extra_clip = str(card_entry.get("motion_clip") or "").strip()
     if extra_clip:
         shot["motion_clip"] = extra_clip.replace("\\", "/")
@@ -244,7 +255,7 @@ def build_cards_from_spec(
         rel_path = _card_asset_relpath(entry)
         target_path = out_root / rel_path
 
-        if ctype in ("custom_png", "motion_clip"):
+        if ctype in ("custom_png", "motion_clip", "cutout_annotated", "layered_svg_scene", "html_svg"):
             cand = Path(rel_path) if Path(rel_path).is_absolute() else (src_root / rel_path)
             if not cand.is_file():
                 cand_out = out_root / rel_path
@@ -252,6 +263,10 @@ def build_cards_from_spec(
                     cand = cand_out
                 else:
                     raise FileNotFoundError(f"{ctype} 源文件缺失（card_id='{cid}'）: {cand}")
+            if ctype in ("cutout_annotated", "layered_svg_scene"):
+                badge = str(entry.get("diagram_badge") or ("分层示意图" if ctype == "layered_svg_scene" else "示意图")).strip()
+                if not badge:
+                    warnings.append(f"[WARN] {ctype} 卡片 '{cid}' 缺少 diagram_badge（建议标明“示意图”）")
             custom_checked.append(str(cand))
             continue
 

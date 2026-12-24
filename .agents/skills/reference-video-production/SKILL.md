@@ -81,7 +81,7 @@ description: >-
 
 1. **审批放行 + 音频预检**：
    - 加 `--approve-script --stage audio --reuse-script` 写入 SHA-256 绑定 `approval.json` 并增量合成 `vo.wav`（锁定 `.pt` 声纹 `female_news_low`，`speed=0.86`、`pause_ms=200`，`[2.1, 8.5]` 字/秒异常自动重试，`tts_cache/` 单句缓存）。
-   - 用 `read_file` 仅抽听高危读音清单对应的 `tts_cache/` 切片，确认无误再进渲染。
+   - **音频高危读音交接**：默认不批量用 `read_file` 读取整段 `vo.wav`；将高危读音清单对应的 `tts_cache/` 切片路径连同网页端审听提示词交给用户复核（若仅 1–2 个极短单句切片且用户明确要求本地抽听，再定向 `read_file`）。
 2. **确定性出图、强制对齐与 NVENC 渲染**：
    - 运行 `--stage all --reuse-script --skip-tts --cover --approve-script`：
      - 离线 `editorial_html` 报刊引擎（消费侧繁转简、段落 IDF 锚定、透明浮卡、公告 `contain` 防裁字）；
@@ -91,14 +91,14 @@ description: >-
 
 ---
 
-## Step 4：防呆门禁 + 原生直读验收（交付前必过）
+## Step 4：防呆门禁 + 网页端多模态审片交接（交付前必过）
 
 1. **渲染后置视觉防呆门禁（第一硬门槛）**：先核查 `manifest.json["visual_audit"]`，确认 `passed == true`（`cross_chapter_violations`、`stuck_card_warnings`、`dirty_text_warnings`、`overflow_warnings`、`missing_highlight_warnings`、`orphan_line_warnings`、`empty_card_warnings` 全部为空），**严禁仅凭多模态肉眼扫片放行**。
 2. **指标核验与成片交接单**：
    - `wpm_audit.within_target == true`（目标 `240–300` 字/分）；
    - 核对 `manifest.json["loudness_audit"]`（EBU R128 整合响度约 `-16.0 LUFS`、真峰值 `≤ -1.0 dBFS`）；
    - 交付回复中必须原样贴出 `visual_audit`、`wpm_audit`、`loudness_audit`，附上自动生成的 `handoff/02_video_review.md`（B 栏已汇入 `audio_audit.json` 与高危读音秒点），并**验收且直接贴出 `publish_pack/publish_ready.md` 核心可复制发布块（备选标题/分区/标签/简介/置顶评论/动态）**；封版后按需补充 `handoff/03_engine_retro.md`（已存在不覆盖）。
-3. **原生直读审片**：直接调用 `read_file` 原生读取最终 `.mp4` 与封面 PNG，核验音画同步、红线与口播 1:1 对位、透明浮卡网格透出、底部章节对齐、封面双安全区无裁切。
+3. **网页端多模态审片交接**：默认不用 `read_file` 直读 `.mp4` 成片；明确告知用户待上传的 `.mp4` 路径，并附上一份可直接复制的网页端审片提示词（覆盖：精确时间戳 `MM:SS`、音画同步、红线与口播 1:1 对位、透明浮卡网格透出、底部章节对齐、右上角避水印、错音/多音字/卡顿与修改优先级），方便回传结果直接定位修复。静态封面 PNG 可直接用 `read_file` 核验双安全区无裁切。
 
 ---
 

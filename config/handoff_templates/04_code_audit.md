@@ -32,4 +32,4 @@
 ## 5. 实测回归证据
 - 全量单测：TODO（粘贴 `pytest -q` 实际结果）
 - 端到端/真实命令验证：TODO（粘贴关键输出）
-- 冻结成品时间戳核验：TODO（确认 `yinxian7/`、`ep01_consumption_tax/` 等只读样本未动）
+- 只读验效样本时间戳核验：TODO（确认 `yinxian7/`、`ep01_consumption_tax/` 等只读样本未动）
