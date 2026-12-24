@@ -182,7 +182,7 @@ def audit_storyboard_rhythm(
         name = Path(r["asset"]).name.lower() if r["asset"] else ""
         if r["is_motion"]:
             motion_cnt += 1
-        if any(k in name for k in ("chart", "vcard", "ev_", "evidence", "shot", "photo")):
+        if any(k in name for k in ("chart", "vcard", "ev_", "evidence", "shot", "photo", "cutout", "diagram", "visual", "map_")):
             chart_or_ev += 1
         else:
             title_or_text += 1

@@ -75,6 +75,11 @@ description: >
    - 定题后先跑 `citeline memory recall --query "<选题>" --out <dir>/callback_brief.md`；确有前后对照价值时口播克制带过 1 句，往期 BV 挂入简介底部。
 1. **步骤一（6 维采集与算账）**：完成情报采集 + Python 验算与图表，暂不动笔。
 2. **步骤二（底稿预审 + 制片人定调停顿门）**：完成 `research_brief.md` 后先跑 `.venv\Scripts\python.exe -m citeline.research.toolbox evidence-gap --episode-dir <dir>` 输出《证据缺口清单》补齐 6 维/直达 URL/口径缺口，再派 1 个只读 `research` 子智能体核查分母口径与逻辑漏洞；通过后**显式停顿**，汇报核心事实与矛盾点，由制片人拍板结构与取舍再动笔。
+2.5 **步骤 2.5（视觉规划与资产工坊 · 接入 `research-visuals`）**：在写稿与分镜前完成视觉路由，所有草稿（`.html` / `.svg` / `_draft` / `_comp` / `_cutout`）与成品 PNG 统一收敛至 `data/studio_episodes/<ep>/visuals/`，同时供给视频与公众号长文：
+   - **一手原件**（公文/法规/论文/财报）→ `editorial_html` / Remotion `DocScrollHighlight`；
+   - **精确数据/账本/时间轴/流向** → HTML/SVG 2x 减法图卡 + Remotion 积木（`ProgressiveLedger` / `TimelineProgression` / `FlowDiagram`）；
+   - **硬件/工程剖面、医疗/生物结构、地图、概念隐喻** → 调用 `.agents/skills/research-visuals/SKILL.md`（优先使用无字 RGBA 透明底 `cutout` 接入 `CutoutAnnotated`，或多层 SVG 接入 `LayeredSvgScene`）；
+   - **Citeline 专属覆盖规则**：画布统一适配 `brand_purple` `#2D2938` 暗底（不再套官方默认白底）；AI 示意类资产强制无文字纯图形、标注 **「示意图」** / **「分层示意图」**，绝不冒充实景证据，所有数字与中文标注统一由 HTML/Remotion 外围细引线叠加。
 3. **步骤三（单核起草 + 文章级直达 URL）**：起草 `script_final.md`，关键数字与法条带连续角标（`[1]`、`[2]`…），`verified_facts.json` 与文末参考文献必须提供文章级直达 URL（严禁域名首页）。
 4. **步骤四（`fact_gate` + 非破坏性去 AI 味 + 人工润色门）**：
    - 运行 `.venv\Scripts\python.exe -m citeline.research.fact_gate --script <script_final.md> --facts <verified_facts.json>`，要求 `fail_count == 0`；
@@ -104,4 +109,4 @@ description: >
 ### 5.3 量化体检与交付验收
 - **门禁 3（`visual_gate.py`，0 FAIL）**：边缘 0 裁切、密集图有效占比 `≥75%`、WCAG 对比度 `≥7.0:1`、有效字高 `≥30–36px`。
 - **音频与交付交接单**：默认加载 `config/tts_pronunciation.yaml`，输出 `audio_audit.json`、`loudness_audit`（`-16.0 LUFS`）、`render_audit.json`、`handoff/02_video_review.md` 与 `publish_pack/publish_ready.md`。
-- **门禁 4（切片验货 + 静音测试）**：先裁 1–2 段核心切片用 `read_file` 原生审片并做**静音测试（关声看懂 70%+ 脉络）**，确认无瑕后再全量 `h264_nvenc` 渲染。
+- **门禁 4（网页端切片验货 + 静音测试）**：默认不用 `read_file` 直读 `.mp4`；先裁 1–2 段核心切片，提示用户上传至网页端多模态模型并附上详细审片提示词（覆盖：精确时间戳 `MM:SS`、画面文字/排版/溢出/裁切、右上角水印留白、动效连续性与硬跳、音画对位、疑似错音/多音字、**静音测试：关声看懂 70%+ 脉络**，以及修改优先级），回传结果确认无瑕后再全量 `h264_nvenc` 渲染。

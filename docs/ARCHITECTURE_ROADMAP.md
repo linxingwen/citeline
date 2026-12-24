@@ -52,9 +52,9 @@
   3. 为 `src/citeline/studio/` 固化轻量选品导出 JSON 契约（按需拆分前端模板）。
 - **本阶段红线**：**所有 `citeline` CLI 命令与现有单测 100% 兼容**。
 
-### Phase 4（`maint/p4-retire-legacy`）：历史兼容壳与冻结分支退场
-- **目标**：彻底清偿历史技术债，削减约 1,900 行陈旧/冻结代码（含 `src/citeline/investigate/llm.py` 剩余 7 处调用方及测试迁走退场）。
-- **交付项（严格分两笔原子提交）**：
+### Phase 4（`maint/p4-retire-legacy`，已完成）：历史兼容壳与废弃分支退场
+- **目标**：彻底清偿历史技术债，削减约 1,900 行陈旧/废弃代码（含 `src/citeline/investigate/llm.py` 剩余 7 处调用方及测试迁走退场）。
+- **交付项（已按原子提交合入 `main`）**：
   1. **Commit 1**：将 `src/citeline/investigate/continuity.py` 全部调用方迁移至 `src/citeline/memory/` 并下线 `continuity.py`（同步按监理批复将 `investigate/llm.py` 剩余 7 处调用方及单测一并迁走退场）；
-  2. **Commit 2**：审计并移除 `src/citeline/produce/evidence_shot.py` 内冻结的 `live_web` 分支及对应废弃单测。
+  2. **Commit 2**：审计并移除 `src/citeline/produce/evidence_shot.py` 内已废弃的 `live_web` 分支及对应废弃单测（现已移除）。
 - **本阶段红线**：两笔原子提交各自独立通过全量 `pytest -q`，不得混包。
