@@ -726,6 +726,10 @@ def audit_rendered_manifest(
 
     # 3. Dirty text scan (duplicate lead sentences or reporter/editor bylines)
     texts_to_scan: dict[str, str] = {}
+    if manifest.get("card_texts") and isinstance(manifest["card_texts"], dict):
+        for k, txt in manifest["card_texts"].items():
+            if txt:
+                texts_to_scan[k] = str(txt)
     if assets:
         for k, a in assets.items():
             txt = (getattr(a, "rendered_text", "") or getattr(a, "quote", "") or "").strip()
@@ -797,6 +801,58 @@ def audit_rendered_manifest(
             if reason:
                 bad_photo_warnings.append({"asset_key": k, "image_path": str(img_p), "reason": reason})
 
+    # 5. Premature intra-group card switch check (A-class):
+    # First sentence in a multi-sentence `clean_*` group barely overlaps card text
+    # while a later sentence in the same group strongly matches it.
+    def _bigram_overlap_ratio(query: str, doc: str) -> float:
+        q_clean = re.sub(r"[\s，。；：、！？“”‘’\"'《》【】()（）\-—–·,.!?;:\[\]]+", "", query or "")
+        d_clean = re.sub(r"[\s，。；：、！？“”‘’\"'《》【】()（）\-—–·,.!?;:\[\]]+", "", doc or "")
+        if len(q_clean) < 2 or len(d_clean) < 2:
+            return 0.0
+        q_bg = {q_clean[i : i + 2] for i in range(len(q_clean) - 1)}
+        if not q_bg:
+            return 0.0
+        d_bg = {d_clean[i : i + 2] for i in range(len(d_clean) - 1)}
+        return len(q_bg & d_bg) / len(q_bg)
+
+    early_card_switch_warnings: list[dict[str, Any]] = []
+    grouped_sents: dict[Any, list[dict[str, Any]]] = {}
+    for s in sentences:
+        grp_id = s.get("tts_group")
+        if grp_id is None:
+            continue
+        grouped_sents.setdefault(grp_id, []).append(s)
+
+    for grp_id, grp in grouped_sents.items():
+        if len(grp) < 2:
+            continue
+        st0 = str(grp[0].get("shot_type") or "")
+        ak0 = str(grp[0].get("asset_key") or "")
+        if st0 != "context_clean" or not ak0.startswith("clean_"):
+            continue
+        if not all(str(x.get("asset_key") or "") == ak0 for x in grp):
+            continue
+        card_doc = str(texts_to_scan.get(ak0) or "").strip()
+        if len(card_doc) < 40:
+            continue
+        first_txt = str(grp[0].get("text") or "").strip()
+        first_core = re.sub(r"[\s，。；：、！？“”‘’\"'《》【】()（）\-—–·,.!?;:\[\]]+", "", first_txt)
+        if len(first_core) < 8:
+            continue
+        first_ov = _bigram_overlap_ratio(first_txt, card_doc)
+        later_ov = max(_bigram_overlap_ratio(str(x.get("text") or ""), card_doc) for x in grp[1:])
+        if first_ov < 0.08 and later_ov >= 0.25:
+            early_card_switch_warnings.append(
+                {
+                    "tts_group": grp_id,
+                    "chapter_id": str(grp[0].get("chapter_id") or ""),
+                    "asset_key": ak0,
+                    "first_sentence": first_txt,
+                    "first_overlap": round(first_ov, 3),
+                    "later_overlap": round(later_ov, 3),
+                }
+            )
+
     passed = (
         len(cross_chapter_violations) == 0
         and len(stuck_card_warnings) == 0
@@ -806,6 +862,7 @@ def audit_rendered_manifest(
         and len(empty_card_warnings) == 0
         and len(invalid_chart_warnings) == 0
         and len(bad_photo_warnings) == 0
+        and len(early_card_switch_warnings) == 0
     )
     report: dict[str, Any] = {
         "passed": passed,
@@ -819,6 +876,7 @@ def audit_rendered_manifest(
         "empty_card_warnings": empty_card_warnings,
         "invalid_chart_warnings": invalid_chart_warnings,
         "bad_photo_warnings": bad_photo_warnings,
+        "early_card_switch_warnings": early_card_switch_warnings,
     }
     if raise_on_critical and cross_chapter_violations:
         raise ValueError(
