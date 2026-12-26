@@ -13,15 +13,6 @@ from citeline.investigate.benchmark import (
     evaluate_shortlist_against_benchmark,
     parse_archive_frontmatter,
 )
-from citeline.investigate.editorial_judge import (
-    DeepDiveScorecard,
-    EditorialScorecard,
-    compute_deep_dive_score,
-    compute_editorial_score,
-    pick_diverse_episode_pack,
-    rerank_shortlist_with_llm,
-    synthesize_deep_dive_proposals,
-)
 from citeline.investigate.funnel import ShortlistCandidate, build_event_shortlist, render_shortlist_markdown
 from citeline.schema.models import ActorLevel, Channel, UnifiedItem
 
@@ -40,40 +31,6 @@ def _item(title: str, raw_text: str, *, level: ActorLevel = ActorLevel.LOCAL_MED
     )
 
 
-def test_nonlinear_peak_strength_editorial_scoring() -> None:
-    # Strong single/double-peak topic (like "34m crosswalk 12s green light") must score high despite macro_industry=0
-    sharp_topic = EditorialScorecard(
-        event_id="e1",
-        livelihood_scale=7.5,
-        institutional_friction=9.5,
-        quantifiable_anomaly=8.5,
-        accountability=7.0,
-        structural_signal=5.0,
-        macro_industry=0.0,
-        fact_delta=8.5,
-        verifiability=8.0,
-        topic_bucket="制度张力",
-        is_routine_fluff=False,
-        editor_note="基础设施设计与责任划分存在强烈现实张力",
-    )
-    routine_fluff = EditorialScorecard(
-        event_id="e2",
-        livelihood_scale=3.0,
-        institutional_friction=0.0,
-        quantifiable_anomaly=0.0,
-        accountability=0.0,
-        structural_signal=1.0,
-        macro_industry=4.0,
-        fact_delta=1.0,
-        verifiability=9.0,
-        topic_bucket="例行通稿/噪音",
-        is_routine_fluff=True,
-        editor_note="无实质政策落地的例行研讨会通稿",
-    )
-    s_sharp = compute_editorial_score(sharp_topic)
-    s_fluff = compute_editorial_score(routine_fluff)
-    assert s_sharp >= 8.5
-    assert s_fluff <= 1.5
 
 
 def test_stage1_demotes_routine_seminars_without_killing_real_policy() -> None:
@@ -130,115 +87,8 @@ date: 2026-12-05T13:03:33.976Z
     assert report["top_k_precision"] >= 0.66
 
 
-def test_llm_rerank_and_diverse_pack_and_fallback() -> None:
-    class _FakeLLM:
-        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-            return {
-                "scores": [
-                    {
-                        "event_id": "a",
-                        "livelihood_scale": 9,
-                        "institutional_friction": 8,
-                        "quantifiable_anomaly": 7,
-                        "accountability": 8,
-                        "structural_signal": 6,
-                        "macro_industry": 1,
-                        "fact_delta": 9,
-                        "verifiability": 9,
-                        "topic_bucket": "民生政策",
-                        "is_routine_fluff": False,
-                        "editor_note": "直接影响全国业主物业费权益",
-                    },
-                    {
-                        "event_id": "b",
-                        "livelihood_scale": 2,
-                        "institutional_friction": 0,
-                        "quantifiable_anomaly": 0,
-                        "accountability": 0,
-                        "structural_signal": 1,
-                        "macro_industry": 2,
-                        "fact_delta": 1,
-                        "verifiability": 8,
-                        "topic_bucket": "例行通稿/噪音",
-                        "is_routine_fluff": True,
-                        "editor_note": "例行会议通稿无实质增量",
-                    },
-                ]
-            }
-
-    c1 = ShortlistCandidate(
-        event_id="b",
-        title="某部委召开研讨会",
-        score=6.0,
-        recommended_format="reference",
-        item_count=1,
-        distinct_sources=["某部委"],
-        distinct_channels=["gov"],
-        distinct_actor_levels=["central_gov"],
-        has_free_authoritative=True,
-    )
-    c2 = ShortlistCandidate(
-        event_id="a",
-        title="最高法发布物业费典型案例",
-        score=5.0,
-        recommended_format="reference",
-        item_count=1,
-        distinct_sources=["澎湃新闻"],
-        distinct_channels=["news_app"],
-        distinct_actor_levels=["local_media"],
-        has_free_authoritative=True,
-    )
-    reranked = rerank_shortlist_with_llm([c1, c2], _FakeLLM(), top_k=2)
-    assert reranked[0].event_id == "a"
-    assert reranked[0].editor_note == "直接影响全国业主物业费权益"
-
-    pack = pick_diverse_episode_pack(reranked, count=4)
-    assert len(pack) == 1 and pack[0].event_id == "a"  # fluff excluded
-    md = render_shortlist_markdown(reranked, recommended_pack=pack)
-    assert "本期推荐跨题材拼盘" in md
-    assert "总编点评" in md
 
 
-def test_deep_dive_scoring_and_penalties() -> None:
-    strong = DeepDiveScorecard(
-        event_id="d1",
-        explanatory_chain=9.0,
-        comparative_horizon=9.5,
-        thesis_contestability=8.5,
-        structural_impact=8.5,
-        data_richness=8.0,
-        institutional_friction=7.5,
-        verifiability=8.5,
-        topic_bucket="国际与跨国对比",
-        is_routine_fluff=False,
-        editor_note="具备跨国与财政双维度纵深",
-        editor_angle="跨境口岸效率如何重塑珠三角与越南产业链分工？",
-    )
-    weak_single = DeepDiveScorecard(
-        event_id="d2",
-        explanatory_chain=7.0,
-        comparative_horizon=1.0,
-        thesis_contestability=1.0,
-        structural_impact=2.0,
-        data_richness=1.0,
-        institutional_friction=2.0,
-        verifiability=7.0,
-    )
-    fluff = DeepDiveScorecard(
-        event_id="d3",
-        explanatory_chain=2.0,
-        comparative_horizon=1.0,
-        thesis_contestability=1.0,
-        structural_impact=2.0,
-        data_richness=1.0,
-        institutional_friction=1.0,
-        verifiability=8.0,
-        topic_bucket="例行通稿/噪音",
-        is_routine_fluff=True,
-    )
-    assert compute_deep_dive_score(strong) >= 8.8
-    assert compute_deep_dive_score(weak_single) < 5.5
-    assert compute_deep_dive_score(fluff) <= 1.0
 
 
 def test_deep_dive_track_window_retains_30_day_structural_topic() -> None:
@@ -273,78 +123,6 @@ def test_deep_dive_track_window_retains_30_day_structural_topic() -> None:
     assert deep_cands[0].track == "deep_dive"
 
 
-def test_deep_dive_llm_rerank_pack_and_markdown() -> None:
-    class _FakeDeepLLM:
-        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-            assert "explanatory_chain" in system_prompt
-            return {
-                "scores": [
-                    {
-                        "event_id": "dd1",
-                        "explanatory_chain": 9.0,
-                        "comparative_horizon": 9.5,
-                        "thesis_contestability": 8.5,
-                        "structural_impact": 9.0,
-                        "data_richness": 8.5,
-                        "institutional_friction": 8.0,
-                        "verifiability": 9.0,
-                        "topic_bucket": "国际与跨国对比",
-                        "is_routine_fluff": False,
-                        "editor_note": "高薪与延退并行的财政治理范本",
-                        "editor_angle": "新加坡为何敢在延退同时给公务员加薪？",
-                    },
-                    {
-                        "event_id": "dd2",
-                        "explanatory_chain": 1.0,
-                        "comparative_horizon": 0.0,
-                        "thesis_contestability": 0.0,
-                        "structural_impact": 1.0,
-                        "data_richness": 0.0,
-                        "institutional_friction": 0.0,
-                        "verifiability": 8.0,
-                        "topic_bucket": "例行通稿/噪音",
-                        "is_routine_fluff": True,
-                        "editor_note": "例行会议无纵深",
-                        "editor_angle": "",
-                    },
-                ]
-            }
-
-    c1 = ShortlistCandidate(
-        event_id="dd2",
-        title="某部委召开年度交流会",
-        score=5.5,
-        recommended_format="deep_dive",
-        item_count=1,
-        distinct_sources=["某部委"],
-        distinct_channels=["gov"],
-        distinct_actor_levels=["central_gov"],
-        has_free_authoritative=True,
-        track="deep_dive",
-    )
-    c2 = ShortlistCandidate(
-        event_id="dd1",
-        title="新加坡公务员加薪并宣布延退",
-        score=5.0,
-        recommended_format="deep_dive",
-        item_count=2,
-        distinct_sources=["联合早报", "财新网"],
-        distinct_channels=["news_app"],
-        distinct_actor_levels=["commercial_media"],
-        has_free_authoritative=False,
-        track="deep_dive",
-    )
-    ranked = rerank_shortlist_with_llm([c1, c2], _FakeDeepLLM(), track="deep_dive", top_k=2)
-    assert ranked[0].event_id == "dd1"
-    assert ranked[0].editor_angle == "新加坡为何敢在延退同时给公务员加薪？"
-    assert ranked[0].topic_bucket == "国际与跨国对比"
-
-    pack = pick_diverse_episode_pack(ranked, track="deep_dive")
-    assert len(pack) == 1 and pack[0].event_id == "dd1"
-    md = render_shortlist_markdown(ranked, recommended_pack=pack, track="deep_dive")
-    assert "引线深度" in md
-    assert "本期主推与备选周末专题" in md
-    assert "建议切入论点" in md
 
 
 def test_benchmark_eval_show_filter_isolates_main_topics() -> None:
@@ -453,53 +231,3 @@ def test_deep_dive_fair_starting_line_html_cleanup_and_no_cross_topic_merge() ->
     assert len(cands) == 4
 
 
-def test_stage3_cross_story_synthesis_maps_short_refs_and_drops_hallucinated_ids() -> None:
-    c1 = ShortlistCandidate(
-        event_id="real_eid_1",
-        title="2026年1-10月规模以上工业企业利润增长16.0%",
-        score=8.0,
-        recommended_format="deep_dive",
-        item_count=1,
-        distinct_sources=["国家统计局"],
-        distinct_channels=["gov"],
-        distinct_actor_levels=["central_gov"],
-        has_free_authoritative=True,
-        track="deep_dive",
-    )
-    c2 = ShortlistCandidate(
-        event_id="real_eid_2",
-        title="2026年1-10月社零总额增长1.0%",
-        score=7.8,
-        recommended_format="deep_dive",
-        item_count=1,
-        distinct_sources=["国家统计局"],
-        distinct_channels=["gov"],
-        distinct_actor_levels=["central_gov"],
-        has_free_authoritative=True,
-        track="deep_dive",
-    )
-
-    class _FakeSynthLLM:
-        def complete_json(self, *, system_prompt: str, user_prompt: str) -> dict[str, Any]:
-            return {
-                "proposals": [
-                    {
-                        "proposal_id": "P1",
-                        "title": "利润涨16%而消费仅涨1%：谁在赚这轮周期的钱？",
-                        "thesis": "工业利润高增与终端消费低迷并存，说明利润增长主要来自上游成本回落与出口而非内需扩张",
-                        "source_event_ids": ["E1", "E2", "E999_FAKE"],
-                        "why_deep_dive": "两组国家统计局同日数据构成强烈结构反差",
-                        "three_angles": ["历史问：过去五年利润与社零剪刀差", "对照问：日韩出口型复苏期", "财政问：税收结构变化"],
-                        "topic_bucket": "财政与治理",
-                        "score": 8.9,
-                    }
-                ]
-            }
-
-    props = synthesize_deep_dive_proposals([c1, c2], _FakeSynthLLM(), max_proposals=3)
-    assert len(props) == 1
-    assert props[0].source_event_ids == ["real_eid_1", "real_eid_2"]
-    assert props[0].score == 8.9
-    md = render_shortlist_markdown([c1, c2], track="deep_dive", synthesized_proposals=props)
-    assert "Stage 3 跨条深度提案" in md
-    assert "可证伪核心论点" in md

@@ -103,12 +103,8 @@ description: >-
 
 ---
 
-## Step 5：可选精修导出、B 站托管与双阶段记忆补录
+## Step 5：B 站托管与双阶段记忆补录
 
-- **剪映 7 轨解耦草稿**（仅需人工精修时）：
-  ```powershell
-  .venv\Scripts\python.exe -m citeline export-jianying --out-dir data/studio_episodes/<ep>/video --draft-name citeline_<ep>
-  ```
 - **B 站直连托管**：走 `citeline ops check` / `login` / `publish` / `analytics`（单进程去代理直连；遵守 `PublishGuard` 防重发锁与真实 `bvid` 核验）。
 - **双阶段记忆入库闭环**：
   - 阶段一（成片预入库）：`produce` 生成 `02_video_review.md` 时自动将本期按单条新闻粒度预入库 `data/memory/channel_memory.db`（`bvid` 先留空），次日 `shortlist` 立即生效防重；

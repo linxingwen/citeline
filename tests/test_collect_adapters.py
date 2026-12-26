@@ -7,7 +7,6 @@ import httpx
 
 from citeline.collect.http_adapters import DailyHotApiAdapter, RssHubAdapter, WeweRssAdapter
 from citeline.collect.runner import CollectRunner
-from citeline.collect.video_adapter import BiliNoteTranscriptAdapter
 from citeline.config import load_keyword_pools, load_sources_config
 from citeline.schema.models import ActorLevel, Channel
 from citeline.storage.archive import ArchiveStore
@@ -80,29 +79,6 @@ def test_http_adapters_and_runner(tmp_path: Path) -> None:
     stats_again = runner.run(adapters)
     assert stats_again.saved == 0
     assert stats_again.skipped_duplicates == 3
-
-
-def test_bilinote_adapter_and_xhr_parser() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "markdown": "## AI总结应该被彻底忽略",
-                "transcript": {"full_text": "受访者表示签约时明确告知纳入事业编制。"},
-                "segments_path": "data/media/seg_01.json",
-            },
-        )
-
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    adapter = BiliNoteTranscriptAdapter(base_url="http://mock", client=client)
-    item = adapter.collect_item(
-        media_url="https://www.douyin.com/video/1001",
-        source_name="抖音现场",
-    )
-    assert item.channel == Channel.SHORT_VIDEO
-    assert item.raw_text == "受访者表示签约时明确告知纳入事业编制。"
-    assert "AI总结" not in item.raw_text
-    assert item.media_refs == ["data/media/seg_01.json"]
 
 
 def test_load_example_yaml_configs() -> None:

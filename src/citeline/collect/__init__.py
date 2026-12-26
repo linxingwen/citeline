@@ -12,10 +12,8 @@ from citeline.collect.http_adapters import (
     WeweRssAdapter,
 )
 from citeline.collect.runner import CollectRunner, CollectStats
-from citeline.collect.video_adapter import BiliNoteTranscriptAdapter
 
 __all__ = [
-    "BiliNoteTranscriptAdapter",
     "CollectRunner",
     "CollectStats",
     "CollectorAdapter",

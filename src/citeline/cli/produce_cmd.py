@@ -21,7 +21,6 @@ from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
-from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -149,97 +148,6 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             )
         )
         return 0
-
-    if args.command == "export-jianying":
-        from citeline.produce.jianying_export import export_jianying_draft
-
-        out_dir = args.out_dir
-        align_stats: dict[str, Any] | None = None
-        if args.align_whisper:
-            from citeline.produce.subtitle_align import align_manifest_subtitles_with_whisper
-
-            m_path = out_dir / "manifest.json"
-            manifest_obj = json.loads(m_path.read_text(encoding="utf-8"))
-            vo_cand = next(
-                (out_dir / n for n in ("voiceover_raw.wav", "vo.wav", "voiceover_mixed.wav", "vo_mixed.wav") if (out_dir / n).is_file()),
-                None,
-            )
-            if vo_cand is not None:
-                manifest_obj, align_stats = align_manifest_subtitles_with_whisper(
-                    manifest_obj,
-                    vo_cand,
-                    model_size=args.whisper_model,
-                )
-                if align_stats.get("aligned"):
-                    m_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        res = export_jianying_draft(
-            out_dir,
-            draft_name=args.draft_name,
-            drafts_dir=args.drafts_dir,
-            host_avatar_path=args.host_avatar,
-        )
-        if align_stats is not None:
-            res["whisper_align"] = align_stats
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
-
-
-    if args.command == "gzh":
-        from citeline.ops.wechat_mp import push_wechat_draft
-        from citeline.produce.wechat_gzh import export_gzh_source_pack, render_gzh_article
-
-        if args.gzh_action == "pack":
-            out_file = args.out or (Path("data/gzh_episodes") / f"gzh_source_pack_{args.date or 'latest'}.md")
-            res = export_gzh_source_pack(
-                data_dir=args.data_dir,
-                out_path=out_file,
-                limit=args.limit,
-                min_chars=args.min_chars,
-                brief_paths=args.brief,
-                date_label=args.date,
-            )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
-        if args.gzh_action == "render":
-            if args.md is None or not args.md.exists():
-                print(json.dumps({"ok": False, "error": "render 需要提供有效的 --md 文章路径"}, ensure_ascii=False))
-                return 2
-            out_dir = args.out_dir or args.md.parent / f"{args.md.stem}_wechat"
-            res = render_gzh_article(
-                md_path=args.md,
-                out_dir=out_dir,
-                column=args.column,
-                use_playwright=not args.no_playwright,
-            )
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "title": res.title,
-                        "digest": res.digest,
-                        "column": res.column,
-                        "body_html": str(res.body_html_path),
-                        "preview_html": str(res.preview_html_path),
-                        "meta": str(res.meta_path),
-                        "charts": [str(p) for p in res.chart_paths],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 0
-        if args.gzh_action == "draft":
-            if args.out_dir is None:
-                print(json.dumps({"ok": False, "error": "draft 需要提供 --out-dir（render 输出目录）"}, ensure_ascii=False))
-                return 2
-            res = push_wechat_draft(
-                out_dir=args.out_dir,
-                thumb_path=args.thumb,
-                dry_run=args.dry_run,
-            )
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-            return 0
 
     if args.command == "handoff":
         from citeline.produce.handoff import write_code_audit_handoff

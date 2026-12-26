@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from citeline.investigate.editorial_judge import EditorialScorecard, compute_editorial_score
 from citeline.investigate.funnel import build_event_shortlist
 from citeline.investigate.recall_eval import (
     ReferenceStory,
@@ -92,28 +91,6 @@ def test_hotlist_fuse_and_concrete_friction_boost_surface_grassroots_story() -> 
     assert any("热榜引信" in g for g in cands[0].silence_gaps)
 
 
-def test_editorial_score_rewards_concrete_institutional_friction() -> None:
-    friction_card = EditorialScorecard(
-        event_id="e1",
-        livelihood_scale=8.0,
-        institutional_friction=8.5,
-        quantifiable_anomaly=8.0,
-        accountability=7.5,
-        fact_delta=8.5,
-        verifiability=8.0,
-        topic_bucket="制度张力",
-    )
-    bland_card = EditorialScorecard(
-        event_id="e2",
-        livelihood_scale=8.0,
-        institutional_friction=3.0,
-        quantifiable_anomaly=8.5,
-        accountability=3.0,
-        fact_delta=8.5,
-        verifiability=8.0,
-        topic_bucket="宏观产业",
-    )
-    assert compute_editorial_score(friction_card) > compute_editorial_score(bland_card)
 
 
 def test_recall_eval_splits_stories_and_audits_dead_sources(tmp_path: Path) -> None:

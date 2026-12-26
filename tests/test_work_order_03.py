@@ -19,7 +19,6 @@ from citeline.produce.evidence_shot import (
     make_asset_key,
     make_clean_card_key,
 )
-from citeline.produce.jianying_export import _generate_framed_card_png
 from citeline.produce.profiles import ShowProfile
 from citeline.produce.renderer import build_player_html, build_render_manifest
 from citeline.produce.script_eval import evaluate_episode_script
@@ -213,11 +212,7 @@ def test_continuation_transparent_cards_and_renderer_integration(tmp_path: Path)
     assert "if (isTransparent)" in player_html
 
     # Jianying framed card helper preserves transparent corners for floating cards
-    framed_p = _generate_framed_card_png(Path(assets[red_key].image_path), tmp_path / "framed_cont.png")
-    with Image.open(framed_p) as fim:
-        assert fim.mode == "RGBA"
-        assert fim.getpixel((0, 0))[3] == 0
-        assert fim.getpixel((fim.width - 1, fim.height - 1))[3] == 0
+
 
 
 def test_empty_topic_transition_template_emits_no_blank_line(tmp_path: Path) -> None:
