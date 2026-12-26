@@ -59,6 +59,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
+  const safeMax = Math.max(1e-9, maxValue);
 
   // Gentle 15-degree highlight sheen sweep across the focal bar during hold frames
   const sweepStart = Math.max(48, Math.round(durationInFrames * 0.48));
@@ -100,7 +101,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
         )}
       </div>
 
-      <div style={{ position: "absolute", top: 235, left: 88, right: 110 }}>
+      <div style={{ position: "absolute", top: 235, left: 88, right: 210 }}>
         {/* Reference axis ticks header (raised contrast for mobile legibility) */}
         <div style={{ display: "grid", gridTemplateColumns: "350px 1fr", gap: 36, marginBottom: 18 }}>
           <div />
@@ -110,7 +111,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                 key={t}
                 style={{
                   position: "absolute",
-                  left: `${(t / maxValue) * 100}%`,
+                  left: `${(t / safeMax) * 100}%`,
                   transform: "translateX(-50%)",
                   fontSize: 18,
                   color: "#A8A3BD",
@@ -139,7 +140,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                 key={`line-${t}`}
                 style={{
                   position: "absolute",
-                  left: `${(t / maxValue) * 100}%`,
+                  left: `${(t / safeMax) * 100}%`,
                   top: 0,
                   bottom: 0,
                   borderLeft: "1px dashed rgba(215, 206, 235, 0.14)",
@@ -156,7 +157,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
               easing: EDITORIAL_EASE,
             });
             const curVal = formatAnimatedBarValue(r.value, p);
-            const barWidthPct = Math.min(100, (r.value / maxValue) * 100 * p);
+            const barWidthPct = Math.min(100, (r.value / safeMax) * 100 * p);
 
             return (
               <div

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -92,10 +93,15 @@ class _BaseHttpAdapter:
             resp = self._external_client.get(url)
             resp.raise_for_status()
             return resp
+        req_headers: dict[str, str] | None = None
+        host = (urlparse(self.base_url).hostname or "").lower()
+        if host.endswith("sec.gov"):
+            req_headers = {"User-Agent": "CitelineResearch/2.1 (contact@citeline.local)"}
         with httpx.Client(
             timeout=self._timeout,
             follow_redirects=True,
             trust_env=not _is_loopback(self.base_url),
+            headers=req_headers,
         ) as client:
             last_exc: Exception | None = None
             for attempt in range(2):
@@ -248,7 +254,9 @@ class RssHubAdapter(_BaseHttpAdapter):
         ns = {"atom": "http://www.w3.org/2005/Atom"}
         for entry in root.findall("./atom:entry", ns) + root.findall("./entry"):
             title = (entry.findtext("atom:title", namespaces=ns) or entry.findtext("title") or "").strip()
-            link_el = entry.find("atom:link", ns) or entry.find("link")
+            link_el = entry.find("atom:link", ns)
+            if link_el is None:
+                link_el = entry.find("link")
             link = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
             content = strip_html(
                 entry.findtext("atom:content", namespaces=ns)
@@ -361,18 +369,25 @@ class DirectListAdapter(_BaseHttpAdapter):
                             break
                     if rows:
                         break
+            if not rows and isinstance(payload.get("documents"), dict):
+                rows = [v for v in payload["documents"].values() if isinstance(v, dict)]
+        def _unwrap_text(v: Any) -> str:
+            if isinstance(v, dict):
+                return str(v.get("cdata!") or v.get("text") or v.get("#text") or "")
+            return "" if v is None else str(v)
+
         items: list[UnifiedItem] = []
         seen_urls: set[str] = set()
         page_host = (urlparse(page_url).hostname or "").lower()
         for row in rows:
             title = strip_html(
-                str(
+                _unwrap_text(
                     row.get("TITLE")
                     or row.get("title")
+                    or row.get("display_title")
                     or row.get("docTitle")
                     or row.get("docSubtitle")
                     or row.get("name")
-                    or ""
                 )
             )
             href = str(
@@ -392,15 +407,15 @@ class DirectListAdapter(_BaseHttpAdapter):
                 continue
             seen_urls.add(full_url)
             desc = strip_html(
-                str(
+                _unwrap_text(
                     row.get("SUB_TITLE")
                     or row.get("memo")
                     or row.get("summary")
+                    or row.get("descr")
                     or row.get("docSummary")
                     or row.get("abstract")
                     or row.get("desc")
                     or row.get("content")
-                    or ""
                 )
             )
             if desc.lower() == "none":
@@ -415,6 +430,7 @@ class DirectListAdapter(_BaseHttpAdapter):
                 or row.get("pubDate")
                 or row.get("publishTime")
                 or row.get("publishedTime")
+                or row.get("lnchdt")
                 or row.get("date")
                 or row.get("time")
             )
@@ -553,7 +569,7 @@ class DirectListAdapter(_BaseHttpAdapter):
         text = decoded.lstrip()
         if "json" in ctype or text.startswith(("[", "{")):
             try:
-                return self._parse_json_list(resp.json(), page_url, now)
+                return self._parse_json_list(json.loads(decoded), page_url, now)
             except Exception:
                 pass
         return self._parse_html_list(decoded, page_url, now)
