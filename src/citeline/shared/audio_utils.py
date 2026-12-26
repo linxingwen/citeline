@@ -317,6 +317,9 @@ def compile_tts_spoken_text(
         s,
     )
     if eff_engine == "indextts25":
+        # Strip quotes/book-title marks for IndexTTS-2.5 to prevent 0.3s quote pauses
+        # and trailing EOS 'K' bursts after closing quotes (e.g. '”。').
+        s = re.sub(r"[“”‘’「」『』《》]", "", s)
         ov = (
             dict(pinyin_overrides)
             if pinyin_overrides is not None
