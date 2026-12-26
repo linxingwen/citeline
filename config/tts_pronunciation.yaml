@@ -35,8 +35,97 @@ replacements:
   "罚没": "罚莫"
   "莒县": "举县"
 
+# 现代神经 TTS 原生拼音标注覆盖表（供 IndexTTS-2.5 等支持 <字|PINYIN> 的引擎使用，绝不写入错别字谐音）
+pinyin_overrides:
+  "押解":
+    target: "解"
+    pinyin: "JIE4"
+  "少子化":
+    target: "少"
+    pinyin: "SHAO3"
+  "世界银行":
+    target: "行"
+    pinyin: "HANG2"
+  "人民银行":
+    target: "行"
+    pinyin: "HANG2"
+  "商业银行":
+    target: "行"
+    pinyin: "HANG2"
+  "世行":
+    target: "行"
+    pinyin: "HANG2"
+  "央行":
+    target: "行"
+    pinyin: "HANG2"
+  "银行":
+    target: "行"
+    pinyin: "HANG2"
+  "行长":
+    target: "行"
+    pinyin: "HANG2"
+  "两重两新":
+    target: "重"
+    pinyin: "ZHONG4"
+  "两重项目":
+    target: "重"
+    pinyin: "ZHONG4"
+  "两重政策":
+    target: "重"
+    pinyin: "ZHONG4"
+  "两重建设":
+    target: "重"
+    pinyin: "ZHONG4"
+  "两重领域":
+    target: "重"
+    pinyin: "ZHONG4"
+  "重创":
+    target: "重"
+    pinyin: "ZHONG4"
+  "调拨":
+    target: "调"
+    pinyin: "DIAO4"
+  "供给侧":
+    target: "给"
+    pinyin: "JI3"
+  "着陆":
+    target: "着"
+    pinyin: "ZHUO2"
+  "泊位":
+    target: "泊"
+    pinyin: "BO2"
+  "藏匿":
+    target: "匿"
+    pinyin: "NI4"
+  "稽查":
+    target: "稽"
+    pinyin: "JI1"
+  "剽窃":
+    target: "剽"
+    pinyin: "PIAO1"
+  "角色":
+    target: "角"
+    pinyin: "JUE2"
+  "罚没":
+    target: "没"
+    pinyin: "MO4"
+  "秘鲁":
+    target: "秘"
+    pinyin: "BI4"
+  "单于":
+    target: "单"
+    pinyin: "CHAN2"
+  "胴体":
+    target: "胴"
+    pinyin: "DONG4"
+  "莒县":
+    target: "莒"
+    pinyin: "JU3"
+
 # 高危读音抽听观察词（仅用于审稿/配音抽听清单提醒，不做风险较高的强制同音替换）
 watchwords:
+  - "押解"
+  - "少子化"
   - "胴体"
   - "罚没"
   - "莒县"

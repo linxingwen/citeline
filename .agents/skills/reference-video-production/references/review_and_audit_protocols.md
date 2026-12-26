@@ -53,6 +53,7 @@
 ### 1. `--stage audio` 音频预检清单
 - **标准输出 JSON**：核对 `wpm_audit`（语速是否在 `profiles/yinxian_brief.yaml` 目标区间）与 `high_risk_pronunciation_wavs`（每条高危多音字对应的 `tts_cache/<key>.wav` 路径）。
 - **核对 `data/studio_episodes/<ep>/video/audio_audit.json`（两套顶层字段缺一不可）**：
+  - `tts_engine` 与 `asr_backend`：默认应为 `indextts25` 与 `qwen3_asr`（通过 `CITELINE_GPU_PYTHON` CUDA 批量转写，较旧 `faster-whisper base` 显著降低同音误报；若回退会在 `asr_backend` 显式标出）。
   - `flagged_count` 与 `items[]`：仅收录 RMS 断拍（`dropout.flagged == true`、`dropout.excess_dead_air_sec`）或异常语速（`cps < 2.1` 或 `> 8.5`）的句子（其子字段 `items[].asr` 仅在同句同时触发断拍/语速异常时才附带）；
   - `asr_flagged_count` 与 **`asr_anomalies[]`**（顶层独立列表）：收录全片所有无声调拼音 ASR 对账差异（即使 `flagged_count == 0` 也必须核查），重点排查疑似吞字、多读与明显异音，过滤正常的数字阿拉伯/中文写法差异。
 - 将 `audio_audit.json` 异常切片与 `high_risk_pronunciation_wavs` 路径交给制片人完成 30 秒人耳抽听确认后，再执行 `--stage all` 渲染或针对性改词重配。

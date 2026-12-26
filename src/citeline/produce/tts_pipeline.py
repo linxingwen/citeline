@@ -18,8 +18,17 @@ import wave
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from citeline.audio.tts_backend import (
+    build_tts_cli_command,
+    make_tts_cache_key,
+    resolve_tts_backend_config,
+)
 from citeline.produce.profiles import REFERENCE_PROFILE, ShowProfile
-from citeline.shared.audio_utils import apply_tts_pronunciation_map, load_tts_pronunciation_map
+from citeline.shared.audio_utils import (
+    compile_tts_spoken_text,
+    load_tts_pronunciation_map,
+    strip_tts_inline_pronunciation,
+)
 
 
 def _parse_vo_lines(vo_lines_path: Path) -> list[tuple[str, str]]:
@@ -65,25 +74,40 @@ def synthesize_voiceover(
     out_audio_path: Path,
     timeline_path: Path,
     *,
+    tts_engine: Optional[str] = None,
     tts_python: Optional[str] = None,
     tts_script: Optional[str] = None,
     voice: Optional[str] = None,
+    tts_ref_wav: Optional[str] = None,
     speed: float = 0.84,
+    duration_factor: Optional[float] = None,
     pause_ms: int = 260,
     cache_dir: Optional[Path] = None,
     pronunciation_dict_path: Optional[str | Path] = None,
     enable_asr_audit: bool = False,
     asr_auditor: Optional[Callable[[Path, str], dict[str, Any]]] = None,
     asr_model_size: str = "base",
+    asr_engine: str = "auto",
+    gpu_python: Optional[str] = None,
 ) -> tuple[Path, Path]:
-    """Run local OmniVoice TTS CLI with per-utterance incremental WAV caching."""
-    py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON")
-    script_file = tts_script or os.getenv("CITELINE_TTS_SCRIPT")
-    voice_name = voice or os.getenv("CITELINE_TTS_VOICE", "male_young_low")
+    """Run local TTS CLI (IndexTTS-2.5 or legacy OmniVoice) with per-utterance incremental WAV caching."""
+    backend_cfg = resolve_tts_backend_config(
+        engine=tts_engine,
+        tts_python=tts_python,
+        tts_script=tts_script,
+        voice=voice,
+        tts_ref_wav=tts_ref_wav,
+        speed=speed,
+        duration_factor=duration_factor,
+        pause_ms=pause_ms,
+    )
+    py_exe = backend_cfg.python_exe
+    script_file = backend_cfg.script_path
+    voice_name = backend_cfg.voice_or_ref
 
     if not py_exe or not script_file:
         raise RuntimeError(
-            "TTS engine not configured. Set CITELINE_TTS_PYTHON and CITELINE_TTS_SCRIPT "
+            "TTS engine not configured. Set CITELINE_INDEXTTS_PYTHON (or CITELINE_TTS_PYTHON + CITELINE_TTS_SCRIPT) "
             "or pass --tts-python and --tts-script."
         )
     if not Path(py_exe).exists():
@@ -95,16 +119,33 @@ def synthesize_voiceover(
     timeline_path.parent.mkdir(parents=True, exist_ok=True)
 
     raw_entries = _parse_vo_lines(vo_lines_path)
-    pron_map = load_tts_pronunciation_map(pronunciation_dict_path)
+    pron_map = load_tts_pronunciation_map(pronunciation_dict_path) if backend_cfg.engine == "omnivoice" else None
     entries = [
-        (disp, apply_tts_pronunciation_map(spk, pronunciation_map=pron_map))
+        (
+            disp,
+            compile_tts_spoken_text(
+                spk,
+                engine=backend_cfg.engine,
+                pronunciation_dict_path=pronunciation_dict_path,
+                pronunciation_map=pron_map,
+            ),
+        )
         for disp, spk in raw_entries
     ]
     effective_cache = cache_dir if cache_dir is not None else (out_audio_path.parent / "tts_cache")
     effective_cache.mkdir(parents=True, exist_ok=True)
 
     # Identify only uncached utterances so editing 1 line re-synthesizes only 1 line
-    keys = [_tts_utterance_key(voice_name, speed, spk) for _, spk in entries]
+    keys = [
+        make_tts_cache_key(
+            engine=backend_cfg.engine,
+            voice_or_ref=voice_name,
+            speed=speed,
+            spoken_text=spk,
+            duration_factor=backend_cfg.duration_factor,
+        )
+        for _, spk in entries
+    ]
     missing_unique: list[tuple[str, str, str]] = []
     seen_missing: set[str] = set()
     for key, (disp, spk) in zip(keys, entries):
@@ -115,25 +156,16 @@ def synthesize_voiceover(
                 missing_unique.append((key, disp, spk))
 
     def _run_tts_cli(text_file: Path, out_wav: Path, out_tl: Path, pause: int) -> None:
-        cmd = [
-            py_exe,
-            script_file,
-            "--text-file",
-            str(text_file),
-            "--voice",
-            voice_name,
-            "--speed",
-            str(speed),
-            "--pause-ms",
-            str(pause),
-            "--out",
-            str(out_wav),
-            "--timeline",
-            str(out_tl),
-        ]
+        cmd = build_tts_cli_command(
+            backend_cfg,
+            text_file=text_file,
+            out_wav=out_wav,
+            out_tl=out_tl,
+            pause_ms=pause,
+        )
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
-            raise RuntimeError(f"OmniVoice TTS failed (code={res.returncode}): {res.stderr or res.stdout}")
+            raise RuntimeError(f"TTS ({backend_cfg.engine}) failed (code={res.returncode}): {res.stderr or res.stdout}")
         if not out_wav.exists() or not out_tl.exists():
             raise RuntimeError("TTS exited 0 but output audio or timeline.json was not created.")
 
@@ -177,11 +209,12 @@ def synthesize_voiceover(
                 slice_bytes = raw_bytes[a_idx * frame_bytes : b_idx * frame_bytes]
 
                 # Guard against anomalous TTS speaking rate or abnormal interior RMS dead-air dropout
-                cn_count = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_u))
+                spk_plain = strip_tts_inline_pronunciation(spk_u)
+                cn_count = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_plain))
                 dur_sec = max(0.05, (b_idx - a_idx) / max(1, sr))
                 cps = cn_count / dur_sec
                 rate_bad = cn_count >= 10 and (cps < 2.1 or cps > 8.5)
-                drop_info = detect_audio_dropout((nch, sw, sr, slice_bytes), spk_u)
+                drop_info = detect_audio_dropout((nch, sw, sr, slice_bytes), spk_plain)
                 drop_bad = bool(drop_info.get("flagged"))
 
                 def _cand_rank(c_cps: float, c_drop: dict[str, Any]) -> tuple[int, float, float]:
@@ -310,6 +343,7 @@ def synthesize_voiceover(
                 warn_item["wav_path"] = str(cand_wav)
 
         asr_status = "disabled"
+        asr_backend = "none"
         asr_audited_count = 0
         asr_anomalies: list[dict[str, Any]] = []
         asr_by_key: dict[str, dict[str, Any]] = {}
@@ -331,7 +365,7 @@ def synthesize_voiceover(
                                 "i": idx,
                                 "key": key,
                                 "text": disp,
-                                "spoken_text": spk,
+                                "spoken_text": strip_tts_inline_pronunciation(spk),
                                 "wav_path": wav_p,
                                 "a": float(sent_obj.get("a") or 0.0),
                                 "b": float(sent_obj.get("b") or 0.0),
@@ -341,8 +375,11 @@ def synthesize_voiceover(
                     utt_records,
                     asr_auditor=asr_auditor,
                     model_size=asr_model_size,
+                    asr_engine=asr_engine,
+                    gpu_python=gpu_python,
                 )
                 asr_status = str(asr_res.get("status") or "completed")
+                asr_backend = str(asr_res.get("asr_backend") or "none")
                 asr_audited_count = int(asr_res.get("audited_count") or 0)
                 asr_anomalies = list(asr_res.get("asr_anomalies") or [])
                 asr_by_key = dict(asr_res.get("by_key") or {})
@@ -369,9 +406,11 @@ def synthesize_voiceover(
                     if isinstance(prev_obj, dict) and isinstance(prev_obj.get("prosody_splits"), list):
                         existing_prosody = prev_obj["prosody_splits"]
                 audit_payload: dict[str, Any] = {
+                    "tts_engine": backend_cfg.engine,
                     "flagged_count": len(audit_warnings),
                     "items": audit_warnings,
                     "asr_status": asr_status,
+                    "asr_backend": asr_backend,
                     "asr_audited_count": asr_audited_count,
                     "asr_flagged_count": len(asr_anomalies),
                     "asr_anomalies": asr_anomalies,

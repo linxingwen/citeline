@@ -508,19 +508,27 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             vo_wav = out_dir / "vo.wav"
             timeline_path = out_dir / "timeline.json"
             if not args.skip_tts:
-                print("[produce] (audio) 正在调用 OmniVoice GPU 合成配音（含单句增量缓存与语速重试）...", file=sys.stderr, flush=True)
+                print(
+                    f"[produce] (audio) 正在调用 {profile.tts_engine} GPU 合成配音（含单句增量缓存与语速重试）...",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 synthesize_voiceover(
                     vo_lines_path,
                     vo_wav,
                     timeline_path,
+                    tts_engine=profile.tts_engine,
                     tts_python=args.tts_python,
                     tts_script=args.tts_script,
                     voice=args.voice or profile.tts_voice,
+                    tts_ref_wav=profile.tts_ref_wav,
                     speed=profile.tts_speed,
+                    duration_factor=profile.tts_duration_factor,
                     pause_ms=profile.tts_pause_ms,
                     pronunciation_dict_path=profile.pronunciation_dict_path,
                     enable_asr_audit=not getattr(args, "no_align_whisper", False),
                     asr_model_size=getattr(args, "whisper_model", "base") or "base",
+                    asr_engine=profile.asr_engine,
                 )
                 print("[produce] (audio) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
             else:
@@ -529,15 +537,25 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                     print(json.dumps(bad_tts, ensure_ascii=False))
                     return 2
             wpm_audit = audit_audio_wpm(vo_lines_path, timeline_path, profile=profile)
-            from citeline.produce.scriptwriter import (
-                _parse_vo_lines,
-                _tts_utterance_key,
-                apply_tts_pronunciation_map,
-                load_tts_pronunciation_map,
-            )
+            from citeline.audio.tts_backend import make_tts_cache_key, resolve_tts_backend_config
+            from citeline.produce.scriptwriter import _parse_vo_lines
+            from citeline.shared.audio_utils import compile_tts_spoken_text, load_tts_pronunciation_map
 
-            eff_voice = args.voice or profile.tts_voice
-            pron_map_audio = load_tts_pronunciation_map(profile.pronunciation_dict_path)
+            backend_cfg_audio = resolve_tts_backend_config(
+                engine=profile.tts_engine,
+                tts_python=args.tts_python,
+                tts_script=args.tts_script,
+                voice=args.voice or profile.tts_voice,
+                tts_ref_wav=profile.tts_ref_wav,
+                speed=profile.tts_speed,
+                duration_factor=profile.tts_duration_factor,
+                pause_ms=profile.tts_pause_ms,
+            )
+            pron_map_audio = (
+                load_tts_pronunciation_map(profile.pronunciation_dict_path)
+                if backend_cfg_audio.engine == "omnivoice"
+                else None
+            )
             vo_parsed = _parse_vo_lines(vo_lines_path)
             cache_root = vo_wav.parent / "tts_cache"
             high_risk_wavs: list[dict[str, Any]] = []
@@ -548,8 +566,19 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 exists = False
                 if 0 <= gid < len(vo_parsed):
                     _, raw_spk = vo_parsed[gid]
-                    eff_spk = apply_tts_pronunciation_map(raw_spk, pronunciation_map=pron_map_audio)
-                    key = _tts_utterance_key(eff_voice, profile.tts_speed, eff_spk)
+                    eff_spk = compile_tts_spoken_text(
+                        raw_spk,
+                        engine=backend_cfg_audio.engine,
+                        pronunciation_dict_path=profile.pronunciation_dict_path,
+                        pronunciation_map=pron_map_audio,
+                    )
+                    key = make_tts_cache_key(
+                        engine=backend_cfg_audio.engine,
+                        voice_or_ref=backend_cfg_audio.voice_or_ref,
+                        speed=profile.tts_speed,
+                        spoken_text=eff_spk,
+                        duration_factor=backend_cfg_audio.duration_factor,
+                    )
                     cand_wav = cache_root / f"{key}.wav"
                     wav_p_str = str(cand_wav)
                     exists = cand_wav.is_file()
@@ -619,19 +648,23 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         vo_wav = out_dir / "vo.wav"
         timeline_path = out_dir / "timeline.json"
         if not args.skip_tts:
-            print("[produce] (2/5) 正在调用 OmniVoice GPU 合成配音（含单句增量缓存）...", file=sys.stderr, flush=True)
+            print(f"[produce] (2/5) 正在调用 {profile.tts_engine} GPU 合成配音（含单句增量缓存）...", file=sys.stderr, flush=True)
             synthesize_voiceover(
                 vo_lines_path,
                 vo_wav,
                 timeline_path,
+                tts_engine=profile.tts_engine,
                 tts_python=args.tts_python,
                 tts_script=args.tts_script,
                 voice=args.voice or profile.tts_voice,
+                tts_ref_wav=profile.tts_ref_wav,
                 speed=profile.tts_speed,
+                duration_factor=profile.tts_duration_factor,
                 pause_ms=profile.tts_pause_ms,
                 pronunciation_dict_path=profile.pronunciation_dict_path,
                 enable_asr_audit=not getattr(args, "no_align_whisper", False),
                 asr_model_size=getattr(args, "whisper_model", "base") or "base",
+                asr_engine=profile.asr_engine,
             )
             print("[produce] (2/5) 配音与时间轴合成完成。", file=sys.stderr, flush=True)
         else:

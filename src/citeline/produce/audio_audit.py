@@ -243,8 +243,9 @@ _CHUNK_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z0-9]+")
 def text_to_pinyin_tokens(text: str, *, normalize_numbers: bool = True) -> list[tuple[str, str]]:
     """Convert text into `(surface_token, toneless_pinyin)` tuples using word-level pypinyin context."""
     from pypinyin import Style, lazy_pinyin  # type: ignore[import-not-found]
+    from citeline.shared.audio_utils import strip_tts_inline_pronunciation
 
-    src = (text or "").strip()
+    src = strip_tts_inline_pronunciation((text or "").strip())
     if normalize_numbers and src:
         src = _normalize_all_numbers_for_audit(src)
     tokens: list[tuple[str, str]] = []
@@ -380,6 +381,46 @@ def _fmt_mm_ss(sec: float) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
+def _run_qwen3_asr_subprocess(
+    utterances: list[dict[str, Any]],
+    *,
+    gpu_python: str,
+    model_id: str = "Qwen/Qwen3-ASR-0.6B",
+) -> Optional[dict[str, str]]:
+    """Batch-transcribe utterances in isolated CUDA Python via `qwen3_worker.py --mode asr`."""
+    import json
+    import subprocess
+    import tempfile
+    from citeline.audio.tts_backend import QWEN3_WORKER_SCRIPT
+
+    if not Path(gpu_python).is_file() or not QWEN3_WORKER_SCRIPT.is_file():
+        return None
+    req_items = []
+    for idx, utt in enumerate(utterances):
+        raw_wav = utt.get("wav_path")
+        if raw_wav and Path(str(raw_wav)).is_file():
+            req_key = str(utt.get("key") or f"__idx_{idx}")
+            req_items.append({"key": req_key, "wav_path": str(raw_wav)})
+    if not req_items:
+        return {}
+    with tempfile.TemporaryDirectory(prefix="citeline_qwen3_asr_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        in_json = tmp_root / "in.json"
+        out_json = tmp_root / "out.json"
+        in_json.write_text(json.dumps({"items": req_items}, ensure_ascii=False), encoding="utf-8")
+        proc = subprocess.run(
+            [gpu_python, str(QWEN3_WORKER_SCRIPT), "--mode", "asr", "--in-json", str(in_json), "--out-json", str(out_json), "--model", model_id],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if proc.returncode != 0 or not out_json.is_file():
+            return None
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        return {str(r.get("key") or ""): str(r.get("text") or "") for r in (data.get("results") or [])}
+
+
 def run_pinyin_asr_audit_for_utterances(
     utterances: list[dict[str, Any]],
     *,
@@ -387,30 +428,71 @@ def run_pinyin_asr_audit_for_utterances(
     whisper_model: Any = None,
     model_size: str = "base",
     device: str = "auto",
+    asr_engine: str = "auto",
+    gpu_python: Optional[str] = None,
 ) -> dict[str, Any]:
     """Run toneless-pinyin ASR audit across utterances and return structured anomaly rows.
 
-    Loads Faster-Whisper at most once per batch unless a custom ``asr_auditor`` or
-    pre-initialized ``whisper_model`` is injected (used by offline unit tests).
+    In ``auto`` / ``qwen3`` mode, prefers isolated CUDA ``Qwen3-ASR-0.6B`` via
+    ``CITELINE_GPU_PYTHON`` (single batched model load). Gracefully falls back to
+    ``faster-whisper`` in ``auto`` mode when CUDA worker is unavailable.
     """
+    import os
+
     if not utterances:
         return {
             "ok": True,
             "status": "empty",
+            "asr_backend": "none",
             "audited_count": 0,
             "flagged_count": 0,
             "asr_anomalies": [],
             "by_key": {},
         }
 
+    eff_engine = (asr_engine or "auto").strip().lower()
+    eff_gpu_py = gpu_python or os.getenv("CITELINE_GPU_PYTHON") or ""
+    qwen_transcripts: Optional[dict[str, str]] = None
+    asr_backend = "custom" if asr_auditor is not None else "faster_whisper"
+
+    if asr_auditor is None and whisper_model is None and eff_engine in ("auto", "qwen3"):
+        if eff_gpu_py:
+            try:
+                qwen_transcripts = _run_qwen3_asr_subprocess(utterances, gpu_python=eff_gpu_py)
+            except Exception:
+                qwen_transcripts = None
+            if qwen_transcripts is not None:
+                asr_backend = "qwen3_asr"
+            elif eff_engine == "qwen3":
+                return {
+                    "ok": False,
+                    "status": "skipped:qwen3_asr_failed",
+                    "asr_backend": "qwen3_asr",
+                    "audited_count": 0,
+                    "flagged_count": 0,
+                    "asr_anomalies": [],
+                    "by_key": {},
+                }
+        elif eff_engine == "qwen3":
+            return {
+                "ok": False,
+                "status": "skipped:qwen3_gpu_python_missing",
+                "asr_backend": "qwen3_asr",
+                "audited_count": 0,
+                "flagged_count": 0,
+                "asr_anomalies": [],
+                "by_key": {},
+            }
+
     model = whisper_model
-    if asr_auditor is None and model is None:
+    if asr_auditor is None and qwen_transcripts is None and model is None:
         try:
             from faster_whisper import WhisperModel
         except ImportError:
             return {
                 "ok": False,
                 "status": "skipped:faster_whisper_not_installed",
+                "asr_backend": "none",
                 "audited_count": 0,
                 "flagged_count": 0,
                 "asr_anomalies": [],
@@ -433,6 +515,7 @@ def run_pinyin_asr_audit_for_utterances(
             return {
                 "ok": False,
                 "status": "skipped:model_init_failed",
+                "asr_backend": "none",
                 "audited_count": 0,
                 "flagged_count": 0,
                 "asr_anomalies": [],
@@ -443,7 +526,7 @@ def run_pinyin_asr_audit_for_utterances(
     asr_anomalies: list[dict[str, Any]] = []
     by_key: dict[str, dict[str, Any]] = {}
 
-    for utt in utterances:
+    for utt_idx, utt in enumerate(utterances):
         raw_wav = utt.get("wav_path")
         if not raw_wav:
             continue
@@ -456,6 +539,12 @@ def run_pinyin_asr_audit_for_utterances(
         try:
             if asr_auditor is not None:
                 res = asr_auditor(wav_p, expected)
+            elif qwen_transcripts is not None:
+                lookup_key = str(utt.get("key") or f"__idx_{utt_idx}")
+                if lookup_key not in qwen_transcripts:
+                    continue
+                res = diff_pinyin_sequences(expected, qwen_transcripts[lookup_key])
+                res["ok"] = True
             else:
                 res = audit_utterance_asr_pinyin(wav_p, expected, whisper_model=model)
         except Exception as exc:
@@ -512,6 +601,7 @@ def run_pinyin_asr_audit_for_utterances(
     return {
         "ok": True,
         "status": "completed",
+        "asr_backend": asr_backend,
         "audited_count": audited_count,
         "flagged_count": len(asr_anomalies),
         "asr_anomalies": asr_anomalies,

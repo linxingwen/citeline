@@ -514,6 +514,7 @@ def _normalize_spoken_text(
     *,
     pronunciation_dict_path: Optional[str | Path] = None,
     pronunciation_map: Optional[dict[str, str]] = None,
+    tts_engine: str = "omnivoice",
 ) -> str:
     """Convert symbols/punctuation/years/numbers/units into natural spoken Chinese for TTS."""
     s = text.strip()
@@ -588,8 +589,11 @@ def _normalize_spoken_text(
     # Strip typographic quotes before pronunciation dictionary so adjacent terms like “两重”“两新” / 「」『』 match cleanly
     for qch in ("《", "》", "“", "”", "‘", "’", "「", "」", "『", "』"):
         s = s.replace(qch, "")
-    s = apply_tts_pronunciation_map(
+    from citeline.shared.audio_utils import compile_tts_spoken_text
+
+    s = compile_tts_spoken_text(
         s,
+        engine=tts_engine,
         pronunciation_dict_path=pronunciation_dict_path,
         pronunciation_map=pronunciation_map,
     )
@@ -2633,12 +2637,15 @@ def write_vo_lines(
     ``max_tts_chars``) so OmniVoice speaks in one continuous breath, while
     ``ln.tts_group`` records the exact mapping back to single-line subtitles.
     """
+    from citeline.shared.audio_utils import compile_tts_spoken_text
+
     eff_dict_path = (
         pronunciation_dict_path
         if pronunciation_dict_path is not None
         else (getattr(profile, "pronunciation_dict_path", None) if profile is not None else None)
     )
-    pron_map = load_tts_pronunciation_map(eff_dict_path)
+    eff_engine = str(getattr(profile, "tts_engine", "omnivoice") or "omnivoice") if profile is not None else "omnivoice"
+    pron_map = load_tts_pronunciation_map(eff_dict_path) if eff_engine == "omnivoice" else None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     buf: list[str] = [f"# topic: {script.topic_id}", f"# title: {script.title}"]
 
@@ -2649,7 +2656,12 @@ def write_vo_lines(
             if ln.chapter_id != last_ch:
                 buf.append(f"# chapter: {ln.chapter_id}")
                 last_ch = ln.chapter_id
-            spk_out = apply_tts_pronunciation_map(ln.spoken_text, pronunciation_map=pron_map)
+            spk_out = compile_tts_spoken_text(
+                ln.spoken_text,
+                engine=eff_engine,
+                pronunciation_dict_path=eff_dict_path,
+                pronunciation_map=pron_map,
+            )
             buf.append(f"{ln.display_text} || {spk_out}")
         out_path.write_text("\n".join(buf) + "\n", encoding="utf-8")
         return out_path
@@ -2720,7 +2732,15 @@ def write_vo_lines(
             ln.tts_group = g_idx
         disp_joined = _join_clauses([x.display_text for x in grp])
         spk_joined = _join_clauses(
-            [apply_tts_pronunciation_map(x.spoken_text, pronunciation_map=pron_map) for x in grp]
+            [
+                compile_tts_spoken_text(
+                    x.spoken_text,
+                    engine=eff_engine,
+                    pronunciation_dict_path=eff_dict_path,
+                    pronunciation_map=pron_map,
+                )
+                for x in grp
+            ]
         )
         buf.append(f"{disp_joined} || {spk_joined}")
 

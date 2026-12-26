@@ -4,15 +4,15 @@ description: >-
   Standard operating procedure for producing Reference-Info (参考信息) style
   fact-checked short news videos (《引线简报》) in Citeline: multi-tier sourcing
   and shortlist gate -> closed-book script.json SSOT -> Antigravity multi-agent
-  independent review loop -> human approval gate -> OmniVoice GPU TTS audio
-  pre-check -> offline editorial_html cards & 1080p30 Canvas render ->
-  deterministic visual/audio/loudness audit and Bilibili publish pack. Use
+  independent review loop -> human approval gate -> IndexTTS-2.5 GPU TTS &
+  Qwen3-ASR-0.6B audio pre-check -> offline editorial_html cards & 1080p30
+  Canvas render -> deterministic visual/audio/loudness audit and Bilibili publish pack. Use
   whenever generating, reviewing, auditing, or debugging 《引线简报》 episodes.
 ---
 
 # 《引线简报》制作 SOP（渐进式规范体系）
 
-> **核心定位**：当前对话主模型担任总编导（闭卷选品、通读一手原文、撰写 `script.json` 并驱动独立子智能体多轮核查），Citeline 负责确定性采集、质检、离线报刊卡、`data_cards.py` 图表、OmniVoice GPU 配音、强制对齐与 NVENC 渲染。
+> **核心定位**：当前对话主模型担任总编导（闭卷选品、通读一手原文、撰写 `script.json` 并驱动独立子智能体多轮核查），Citeline 负责确定性采集、质检、离线报刊卡、`data_cards.py` 图表、`IndexTTS-2.5` GPU 配音、`Qwen3-ASR-0.6B` / `Qwen3-ForcedAligner-0.6B` CUDA 对齐与 NVENC 渲染。
 > **体量与参数 SSOT**：单期 **5–6 条**（最多 7 条）、单条 **220–450 字**、总长 **5–7 分钟**；极简开/闭场、正文纯干声无 BGM、静态右侧看板娘。声纹、语速、停顿、WPM 目标区间与禁露信源均以 `profiles/yinxian_brief.yaml` 为唯一真相源（**严禁在文案中硬背过时数值**）；脚本最小合法契约见 `docs/script_example.json`。
 > **写稿最高优先级**：`自然口播人话 > 事实与算术精确 > 信息密度 > 形式字数`。
 
@@ -46,7 +46,7 @@ description: >-
 - **新闻结尾克制**：优先用一手回应、法定后续节点或权威原话自然收束，无则停在最后一条硬事实；**严禁**为刷 `script_eval` 软分而自写悬念/点评结语。
 - **自然口播与断句**：严禁电报体缩句、严禁拆断固定词组、严禁涩口短字挤压；单句塞不下拆成两句自然短口播。
 - **事实与算术复算**：所有加减、占比、倍数、汇率、时间跨度与主语口径必须显式核验（必要时用 Python 复算）。
-- **读音核查双红线**：多音字（如 `押解` yā jiè）须标注并按需在 `spoken_text` 绕过且记入 `data/bugs_todo.md`；**严禁凭直觉错改标准读音**（如 `少子化` 应读三声 shǎo）。
+- **读音核查双红线**：多音字（如 `押解` yā jiè）由 `config/tts_pronunciation.yaml` 的 `pinyin_overrides:` 自动编译为 `IndexTTS-2.5` 原生 `<字|PINYIN>`（严禁再写 `押戒`/`银航` 等错别字）；新增词条记入 `data/bugs_todo.md`；**严禁凭直觉错改标准读音**（如 `少子化` 应读三声 shǎo）。
 - **开场实景图与防提前切卡**：`chapters` 的 `label`（5–8 字自然短标）与 `title`（完整标题）自动渲染为 `news_photo` 底部标题条，绑定正文 ≥300 字主报道源；同一 `tts_group` **首句必须与所绑卡片直接对应**，切题必须开新组（联动 `early_card_switch_warnings` 硬门禁）。
 - **静态数据图卡**：全期为 1–2 条数字密集新闻配 `VisualDataCardSpec`，`series` 必须采用扁平数组格式。
 
@@ -77,7 +77,7 @@ description: >-
      --data-dir data/brief_live --out-dir data/studio_episodes/<ep>/video `
      --episode-title "引线简报 YYYY年MM月DD日"
    ```
-   - 写入 SHA-256 绑定 `approval.json`，按 `profiles/yinxian_brief.yaml`（声纹 `tts_voice`、语速 `tts_speed`、句间停顿 `tts_pause_ms`）与 `config/tts_pronunciation.yaml` 增量合成 `vo.wav`（`tts_cache/` 单句缓存，`[2.1, 8.5]` 字/秒异常自动重试），产出 `audio_audit.json`（RMS 断拍/语速异常 `items` + 拼音 ASR 异常 `asr_anomalies`）并在标准输出返回 `wpm_audit` 与 `high_risk_pronunciation_wavs`。
+   - 写入 SHA-256 绑定 `approval.json`，按 `profiles/yinxian_brief.yaml`（`tts_engine`、`tts_ref_wav`、`tts_duration_factor`、`tts_pause_ms`、`asr_engine`）与 `config/tts_pronunciation.yaml`（`pinyin_overrides:`）增量合成 `vo.wav`（`tts_cache/` 单句缓存，`[2.1, 8.5]` 字/秒异常自动重试），并通过 `CITELINE_GPU_PYTHON` CUDA 批量运行 `Qwen3-ASR-0.6B` 产出 `audio_audit.json`（含 `tts_engine`/`asr_backend`、RMS 断拍/语速异常 `items` + 拼音 ASR 异常 `asr_anomalies`），并在标准输出返回 `wpm_audit` 与 `high_risk_pronunciation_wavs`。
    - **高危读音切片抽听**：核对 `audio_audit.json`（同时查 `items` 与顶层 `asr_anomalies`）及 `high_risk_pronunciation_wavs`；默认不批量直读整段 `vo.wav`，将高危 `tts_cache/` 切片路径与抽听清单交由用户人耳确认（自动转写与工具读取均无法可靠验证中文纯声调差异）；极短单句切片仅在用户明确要求时定向 `read_file` 辅助排查吞字/错词。
 2. **离线出图、强制对齐与 NVENC 渲染**：
    ```powershell

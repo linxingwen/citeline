@@ -460,10 +460,12 @@ def _align_manifest_with_qwen3(
     device: str = "auto",
     lead_sec: float = 0.12,
     aligner_model: Any = None,
+    gpu_python: Optional[str] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Align multi-clause `tts_group` items directly against known text via Qwen3-ForcedAligner-0.6B.
 
-    Each `tts_group` clip is sliced (typically 3-15s), safely staying far below the 5-minute model limit.
+    When `qwen_asr` is not installed in the current venv, falls back to batching alignment
+    through the isolated CUDA Python (`CITELINE_GPU_PYTHON` -> `qwen3_worker.py --mode align`).
     """
     sentences: list[dict[str, Any]] = manifest.get("sentences") or []
     if not sentences or not Path(audio_path).is_file() or not _is_readable_pcm_wav(Path(audio_path)):
@@ -471,22 +473,27 @@ def _align_manifest_with_qwen3(
 
     model = aligner_model
     used_device = device
+    use_subprocess = False
+    eff_gpu_py = gpu_python or os.getenv("CITELINE_GPU_PYTHON") or ""
     if model is None:
-        # Guard against Windows OpenMP duplicate runtime crashes BEFORE importing torch/qwen_asr
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
         try:
             import torch  # type: ignore[import-not-found]
             from qwen_asr import Qwen3ForcedAligner  # type: ignore[import-not-found]
+
+            use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
+            used_device = "cuda" if use_cuda else "cpu"
+            dtype = torch.bfloat16 if use_cuda else torch.float32
+            dev_map = "cuda:0" if use_cuda else "cpu"
+            try:
+                model = Qwen3ForcedAligner.from_pretrained(model_id, dtype=dtype, device_map=dev_map)
+            except Exception as exc:
+                return manifest, {"aligned": False, "backend": "qwen3", "reason": f"model_load_failed: {exc}"}
         except ImportError:
-            return manifest, {"aligned": False, "backend": "qwen3", "reason": "qwen_asr_not_installed"}
-        use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
-        used_device = "cuda" if use_cuda else "cpu"
-        dtype = torch.bfloat16 if use_cuda else torch.float32
-        dev_map = "cuda:0" if use_cuda else "cpu"
-        try:
-            model = Qwen3ForcedAligner.from_pretrained(model_id, dtype=dtype, device_map=dev_map)
-        except Exception as exc:
-            return manifest, {"aligned": False, "backend": "qwen3", "reason": f"model_load_failed: {exc}"}
+            if eff_gpu_py and Path(eff_gpu_py).is_file():
+                use_subprocess = True
+            else:
+                return manifest, {"aligned": False, "backend": "qwen3", "reason": "qwen_asr_not_installed"}
 
     grouped_indices: dict[Any, list[int]] = {}
     for idx, s in enumerate(sentences):
@@ -500,14 +507,15 @@ def _align_manifest_with_qwen3(
 
     with tempfile.TemporaryDirectory(prefix="citeline_qwen3_align_") as tmp_dir:
         tmp_root = Path(tmp_dir)
+        prepared_groups: list[tuple[Any, list[int], float, float, Path, str]] = []
         for g_key, g_idxs in grouped_indices.items():
             if len(g_idxs) <= 1:
                 continue
             g_start = float(updated[g_idxs[0]]["a"])
             g_end = float(updated[g_idxs[-1]]["b"])
             if g_end - g_start > 290.0:
-                continue  # Respect Qwen3-ForcedAligner 5-minute safety ceiling
-            seg_wav = tmp_root / f"seg_{g_key}.wav"
+                continue
+            seg_wav = tmp_root / f"seg_{abs(hash(g_key))}.wav"
             try:
                 if not _slice_wav_segment(Path(audio_path), g_start, g_end, seg_wav):
                     continue
@@ -515,16 +523,54 @@ def _align_manifest_with_qwen3(
                     updated[g_idxs[0]].get("full_sentence")
                     or "".join(str(updated[i].get("spoken_text") or updated[i].get("text") or "") for i in g_idxs)
                 )
-                results = model.align(audio=str(seg_wav), text=full_text, language="Chinese")
-                raw_items = results[0] if results else []
-                raw_words = [
-                    (
-                        str(getattr(it, "text", "") or ""),
-                        g_start + float(getattr(it, "start_time", 0.0)),
-                        g_start + float(getattr(it, "end_time", 0.0)),
-                    )
-                    for it in raw_items
+                prepared_groups.append((g_key, g_idxs, g_start, g_end, seg_wav, full_text))
+            except Exception:
+                continue
+
+        sub_results: dict[str, list[list[Any]]] = {}
+        if use_subprocess and prepared_groups:
+            import json
+            import subprocess
+            from citeline.audio.tts_backend import QWEN3_WORKER_SCRIPT
+
+            in_json = tmp_root / "align_in.json"
+            out_json = tmp_root / "align_out.json"
+            in_payload = {
+                "items": [
+                    {"group_id": str(idx_p), "wav_path": str(seg_wav), "text": full_text}
+                    for idx_p, (_, _, _, _, seg_wav, full_text) in enumerate(prepared_groups)
                 ]
+            }
+            in_json.write_text(json.dumps(in_payload, ensure_ascii=False), encoding="utf-8")
+            proc = subprocess.run(
+                [eff_gpu_py, str(QWEN3_WORKER_SCRIPT), "--mode", "align", "--in-json", str(in_json), "--out-json", str(out_json), "--model", model_id],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode != 0 or not out_json.is_file():
+                return manifest, {"aligned": False, "backend": "qwen3", "reason": f"qwen3_worker_failed:{proc.returncode}"}
+            sub_data = json.loads(out_json.read_text(encoding="utf-8"))
+            used_device = str(sub_data.get("device") or "cuda")
+            sub_results = dict(sub_data.get("groups") or {})
+
+        for idx_p, (g_key, g_idxs, g_start, g_end, seg_wav, full_text) in enumerate(prepared_groups):
+            try:
+                if use_subprocess:
+                    raw_rows = sub_results.get(str(idx_p)) or []
+                    raw_words = [(str(r[0]), g_start + float(r[1]), g_start + float(r[2])) for r in raw_rows]
+                else:
+                    results = model.align(audio=str(seg_wav), text=full_text, language="Chinese")
+                    raw_items = results[0] if results else []
+                    raw_words = [
+                        (
+                            str(getattr(it, "text", "") or ""),
+                            g_start + float(getattr(it, "start_time", 0.0)),
+                            g_start + float(getattr(it, "end_time", 0.0)),
+                        )
+                        for it in raw_items
+                    ]
                 clean_words = _sanitize_aligned_words(raw_words, group_start=g_start, group_end=g_end)
                 if not clean_words:
                     continue

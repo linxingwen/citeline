@@ -63,6 +63,11 @@ class ShowProfile(BaseModel):
     include_stance_shifts: bool = Field(default=False)
     include_core_question: bool = Field(default=False)
 
+    tts_engine: Literal["indextts25", "qwen3_tts", "omnivoice"] = Field(default="omnivoice")
+    tts_ref_wav: Optional[str] = Field(default=None)
+    tts_duration_factor: Optional[float] = Field(default=None, gt=0.5, lt=1.6)
+    tts_style_instruct: Optional[str] = Field(default=None)
+    asr_engine: Literal["auto", "qwen3", "whisper"] = Field(default="auto")
     tts_voice: str = Field(default="female_news_low")
     tts_speed: float = Field(default=0.84, gt=0.4, lt=1.8)
     tts_pause_ms: int = Field(default=260, ge=0)

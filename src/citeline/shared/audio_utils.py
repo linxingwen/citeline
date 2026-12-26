@@ -37,6 +37,9 @@ DEFAULT_TTS_WATCHWORDS: tuple[str, ...] = (
 )
 
 _PRONUNCIATION_CACHE: dict[str, tuple[str, dict[str, str]]] = {}
+_PINYIN_OVERRIDE_CACHE: dict[str, tuple[str, dict[str, dict[str, str]]]] = {}
+_INLINE_PRON_RE = re.compile(r"<([^|>\n]+)\|[^>\n]+>")
+_CN_SMALL_DIGITS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
 _ASCII_CODE_RE = re.compile(r"\b(?:[A-Za-z]{2,}|\d+[A-Za-z]|[A-Za-z]\d+)(?:-[A-Za-z0-9]+)?\b")
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
 _EBUR128_I_RE = re.compile(r"Integrated loudness:\s*[\r\n]+\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.IGNORECASE)
@@ -202,6 +205,126 @@ def apply_tts_pronunciation_map(
     for raw_word, spoken_word in sorted(mapping.items(), key=lambda kv: len(kv[0]), reverse=True):
         if raw_word and raw_word in s:
             s = s.replace(raw_word, spoken_word)
+    return s
+
+
+def _small_int_to_cn_term(n: int) -> str:
+    """Convert 0..99 integer to natural Chinese (e.g. 10 -> 十年期, 30 -> 三十年期)."""
+    if n < 10:
+        return _CN_SMALL_DIGITS[n]
+    tens, rem = divmod(n, 10)
+    if tens == 1:
+        return "十" if rem == 0 else f"十{_CN_SMALL_DIGITS[rem]}"
+    return f"{_CN_SMALL_DIGITS[tens]}十" + ("" if rem == 0 else _CN_SMALL_DIGITS[rem])
+
+
+def strip_tts_inline_pronunciation(text: str) -> str:
+    """Restore inline `<字|PINYIN>` annotations back to surface Chinese text."""
+    return _INLINE_PRON_RE.sub(r"\1", text or "")
+
+
+def load_tts_pinyin_overrides(dict_path: Optional[str | Path] = None) -> dict[str, dict[str, str]]:
+    """Load structured native `pinyin_overrides` mapping from YAML (cached by content SHA-1)."""
+    resolved = resolve_pronunciation_dict_path(dict_path)
+    if resolved is None:
+        return {}
+    cache_key = str(resolved.resolve())
+    try:
+        raw_bytes = resolved.read_bytes()
+        content_sha = hashlib.sha1(raw_bytes).hexdigest()
+    except OSError:
+        return {}
+    cached = _PINYIN_OVERRIDE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == content_sha:
+        return {k: dict(v) for k, v in cached[1].items()}
+
+    out: dict[str, dict[str, str]] = {}
+    try:
+        raw = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+        entries = raw.get("pinyin_overrides") if isinstance(raw, dict) else None
+        if isinstance(entries, dict):
+            for word, spec in entries.items():
+                ws = str(word or "").strip()
+                if not ws or not isinstance(spec, dict):
+                    continue
+                target = str(spec.get("target") or "").strip()
+                pinyin = str(spec.get("pinyin") or "").strip().upper()
+                if target and pinyin and target in ws:
+                    out[ws] = {"target": target, "pinyin": pinyin}
+    except Exception:
+        pass
+    _PINYIN_OVERRIDE_CACHE[cache_key] = (content_sha, out)
+    return {k: dict(v) for k, v in out.items()}
+
+
+def _apply_indextts_pinyin_overrides(text: str, overrides: dict[str, dict[str, str]]) -> str:
+    """Inject IndexTTS `<字|PINYIN>` tags longest-word-first without touching existing tags."""
+    if not text or not overrides:
+        return text
+    ordered = sorted(overrides.items(), key=lambda kv: len(kv[0]), reverse=True)
+    # Split out already-tagged `<...|...>` spans so nested tags can never occur
+    parts = re.split(r"(<[^|>\n]+\|[^>\n]+>)", text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg:
+            continue
+        for word, spec in ordered:
+            if word in seg:
+                target = spec["target"]
+                pinyin = spec["pinyin"]
+                # Replace only the target char inside this specific word occurrence
+                annotated = word.replace(target, f"<{target}|{pinyin}>", 1)
+                # Guard against double-annotating if a shorter word overlaps an annotated span
+                sub_parts = re.split(r"(<[^|>\n]+\|[^>\n]+>)", seg)
+                for s_idx in range(0, len(sub_parts), 2):
+                    if word in sub_parts[s_idx]:
+                        sub_parts[s_idx] = sub_parts[s_idx].replace(word, annotated)
+                seg = "".join(sub_parts)
+        parts[idx] = seg
+    return "".join(parts)
+
+
+def compile_tts_spoken_text(
+    text: str,
+    *,
+    engine: str = "omnivoice",
+    pronunciation_dict_path: Optional[str | Path] = None,
+    pronunciation_map: Optional[dict[str, str]] = None,
+    pinyin_overrides: Optional[dict[str, dict[str, str]]] = None,
+) -> str:
+    """Compile spoken text for a specific TTS engine without cross-engine hacks.
+
+    - ``indextts25``: normalizes ``10年期`` -> ``十年期`` (avoids wetext '一零年期') and
+      injects native ``<字|PINYIN>`` tags from ``pinyin_overrides`` (never homophone typos).
+    - ``qwen3_tts``: normalizes ``10年期`` -> ``十年期`` and leaves clean Chinese text.
+    - ``omnivoice``: preserves legacy ``replacements`` homophone map compatibility.
+    """
+    s = text or ""
+    if not s:
+        return s
+    eff_engine = (engine or "omnivoice").strip().lower()
+    if eff_engine == "omnivoice":
+        return apply_tts_pronunciation_map(
+            s,
+            pronunciation_dict_path=pronunciation_dict_path,
+            pronunciation_map=pronunciation_map,
+        )
+
+    # Modern engines: fix wetext reading "10年期" as "一零年期" without touching 4-digit years
+    s = re.sub(
+        r"(?<![\dA-Za-z])(\d{1,2})年期",
+        lambda m: f"{_small_int_to_cn_term(int(m.group(1)))}年期",
+        s,
+    )
+    if eff_engine == "indextts25":
+        ov = (
+            dict(pinyin_overrides)
+            if pinyin_overrides is not None
+            else load_tts_pinyin_overrides(pronunciation_dict_path)
+        )
+        return _apply_indextts_pinyin_overrides(s, ov)
+    if eff_engine == "qwen3_tts":
+        return strip_tts_inline_pronunciation(s)
     return s
 
 

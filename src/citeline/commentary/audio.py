@@ -709,24 +709,38 @@ def _synth_speaker_batch(
     lines = [f"{it['display']} || {it['pron']}" for it in speaker_items]
     txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    cmd = [
-        omnivoice_python,
-        omnivoice_tts,
-        "--text-file",
-        str(txt_path),
-        "--voice",
-        str(host_cfg["voice"]),
-        "--speed",
-        str(host_cfg["speed"]),
-        "--pause-ms",
-        str(host_cfg["pause_ms"]),
-        "--cache-dir",
-        str(cache_dir),
-        "--out",
-        str(wav_path),
-        "--timeline",
-        str(tl_path),
-    ]
+    host_engine = str(host_cfg.get("tts_engine") or "").strip().lower()
+    host_ref_wav = str(host_cfg.get("ref_wav") or "").strip()
+    if host_engine == "indextts25" and host_ref_wav:
+        from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
+
+        idx_cfg = resolve_tts_backend_config(
+            engine="indextts25",
+            tts_ref_wav=host_ref_wav,
+            speed=float(host_cfg.get("speed", 0.93)),
+            duration_factor=host_cfg.get("duration_factor"),
+            pause_ms=int(host_cfg.get("pause_ms", 160)),
+        )
+        cmd = build_tts_cli_command(idx_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
+    else:
+        cmd = [
+            omnivoice_python,
+            omnivoice_tts,
+            "--text-file",
+            str(txt_path),
+            "--voice",
+            str(host_cfg["voice"]),
+            "--speed",
+            str(host_cfg["speed"]),
+            "--pause-ms",
+            str(host_cfg["pause_ms"]),
+            "--cache-dir",
+            str(cache_dir),
+            "--out",
+            str(wav_path),
+            "--timeline",
+            str(tl_path),
+        ]
     log_path = audio_dir / f"tts_{speaker}{suffix}.log"
     with log_path.open("w", encoding="utf-8") as lf:
         proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, check=False)
