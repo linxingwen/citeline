@@ -22,12 +22,13 @@ from typing import Any, Optional
 from citeline.produce.data_cards import (
     _compute_nice_y_ticks,
     make_visual_card_asset_key,
+    should_use_integer_ticks,
     validate_visual_card_spec,
 )
 from citeline.produce.profiles import ShowProfile
 from citeline.schema.models import VisualDataCardSpec
 
-REMOTION_CARD_RENDER_VERSION = 1
+REMOTION_CARD_RENDER_VERSION = 2
 
 _LEDGER_COLORS: tuple[str, ...] = ("#6DA8D6", "#D9665E", "#52B79A", "#B08CFF")
 
@@ -161,7 +162,21 @@ def build_remotion_props_for_card(
         )
 
     # Default: SubtractiveBarChart (high-contrast horizontal bar chart with live counters)
-    _, hi_tick, ticks = _compute_nice_y_ticks(0.0, max_val, include_zero=True, target_intervals=4)
+    bar_theme_id = (
+        "reference_paper"
+        if (profile is not None and getattr(profile, "visual_theme", "") == "reference_paper")
+        else "commentary_dark"
+    )
+    unit_set = {str(p.get("unit") or "").strip() for p in points if str(p.get("unit") or "").strip()}
+    common_unit = next(iter(unit_set)) if len(unit_set) == 1 else ""
+    use_int_ticks = should_use_integer_ticks([float(p["value"]) for p in points], common_unit)
+    _, hi_tick, ticks = _compute_nice_y_ticks(
+        0.0,
+        max_val,
+        include_zero=True,
+        target_intervals=4,
+        integer_only=use_int_ticks,
+    )
     has_explicit_focal = any(p["style"] in ("highlight", "lead") for p in points)
     max_idx = max(range(len(points)), key=lambda i: points[i]["value"])
 
@@ -185,6 +200,7 @@ def build_remotion_props_for_card(
     badge = (spec.subtitle or "").strip()
     if len(badge) > 22:
         badge = badge[:21] + "…"
+    note_txt = (getattr(spec, "note", None) or "").strip()
 
     return (
         "SubtractiveBarChart",
@@ -192,6 +208,8 @@ def build_remotion_props_for_card(
             "heading": spec.title,
             "badgeText": badge,
             "sourceLabel": spec.source_attribution,
+            "noteText": note_txt,
+            "themeId": bar_theme_id,
             "standaloneBg": True,
             "maxValue": max_axis_val,
             "ticks": clean_ticks,

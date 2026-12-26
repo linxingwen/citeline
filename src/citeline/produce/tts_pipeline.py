@@ -214,7 +214,7 @@ def synthesize_voiceover(
                 dur_sec = max(0.05, (b_idx - a_idx) / max(1, sr))
                 cps = cn_count / dur_sec
                 rate_bad = cn_count >= 10 and (cps < 2.1 or cps > 8.5)
-                drop_info = detect_audio_dropout((nch, sw, sr, slice_bytes), spk_plain)
+                drop_info = detect_audio_dropout((nch, sw, sr, slice_bytes), spk_plain, engine=backend_cfg.engine)
                 drop_bad = bool(drop_info.get("flagged"))
 
                 def _cand_rank(c_cps: float, c_drop: dict[str, Any]) -> tuple[int, float, float]:
@@ -253,7 +253,11 @@ def synthesize_voiceover(
                                         pass
                                     rdur = max(0.05, (len(rbytes) // frame_bytes) / max(1, sr))
                                     rcps = cn_count / rdur
-                                    rdrop = detect_audio_dropout((rnch, rsw, rsr, rbytes), spk_u)
+                                    rdrop = detect_audio_dropout(
+                                        (rnch, rsw, rsr, rbytes),
+                                        spk_plain,
+                                        engine=backend_cfg.engine,
+                                    )
                                     rrank = _cand_rank(rcps, rdrop)
                                     if rrank < best_rank:
                                         best_rank = rrank
@@ -269,21 +273,27 @@ def synthesize_voiceover(
                 still_severe = cn_count >= 10 and (best_cps < 1.2 or best_cps > 12.0)
                 still_flagged = bool(best_drop.get("flagged")) or (cn_count >= 10 and (best_cps < 2.1 or best_cps > 8.5))
                 if still_flagged:
+                    flagged_dir = effective_cache / "_flagged"
+                    flagged_wav = flagged_dir / f"{key}.wav"
+                    if len(slice_bytes) > 0:
+                        _write_pcm_wav(flagged_wav, nch, sw, sr, slice_bytes)
                     warn_item = {
                         "key": key,
                         "text": disp_u[:40],
                         "cps": round(best_cps, 2),
                         "dropout": best_drop,
                         "cached": False,
+                        "wav_path": str(flagged_wav) if flagged_wav.is_file() else "",
+                        "wav_name": f"_flagged/{key}.wav" if flagged_wav.is_file() else "",
                     }
                     audit_warnings.append(warn_item)
                     print(
-                        f"[produce][WARN] TTS 切片异常（未写入永久缓存，下次将自动重试）key={key} cps={best_cps:.2f} "
+                        f"[produce][WARN] TTS 切片异常（已落盘 _flagged，未写入永久缓存）key={key} cps={best_cps:.2f} "
                         f"dropout={best_drop.get('reason') or 'none'} text={disp_u[:28]}",
                         file=sys.stderr,
                         flush=True,
                     )
-                if (not still_severe) and (not best_drop.get("flagged")) and len(slice_bytes) > 0:
+                if (not still_flagged) and len(slice_bytes) > 0:
                     _write_pcm_wav(effective_cache / f"{key}.wav", nch, sw, sr, slice_bytes)
                 else:
                     ephemeral_pcm[key] = (nch, sw, sr, slice_bytes)
@@ -324,7 +334,36 @@ def synthesize_voiceover(
             encoding="utf-8",
         )
 
-        # Enrich dropout/rate audit items with stitched timestamps and optionally run toneless-pinyin ASR audit
+        # Enrich dropout/rate audit items with stitched timestamps, also audit cache-hit utterances
+        # so partial cache hits never wipe prior warnings from audio_audit.json.
+        from citeline.produce.audio_audit import detect_audio_dropout as _detect_drop_cached
+
+        seen_warn_keys = {str(w.get("key") or "") for w in audit_warnings}
+        for key, (disp_c, spk_c), sent_obj in zip(keys, entries, timeline_sents):
+            if key in seen_warn_keys:
+                continue
+            cand_wav = effective_cache / f"{key}.wav"
+            if not cand_wav.is_file():
+                continue
+            spk_plain_c = strip_tts_inline_pronunciation(spk_c)
+            cn_c = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_plain_c))
+            dur_c = max(0.05, float(sent_obj.get("b") or 0.0) - float(sent_obj.get("a") or 0.0))
+            cps_c = cn_c / dur_c
+            drop_c = _detect_drop_cached(cand_wav, spk_plain_c, engine=backend_cfg.engine)
+            if bool(drop_c.get("flagged")) or (cn_c >= 10 and (cps_c < 2.1 or cps_c > 8.5)):
+                seen_warn_keys.add(key)
+                audit_warnings.append(
+                    {
+                        "key": key,
+                        "text": disp_c[:40],
+                        "cps": round(cps_c, 2),
+                        "dropout": drop_c,
+                        "cached": True,
+                        "wav_path": str(cand_wav),
+                        "wav_name": cand_wav.name,
+                    }
+                )
+
         ts_by_key: dict[str, dict[str, Any]] = {}
         for key, sent_obj in zip(keys, timeline_sents):
             if key not in ts_by_key:
@@ -338,9 +377,15 @@ def synthesize_voiceover(
                 warn_item["a"] = round(a_s, 3)
                 warn_item["b"] = round(b_s, 3)
                 warn_item["mm_ss"] = f"{int(round(a_s)) // 60:02d}:{int(round(a_s)) % 60:02d}"
-            cand_wav = effective_cache / f"{w_key}.wav"
-            if w_key and cand_wav.is_file():
-                warn_item["wav_path"] = str(cand_wav)
+            if not warn_item.get("wav_path"):
+                cand_flagged = effective_cache / "_flagged" / f"{w_key}.wav"
+                cand_wav = effective_cache / f"{w_key}.wav"
+                if w_key and cand_flagged.is_file():
+                    warn_item["wav_path"] = str(cand_flagged)
+                    warn_item["wav_name"] = f"_flagged/{w_key}.wav"
+                elif w_key and cand_wav.is_file():
+                    warn_item["wav_path"] = str(cand_wav)
+                    warn_item["wav_name"] = cand_wav.name
 
         asr_status = "disabled"
         asr_backend = "none"
@@ -355,10 +400,14 @@ def synthesize_voiceover(
                 utt_records: list[dict[str, Any]] = []
                 for idx, (key, (disp, spk), sent_obj) in enumerate(zip(keys, entries, timeline_sents)):
                     wav_p = effective_cache / f"{key}.wav"
-                    if not wav_p.is_file() and key in ephemeral_pcm:
-                        e_nch, e_sw, e_sr, e_bytes = ephemeral_pcm[key]
-                        wav_p = asr_tmp_root / f"{key}.wav"
-                        _write_pcm_wav(wav_p, e_nch, e_sw, e_sr, e_bytes)
+                    if not wav_p.is_file():
+                        flagged_p = effective_cache / "_flagged" / f"{key}.wav"
+                        if flagged_p.is_file():
+                            wav_p = flagged_p
+                        elif key in ephemeral_pcm:
+                            e_nch, e_sw, e_sr, e_bytes = ephemeral_pcm[key]
+                            wav_p = asr_tmp_root / f"{key}.wav"
+                            _write_pcm_wav(wav_p, e_nch, e_sw, e_sr, e_bytes)
                     if wav_p.is_file():
                         utt_records.append(
                             {
@@ -384,12 +433,16 @@ def synthesize_voiceover(
                 asr_anomalies = list(asr_res.get("asr_anomalies") or [])
                 asr_by_key = dict(asr_res.get("by_key") or {})
                 for row in asr_anomalies:
-                    # Keep cache wav path when present; avoid leaking deleted temp dir paths
+                    # Keep cache or _flagged wav path when present; avoid leaking deleted temp dir paths
                     r_key = str(row.get("key") or "")
                     cache_wav = effective_cache / f"{r_key}.wav"
+                    flagged_wav = effective_cache / "_flagged" / f"{r_key}.wav"
                     if r_key and cache_wav.is_file():
                         row["wav_path"] = str(cache_wav)
                         row["wav_name"] = cache_wav.name
+                    elif r_key and flagged_wav.is_file():
+                        row["wav_path"] = str(flagged_wav)
+                        row["wav_name"] = f"_flagged/{r_key}.wav"
                     elif r_key:
                         row["wav_name"] = f"{r_key}.wav"
                 for warn_item in audit_warnings:

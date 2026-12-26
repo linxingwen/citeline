@@ -860,6 +860,35 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 glow_rgb=profile.palette.accent_glow_rgb,
             )
 
+        # Best-effort backfill of missing evidence snapshots for cited items (never blocks production)
+        import os as _os
+
+        if not _os.environ.get("CITELINE_SKIP_SNAPSHOT_BACKFILL"):
+            try:
+                from citeline.storage.snapshots import SnapshotStore
+
+                cited_ids = {
+                    (ln.evidence_item_id or "").strip()
+                    for ln in script.lines
+                    if (ln.evidence_item_id or "").strip()
+                }
+                if cited_ids:
+                    for _, st in briefs_and_stores:
+                        sst = SnapshotStore(st.root_dir)
+                        missing_items = []
+                        for iid in sorted(cited_ids):
+                            it = st.get(iid)
+                            if it is not None and (it.url or "").startswith("http") and sst.get_snapshot(iid) is None:
+                                missing_items.append(it)
+                        if missing_items:
+                            sst.capture_batch(missing_items, timeout_ms=5000)
+            except Exception as snap_exc:
+                print(
+                    f"[produce][INFO] 快照自动补抓跳过: {snap_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
         from citeline.produce.publish_pack import generate_publish_pack
 
         pack = generate_publish_pack(

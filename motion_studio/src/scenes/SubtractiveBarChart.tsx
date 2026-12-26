@@ -16,6 +16,8 @@ export interface SubtractiveBarChartProps {
   heading: string;
   badgeText?: string;
   sourceLabel?: string;
+  noteText?: string;
+  themeId?: "commentary_dark" | "reference_paper";
   standaloneBg?: boolean;
   maxValue?: number;
   ticks?: number[];
@@ -42,16 +44,19 @@ const DEFAULT_ROWS: SubtractiveBarRow[] = [
 ];
 
 /**
- * Production subtractive HTML/SVG animated horizontal bar chart for 《引线观察》:
+ * Production subtractive HTML/SVG animated horizontal bar chart:
+ * - Supports both `commentary_dark` (default) and `reference_paper` editorial light themes
  * - Full-width reference track + vertical dashed guide ticks
  * - End-anchored live-counting value label (zero 800px scan gap)
- * - Raised mobile-legible contrast (#A8A3BD min secondary copy)
  * - Subtle diagonal highlight sheen sweep on the focal bar during hold
+ * - Renders both `sourceLabel` and `noteText` (口径说明) in the footer
  */
 export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
   heading,
   badgeText = "",
   sourceLabel = "",
+  noteText = "",
+  themeId = "commentary_dark",
   standaloneBg = true,
   maxValue = 100,
   ticks = [0, 25, 50, 75, 100],
@@ -60,6 +65,39 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
   const safeMax = Math.max(1e-9, maxValue);
+  const isLight = themeId === "reference_paper";
+
+  const palette = isLight
+    ? {
+        fg: "#1E1B2E",
+        fgSecondary: "#4A4461",
+        muted: "#6A6482",
+        badgeBg: "rgba(126, 121, 201, 0.12)",
+        badgeBorder: "rgba(57, 60, 112, 0.24)",
+        gridLine: "rgba(57, 60, 112, 0.16)",
+        rowDivider: "rgba(57, 60, 112, 0.12)",
+        trackBg: "rgba(57, 60, 112, 0.09)",
+        barFocal: "linear-gradient(90deg, #5F59B3 0%, #8982DC 100%)",
+        barNormal: "#B8B3CF",
+        sweepColor: "rgba(255,255,255,0.40)",
+        paperBg: "#FAF8F3",
+        paperGrid: "rgba(149, 138, 175, 0.14)",
+      }
+    : {
+        fg: "#F4F2FA",
+        fgSecondary: "#DDD7EA",
+        muted: "#A8A3BD",
+        badgeBg: "rgba(38, 34, 53, 0.65)",
+        badgeBorder: "rgba(206, 200, 222, 0.30)",
+        gridLine: "rgba(215, 206, 235, 0.14)",
+        rowDivider: "rgba(215, 206, 235, 0.11)",
+        trackBg: "rgba(255, 255, 255, 0.065)",
+        barFocal: "linear-gradient(90deg, #7C5CFA 0%, #B08CFF 100%)",
+        barNormal: "#635E7A",
+        sweepColor: "rgba(255,255,255,0.28)",
+        paperBg: "",
+        paperGrid: "",
+      };
 
   // Gentle 15-degree highlight sheen sweep across the focal bar during hold frames
   const sweepStart = Math.max(48, Math.round(durationInFrames * 0.48));
@@ -70,30 +108,41 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
   });
 
   return (
-    <AbsoluteFill style={{ fontFamily: FONT_STACK, color: "#F4F2FA" }}>
-      {standaloneBg && <StageBackground />}
+    <AbsoluteFill
+      style={{
+        fontFamily: FONT_STACK,
+        color: palette.fg,
+        backgroundColor: isLight ? palette.paperBg : undefined,
+        backgroundImage: isLight
+          ? `linear-gradient(${palette.paperGrid} 1px, transparent 1px), linear-gradient(90deg, ${palette.paperGrid} 1px, transparent 1px)`
+          : undefined,
+        backgroundSize: isLight ? "36px 36px" : undefined,
+      }}
+    >
+      {standaloneBg && !isLight && <StageBackground />}
 
       <div
         style={{
           position: "absolute",
           top: 56,
           left: 88,
+          right: 88,
           display: "flex",
           alignItems: "center",
           gap: 18,
         }}
       >
-        <span style={{ fontSize: 40, fontWeight: 700 }}>{heading}</span>
+        <span style={{ fontSize: 40, fontWeight: 700, color: palette.fg }}>{heading}</span>
         {badgeText && (
           <span
             style={{
               fontSize: 19,
               fontWeight: 600,
-              color: "#CEC8DE",
-              border: "1px solid rgba(206, 200, 222, 0.30)",
+              color: palette.fgSecondary,
+              border: `1px solid ${palette.badgeBorder}`,
               padding: "4px 12px",
               borderRadius: 4,
-              backgroundColor: "rgba(38, 34, 53, 0.65)",
+              backgroundColor: palette.badgeBg,
             }}
           >
             {badgeText}
@@ -102,7 +151,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
       </div>
 
       <div style={{ position: "absolute", top: 235, left: 88, right: 210 }}>
-        {/* Reference axis ticks header (raised contrast for mobile legibility) */}
+        {/* Reference axis ticks header */}
         <div style={{ display: "grid", gridTemplateColumns: "350px 1fr", gap: 36, marginBottom: 18 }}>
           <div />
           <div style={{ position: "relative", height: 26 }}>
@@ -114,7 +163,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                   left: `${(t / safeMax) * 100}%`,
                   transform: "translateX(-50%)",
                   fontSize: 18,
-                  color: "#A8A3BD",
+                  color: palette.muted,
                   fontVariantNumeric: "tabular-nums",
                 }}
               >
@@ -143,7 +192,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                   left: `${(t / safeMax) * 100}%`,
                   top: 0,
                   bottom: 0,
-                  borderLeft: "1px dashed rgba(215, 206, 235, 0.14)",
+                  borderLeft: `1px dashed ${palette.gridLine}`,
                 }}
               />
             ))}
@@ -168,7 +217,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                   alignItems: "center",
                   gap: 36,
                   padding: "36px 0",
-                  borderBottom: i < rows.length - 1 ? "1px solid rgba(215, 206, 235, 0.11)" : "none",
+                  borderBottom: i < rows.length - 1 ? `1px solid ${palette.rowDivider}` : "none",
                 }}
               >
                 <div>
@@ -176,12 +225,12 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                     style={{
                       fontSize: 30,
                       fontWeight: r.focal ? 700 : 600,
-                      color: r.focal ? "#F4F2FA" : "#DDD7EA",
+                      color: r.focal ? palette.fg : palette.fgSecondary,
                     }}
                   >
                     {r.label}
                   </div>
-                  <div style={{ marginTop: 7, fontSize: 21, color: "#ABA5C0" }}>
+                  <div style={{ marginTop: 7, fontSize: 21, color: palette.muted }}>
                     {r.sub}
                   </div>
                 </div>
@@ -192,7 +241,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                     height: 36,
                     width: "100%",
                     borderRadius: 6,
-                    backgroundColor: "rgba(255, 255, 255, 0.065)",
+                    backgroundColor: palette.trackBg,
                   }}
                 >
                   <div
@@ -202,9 +251,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                       width: `${barWidthPct}%`,
                       borderRadius: 6,
                       overflow: "hidden",
-                      background: r.focal
-                        ? "linear-gradient(90deg, #7C5CFA 0%, #B08CFF 100%)"
-                        : "#635E7A",
+                      background: r.focal ? palette.barFocal : palette.barNormal,
                     }}
                   >
                     {r.focal && frame >= sweepStart && (
@@ -216,8 +263,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                           width: 90,
                           left: `${sweepProgress}%`,
                           transform: "skewX(-18deg)",
-                          background:
-                            "linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.28) 50%, rgba(255,255,255,0) 100%)",
+                          background: `linear-gradient(90deg, rgba(255,255,255,0) 0%, ${palette.sweepColor} 50%, rgba(255,255,255,0) 100%)`,
                         }}
                       />
                     )}
@@ -232,7 +278,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                       fontVariantNumeric: "tabular-nums",
                       fontSize: r.focal ? 34 : 30,
                       fontWeight: 700,
-                      color: r.focal ? "#F4F2FA" : "#DDD7EA",
+                      color: r.focal ? palette.fg : palette.fgSecondary,
                     }}
                   >
                     {curVal}
@@ -241,7 +287,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                         style={{
                           fontSize: 19,
                           fontWeight: 400,
-                          color: "#ABA5C0",
+                          color: palette.muted,
                           marginLeft: 6,
                         }}
                       >
@@ -256,17 +302,23 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
         </div>
       </div>
 
-      {sourceLabel && (
+      {(noteText || sourceLabel) && (
         <div
           style={{
             position: "absolute",
+            left: 88,
             right: 88,
             bottom: 42,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 24,
             fontSize: 18,
-            color: "#A49EB8",
+            color: palette.muted,
           }}
         >
-          {sourceLabel}
+          <span>{noteText}</span>
+          <span style={{ whiteSpace: "nowrap" }}>{sourceLabel}</span>
         </div>
       )}
     </AbsoluteFill>

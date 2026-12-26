@@ -3002,7 +3002,7 @@ def write_review_pack(
                 ev_entries.append((x.evidence_item_id, hq, x.shot_type))
 
             tags: list[str] = []
-            from citeline.produce.evidence_shot import clean_media_source_name
+            from citeline.produce.evidence_shot import _resolve_item_pub_date, clean_media_source_name
 
             for eid, hq, stype in ev_entries:
                 item = _get_item(ch.chapter_id, eid)
@@ -3012,7 +3012,7 @@ def write_review_pack(
                 tag = f"[{ref_idx}]"
                 tags.append(tag)
                 src = clean_media_source_name(item.source_name or "公开信源", source_url=item.url or "")
-                pub = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
+                pub = _resolve_item_pub_date(item)
                 used_set = used_chunks_by_item.setdefault(eid, set())
                 excerpt = _locate_source_excerpt(item.raw_text or "", text, hq, used_chunks=used_set)
                 shot_note = " · 红线卡" if stype == "editorial_clipping" and hq else ""

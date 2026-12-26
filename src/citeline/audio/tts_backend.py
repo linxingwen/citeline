@@ -124,7 +124,8 @@ def make_tts_cache_key(
     else:
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""
         df = 0.90 if duration_factor is None else float(duration_factor)
-        payload = f"{eff_engine}|{voice_tag}|{df:.3f}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
+        engine_ns = "indextts25_v2" if eff_engine == "indextts25" else eff_engine
+        payload = f"{engine_ns}|{voice_tag}|{df:.3f}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
     return hashlib.sha1(payload).hexdigest()[:16]
 
 

@@ -48,25 +48,28 @@ def detect_audio_dropout(
     wav_or_pcm: Union[Path, str, PcmTuple],
     spoken_text: str,
     *,
-    dead_air_rms: float = 0.002,
+    dead_air_rms: Optional[float] = None,
     speech_rms: float = 0.01,
     excess_gap_sec: float = 0.20,
     max_gap_sec: float = 0.55,
+    exact_zero_gap_sec: float = 0.18,
     frame_sec: float = 0.01,
+    engine: str = "omnivoice",
 ) -> dict[str, Any]:
     """Detect abnormal interior dead-air dropouts inside a synthesized TTS utterance.
 
     Default thresholds are calibrated against all 28 normal yinxian7 slices (where interior
     punctuation-adjusted excess dead-air max=0.090s and overall max=0.320s).
-
-    Known boundary: when a sentence contains multiple short comma pauses (``<= 0.16s``)
-    AND a single mid-word ``>= 0.25s`` dropout steals a punctuation slot, ``excess_gap``
-    drops to the short comma duration (``>= 0.12s``). The calibrated ``comma_slot_outlier``
-    heuristic requires ``n_punct >= 2``, ``max_gap >= 0.25s``, ``excess_gap >= 0.12s``,
-    ``second_gap <= 0.16s``, and ``max_gap >= 2.0 * second_gap``, cutting false positives on
-    normal comma breathing pauses without relaxing the hard ``max_gap >= 0.55s`` or
-    ``excess_gap >= 0.20s`` gates.
+    For ``indextts25``, ``dead_air_rms`` defaults to ``0.005`` to account for BigVGAN's
+    higher noise floor (``0.0025-0.0045``), and an interior exact-zero gap detector
+    catches injected hard-zero chunk boundaries (``|sample| <= 1e-6`` for ``>= 0.18s``,
+    above the 120ms intentional intra-sentence stitch pause).
     """
+    eff_dead_air_rms = (
+        float(dead_air_rms)
+        if dead_air_rms is not None
+        else (0.005 if (engine or "").strip().lower() == "indextts25" else 0.002)
+    )
     decoded = _decode_pcm_mono_float(wav_or_pcm)
     if decoded is None:
         return {
@@ -75,6 +78,7 @@ def detect_audio_dropout(
             "reason": "unreadable_audio",
             "max_dead_air_sec": 0.0,
             "excess_dead_air_sec": 0.0,
+            "exact_zero_gap_sec": 0.0,
             "n_punct": 0,
             "runs_sec": [],
         }
@@ -88,6 +92,7 @@ def detect_audio_dropout(
             "reason": "too_short",
             "max_dead_air_sec": 0.0,
             "excess_dead_air_sec": 0.0,
+            "exact_zero_gap_sec": 0.0,
             "n_punct": 0,
             "runs_sec": [],
         }
@@ -101,11 +106,14 @@ def detect_audio_dropout(
             "reason": "no_speech_energy",
             "max_dead_air_sec": round(n_fr * frame_sec, 3),
             "excess_dead_air_sec": round(n_fr * frame_sec, 3),
+            "exact_zero_gap_sec": 0.0,
             "n_punct": 0,
             "runs_sec": [round(n_fr * frame_sec, 3)],
         }
 
-    inner = rms[int(speech_idx[0]) : int(speech_idx[-1]) + 1] <= dead_air_rms
+    s_start_fr = int(speech_idx[0])
+    s_end_fr = int(speech_idx[-1])
+    inner = rms[s_start_fr : s_end_fr + 1] <= eff_dead_air_rms
     runs: list[float] = []
     cur = 0
     for is_silent in inner:
@@ -117,6 +125,20 @@ def detect_audio_dropout(
     if cur > 0:
         runs.append(round(cur * frame_sec, 3))
     runs.sort(reverse=True)
+
+    # Exact-zero silence gap detection inside active speech span (catches chunked zero-padding)
+    inner_samples = arr[s_start_fr * hop : min(arr.size, (s_end_fr + 1) * hop)]
+    is_zero = np.abs(inner_samples) <= 1e-6
+    max_zero_samples = 0
+    if is_zero.size > 0 and np.any(is_zero):
+        # Fast run-length computation via padded diff
+        padded = np.concatenate(([False], is_zero, [False]))
+        diffs = np.diff(padded.astype(np.int8))
+        starts = np.where(diffs == 1)[0]
+        ends = np.where(diffs == -1)[0]
+        if starts.size > 0 and ends.size > 0:
+            max_zero_samples = int(np.max(ends - starts))
+    max_zero_sec = max_zero_samples / float(sr) if sr > 0 else 0.0
 
     trimmed_text = (spoken_text or "").strip().rstrip("。！？!?")
     n_punct = len(_INTERNAL_PUNCT_RE.findall(trimmed_text))
@@ -133,9 +155,16 @@ def detect_audio_dropout(
         and 0.0 < second_gap <= 0.16
         and max_gap >= 2.0 * second_gap
     )
-    flagged = (excess_gap >= excess_gap_sec) or (max_gap >= max_gap_sec) or comma_slot_outlier
+    zero_gap_flagged = (
+        (engine or "").strip().lower() == "indextts25"
+        and exact_zero_gap_sec > 0
+        and max_zero_sec >= exact_zero_gap_sec
+    )
+    flagged = (excess_gap >= excess_gap_sec) or (max_gap >= max_gap_sec) or comma_slot_outlier or zero_gap_flagged
     reason = ""
-    if excess_gap >= excess_gap_sec:
+    if zero_gap_flagged:
+        reason = f"exact_zero_gap={max_zero_sec:.2f}s>={exact_zero_gap_sec:.2f}s"
+    elif excess_gap >= excess_gap_sec:
         reason = f"excess_dead_air={excess_gap:.2f}s>={excess_gap_sec:.2f}s"
     elif max_gap >= max_gap_sec:
         reason = f"max_dead_air={max_gap:.2f}s>={max_gap_sec:.2f}s"
@@ -148,6 +177,7 @@ def detect_audio_dropout(
         "reason": reason,
         "max_dead_air_sec": round(max_gap, 3),
         "excess_dead_air_sec": round(excess_gap, 3),
+        "exact_zero_gap_sec": round(max_zero_sec, 3),
         "n_punct": n_punct,
         "runs_sec": runs[:8],
     }
@@ -279,8 +309,49 @@ def diff_pinyin_sequences(expected_text: str, asr_text: str) -> dict[str, Any]:
 
     sm = difflib.SequenceMatcher(None, exp_py, asr_py)
     mismatches: list[dict[str, str]] = []
+    homophone_word_warnings: list[dict[str, str]] = []
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
+            # Detect multi-char homophone word replacements missed by toneless pinyin (e.g. 四时令 -> 四十令)
+            run_e: list[str] = []
+            run_a: list[str] = []
+            run_py: list[str] = []
+            for k in range(i2 - i1):
+                ec, ep = exp_toks[i1 + k]
+                ac, ap = asr_toks[j1 + k]
+                is_cjk_diff = (
+                    ec != ac
+                    and len(ec) == 1
+                    and len(ac) == 1
+                    and "\u4e00" <= ec <= "\u9fff"
+                    and "\u4e00" <= ac <= "\u9fff"
+                )
+                if is_cjk_diff:
+                    run_e.append(ec)
+                    run_a.append(ac)
+                    run_py.append(ep)
+                else:
+                    if len(run_e) >= 2:
+                        homophone_word_warnings.append(
+                            {
+                                "tag": "homophone_replace",
+                                "expected_chars": "".join(run_e),
+                                "expected_py": " ".join(run_py),
+                                "asr_chars": "".join(run_a),
+                                "asr_py": " ".join(run_py),
+                            }
+                        )
+                    run_e, run_a, run_py = [], [], []
+            if len(run_e) >= 2:
+                homophone_word_warnings.append(
+                    {
+                        "tag": "homophone_replace",
+                        "expected_chars": "".join(run_e),
+                        "expected_py": " ".join(run_py),
+                        "asr_chars": "".join(run_a),
+                        "asr_py": " ".join(run_py),
+                    }
+                )
             continue
         mismatches.append(
             {
@@ -292,15 +363,18 @@ def diff_pinyin_sequences(expected_text: str, asr_text: str) -> dict[str, Any]:
             }
         )
     ratio = sm.ratio() if (exp_py or asr_py) else 1.0
+    level = "定向抽听提示" if mismatches else ("同音词复核提示" if homophone_word_warnings else "定向抽听提示")
+    out_mismatches = mismatches if mismatches else homophone_word_warnings
     return {
-        "level": "定向抽听提示",
-        "flagged": bool(mismatches),
+        "level": level,
+        "flagged": bool(mismatches or homophone_word_warnings),
         "similarity": round(ratio, 4),
         "mismatch_ratio": round(1.0 - ratio, 4),
         "expected_pinyin": " ".join(exp_py),
         "asr_pinyin": " ".join(asr_py),
         "asr_text": asr_text,
-        "mismatches": mismatches,
+        "mismatches": out_mismatches,
+        "homophone_word_warnings": homophone_word_warnings,
     }
 
 

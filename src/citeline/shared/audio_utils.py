@@ -148,6 +148,10 @@ def load_tts_watchwords(dict_path: Optional[str | Path] = None) -> tuple[str, ..
                 if isinstance(repl, dict):
                     for k in repl.keys():
                         _add(str(k))
+                py_ov = raw.get("pinyin_overrides")
+                if isinstance(py_ov, dict):
+                    for k in py_ov.keys():
+                        _add(str(k))
                 wl = raw.get("watchwords")
                 if isinstance(wl, list):
                     for item in wl:
@@ -169,6 +173,9 @@ def load_pronunciation_meta(
         try:
             data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
             watchwords = [str(w).strip() for w in (data.get("watchwords") or []) if str(w).strip()]
+            py_ov = data.get("pinyin_overrides") or {}
+            if isinstance(py_ov, dict):
+                watchwords.extend(str(k).strip() for k in py_ov.keys() if str(k).strip())
             repl = data.get("replacements") or {}
             if isinstance(repl, dict):
                 repl_keys.extend(str(k).strip() for k in repl.keys() if str(k).strip())
@@ -284,6 +291,47 @@ def _apply_indextts_pinyin_overrides(text: str, overrides: dict[str, dict[str, s
     return "".join(parts)
 
 
+def normalize_indextts_dunhao(text: str) -> str:
+    """Reduce IndexTTS-2.5 excessive pauses caused by Chinese enumeration comma ``、``.
+
+    IndexTTS-2.5's frontend maps ``、`` unconditionally to ``,``, creating comma-length pauses.
+    - Arabic digit lists (e.g. ``12、13日``) become ``12和13日`` so numbers never glue together.
+    - Drops ``、`` when either adjacent span is short (<= 6 chars) and both sides contain CJK.
+    - Keeps ``、`` only when both adjacent parallel phrases are long (>= 7 chars) for breathing.
+    """
+    if not text or "、" not in text:
+        return text
+    s = re.sub(r"(?<=\d)、(?=\d)", "和", text)
+    if "、" not in s:
+        return s
+
+    out: list[str] = []
+    n = len(s)
+    boundary = set("，。；！？：、,.;!?:\n\r ")
+    for idx, ch in enumerate(s):
+        if ch != "、":
+            out.append(ch)
+            continue
+        # Extract left token span back to nearest boundary
+        l_start = idx
+        while l_start > 0 and s[l_start - 1] not in boundary:
+            l_start -= 1
+        # Extract right token span forward to nearest boundary
+        r_end = idx + 1
+        while r_end < n and s[r_end] not in boundary:
+            r_end += 1
+        left_plain = strip_tts_inline_pronunciation(s[l_start:idx]).strip()
+        right_plain = strip_tts_inline_pronunciation(s[idx + 1 : r_end]).strip()
+        left_cjk = re.findall(r"[\u4e00-\u9fff]", left_plain)
+        right_cjk = re.findall(r"[\u4e00-\u9fff]", right_plain)
+        # Drop enumeration comma whenever either side is a short phrase (<=6 chars);
+        # keep it only when both adjacent parallel phrases are long (>=7 chars).
+        if left_cjk and right_cjk and (len(left_plain) <= 6 or len(right_plain) <= 6):
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
 def compile_tts_spoken_text(
     text: str,
     *,
@@ -295,7 +343,8 @@ def compile_tts_spoken_text(
     """Compile spoken text for a specific TTS engine without cross-engine hacks.
 
     - ``indextts25``: normalizes ``10年期`` -> ``十年期`` (avoids wetext '一零年期') and
-      injects native ``<字|PINYIN>`` tags from ``pinyin_overrides`` (never homophone typos).
+      injects native ``<字|PINYIN>`` tags from ``pinyin_overrides`` (never homophone typos),
+      and normalizes short Chinese enumeration commas (``、``) to eliminate excessive pauses.
     - ``qwen3_tts``: normalizes ``10年期`` -> ``十年期`` and leaves clean Chinese text.
     - ``omnivoice``: preserves legacy ``replacements`` homophone map compatibility.
     """
@@ -320,6 +369,7 @@ def compile_tts_spoken_text(
         # Strip quotes/book-title marks for IndexTTS-2.5 to prevent 0.3s quote pauses
         # and trailing EOS 'K' bursts after closing quotes (e.g. '”。').
         s = re.sub(r"[“”‘’「」『』《》]", "", s)
+        s = normalize_indextts_dunhao(s)
         ov = (
             dict(pinyin_overrides)
             if pinyin_overrides is not None
