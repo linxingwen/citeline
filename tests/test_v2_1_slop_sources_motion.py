@@ -1028,3 +1028,43 @@ def test_renderer_outgoing_transition_preserves_last_motion_frame(tmp_path: Path
     render_video(manifest, tmp_path / "out_tr.mp4", audio, fps=10, width=w, height=h)
     assert captured_from_pixels, "Expected outgoing transition to invoke blend"
     assert all(px == clip_rgb for px in captured_from_pixels)
+
+
+def test_agentreach_web_never_leaks_into_public_source_names() -> None:
+    from citeline.collect.agent_reach_adapter import AgentReachAdapter
+    from citeline.produce.evidence_shot import clean_media_source_name, resolve_source_name_from_url
+    from citeline.shared.publish_utils import clean_source_name
+
+    cases = [
+        ("https://www.nfra.gov.cn/cn/view/pages/ItemDetail.html?docId=1", "国家金融监督管理总局"),
+        ("https://www.court.gov.cn/zixun/xiangqing/521061.html", "最高人民法院"),
+        ("https://www.thepaper.cn/newsDetail_forward_34785915", "澎湃新闻"),
+        ("https://www.yicai.com/brief/103508073.html", "第一财经"),
+        ("https://www.jiemian.com/article/15491402.html", "界面新闻"),
+        ("https://www.chinanews.com.cn/gn/2026/12-26/10755210.shtml", "中国新闻网"),
+    ]
+    for url, expected in cases:
+        assert resolve_source_name_from_url(url) == expected
+        assert clean_media_source_name("AgentReach-web", source_url=url) == expected
+        assert clean_source_name("AgentReach-web", source_url=url) == expected
+
+    # Unknown URL falls back safely without exposing AgentReach-web
+    assert clean_media_source_name("AgentReach-web", source_url="https://example.org/news/1") == "example.org"
+    assert clean_media_source_name("AgentReach-web") == "公开信源"
+
+    # Adapter assigns resolved outlet name on web reads
+    ad = AgentReachAdapter()
+    items = ad._items_from_payload(
+        {
+            "items": [
+                {
+                    "title": "国家金融监督管理总局发布办法",
+                    "text": "正文内容",
+                    "url": "https://www.nfra.gov.cn/cn/view/pages/ItemDetail.html?docId=1",
+                }
+            ]
+        },
+        platform="web",
+    )
+    assert len(items) == 1
+    assert items[0].source_name == "国家金融监督管理总局"

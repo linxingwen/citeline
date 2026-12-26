@@ -210,7 +210,13 @@ class AgentReachAdapter:
             if not body or not url:
                 continue
             pub_dt = parse_timestamp(entry.get("published_at"), now)
-            src_label = f"AgentReach-{platform}" + (f"-{author}" if author else "")
+            if platform.lower() == "web" and not author:
+                from citeline.produce.evidence_shot import resolve_source_name_from_url
+
+                resolved_src = resolve_source_name_from_url(url)
+                src_label = resolved_src or f"AgentReach-{platform}"
+            else:
+                src_label = f"AgentReach-{platform}" + (f"-{author}" if author else "")
             results.append(
                 UnifiedItem.create(
                     channel=citeline_channel,
