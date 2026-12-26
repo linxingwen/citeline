@@ -225,16 +225,22 @@ def _download_verified_photo_data_uri(
 
 
 def _save_clean_photo_from_data_uri(data_uri: str, out_path: Path) -> bool:
-    """Persist the caption-free raw photo decoded from a data URI for clean cover backgrounds."""
+    """Persist the caption-free raw photo decoded from a data URI as a standard PNG for cover backgrounds."""
     if not data_uri or not data_uri.startswith("data:") or "," not in data_uri:
         return False
     try:
+        from PIL import Image
+
         _, b64_payload = data_uri.split(",", 1)
         raw = base64.b64decode(b64_payload)
         if len(raw) < 512:
             return False
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(raw)
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                im.convert("RGB").save(out_path, format="PNG")
+        except Exception:
+            out_path.write_bytes(raw)
         return True
     except Exception:
         return False

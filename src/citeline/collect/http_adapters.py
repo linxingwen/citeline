@@ -452,7 +452,9 @@ class DirectListAdapter(_BaseHttpAdapter):
                 for a_tag in container.find_all("a", href=True):
                     href_val = str(a_tag.get("href") or "")
                     title_attr = str(a_tag.get("title") or "").strip()
-                    anchor_html = f'<a title="{title_attr}">' if len(title_attr) >= 6 else "<a>"
+                    import html as _html
+
+                    anchor_html = f'<a title="{_html.escape(title_attr, quote=True)}">' if len(title_attr) >= 6 else "<a>"
                     _try_add(anchor_html, href_val, a_tag.get_text(" ", strip=True), ctx_text)
                     if len(items) >= self.max_items:
                         break
@@ -462,7 +464,9 @@ class DirectListAdapter(_BaseHttpAdapter):
                         break
                     href_val = str(a_tag.get("href") or "")
                     title_attr = str(a_tag.get("title") or "").strip()
-                    anchor_html = f'<a title="{title_attr}">' if len(title_attr) >= 6 else "<a>"
+                    import html as _html
+
+                    anchor_html = f'<a title="{_html.escape(title_attr, quote=True)}">' if len(title_attr) >= 6 else "<a>"
                     parent_ctx = a_tag.parent.get_text(" ", strip=True) if a_tag.parent else ""
                     _try_add(anchor_html, href_val, a_tag.get_text(" ", strip=True), parent_ctx)
             return items

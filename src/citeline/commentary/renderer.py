@@ -678,7 +678,7 @@ def render_commentary_episode(
                 if dx * dx + dy * dy <= 9:
                     _draw_tracked(dr, tx + dx, ty + dy, text, fnt, (28, 25, 36, 245), tracking)
         _draw_tracked(dr, tx, ty, text, fnt, (255, 255, 255, 255), tracking)
-        if len(sub_layer_cache) >= 256:
+        if len(sub_layer_cache) >= 48:
             sub_layer_cache.clear()
         sub_layer_cache[text] = layer
         canvas.alpha_composite(layer)
