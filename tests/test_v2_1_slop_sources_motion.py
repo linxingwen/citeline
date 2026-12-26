@@ -1068,3 +1068,47 @@ def test_agentreach_web_never_leaks_into_public_source_names() -> None:
     )
     assert len(items) == 1
     assert items[0].source_name == "国家金融监督管理总局"
+
+
+def test_yinxian10_root_cause_fixes_tts_transitions_and_pub_date() -> None:
+    from citeline.produce.evidence_shot import _resolve_item_pub_date
+    from citeline.produce.renderer import _blend_crossfade, _blend_page_turn
+    from citeline.schema.models import UnifiedItem
+    from citeline.shared.audio_utils import compile_tts_spoken_text
+
+    # 1. IndexTTS-2.5 strips quotes/book marks & applies 引线/吃空饷/转炉/子弹库 overrides
+    compiled = compile_tts_spoken_text(
+        "欢迎收看“引线简报”，《吃空饷》和转炉、子弹库。",
+        engine="indextts25",
+    )
+    assert "“" not in compiled and "”" not in compiled
+    assert "《" not in compiled and "》" not in compiled
+    assert "引<线|XIAN4>简报" in compiled
+    assert "吃<空|KONG1>饷" in compiled
+    assert "<转|ZHUAN4>炉" in compiled
+    assert "子<弹|DAN4>库" in compiled
+
+    # 2. _blend_crossfade hard-cuts subtitle lane below blend_y
+    prev_arr = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+    curr_arr = np.full((1080, 1920, 3), 200, dtype=np.uint8)
+    blended = _blend_crossfade(prev_arr, curr_arr, 0.5, bar_y=1012, blend_y=872)
+    assert int(blended[400, 400, 0]) == 110  # card area crossfaded
+    assert int(blended[928, 960, 0]) == 200  # subtitle lane hard-cut to curr_arr
+
+    # 3. _blend_page_turn holds previous chapter bar highlight before midpoint
+    pt_early = _blend_page_turn(prev_arr, curr_arr, 0.25, bar_y=1012)
+    pt_late = _blend_page_turn(prev_arr, curr_arr, 0.75, bar_y=1012)
+    assert int(pt_early[1040, 200, 0]) == 20
+    assert int(pt_late[1040, 200, 0]) == 200
+
+    # 4. _resolve_item_pub_date prefers in-body 发布时间 over noisy crawler timestamp
+    it = UnifiedItem.create(
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+        source_name="国家金融监督管理总局",
+        published_at=datetime(2026, 12, 9, 2, 38, tzinfo=timezone.utc),
+        collected_at=datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc),
+        url="https://www.nfra.gov.cn/cn/view/pages/ItemDetail.html?docId=1284111&itemId=915",
+        raw_text="导航\n发布时间：2026-12-25 来源：办公厅\n正文内容……",
+    )
+    assert _resolve_item_pub_date(it) == "2026-12-25"

@@ -822,8 +822,10 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         cover_4x3_path = None
         cover_bg_warning = None
         if args.cover:
-            hl1 = (args.cover_line1 or "").strip() or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
-            hl2 = (args.cover_line2 or "").strip() or (
+            ch0_label = (script.chapters[0].label or "").strip() if script.chapters else ""
+            ch1_label = (script.chapters[1].label or "").strip() if len(script.chapters) > 1 else ""
+            hl1 = (args.cover_line1 or "").strip() or ch0_label or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
+            hl2 = (args.cover_line2 or "").strip() or ch1_label or (
                 make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
             )
             if not (args.cover_line1 or "").strip():

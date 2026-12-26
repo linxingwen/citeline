@@ -40,6 +40,21 @@ pinyin_overrides:
   "押解":
     target: "解"
     pinyin: "JIE4"
+  "引线":
+    target: "线"
+    pinyin: "XIAN4"
+  "吃空饷":
+    target: "空"
+    pinyin: "KONG1"
+  "转炉":
+    target: "转"
+    pinyin: "ZHUAN4"
+  "子弹库":
+    target: "弹"
+    pinyin: "DAN4"
+  "返还":
+    target: "还"
+    pinyin: "HUAN2"
   "少子化":
     target: "少"
     pinyin: "SHAO3"

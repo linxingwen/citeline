@@ -1133,6 +1133,19 @@ def _derive_editorial_headline(item: Optional[UnifiedItem], *, normalize_to_simp
     return _to_simplified_zh(raw_title, enabled=normalize_to_simplified)
 
 
+def _resolve_item_pub_date(item: Optional[UnifiedItem]) -> str:
+    """Prefer explicit in-body official '发布时间：YYYY-MM-DD' over noisy crawler timestamps."""
+    if item is None:
+        return ""
+    head = (item.raw_text or "")[:500]
+    m = re.search(r"发布(?:时间|日期)[：:\s]*(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", head)
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+    return item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
+
+
 def build_evidence_card_html(
     item: Optional[UnifiedItem],
     quote: str,
@@ -1146,11 +1159,7 @@ def build_evidence_card_html(
     raw_source = item.source_name if item else "公开信源"
     clean_source = clean_media_source_name(raw_source, source_url=(item.url if item else ""))
     source_name = html.escape(_to_simplified_zh(clean_source, enabled=normalize_to_simplified))
-    pub_time = (
-        item.published_at.strftime("%Y-%m-%d")
-        if (item and item.published_at)
-        else ""
-    )
+    pub_time = _resolve_item_pub_date(item)
     meta_text = f"信源：{source_name}" + (f" · {html.escape(pub_time)}" if pub_time else "")
 
     headline = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
@@ -1432,11 +1441,7 @@ def build_clean_card_html(
     raw_source = (item.source_name if item and item.source_name else source_name) or "公开信源"
     clean_source = clean_media_source_name(raw_source, source_url=(item.url if item else ""), fallback_name=source_name)
     outlet_label = html.escape(_to_simplified_zh(clean_source, enabled=normalize_to_simplified))
-    pub_time = (
-        item.published_at.strftime("%Y-%m-%d")
-        if (item and item.published_at)
-        else ""
-    )
+    pub_time = _resolve_item_pub_date(item)
     meta_text = f"信源：{outlet_label}" + (f" · {html.escape(pub_time)}" if pub_time else "")
 
     title_text = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)

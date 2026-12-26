@@ -1483,8 +1483,8 @@ def _blend_page_turn(
     split_x = int(round(w * (1.0 - p)))
     out = curr_arr.copy()
     if split_x <= 0:
-        return out
-    if split_x < w:
+        out = curr_arr.copy()
+    elif split_x < w:
         out[:bar_y, :split_x] = prev_arr[:bar_y, :split_x]
         # Subtle paper-curl highlight on the left edge of the turning page (10px)
         hl_w = min(10, split_x)
@@ -1501,6 +1501,9 @@ def _blend_page_turn(
             out[:bar_y, split_x : split_x + sh_w] = np.clip(right_slice * sh_ramp, 0, 255).astype(np.uint8)
     else:
         out[:bar_y, :] = prev_arr[:bar_y, :]
+    # Keep previous chapter-bar highlight until page-turn midpoint to prevent early jump
+    if u < 0.5 and bar_y < h:
+        out[bar_y:] = prev_arr[bar_y:]
     return out
 
 
@@ -1510,17 +1513,20 @@ def _blend_crossfade(
     progress: float,
     *,
     bar_y: int,
+    blend_y: Optional[int] = None,
 ) -> Any:
-    """Gentle 5-frame crossfade on intra-chapter card/shot transitions."""
+    """Gentle 5-frame crossfade on intra-chapter card/shot transitions (hard-cut subtitle lane)."""
     import numpy as np
 
     a = min(1.0, max(0.0, progress))
+    eff_y = bar_y if blend_y is None else max(0, min(bar_y, int(blend_y)))
     out = curr_arr.copy()
-    blended = (
-        prev_arr[:bar_y].astype(np.float32) * (1.0 - a)
-        + curr_arr[:bar_y].astype(np.float32) * a
-    )
-    out[:bar_y] = np.clip(blended, 0, 255).astype(np.uint8)
+    if eff_y > 0:
+        blended = (
+            prev_arr[:eff_y].astype(np.float32) * (1.0 - a)
+            + curr_arr[:eff_y].astype(np.float32) * a
+        )
+        out[:eff_y] = np.clip(blended, 0, 255).astype(np.uint8)
     return out
 
 
@@ -1851,7 +1857,14 @@ def render_video(
                     if kind == "page_turn":
                         arr = _blend_page_turn(from_base, to_base, prog, bar_y=bar_y if show_chapter_bar else height)
                     else:
-                        arr = _blend_crossfade(from_base, to_base, prog, bar_y=bar_y if show_chapter_bar else height)
+                        sub_safe_y = min(bar_y if show_chapter_bar else height, int(round(height * (872.0 / 1080.0))))
+                        arr = _blend_crossfade(
+                            from_base,
+                            to_base,
+                            prog,
+                            bar_y=bar_y if show_chapter_bar else height,
+                            blend_y=sub_safe_y,
+                        )
                     is_ephemeral = True
                 else:
                     mc_frame = _motion_frame_for_state(state_key)
