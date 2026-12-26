@@ -924,6 +924,32 @@ def render_shortlist_markdown(
     active_cands = [c for c in candidates if c.continuity_status != "DUPLICATE_SUSPECT"]
     dup_cands = [c for c in candidates if c.continuity_status == "DUPLICATE_SUSPECT"]
 
+    if track == "reference" and active_cands:
+        _primary_markers = (
+            "gov.cn", "sec.gov", "worldbank.org", "imf.org", "oecd.org", "news.ycombinator.com",
+            "v2ex.com", "证监会", "财政部", "发改委", "央行", "人民银行", "统计局", "应急管理部",
+            "最高法", "最高检", "医保局", "市场监管", "Hacker News", "V2EX", "SEC", "IMF", "World Bank",
+        )
+        seat_main: list[Any] = []
+        seat_pv: list[Any] = []
+        for c in active_cands:
+            hay = " ".join(c.distinct_sources) + " " + " ".join(lk.get("url", "") for lk in c.sample_links)
+            if any(m in hay for m in _primary_markers):
+                seat_pv.append(c)
+            else:
+                seat_main.append(c)
+        lines.append("## 双席位速览（主流公共/政经硬新闻 vs 一手公开记录/垂类实务线索）")
+        lines.append("")
+        lines.append(f"- **主流公共/政经硬新闻席位**（{len(seat_main)} 条）：" + (
+            "；".join(f"`{c.title[:18]}`({c.score})" for c in seat_main[:8]) if seat_main else "暂无"
+        ))
+        lines.append(f"- **一手公开记录/垂类实务席位**（{len(seat_pv)} 条）：" + (
+            "；".join(f"`{c.title[:18]}`({c.score})" for c in seat_pv[:8]) if seat_pv else "暂无"
+        ))
+        lines.append("")
+        lines.append("---")
+        lines.append("")
+
     for idx, c in enumerate(active_cands, start=1):
         auth_tag = "含免费权威源" if c.has_free_authoritative else "需补一手免费源"
         fmt_tag = "深度专题 (`deep_dive`)" if c.recommended_format == "deep_dive" else "简报快讯 (`reference`)"

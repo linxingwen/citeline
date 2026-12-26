@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
@@ -41,7 +41,7 @@ class CitelineConfig:
     data_dir: Path = Path("./data")
     profiles_dir: Path = Path("./profiles")
     dailyhot_url: str = "http://localhost:6688"
-    wewerss_url: str = "http://localhost:4000"
+    wewerss_url: str = "http://localhost:8001"
     rsshub_url: str = "http://localhost:1200"
     bilinote_url: str = "http://127.0.0.1:8483"
     llm_base_url: str = ""
@@ -70,7 +70,7 @@ class CitelineConfig:
             data_dir=Path(os.getenv("CITELINE_DATA_DIR", "./data")),
             profiles_dir=Path(os.getenv("CITELINE_PROFILES_DIR", "./profiles")),
             dailyhot_url=os.getenv("CITELINE_DAILYHOT_URL", "http://localhost:6688"),
-            wewerss_url=os.getenv("CITELINE_WEWERSS_URL", "http://localhost:4000"),
+            wewerss_url=os.getenv("CITELINE_WEWERSS_URL", "http://localhost:8001"),
             rsshub_url=os.getenv("CITELINE_RSSHUB_URL", "http://localhost:1200"),
             bilinote_url=os.getenv("CITELINE_BILINOTE_URL", "http://127.0.0.1:8483"),
             llm_base_url=os.getenv("CITELINE_LLM_BASE_URL", ""),
@@ -109,6 +109,9 @@ class SourceConfig(BaseModel):
     base_url: str | None = None
     enabled: bool = True
     location_hint: str | None = None
+    source_tier: Literal["primary_record", "serious_media", "vertical_community", "overseas_reference"] = "serious_media"
+    visual_compliance: Literal["allow", "verify_only"] = "allow"
+    seat: Literal["mainstream", "primary_vertical"] = "mainstream"
 
 
 def load_sources_config(path: Path | str) -> list[SourceConfig]:

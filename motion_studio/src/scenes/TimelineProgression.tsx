@@ -8,9 +8,10 @@ import {
   EDITORIAL_EASE,
   mixHex,
   THEMES,
+  ThemeId,
 } from "../tokens";
 
-interface TimelineNode {
+export interface TimelineNode {
   year: string;
   title: string;
   tag: string;
@@ -31,17 +32,30 @@ const AXIS_Y = 540;
 const AXIS_LEFT = 220;
 const AXIS_RIGHT = 1700;
 
-export const TimelineProgression: React.FC = () => {
+export interface TimelineProgressionProps {
+  themeId?: ThemeId;
+  sourceNote?: string;
+  nodes?: TimelineNode[];
+  durationInFrames?: number;
+  fps?: number;
+}
+
+export const TimelineProgression: React.FC<TimelineProgressionProps> = ({
+  themeId = DEFAULT_THEME_ID,
+  sourceNote = "政策脉络｜消费税征收环节后移",
+  nodes = NODES,
+}) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
-  const theme = THEMES[DEFAULT_THEME_ID];
-  const restoreStart = 248;
+  const theme = THEMES[themeId] ?? THEMES[DEFAULT_THEME_ID];
+  const restoreStart = Math.max(60, durationInFrames - 52);
 
   // Smooth continuous progress spine driven directly by frame (zero stutter)
+  const activeNodes = nodes.length >= 2 ? nodes : NODES;
   const spineProgress = interpolate(
     frame,
-    [16, 74, 134, 194],
-    [(NODES[0].x - AXIS_LEFT) / (AXIS_RIGHT - AXIS_LEFT), (NODES[1].x - AXIS_LEFT) / (AXIS_RIGHT - AXIS_LEFT), (NODES[2].x - AXIS_LEFT) / (AXIS_RIGHT - AXIS_LEFT), (NODES[3].x - AXIS_LEFT) / (AXIS_RIGHT - AXIS_LEFT)],
+    activeNodes.map((n) => n.enterFrame),
+    activeNodes.map((n) => (n.x - AXIS_LEFT) / (AXIS_RIGHT - AXIS_LEFT)),
     {
       extrapolateLeft: "clamp",
       extrapolateRight: "clamp",
@@ -59,8 +73,8 @@ export const TimelineProgression: React.FC = () => {
   return (
     <EditorialStage
       theme={theme}
-      progress={frame / (durationInFrames - 1)}
-      sourceNote="政策脉络｜消费税征收环节后移"
+      progress={frame / Math.max(1, durationInFrames - 1)}
+      sourceNote={sourceNote}
     >
       <svg width={1920} height={1080} style={{ position: "absolute", inset: 0 }}>
         {/* Base axis track */}
@@ -75,9 +89,9 @@ export const TimelineProgression: React.FC = () => {
         />
 
         {/* Smooth animated crimson spine */}
-        {frame >= 16 && (
+        {frame >= activeNodes[0].enterFrame && (
           <line
-            x1={NODES[0].x}
+            x1={activeNodes[0].x}
             y1={AXIS_Y}
             x2={spineX}
             y2={AXIS_Y}
@@ -88,7 +102,7 @@ export const TimelineProgression: React.FC = () => {
         )}
 
         {/* Nodes rendered with pure continuous interpolation */}
-        {NODES.map((n) => {
+        {activeNodes.map((n) => {
           const op = computeFocusOpacity(frame, n.enterFrame, n.blurFrame, restoreStart, 0.42, 18);
           const actW = computeActiveWeight(frame, n.enterFrame, n.blurFrame, 16);
           const colorMix = Math.max(actW, endAll);
@@ -135,7 +149,7 @@ export const TimelineProgression: React.FC = () => {
       </svg>
 
       {/* Crisp HTML typography aligned to exact SVG coordinates (superior CJK antialiasing) */}
-      {NODES.map((n) => {
+      {activeNodes.map((n) => {
         const op = computeFocusOpacity(frame, n.enterFrame, n.blurFrame, restoreStart, 0.42, 18);
         const actW = computeActiveWeight(frame, n.enterFrame, n.blurFrame, 16);
         const yearCol = mixHex(theme.inkSecondary, theme.accent, Math.max(actW, endAll));

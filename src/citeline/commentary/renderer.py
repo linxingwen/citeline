@@ -643,9 +643,15 @@ def render_commentary_episode(
             card_cache[k] = _round_card_image(Image.open(path_str).convert("RGB"), w, h)
         return card_cache[k]
 
+    sub_layer_cache: dict[str, Image.Image] = {}
+
     def _draw_sub(canvas: Image.Image, raw_text: str) -> None:
         text = format_broadcast_subtitle(raw_text)
         if not text:
+            return
+        cached = sub_layer_cache.get(text)
+        if cached is not None:
+            canvas.alpha_composite(cached)
             return
         tracking = 1.4
         max_w = W - 150
@@ -665,13 +671,17 @@ def render_commentary_episode(
         tx, ty = (W - lw) / 2.0, 924 - lh / 2.0
         sh_l = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         _draw_tracked(ImageDraw.Draw(sh_l), tx, ty + 3, text, fnt, (15, 12, 24, 195), tracking)
-        canvas.alpha_composite(sh_l.filter(ImageFilter.GaussianBlur(4)))
-        dr = ImageDraw.Draw(canvas)
+        layer = sh_l.filter(ImageFilter.GaussianBlur(4))
+        dr = ImageDraw.Draw(layer)
         for dx in range(-3, 4):
             for dy in range(-3, 4):
                 if dx * dx + dy * dy <= 9:
                     _draw_tracked(dr, tx + dx, ty + dy, text, fnt, (28, 25, 36, 245), tracking)
         _draw_tracked(dr, tx, ty, text, fnt, (255, 255, 255, 255), tracking)
+        if len(sub_layer_cache) >= 48:
+            sub_layer_cache.clear()
+        sub_layer_cache[text] = layer
+        canvas.alpha_composite(layer)
 
     def _draw_chapters(canvas: Image.Image, active_cid: int, t_val: float) -> None:
         dr = ImageDraw.Draw(canvas)

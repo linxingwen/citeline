@@ -618,29 +618,8 @@ class Investigator:
         inquiry_points = list(outcome.brief.inquiry_points)
         visual_cards = list(outcome.brief.visual_cards)
         core_question = outcome.brief.core_question
-        if mode == "deep_dive":
-            from citeline.investigate.deep_inquiry import extract_visual_data_cards, run_deep_inquiry_loop
-
-            claims, inquiry_points, deep_gaps = run_deep_inquiry_loop(
-                self,
-                topic_id=topic_id,
-                title=title,
-                base_claims=claims,
-                retriever=retriever,
-                existing_ids={it.item_id for it in scoped_items},
-            )
-            claims = normalize_claim_depths(claims, self.store)
-            gaps = list(dict.fromkeys([*detect_evidence_gaps(claims), *deep_gaps]))
-            if not visual_cards:
-                visual_cards = extract_visual_data_cards(
-                    title,
-                    claims,
-                    self.store,
-                    stance_shifts=shifts,
-                    llm=self.llm,
-                )
-            if not core_question and inquiry_points:
-                core_question = inquiry_points[0].question
+        if not core_question and inquiry_points:
+            core_question = inquiry_points[0].question
 
         claims, depth_ammo = enrich_claims_depth_ammo(claims, self.store)
         final_brief = outcome.brief.model_copy(

@@ -153,24 +153,114 @@ def detect_audio_dropout(
     }
 
 
+_CHINESE_DIGIT_MAP = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
+
+
+def _int_to_zh_simple(n: int) -> str:
+    """Convert non-negative integer into natural spoken Chinese for ASR audit comparison."""
+    if n < 0:
+        return "负" + _int_to_zh_simple(-n)
+    if n < 10:
+        return _CHINESE_DIGIT_MAP[n]
+    if n < 20:
+        return "十" if n == 10 else f"十{_CHINESE_DIGIT_MAP[n % 10]}"
+    if n < 100:
+        tens, rem = divmod(n, 10)
+        return f"{_CHINESE_DIGIT_MAP[tens]}十" + ("" if rem == 0 else _CHINESE_DIGIT_MAP[rem])
+    if n < 1000:
+        hundreds, rem = divmod(n, 100)
+        if rem == 0:
+            return f"{_CHINESE_DIGIT_MAP[hundreds]}百"
+        if rem < 10:
+            return f"{_CHINESE_DIGIT_MAP[hundreds]}百零{_CHINESE_DIGIT_MAP[rem]}"
+        return f"{_CHINESE_DIGIT_MAP[hundreds]}百{_int_to_zh_simple(rem)}"
+    if n < 10000:
+        thousands, rem = divmod(n, 1000)
+        if rem == 0:
+            return f"{_CHINESE_DIGIT_MAP[thousands]}千"
+        if rem < 100:
+            return f"{_CHINESE_DIGIT_MAP[thousands]}千零{_int_to_zh_simple(rem)}"
+        return f"{_CHINESE_DIGIT_MAP[thousands]}千{_int_to_zh_simple(rem)}"
+    if n < 100_000_000:
+        wan, rem = divmod(n, 10000)
+        if rem == 0:
+            return f"{_int_to_zh_simple(wan)}万"
+        if rem < 1000:
+            return f"{_int_to_zh_simple(wan)}万零{_int_to_zh_simple(rem)}"
+        return f"{_int_to_zh_simple(wan)}万{_int_to_zh_simple(rem)}"
+    yi, rem = divmod(n, 100_000_000)
+    if rem == 0:
+        return f"{_int_to_zh_simple(yi)}亿"
+    if rem < 10_000_000:
+        return f"{_int_to_zh_simple(yi)}亿零{_int_to_zh_simple(rem)}"
+    return f"{_int_to_zh_simple(yi)}亿{_int_to_zh_simple(rem)}"
+
+
+def _normalize_all_numbers_for_audit(text: str) -> str:
+    """Normalize Traditional->Simplified Chinese and all Arabic numbers/decimals/percents for audit."""
+    src = (text or "").strip()
+    if not src:
+        return ""
+    try:
+        import zhconv  # type: ignore[import-not-found]
+
+        src = zhconv.convert(src, "zh-cn")
+    except Exception:
+        pass
+
+    from citeline.produce.scriptwriter import _normalize_spoken_text
+
+    src = _normalize_spoken_text(src)
+
+    def _repl_pct(m: re.Match[str]) -> str:
+        raw_num = m.group(1)
+        if "." in raw_num:
+            ip, fp = raw_num.split(".", 1)
+            fp_zh = "".join(_CHINESE_DIGIT_MAP[int(c)] for c in fp)
+            return f"百分之{_int_to_zh_simple(int(ip))}点{fp_zh}"
+        return f"百分之{_int_to_zh_simple(int(raw_num))}"
+
+    def _repl_dec(m: re.Match[str]) -> str:
+        ip, fp = m.group(1), m.group(2)
+        fp_zh = "".join(_CHINESE_DIGIT_MAP[int(c)] for c in fp)
+        return f"{_int_to_zh_simple(int(ip))}点{fp_zh}"
+
+    def _repl_int(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        if len(raw) == 4 and (raw.startswith("19") or raw.startswith("20")):
+            return "".join(_CHINESE_DIGIT_MAP[int(c)] for c in raw)
+        return _int_to_zh_simple(int(raw))
+
+    src = re.sub(r"(\d+(?:\.\d+)?)%", _repl_pct, src)
+    src = re.sub(r"(\d+)\.(\d+)", _repl_dec, src)
+    src = re.sub(r"\d+", _repl_int, src)
+    return src
+
+
+_CHUNK_RE = re.compile(r"[\u4e00-\u9fff]+|[A-Za-z0-9]+")
+
+
 def text_to_pinyin_tokens(text: str, *, normalize_numbers: bool = True) -> list[tuple[str, str]]:
-    """Convert text into `(surface_token, toneless_pinyin)` tuples using pypinyin."""
+    """Convert text into `(surface_token, toneless_pinyin)` tuples using word-level pypinyin context."""
     from pypinyin import Style, lazy_pinyin  # type: ignore[import-not-found]
 
     src = (text or "").strip()
     if normalize_numbers and src:
-        from citeline.produce.scriptwriter import _normalize_spoken_text
-
-        src = _normalize_spoken_text(src)
+        src = _normalize_all_numbers_for_audit(src)
     tokens: list[tuple[str, str]] = []
-    for tok in _TOKEN_RE.findall(src):
-        if "\u4e00" <= tok[0] <= "\u9fff":
-            py_list = lazy_pinyin(tok, style=Style.NORMAL)
-            py = (py_list[0] if py_list else tok).lower()
-            tokens.append((tok, py))
+    for chunk in _CHUNK_RE.findall(src):
+        if "\u4e00" <= chunk[0] <= "\u9fff":
+            py_list = lazy_pinyin(chunk, style=Style.NORMAL)
+            if len(py_list) == len(chunk):
+                for ch, py in zip(chunk, py_list):
+                    tokens.append((ch, py.lower()))
+            else:
+                for ch in chunk:
+                    py_one = lazy_pinyin(ch, style=Style.NORMAL)
+                    tokens.append((ch, (py_one[0] if py_one else ch).lower()))
         else:
-            low = tok.lower()
-            tokens.append((tok, low))
+            low = chunk.lower()
+            tokens.append((chunk, low))
     return tokens
 
 

@@ -28,6 +28,8 @@ export interface ThemeTokens {
   shadow: string;
 }
 
+export type ThemeId = string;
+
 export const THEMES: Record<string, ThemeTokens> = {
   // Brand continuity: calm muted purple-gray studio family (matching existing 《引线观察》)
   brand_purple: {

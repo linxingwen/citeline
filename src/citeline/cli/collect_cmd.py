@@ -21,7 +21,6 @@ from citeline.collect.runner import CollectRunner
 from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
-from citeline.investigate.investigator import ArchiveRuleRetriever, Investigator
 from citeline.investigate.renderer import render_brief_markdown
 from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
@@ -291,7 +290,6 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
 
     if args.command == "eval-shortlist":
         from citeline.investigate.benchmark import BenchmarkDataset, evaluate_shortlist_against_benchmark
-        from citeline.investigate.editorial_judge import rerank_shortlist_with_llm
         from citeline.investigate.funnel import build_event_shortlist
 
         ds = BenchmarkDataset.model_validate_json(args.benchmark.read_text(encoding="utf-8"))
@@ -306,29 +304,15 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         if len(neg_pool) < args.samples:
             neg_pool = all_items[-args.samples :]
 
-        llm = None
-        if args.llm_judge and cfg.llm_base_url and cfg.llm_api_key and cfg.llm_model:
-            llm_chk = _cli_pkg().ensure_local_llm(cfg, auto_start=not args.no_auto_start)
-            if llm_chk.ready or cfg.llm_fallback_base_url:
-                llm = None
-
         def _eval_one_track(track_name: str, show_filter: str) -> dict[str, Any]:
             def _rank(mixed_items, k):
-                stage1 = build_event_shortlist(
+                return build_event_shortlist(
                     mixed_items,
                     track=track_name,  # type: ignore[arg-type]
                     window_hours=168 if track_name == "deep_dive" else 72,
                     max_age_days=45 if track_name == "deep_dive" else 30,
-                    top_k=max(24, k * 2),
+                    top_k=k,
                 )
-                if llm is not None:
-                    return rerank_shortlist_with_llm(
-                        stage1,
-                        llm,
-                        track=track_name,  # type: ignore[arg-type]
-                        top_k=k,
-                    )
-                return stage1[:k]
 
             return evaluate_shortlist_against_benchmark(
                 ds,
@@ -340,7 +324,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 top_k=args.top_k,
             )
 
-        mode_tag = "llm_judge" if llm else "rules_only"
+        mode_tag = "rules_only"
         if args.track == "both":
             out_payload = {
                 "mode": mode_tag,
@@ -364,12 +348,6 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         return 0
 
     if args.command == "shortlist":
-        from citeline.investigate.editorial_judge import (
-            SynthesizedProposal,
-            pick_diverse_episode_pack,
-            rerank_shortlist_with_llm,
-            synthesize_deep_dive_proposals,
-        )
         from citeline.investigate.funnel import build_event_shortlist, render_shortlist_markdown
 
         preflight = None
@@ -496,19 +474,13 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                                 ref_golden = [t.summary for t in bm.topics if t.show_type == "reference"][:8]
                         except Exception:
                             ref_golden = []
-                candidates = rerank_shortlist_with_llm(
-                    candidates,
-                    llm,
-                    track=track,
-                    top_k=eff_top_k,
-                    golden_examples=ref_golden or None,
-                )
+                candidates = candidates[:eff_top_k]
             else:
                 candidates = candidates[:eff_top_k]
         elif len(candidates) > eff_top_k:
             candidates = candidates[:eff_top_k]
 
-        synthesized: list[SynthesizedProposal] = []
+        synthesized: list[Any] = []
         if args.export_synth_pack is not None:
             args.export_synth_pack.parent.mkdir(parents=True, exist_ok=True)
             export_payload = {
@@ -527,63 +499,12 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             }
             args.export_synth_pack.write_text(json.dumps(export_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        if args.import_proposals is not None and args.import_proposals.is_file():
-            raw_imp = json.loads(args.import_proposals.read_text(encoding="utf-8"))
-            rows_imp = raw_imp.get("proposals") if isinstance(raw_imp, dict) else raw_imp
-            if isinstance(rows_imp, list):
-                valid_eids = {c.event_id for c in candidates}
-                short_map = {f"E{idx}": c.event_id for idx, c in enumerate(candidates[:25], start=1)}
-                for idx, row in enumerate(rows_imp, start=1):
-                    if isinstance(row, dict):
-                        norm = dict(row)
-                        norm.setdefault("proposal_id", f"P{idx}")
-                        if "source_event_ids" not in norm and "event_refs" in norm:
-                            norm["source_event_ids"] = norm.pop("event_refs")
-                        if "why_deep_dive" not in norm and "why_deep" in norm:
-                            norm["why_deep_dive"] = norm.pop("why_deep")
-                        if "three_angles" not in norm and "inquiry_angles" in norm:
-                            norm["three_angles"] = norm.pop("inquiry_angles")
-                        raw_refs = norm.get("source_event_ids") or []
-                        mapped_refs = [short_map.get(str(r).strip(), str(r).strip()) for r in raw_refs]
-                        norm["source_event_ids"] = [e for e in mapped_refs if e in valid_eids]
-                        p = SynthesizedProposal.model_validate(norm)
-                        synthesized.append(p)
-        elif args.synthesize:
-            if cfg.llm_base_url and not cfg.synth_llm_base_url:
-                _cli_pkg().ensure_local_llm(cfg, auto_start=not args.no_auto_start)
-            synth_llm = None
-            if synth_llm is not None:
-                golden_refs: list[str] = []
-                if args.benchmark and args.benchmark.is_file():
-                    try:
-                        from citeline.investigate.benchmark import BenchmarkDataset
-
-                        bm = BenchmarkDataset.model_validate_json(args.benchmark.read_text(encoding="utf-8"))
-                        golden_refs = [t.summary for t in bm.topics if t.show_type == "main"][:8]
-                    except Exception:
-                        golden_refs = []
-                synthesized = synthesize_deep_dive_proposals(
-                    candidates,
-                    synth_llm,
-                    golden_examples=golden_refs or None,
-                    max_proposals=3,
-                )
-
+        active_for_pack = [c for c in candidates if c.continuity_status != "DUPLICATE_SUSPECT"]
         if track == "reference":
             pack_target = 6 if args.pack_size is None else max(5, min(7, args.pack_size))
-            rec_pack = pick_diverse_episode_pack(
-                candidates,
-                target_count=pack_target,
-                min_count=5,
-                max_count=7,
-                track=track,
-            )
+            rec_pack = active_for_pack[:pack_target]
         else:
-            rec_pack = pick_diverse_episode_pack(
-                candidates,
-                count=args.pack_size,
-                track=track,
-            )
+            rec_pack = active_for_pack[: (args.pack_size or 2)]
         default_md = "shortlist_deep_dive.md" if track == "deep_dive" else "shortlist.md"
         md_path = args.out_md or (store.root_dir / default_md)
         md_path.parent.mkdir(parents=True, exist_ok=True)

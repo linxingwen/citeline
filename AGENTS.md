@@ -20,7 +20,6 @@
 ## 3. 任务路由表（按需读取）
 - **制作《引线简报》（快讯短视频）**：读 `.agents/skills/reference-video-production/SKILL.md`（按阶段加载其 `references/`）+ `profiles/yinxian_brief.yaml` + `docs/script_example.json`。
 - **制作《引线观察》（深度双人评述）**：读 `.agents/skills/commentary-deep-research/SKILL.md`。
-- **微信公众号图文（云端 Agent 协作）**：读 `docs/gzh_cloud_agent_prompt.md`（本地仅跑 `citeline gzh pack / render / draft`）。
 - **B 站直连托管**：走 `citeline ops login / check / analytics / publish`（单进程去代理直连；未确认封面、分区、标签与真实 `bvid` 前严禁宣称投稿完成）。
 
 ## 4. 双模式作业纪律与内闭环评审（强制）

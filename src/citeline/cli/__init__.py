@@ -204,17 +204,6 @@ def main(argv: list[str] | None = None) -> int:
     p_rerender.add_argument("--out-mp4", type=Path, default=None, help="Optional output MP4 path (defaults to existing *.mp4 or <topic_id>.mp4)")
     p_rerender.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
 
-    p_jy = sub.add_parser(
-        "export-jianying",
-        help="Export a rendered video directory into a decoupled multi-track JianYing Pro draft",
-    )
-    p_jy.add_argument("--out-dir", type=Path, required=True, help="Video output directory containing manifest.json & WAV")
-    p_jy.add_argument("--draft-name", default=None, help="Target JianYing draft folder name")
-    p_jy.add_argument("--drafts-dir", type=Path, default=None, help="JianYing drafts root directory (or CITELINE_JIANYING_DRAFTS_DIR)")
-    p_jy.add_argument("--host-avatar", type=Path, default=None, help="Optional host avatar image path")
-    p_jy.add_argument("--align-whisper", action="store_true", help="Refine subtitle timestamps via local Faster-Whisper before export")
-    p_jy.add_argument("--whisper-model", default="base", help="Faster-Whisper model size (default: base)")
-
     p_er = sub.add_parser(
         "eval-recall",
         help="Audit Reference-Info (参考信息) story recall against local archive, shortlist & dead sources",
@@ -335,24 +324,6 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--audio", type=Path, default=None, help="Override master WAV path (for render)")
     p_comm.add_argument("--start-sec", type=float, default=0.0, help="Clip start timestamp in seconds (for preview render)")
     p_comm.add_argument("--duration-sec", type=float, default=None, help="Clip duration in seconds (omit for full episode)")
-
-    p_gzh = sub.add_parser(
-        "gzh",
-        help="WeChat Official Account (公众号) workflow: pack (export cloud-agent source pack), render (Markdown -> WeChat inline HTML + charts), draft (push to MP draft box)",
-    )
-    p_gzh.add_argument("gzh_action", choices=("pack", "render", "draft"), help="WeChat Official Account action")
-    p_gzh.add_argument("--data-dir", type=Path, default=Path("data/brief_live"), help="Archive directory (for pack)")
-    p_gzh.add_argument("--brief", type=Path, action="append", default=None, help="Optional brief JSON(s) to pack cited items (for pack)")
-    p_gzh.add_argument("--limit", type=int, default=15, help="Max archived articles to export (for pack)")
-    p_gzh.add_argument("--min-chars", type=int, default=180, help="Min article body chars (for pack)")
-    p_gzh.add_argument("--out", type=Path, default=None, help="Output Markdown pack file path (for pack)")
-    p_gzh.add_argument("--date", type=str, default=None, help="Optional date label YYYY-MM-DD (for pack)")
-    p_gzh.add_argument("--md", type=Path, default=None, help="Cloud-agent Markdown article path (for render)")
-    p_gzh.add_argument("--out-dir", type=Path, default=None, help="Output directory for WeChat HTML & charts (for render / draft)")
-    p_gzh.add_argument("--column", choices=("brief", "guancha"), default="brief", help="Column style preset (for render)")
-    p_gzh.add_argument("--no-playwright", action="store_true", help="Use Pillow fallback instead of Edge for chart PNGs (for render)")
-    p_gzh.add_argument("--thumb", type=Path, default=None, help="Cover image path for WeChat Draft Box API (for draft)")
-    p_gzh.add_argument("--dry-run", action="store_true", help="Validate draft payload without calling WeChat API (for draft)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))

@@ -524,6 +524,8 @@ sources:
     adapter: "rss"
     base_url: "https://cn.nytimes.com"
     endpoint: "/rss/"
+    source_tier: "overseas_reference"
+    visual_compliance: "verify_only"
     enabled: true
 
   # === 5. 微信公众号标准 RSS 接入（we-mp-rss 本地端口 8001，补齐国内部委与调查媒体最大缺口） ===
@@ -567,3 +569,59 @@ sources:
     adapter: "dailyhot"
     endpoint: "/weibo"
     enabled: false
+
+  # === 7. 一手公开记录、国际组织与垂直专业社区线索席位（分层双轨 · 免 Docker 直连） ===
+  - name: "World Bank-新闻RSS"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rss"
+    base_url: "https://www.worldbank.org"
+    endpoint: "/en/news/rss"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "IMF-新闻RSS"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rss"
+    base_url: "https://www.imf.org"
+    endpoint: "/en/News/RSS"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "SEC EDGAR-最新公告Atom"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "rss"
+    base_url: "https://www.sec.gov"
+    endpoint: "/cgi-bin/browse-edgar?action=getcurrent&type=8-K&company=&dateb=&owner=include&start=0&count=40&output=atom"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "Hacker News-头版技术社区RSS"
+    channel: "news_app"
+    actor_level: "individual"
+    adapter: "rss"
+    base_url: "https://hnrss.org"
+    endpoint: "/frontpage"
+    source_tier: "vertical_community"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "V2EX-热门技术社区RSS"
+    channel: "news_app"
+    actor_level: "individual"
+    adapter: "rss"
+    base_url: "https://www.v2ex.com"
+    endpoint: "/index.xml"
+    source_tier: "vertical_community"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true

@@ -372,6 +372,58 @@ def generate_episode_cover(
     return out_png
 
 
+def _prefer_clean_photo(path: Path) -> Path:
+    """Return caption-free sibling `<stem>_clean.png` when available so cover titles never double-stack."""
+    if path.name.startswith("photo_") and not path.stem.endswith("_clean"):
+        cand = path.with_name(f"{path.stem}_clean.png")
+        if cand.is_file() and cand.stat().st_size > 1024:
+            return cand
+    return path
+
+
+def resolve_auto_cover_headlines(
+    chapters: list[Any],
+    sentences: list[dict[str, Any]],
+    assets: dict[str, Any],
+    evidence_dir: Path,
+    *,
+    fallback_hl1: str,
+    fallback_hl2: str = "",
+) -> tuple[str, str]:
+    """Promote the first chapter with a valid news_photo to primary headline when chapter 1 lacks a photo."""
+    from citeline.produce.renderer import inspect_news_photo_quality
+
+    ch_ids: list[str] = []
+    ch_labels: dict[str, str] = {}
+    for ch in chapters or []:
+        cid = str(getattr(ch, "chapter_id", None) or (ch.get("chapter_id") if isinstance(ch, dict) else "") or "")
+        lbl = str(getattr(ch, "label", None) or (ch.get("label") if isinstance(ch, dict) else "") or "").strip()
+        if cid:
+            ch_ids.append(cid)
+            ch_labels[cid] = lbl
+    if not ch_ids:
+        return fallback_hl1, fallback_hl2
+
+    valid_photo_chapters: set[str] = set()
+    for s in sentences or []:
+        cid = str(s.get("chapter_id") or "")
+        ak = str(s.get("asset_key") or "")
+        if not cid or not ak.startswith("photo_"):
+            continue
+        asset = assets.get(ak) if assets else None
+        p = Path(str(getattr(asset, "image_path", "") or "")) if asset is not None else (evidence_dir / f"{ak}.png")
+        if p.is_file() and inspect_news_photo_quality(p) is None:
+            valid_photo_chapters.add(cid)
+
+    if ch_ids[0] in valid_photo_chapters or not valid_photo_chapters:
+        return fallback_hl1, fallback_hl2
+
+    for cid in ch_ids[1:]:
+        if cid in valid_photo_chapters and ch_labels.get(cid):
+            return ch_labels[cid], fallback_hl1
+    return fallback_hl1, fallback_hl2
+
+
 def select_cover_background(
     primary_headline: str,
     *,
@@ -435,17 +487,21 @@ def select_cover_background(
     if target_ch_id and ch_photos.get(target_ch_id):
         same_valid = [p for p in ch_photos[target_ch_id] if inspect_news_photo_quality(p) is None]
         if same_valid:
-            return max(same_valid, key=lambda p: p.stat().st_size), None
+            return _prefer_clean_photo(max(same_valid, key=lambda p: p.stat().st_size)), None
 
     # 4. Cross-chapter fallback with explicit warning
-    all_photos = sorted(evidence_dir.glob("photo_*.png"), key=lambda p: p.stat().st_size, reverse=True) if evidence_dir.is_dir() else []
+    all_photos = sorted(
+        [p for p in evidence_dir.glob("photo_*.png") if not p.stem.endswith("_clean")],
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    ) if evidence_dir.is_dir() else []
     fallback = _pick_best_valid(all_photos)
     if fallback is not None:
         warn = (
             f"封面底图跨章借图告警：主标题「{primary_headline}」所属章节"
             f"（{target_ch_label or target_ch_id or '首章'}）无可用实景图，已跨章借用 {fallback.name}"
         )
-        return fallback, warn
+        return _prefer_clean_photo(fallback), warn
 
     if assets:
         first_asset = next(iter(assets.values()))

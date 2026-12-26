@@ -1,12 +1,22 @@
 import React from "react";
 import { interpolate, useCurrentFrame, useVideoConfig } from "remotion";
 import { EditorialStage } from "../components/EditorialStage";
-import { DEFAULT_THEME_ID, EDITORIAL_EASE, THEMES } from "../tokens";
+import { DEFAULT_THEME_ID, EDITORIAL_EASE, THEMES, ThemeId } from "../tokens";
 
-export const DocScrollHighlight: React.FC = () => {
+export interface DocScrollHighlightProps {
+  themeId?: ThemeId;
+  sourceNote?: string;
+  durationInFrames?: number;
+  fps?: number;
+}
+
+export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
+  themeId = DEFAULT_THEME_ID,
+  sourceNote = "来源：财政部税政司官方网站 · 2026-12-14",
+}) => {
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
-  const theme = THEMES[DEFAULT_THEME_ID];
+  const theme = THEMES[themeId] ?? THEMES[DEFAULT_THEME_ID];
 
   // Smooth document scroll from header down to Q3 answer
   const scrollY = interpolate(frame, [45, 148], [0, -640], {
@@ -56,7 +66,7 @@ export const DocScrollHighlight: React.FC = () => {
     <EditorialStage
       theme={theme}
       progress={frame / (durationInFrames - 1)}
-      sourceNote="来源：财政部税政司官方网站 · 2026-12-14"
+      sourceNote={sourceNote}
     >
       {/* Safe viewport frame so document NEVER collides with bottom source bar */}
       <div

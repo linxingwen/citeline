@@ -375,6 +375,9 @@ def test_docs_and_skills_no_stale_paths_or_outdated_counts() -> None:
     # Core referenced repository paths must actually exist
     for rel_path in (
         ".agents/skills/reference-video-production/SKILL.md",
+        ".agents/skills/reference-video-production/references/sourcing_and_compliance.md",
+        ".agents/skills/reference-video-production/references/broadcast_craft_and_storyboard.md",
+        ".agents/skills/reference-video-production/references/review_and_audit_protocols.md",
         ".agents/skills/commentary-deep-research/SKILL.md",
         "config/sources.editorial.example.yaml",
         "config/tts_pronunciation.yaml",
@@ -383,3 +386,21 @@ def test_docs_and_skills_no_stale_paths_or_outdated_counts() -> None:
         "docs/gzh_cloud_agent_prompt.md",
     ):
         assert (repo_root / rel_path).is_file(), f"Referenced doc path missing: {rel_path}"
+
+    # Verify reference-video-production/references/*.md have no stale hardcoded params,
+    # valid relative links, and valid JSON code blocks.
+    import json as _json
+    import re as _re
+
+    ref_dir = repo_root / ".agents/skills/reference-video-production/references"
+    for md_path in sorted(ref_dir.glob("*.md")):
+        txt = md_path.read_text(encoding="utf-8")
+        assert "speed=0.86" not in txt, f"Stale speed=0.86 in {md_path.name}"
+        assert "pause_ms=200" not in txt, f"Stale pause_ms=200 in {md_path.name}"
+        for block in _re.findall(r"```json\s*\n(.*?)```", txt, flags=_re.S):
+            _json.loads(block)
+        for link in _re.findall(r"\]\(([^)#]+)\)", txt):
+            if link.startswith(("http://", "https://", "file://")):
+                continue
+            target = (md_path.parent / link).resolve()
+            assert target.exists(), f"Broken relative link '{link}' in {md_path.name}"

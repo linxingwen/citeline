@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -107,46 +108,51 @@ def probe_sources_config(
     *,
     include_disabled: bool = False,
     client: Optional[httpx.Client] = None,
+    max_workers: int = 8,
 ) -> list[SourceProbeResult]:
     """Probe each configured source route and return reachability + parsed item count."""
     sources = load_sources_config(config_path)
-    results: list[SourceProbeResult] = []
-    for src in sources:
-        if not include_disabled and not src.enabled:
-            continue
+    active_sources = [s for s in sources if include_disabled or s.enabled]
+
+    def _probe_one(src: SourceConfig) -> SourceProbeResult:
         adapter, full_url = _build_single_adapter(src, cfg, client=client)
         t0 = time.monotonic()
         try:
             items = adapter.fetch()
             elapsed = int(round((time.monotonic() - t0) * 1000))
-            results.append(
-                SourceProbeResult(
-                    name=src.name,
-                    adapter=src.adapter,
-                    channel=src.channel.value,
-                    actor_level=src.actor_level.value,
-                    url=full_url,
-                    enabled=src.enabled,
-                    ok=len(items) > 0,
-                    item_count=len(items),
-                    elapsed_ms=elapsed,
-                    error="" if items else "empty feed (0 items)",
-                )
+            return SourceProbeResult(
+                name=src.name,
+                adapter=src.adapter,
+                channel=src.channel.value,
+                actor_level=src.actor_level.value,
+                url=full_url,
+                enabled=src.enabled,
+                ok=len(items) > 0,
+                item_count=len(items),
+                elapsed_ms=elapsed,
+                error="" if items else "empty feed (0 items)",
             )
         except Exception as exc:  # noqa: BLE001
             elapsed = int(round((time.monotonic() - t0) * 1000))
-            results.append(
-                SourceProbeResult(
-                    name=src.name,
-                    adapter=src.adapter,
-                    channel=src.channel.value,
-                    actor_level=src.actor_level.value,
-                    url=full_url,
-                    enabled=src.enabled,
-                    ok=False,
-                    item_count=0,
-                    elapsed_ms=elapsed,
-                    error=str(exc)[:180],
-                )
+            return SourceProbeResult(
+                name=src.name,
+                adapter=src.adapter,
+                channel=src.channel.value,
+                actor_level=src.actor_level.value,
+                url=full_url,
+                enabled=src.enabled,
+                ok=False,
+                item_count=0,
+                elapsed_ms=elapsed,
+                error=str(exc)[:180],
             )
-    return results
+
+    if client is None and max_workers > 1 and len(active_sources) > 1:
+        ordered: list[Optional[SourceProbeResult]] = [None] * len(active_sources)
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(active_sources))) as pool:
+            fut_map = {pool.submit(_probe_one, src): idx for idx, src in enumerate(active_sources)}
+            for fut in as_completed(fut_map):
+                ordered[fut_map[fut]] = fut.result()
+        return [r for r in ordered if r is not None]
+
+    return [_probe_one(src) for src in active_sources]
