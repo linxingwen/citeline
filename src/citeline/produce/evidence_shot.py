@@ -318,10 +318,19 @@ def build_photo_card_html(
     pub_time: str = "",
     *,
     fit_mode: Optional[Literal["contain", "cover"]] = None,
+    headline: str = "",
+    topic_label: str = "",
 ) -> str:
-    """Build a crisp 1320x660 framed news photo card (contain mat for notices/docs, cover for photos)."""
+    """Build a crisp 1320x660 framed news photo card (contain mat for notices/docs, cover for photos).
+
+    When `headline` is provided, overlays a broadcast lower-third graphic slug bar
+    (eyebrow with topic label + source credit, bold 2-line max headline) so chapter
+    opening photos anchor the new topic immediately without leaving an uncaptioned shot.
+    """
     clean_source = clean_media_source_name(source_name)
     meta_text = f"图源：{html.escape(clean_source)}" + (f" · {html.escape(pub_time)}" if pub_time else "")
+    clean_headline = (headline or "").strip()
+    clean_label = (topic_label or "").strip()
     eff_fit = fit_mode if fit_mode in ("contain", "cover") else _classify_photo_fit_mode(img_data_uri)
     if eff_fit == "contain":
         wrap_bg = "#f6f4ef"
@@ -338,6 +347,19 @@ def build_photo_card_html(
             "width: 100%; height: 100%; object-fit: cover; "
             "object-position: center 25%; display: block;"
         )
+    if clean_headline:
+        eyebrow_parts = []
+        if clean_label:
+            eyebrow_parts.append(f'<span class="photo-tag">{html.escape(clean_label)}</span>')
+        eyebrow_parts.append(f'<span>{meta_text}</span>')
+        overlay_html = (
+            '<div class="photo-caption-bar">'
+            f'<div class="photo-eyebrow">{"".join(eyebrow_parts)}</div>'
+            f'<div class="photo-headline">{html.escape(clean_headline)}</div>'
+            "</div>"
+        )
+    else:
+        overlay_html = f'<div class="photo-credit">{meta_text}</div>'
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -374,12 +396,58 @@ def build_photo_card_html(
     border-radius: 6px;
     letter-spacing: 0.4px;
   }}
+  .photo-caption-bar {{
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 64px 30px 22px;
+    background: linear-gradient(
+      to top,
+      rgba(12, 16, 26, 0.90) 0%,
+      rgba(12, 16, 26, 0.66) 52%,
+      rgba(12, 16, 26, 0.0) 100%
+    );
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }}
+  .photo-eyebrow {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 18px;
+    color: rgba(241, 245, 249, 0.92);
+    letter-spacing: 0.4px;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  }}
+  .photo-tag {{
+    display: inline-block;
+    background: rgba(126, 121, 201, 0.92);
+    color: #ffffff;
+    font-size: 16px;
+    font-weight: 700;
+    padding: 2px 10px;
+    border-radius: 4px;
+    letter-spacing: 0.5px;
+  }}
+  .photo-headline {{
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1.3;
+    color: #ffffff;
+    text-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }}
 </style>
 </head>
 <body>
   <div class="photo-wrap">
     <img src="{img_data_uri}" alt="news photo" />
-    <div class="photo-credit">{meta_text}</div>
+    {overlay_html}
   </div>
 </body>
 </html>"""
@@ -2361,6 +2429,11 @@ def capture_evidence_cards(
                 base_item_depths.setdefault(cit.item_id, claim.depth_level.value)
 
     news_photo_item_ids: set[str] = set()
+    photo_meta_by_item: dict[str, tuple[str, str]] = {}
+    chapters_by_id = {
+        str(getattr(ch, "chapter_id", "") or ""): ch
+        for ch in (getattr(script, "chapters", None) or [])
+    }
     scoped_script = script
     if script is not None and getattr(script, "lines", None):
         valid_cids = {brief.topic_id, f"ep_{brief.topic_id}"}
@@ -2392,6 +2465,12 @@ def capture_evidence_cards(
             base_item_depths.setdefault(it_id, depth_lv)
             if getattr(ln, "shot_type", None) == "news_photo":
                 news_photo_item_ids.add(it_id)
+                if it_id not in photo_meta_by_item:
+                    ch_obj = chapters_by_id.get(str(getattr(ln, "chapter_id", "") or ""))
+                    if ch_obj is not None:
+                        ch_title = str(getattr(ch_obj, "title", "") or getattr(ch_obj, "label", "") or "").strip()
+                        ch_label = str(getattr(ch_obj, "label", "") or "").strip()
+                        photo_meta_by_item[it_id] = (ch_title, ch_label)
             hq = getattr(ln, "highlight_quote", None)
             if not hq:
                 continue
@@ -2738,9 +2817,16 @@ def capture_evidence_cards(
                 if _rendered_keys is not None:
                     _rendered_keys.add(p_key)
                 pub_str = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
+                p_headline, p_label = photo_meta_by_item.get(item_id, ("", ""))
                 data_uri = _resolve_archive_photo_data_uri(item)
                 if data_uri:
-                    photo_html = build_photo_card_html(data_uri, source_name, pub_str)
+                    photo_html = build_photo_card_html(
+                        data_uri,
+                        source_name,
+                        pub_str,
+                        headline=p_headline,
+                        topic_label=p_label,
+                    )
                     _render_html_2x_png(card_page, photo_html, p_png)
                     resolved_photos_pw.add(item_id)
                     assets[p_key] = EvidenceCardAsset(
@@ -2771,7 +2857,13 @@ def capture_evidence_cards(
                             photo_url = live_page.evaluate(_extract_lead_photo_url_script())
                             data_uri = _download_verified_photo_data_uri(photo_url, url, timeout=6.0)
                             if data_uri:
-                                photo_html = build_photo_card_html(data_uri, source_name, pub_str)
+                                photo_html = build_photo_card_html(
+                                    data_uri,
+                                    source_name,
+                                    pub_str,
+                                    headline=p_headline,
+                                    topic_label=p_label,
+                                )
                                 _render_html_2x_png(card_page, photo_html, p_png)
                                 resolved_photos_pw.add(item_id)
                                 assets[p_key] = EvidenceCardAsset(
