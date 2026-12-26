@@ -571,8 +571,11 @@ def build_render_manifest(
 
 _AUDIT_DUP_LEAD_RE = re.compile(r"(?:^|(?<=[\n。！？]))([^\n。！？]{8,140}[。！？])\s*\1")
 _AUDIT_BYLINE_RE = re.compile(
-    r"(?:[\u4e00-\u9fff]{0,8}(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员))\s*[｜|：:]\s*[\u4e00-\u9fff·]{2,6}"
+    r"(?:[\u4e00-\u9fff]{0,8}(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员))\s*[｜|：:]\s*[\u4e00-\u9fff·]{2,6}|"
+    r"(?:[\u4e00-\u9fff]{0,8}(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员|视频来源))[\u4e00-\u9fff·]{2,5}(?:\s*(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员|视频来源)[\u4e00-\u9fff·]{2,5})+"
 )
+_AUDIT_WIRE_PREFIX_RE = re.compile(r"^\s*\d{1,2}:\d{2}\s*【[^】]{4,64}】")
+_AUDIT_END_MARKER_RE = re.compile(r"[（(]\s*完\s*[）)]\s*$")
 
 
 def _infer_item_id_from_asset_key(
@@ -601,7 +604,7 @@ def _infer_item_id_from_asset_key(
     return pfx
 
 
-def inspect_news_photo_quality(img_path: Path) -> Optional[str]:
+def inspect_news_photo_quality(img_path: Path, *, crop_top_ratio: Optional[float] = None) -> Optional[str]:
     """Lightweight local pixel audit for news_photo assets (detect white/solid logos & tiny bordered tables)."""
     if not img_path or not img_path.is_file():
         return None
@@ -611,6 +614,8 @@ def inspect_news_photo_quality(img_path: Path) -> Optional[str]:
 
         with Image.open(img_path) as im:
             rgb = im.convert("RGB")
+            if crop_top_ratio is not None and 0.2 < crop_top_ratio < 1.0:
+                rgb = rgb.crop((0, 0, rgb.width, max(16, int(rgb.height * crop_top_ratio))))
             if rgb.width > 480:
                 scale = 480.0 / rgb.width
                 rgb = rgb.resize((480, max(1, int(rgb.height * scale))), Image.Resampling.BILINEAR)
@@ -731,37 +736,47 @@ def audit_rendered_manifest(
                 }
             )
 
-    # 2. Stuck clean-card rate check (>=3 consecutive distinct tts_groups in same chapter on same clean_* card)
+    # 2. Stuck clean-card rate check (>=3 consecutive distinct tts_groups OR >18.0s continuous hold in full episodes)
     stuck_card_warnings: list[dict[str, Any]] = []
-    ch_runs: dict[str, list[tuple[Optional[Any], str, str]]] = {}
+    ch_runs: dict[str, list[tuple[Optional[Any], str, str, float, float]]] = {}
     for s in sentences:
         ch_id = str(s.get("chapter_id") or "")
         ak = str(s.get("asset_key") or "")
         st = str(s.get("shot_type") or "")
         grp = s.get("tts_group")
+        a_s = float(s.get("a") or 0.0)
+        b_s = float(s.get("b") or a_s)
         runs = ch_runs.setdefault(ch_id, [])
-        if not runs or runs[-1] != (grp, ak, st):
-            runs.append((grp, ak, st))
+        if not runs or runs[-1][:3] != (grp, ak, st):
+            runs.append((grp, ak, st, a_s, b_s))
+        else:
+            prev_grp, prev_ak, prev_st, prev_a, prev_b = runs[-1]
+            runs[-1] = (prev_grp, prev_ak, prev_st, min(prev_a, a_s), max(prev_b, b_s))
 
     for ch_id, runs in ch_runs.items():
         i = 0
         while i < len(runs):
-            grp, ak, st = runs[i]
+            grp, ak, st, run_a, run_b = runs[i]
             if not ak.startswith("clean_") or st in ("host_center", "news_photo"):
                 i += 1
                 continue
             groups_seen: list[Any] = [grp]
+            span_a, span_b = run_a, run_b
             j = i + 1
             while j < len(runs) and runs[j][1] == ak and runs[j][2] not in ("host_center", "news_photo"):
                 if runs[j][0] not in groups_seen:
                     groups_seen.append(runs[j][0])
+                span_a = min(span_a, runs[j][3])
+                span_b = max(span_b, runs[j][4])
                 j += 1
-            if len(groups_seen) >= 3:
+            hold_sec = max(0.0, span_b - span_a)
+            if len(groups_seen) >= 3 or (len(sentences) >= 4 and hold_sec > 18.0):
                 stuck_card_warnings.append(
                     {
                         "chapter_id": ch_id,
                         "asset_key": ak,
                         "consecutive_groups": len(groups_seen),
+                        "duration_sec": round(hold_sec, 2),
                         "tts_groups": groups_seen,
                     }
                 )
@@ -789,6 +804,10 @@ def audit_rendered_manifest(
             dirty_text_warnings.append({"asset_key": k, "reason": "duplicate_lead_sentence", "snippet": txt[:80]})
         if _AUDIT_BYLINE_RE.search(txt):
             dirty_text_warnings.append({"asset_key": k, "reason": "editorial_byline_leak", "snippet": txt[:80]})
+        if _AUDIT_WIRE_PREFIX_RE.search(txt):
+            dirty_text_warnings.append({"asset_key": k, "reason": "wire_timestamp_prefix", "snippet": txt[:80]})
+        if _AUDIT_END_MARKER_RE.search(txt.rstrip()):
+            dirty_text_warnings.append({"asset_key": k, "reason": "trailing_end_marker", "snippet": txt[-40:]})
 
     # 4. DOM layout audit aggregation (overflow, missing highlight, orphan last line, empty card)
     merged_dom_audits: dict[str, dict[str, Any]] = {}
@@ -840,7 +859,12 @@ def audit_rendered_manifest(
             if not str(k).startswith("photo_"):
                 continue
             img_p = Path(str(getattr(a, "image_path", "") or ""))
-            reason = inspect_news_photo_quality(img_p)
+            clean_p = img_p.with_name(f"{img_p.stem}_clean.png") if img_p.name else Path()
+            if clean_p.is_file():
+                reason = inspect_news_photo_quality(clean_p)
+            else:
+                # Crop top 68% so dark bottom headline overlay cannot mask a white-bg logo
+                reason = inspect_news_photo_quality(img_p, crop_top_ratio=0.68)
             if reason:
                 bad_photo_warnings.append({"asset_key": k, "image_path": str(img_p), "reason": reason})
 
@@ -1003,18 +1027,50 @@ function getSentenceAt(t) {{
   return active;
 }}
 
+function splitLongSubtitleCue(text, a, b, t) {{
+  const s = (text || "").trim();
+  const plainLen = s.replace(/[，。；：、！？“”‘’"'《》（）()\\s]/g, "").length;
+  if (plainLen <= 30 || b <= a + 1.2) {{
+    return s;
+  }}
+  const mid = s.length / 2;
+  let bestIdx = -1;
+  let bestDist = 1e9;
+  for (let i = 6; i < s.length - 6; i++) {{
+    const ch = s[i];
+    if (ch === "，" || ch === "；" || ch === "、" || ch === "：" || ch === " ") {{
+      const d = Math.abs(i - mid);
+      if (d < bestDist) {{
+        bestDist = d;
+        bestIdx = i;
+      }}
+    }}
+  }}
+  if (bestIdx < 0) {{
+    return s;
+  }}
+  const left = s.slice(0, bestIdx + 1).trim();
+  const right = s.slice(bestIdx + 1).trim();
+  if (!left || !right) {{
+    return s;
+  }}
+  const splitRatio = left.length / Math.max(1, left.length + right.length);
+  const splitT = a + (b - a) * splitRatio;
+  return t < splitT ? left : right;
+}}
+
 function getDisplaySubtitle(t) {{
   const arr = MANIFEST.sentences || [];
   for (let i = 0; i < arr.length; i++) {{
     if (t >= arr[i].a && t <= arr[i].b) {{
-      return arr[i].text;
+      return splitLongSubtitleCue(arr[i].text, arr[i].a, arr[i].b, t);
     }}
   }}
   // Anti-flicker micro-gap bridge (< 0.18s between consecutive clauses) without overwriting next onset
   for (let i = 0; i < arr.length - 1; i++) {{
     const gap = arr[i + 1].a - arr[i].b;
     if (gap > 0 && gap <= 0.18 && t > arr[i].b && t < arr[i + 1].a) {{
-      return arr[i].text;
+      return splitLongSubtitleCue(arr[i].text, arr[i].a, arr[i].b, arr[i].b);
     }}
   }}
   return "";
@@ -1376,7 +1432,7 @@ window.renderAt = function(t) {{
   drawChapterBar(active, t);
 }};
 
-window.renderBase = function(activeIdx, showSubtitle) {{
+function renderBase(activeIdx, showSubtitle) {{
   const arr = MANIFEST.sentences || [];
   const active = (activeIdx >= 0 && activeIdx < arr.length) ? arr[activeIdx] : (arr[0] || null);
   const isHostCenter = !!(active && active.shot_type === "host_center");
@@ -1388,7 +1444,8 @@ window.renderBase = function(activeIdx, showSubtitle) {{
   drawRightPanel(active, isHostCenter);
   drawSubtitle(showSubtitle && active ? active.text : "");
   drawChapterBar(active, -1);
-}};
+}}
+window.renderBase = renderBase;
 
 window.renderAt(0);
 </script>
@@ -1640,6 +1697,59 @@ class _CardMotionClipDecoder:
                 pass
 
 
+def _expand_long_subtitle_manifest(manifest: dict[str, Any], *, max_plain_chars: int = 30) -> dict[str, Any]:
+    """Split >30-char single-line subtitle entries into two consecutive cues for MP4 rendering.
+
+    Preserves ``chapter_id``, ``asset_key``, ``shot_type``, and ``tts_group`` so card/chapter
+    transitions never re-trigger between the two halves.
+    """
+    sents = manifest.get("sentences") or []
+    if not sents:
+        return manifest
+    expanded: list[dict[str, Any]] = []
+    changed = False
+    for s in sents:
+        txt = str(s.get("text") or "").strip()
+        a_s = float(s.get("a") or 0.0)
+        b_s = float(s.get("b") or a_s)
+        plain_len = len(re.sub(r"[，。；：、！？“”‘’\"'《》（）()\s]", "", txt))
+        if plain_len <= max_plain_chars or b_s <= a_s + 1.2:
+            expanded.append(s)
+            continue
+        mid = len(txt) / 2.0
+        best_idx = -1
+        best_dist = 1e9
+        for i in range(6, len(txt) - 6):
+            if txt[i] in "，；、： ":
+                d = abs(i - mid)
+                if d < best_dist:
+                    best_dist = d
+                    best_idx = i
+        if best_idx < 0:
+            expanded.append(s)
+            continue
+        left = txt[: best_idx + 1].strip()
+        right = txt[best_idx + 1 :].strip()
+        if not left or not right:
+            expanded.append(s)
+            continue
+        ratio = len(left) / max(1, len(left) + len(right))
+        split_t = round(a_s + (b_s - a_s) * ratio, 4)
+        s1 = dict(s)
+        s1["b"] = split_t
+        s1["text"] = left
+        s2 = dict(s)
+        s2["a"] = split_t
+        s2["text"] = right
+        expanded.extend((s1, s2))
+        changed = True
+    if not changed:
+        return manifest
+    out = dict(manifest)
+    out["sentences"] = expanded
+    return out
+
+
 def render_video(
     manifest: dict[str, Any],
     out_mp4: Path,
@@ -1657,14 +1767,16 @@ def render_video(
     from playwright.sync_api import sync_playwright
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    html_text = build_player_html(manifest, width=width, height=height)
+    render_manifest = _expand_long_subtitle_manifest(manifest)
+    html_text = build_player_html(render_manifest, width=width, height=height)
     if player_html_path is not None:
         player_html_path.parent.mkdir(parents=True, exist_ok=True)
         player_html_path.write_text(html_text, encoding="utf-8")
 
-    duration = float(manifest.get("duration") or 0.0)
-    frame_keys, unique_keys = compute_frame_states(manifest, fps=fps)
+    duration = float(render_manifest.get("duration") or 0.0)
+    frame_keys, unique_keys = compute_frame_states(render_manifest, fps=fps)
     total_frames = len(frame_keys)
+    manifest = render_manifest
 
     preview_targets: dict[int, str] = {}
     if preview_dir is not None:

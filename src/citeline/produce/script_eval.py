@@ -47,6 +47,7 @@ class ScriptEvalReport(BaseModel):
     news_photo_warnings: list[str] = Field(default_factory=list)
     high_risk_pronunciations: list[str] = Field(default_factory=list)
     ai_slop_warnings: list[str] = Field(default_factory=list)
+    oversized_tts_group_warnings: list[str] = Field(default_factory=list)
     continuity_issues: list[dict[str, Any]] = Field(default_factory=list)
     ai_cliche_hits: int = Field(default=0)
     depth_ammo_coverage: float = Field(default=1.0)
@@ -998,7 +999,15 @@ def _eval_salience_contrast(
                     t_issues.append(msg)
                     issues.append(msg)
 
-        if strict_editorial and _PRAISE_TARGET_RE.search(full_topic_text) and not _COUNTER_SIDE_RE.search(full_topic_text):
+        _ACCIDENT_EXEMPT_RE = re.compile(
+            r"(死亡|遇难|伤亡|事故|喷爆|火灾|失火|通报|立案|查处|吃空饷|排查整治|被罚|处罚|注销|撤回|召回|赔付|拒赔)"
+        )
+        if (
+            strict_editorial
+            and _PRAISE_TARGET_RE.search(full_topic_text)
+            and not _COUNTER_SIDE_RE.search(full_topic_text)
+            and not _ACCIDENT_EXEMPT_RE.search(full_topic_text)
+        ):
             t_score -= 1.5
             msg = (
                 f"[{title[:14]}] 存在单边报喜/纯通稿风险"
@@ -2213,6 +2222,27 @@ def evaluate_episode_script(
             if w not in ai_slop_warnings:
                 ai_slop_warnings.append(w)
 
+    # Non-blocking check for oversized explicit tts_group blocks (causes TTS instability & stuck cards)
+    oversized_tts_group_warnings: list[str] = []
+    grp_buckets: dict[str, list[ScriptLine]] = {}
+    for ln in script.lines:
+        raw_grp = getattr(ln, "tts_group", None)
+        if raw_grp is None:
+            continue
+        grp = str(raw_grp).strip()
+        if not grp:
+            continue
+        grp_buckets.setdefault(grp, []).append(ln)
+    for grp, g_lines in grp_buckets.items():
+        merged_txt = "".join((x.display_text or "").strip() for x in g_lines)
+        plain_len = len(re.sub(r"\s+", "", merged_txt))
+        sent_cnt = len(re.findall(r"[。！？!?]", merged_txt))
+        if plain_len > 75 or sent_cnt > 3 or len(g_lines) > 3:
+            oversized_tts_group_warnings.append(
+                f"tts_group={grp} 偏长（{len(g_lines)} 行 / {plain_len} 字 / {sent_cnt} 句），"
+                "建议拆分为 <=2 句且 <=70 字，避免配音波动与静态卡滞留"
+            )
+
     return ScriptEvalReport(
         total_score=total_score,
         grade=grade,
@@ -2226,6 +2256,7 @@ def evaluate_episode_script(
         news_photo_warnings=news_photo_warnings,
         high_risk_pronunciations=high_risk_pronunciations,
         ai_slop_warnings=ai_slop_warnings,
+        oversized_tts_group_warnings=oversized_tts_group_warnings,
         continuity_issues=continuity_issues,
         ai_cliche_hits=ai_cliche_hits,
         depth_ammo_coverage=depth_ammo_coverage,
@@ -2274,6 +2305,11 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         lines.extend(["", "### 去 AI 味质检提醒（仅告警）", ""])
         for sw in report.ai_slop_warnings:
             lines.append(f"- {sw}")
+
+    if report.oversized_tts_group_warnings:
+        lines.extend(["", "### `tts_group` 长度提醒（仅告警）", ""])
+        for gw in report.oversized_tts_group_warnings:
+            lines.append(f"- {gw}")
 
     if report.top_issues:
         lines.extend(["", "### 优先修复项", ""])

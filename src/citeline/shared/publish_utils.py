@@ -133,12 +133,12 @@ def extract_clean_tags(
         for ch in chapters:
             raw = str(ch.get("label") or ch.get("title") or "").strip()
             clean = re.sub(r"^[一二三四五六七八九十\d]+[·、.．\s-]+", "", raw).strip()
-            if min_len <= len(clean) <= min(7, max_len):
+            if min_len <= len(clean) <= max_len:
                 _add(clean)
             else:
-                for tok in re.findall(r"[\u4e00-\u9fa5]{2,5}", clean):
+                for tok in re.findall(r"[\u4e00-\u9fa5]{2,8}", clean):
                     if tok not in TAG_STOPWORDS:
-                        _add(tok)
+                        _add(tok[:max_len])
                         break
             if len(tags) >= max_tags:
                 break

@@ -400,9 +400,9 @@ def _collect_human_listen_rows(
                 or _find_timestamp_for_text(text, timeline_sents, manifest_sents)
             )
             wav_name = (
-                Path(str(item["wav_path"])).name
-                if item.get("wav_path")
-                else (f"{key}.wav" if key else "-")
+                str(item.get("wav_name") or "").strip()
+                or (Path(str(item["wav_path"])).name if item.get("wav_path") else "")
+                or (f"{key}.wav" if key else "-")
             )
             if drop.get("flagged"):
                 reason = str(drop.get("reason") or "RMS 断拍")

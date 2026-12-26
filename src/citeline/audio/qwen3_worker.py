@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from typing import Optional, Sequence
 
 
 def _configure_env(cache_root: str) -> None:
@@ -17,6 +18,43 @@ def _configure_env(cache_root: str) -> None:
     root = Path(cache_root)
     os.environ.setdefault("HF_HOME", str(root / "hf"))
     os.environ.setdefault("MODELSCOPE_CACHE", str(root / "ms"))
+
+
+def resolve_local_hf_snapshot(
+    repo_id: str,
+    cache_roots: Optional[Sequence[Path]] = None,
+) -> Optional[str]:
+    """Locate a complete local HuggingFace snapshot containing ``*.safetensors`` weights.
+
+    Prevents unnecessary network lookups or stalls when ``D:\\ai_models\\cache\\hf\\hub``
+    contains an empty repo folder while complete weights live in ``~/.cache/huggingface/hub``.
+    """
+    if not repo_id or "/" not in repo_id:
+        return None
+    slug = "models--" + repo_id.replace("/", "--")
+    roots: list[Path] = []
+    if cache_roots is not None:
+        roots.extend(Path(r) for r in cache_roots)
+    else:
+        hf_home = os.environ.get("HF_HOME")
+        if hf_home:
+            roots.append(Path(hf_home) / "hub")
+        roots.append(Path(r"D:\ai_models\cache\hf\hub"))
+        roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key in seen:
+            continue
+        seen.add(key)
+        snaps_dir = root / slug / "snapshots"
+        if not snaps_dir.is_dir():
+            continue
+        for snap in sorted(snaps_dir.iterdir(), reverse=True):
+            if snap.is_dir() and any(snap.glob("*.safetensors")):
+                return str(snap)
+    return None
 
 
 def _run_asr(in_json: Path, out_json: Path, model_id: str) -> int:
@@ -28,7 +66,8 @@ def _run_asr(in_json: Path, out_json: Path, model_id: str) -> int:
     use_cuda = torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
     dev_map = "cuda:0" if use_cuda else "cpu"
-    model = Qwen3ASRModel.from_pretrained(model_id, dtype=dtype, device_map=dev_map)
+    resolved_model = resolve_local_hf_snapshot(model_id) or model_id
+    model = Qwen3ASRModel.from_pretrained(resolved_model, dtype=dtype, device_map=dev_map)
 
     results: list[dict[str, str]] = []
     if items:
@@ -54,7 +93,8 @@ def _run_align(in_json: Path, out_json: Path, model_id: str) -> int:
     use_cuda = torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
     dev_map = "cuda:0" if use_cuda else "cpu"
-    model = Qwen3ForcedAligner.from_pretrained(model_id, dtype=dtype, device_map=dev_map)
+    resolved_model = resolve_local_hf_snapshot(model_id) or model_id
+    model = Qwen3ForcedAligner.from_pretrained(resolved_model, dtype=dtype, device_map=dev_map)
 
     groups: dict[str, list[list]] = {}
     for it in items:

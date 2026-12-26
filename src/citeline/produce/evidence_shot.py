@@ -112,8 +112,11 @@ _CAPTION_NOISE_RE = re.compile(
     r"[\u4e00-\u9fff]{2,5}\s*/\s*图\s*|"
     r"图\s*/\s*[\u4e00-\u9fff]{2,5}\s*|"
     r"(?:[\u4e00-\u9fff]{0,8}(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员))\s*[｜|：:]\s*[\u4e00-\u9fff·]{2,6}(?:\s*[、,，]\s*[\u4e00-\u9fff·]{2,6})*\s*|"
-    r"【(?:财新网|新华社|央视新闻|澎湃新闻|联合早报|凤凰网)】)",
+    r"(?:[\u4e00-\u9fff]{0,8}(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员|视频来源))[\u4e00-\u9fff·]{2,5}(?:\s*(?:记者|编辑|责编|责任编辑|实习生|特约记者|通讯员|视频来源)[\u4e00-\u9fff·]{2,5})+\s*|"
+    r"【(?:财新网|新华社|央视新闻|澎湃新闻|联合早报|凤凰网)】)"
 )
+_WIRE_PREFIX_RE = re.compile(r"^\s*\d{1,2}:\d{2}\s*【[^】]{4,64}】\s*")
+_TRAILING_END_MARKER_RE = re.compile(r"[（(]\s*完\s*[）)]\s*$")
 
 
 def is_commercial_stock_photo(caption_or_text: str, img_url: str = "") -> bool:
@@ -139,10 +142,10 @@ def _is_bilibili_video(url: str) -> bool:
 def _extract_lead_photo_url_script() -> str:
     """JS helper that picks the best clean editorial lead photo STRICTLY inside the article body (never sidebars/related feeds)."""
     return """() => {
-      const badRe = /(logo|icon|avatar|qrcode|qr_|banner|advert|ad_|loading|placeholder|emoji|watermark|share|btn|sprite|vcg|getty|shutterstock|alamy|icphoto|wechat|weixin)/i;
+      const badRe = /(logo|icon|avatar|qrcode|qr_|banner|advert|ad_|loading|placeholder|emoji|watermark|share|btn|sprite|vcg|getty|shutterstock|alamy|icphoto|wechat|weixin|author|writer|reporter|columnist|editor|headshot|portrait|default_share|og_image|site_logo)/i;
       const stockRe = /(视觉中国|vcg|东方ic|ic\\s*photo|getty|cfp|图虫创意|全景视觉|shutterstock|alamy)/i;
       const bodySel = 'article, main, .article, .article-content, .article-main, .article-body, .article-img, .left_zw, .content_main, #artibody, .news_txt, .rich_media_content, .TRS_Editor, .pages_content, .m-txt, #multi-text, .detail-content';
-      const skipAncestorSel = 'aside, footer, nav, header, .sidebar, .recommend, .related, .hot, .right, .right_ph, .news_list, .channel_list, [class*="recommend"], [class*="related"], [class*="sidebar"]';
+      const skipAncestorSel = 'aside, footer, nav, header, .sidebar, .recommend, .related, .hot, .right, .right_ph, .news_list, .channel_list, .author, .writer, .reporter, .columnist, [class*="recommend"], [class*="related"], [class*="sidebar"], [class*="author"], [class*="avatar"]';
       const imgs = Array.from(document.querySelectorAll('img')).filter(
         img => img.closest(bodySel) && !img.closest(skipAncestorSel)
       );
@@ -178,19 +181,34 @@ def _extract_lead_photo_url_script() -> str:
 
 
 def _verify_photo_bytes_to_data_uri(raw_bytes: bytes, content_type: str = "image/jpeg") -> Optional[str]:
-    """Validate real photo dimensions/aspect ratio via Pillow and return base64 data URI."""
+    """Validate real photo dimensions/aspect ratio and reject white-bg Logos/banners via Pillow."""
     if not raw_bytes or len(raw_bytes) < 8000:
         return None
     try:
         from PIL import Image
+        import numpy as np
 
         with Image.open(io.BytesIO(raw_bytes)) as im:
             w, h = im.size
-        if w < 480 or h < 260:
-            return None
-        ratio = w / max(1, h)
-        if ratio < 0.75 or ratio > 2.8:
-            return None
+            if w < 480 or h < 260:
+                return None
+            ratio = w / max(1, h)
+            if ratio < 0.75 or ratio > 2.8:
+                return None
+            rgb = im.convert("RGB")
+            if rgb.width > 480:
+                scale = 480.0 / rgb.width
+                rgb = rgb.resize((480, max(1, int(rgb.height * scale))), Image.Resampling.BILINEAR)
+            arr = np.asarray(rgb, dtype=np.float32)
+            lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+            hist, _ = np.histogram(lum, bins=32, range=(0, 256))
+            probs = hist[hist > 0].astype(np.float64) / float(lum.size)
+            entropy = float(-np.sum(probs * np.log2(probs)))
+            near_white_ratio = float(
+                np.mean((arr[:, :, 0] >= 242) & (arr[:, :, 1] >= 242) & (arr[:, :, 2] >= 242))
+            )
+            if near_white_ratio >= 0.72 and entropy < 3.0:
+                return None
     except Exception:
         return None
     ctype = (content_type or "image/jpeg").split(";")[0].strip().lower()
@@ -518,9 +536,11 @@ _DUP_LEAD_SENT_RE = re.compile(r"(?:^|(?<=[\n。！？]))([^\n。！？]{8,140}[
 
 
 def _clean_editorial_text(text: str) -> str:
-    """Remove scraped webpage UI clutter, duplicate leads, bylines, stock credits, and stray CJK spaces on render side."""
+    """Remove scraped webpage UI clutter, duplicate leads, bylines, stock credits, wire prefixes, and stray CJK spaces."""
     s = _clean_caption_noise(text or "")
     s = _EDITORIAL_CLUTTER_RE.sub("", s)
+    s = _WIRE_PREFIX_RE.sub("", s)
+    s = _TRAILING_END_MARKER_RE.sub("", s.rstrip())
     # Remove immediately repeated lead/summary sentences (e.g. "S。S。")
     for _ in range(3):
         nxt = _DUP_LEAD_SENT_RE.sub(r"\1", s)
@@ -1122,13 +1142,46 @@ def _extract_editorial_focus_and_context(
     return (prev_ctx, before, match, after, next_ctx)
 
 
-def _derive_editorial_headline(item: Optional[UnifiedItem], *, normalize_to_simplified: bool = True) -> str:
-    """Extract a crisp <=2-line article headline for editorial newspaper cards."""
+def _derive_editorial_headline(
+    item: Optional[UnifiedItem],
+    *,
+    normalize_to_simplified: bool = True,
+    clean_source: str = "",
+) -> str:
+    """Extract a crisp <=2-line article headline for editorial newspaper cards.
+
+    Falls back to the first regulation/document title ``《...》`` or first meaningful body sentence
+    when ``item.title`` duplicates the agency/source name (e.g. ``国家金融监督管理总局``).
+    """
     raw_title = (getattr(item, "title", None) or "").strip() if item else ""
-    if not raw_title and item and (item.raw_text or "").strip():
-        lines = [ln.strip() for ln in re.split(r"[\r\n]+", _clean_editorial_text(item.raw_text)) if ln.strip()]
-        if lines and 8 <= len(lines[0]) <= 56:
-            raw_title = lines[0]
+    src_norm = _to_simplified_zh((clean_source or "").strip(), enabled=normalize_to_simplified)
+    title_norm = _to_simplified_zh(re.sub(r"\s+", " ", raw_title).strip(), enabled=normalize_to_simplified)
+    is_dup_agency = bool(
+        title_norm
+        and src_norm
+        and (title_norm == src_norm or (len(title_norm) <= 12 and title_norm in src_norm))
+    )
+    if (not raw_title or is_dup_agency) and item and (item.raw_text or "").strip():
+        cleaned_body = _clean_editorial_text(item.raw_text)
+        m_doc = re.search(r"《[^》]{4,40}》", cleaned_body)
+        if is_dup_agency and m_doc:
+            raw_title = m_doc.group(0)
+        else:
+            lines = [ln.strip() for ln in re.split(r"[\r\n]+", cleaned_body) if ln.strip()]
+            picked = ""
+            for ln in lines:
+                ln_norm = _to_simplified_zh(ln, enabled=normalize_to_simplified)
+                if src_norm and (ln_norm == src_norm or re.fullmatch(r"发布(?:时间|日期)[：:\s\d\-/.年月日]+", ln)):
+                    continue
+                if 8 <= len(ln) <= 56:
+                    picked = ln
+                    break
+                if len(ln) > 56:
+                    first_sent = re.split(r"[。！？]", ln, maxsplit=1)[0].strip()
+                    if len(first_sent) >= 8:
+                        picked = first_sent[:44]
+                        break
+            raw_title = picked or raw_title
     raw_title = re.sub(r"\s+", " ", raw_title).strip()
     return _to_simplified_zh(raw_title, enabled=normalize_to_simplified)
 
@@ -1162,7 +1215,11 @@ def build_evidence_card_html(
     pub_time = _resolve_item_pub_date(item)
     meta_text = f"信源：{source_name}" + (f" · {html.escape(pub_time)}" if pub_time else "")
 
-    headline = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
+    headline = _derive_editorial_headline(
+        item,
+        normalize_to_simplified=normalize_to_simplified,
+        clean_source=clean_source,
+    )
     raw_text = item.raw_text if item else quote
     prev_ctx, before, match, after, next_ctx = _extract_editorial_focus_and_context(
         raw_text,
@@ -1444,7 +1501,11 @@ def build_clean_card_html(
     pub_time = _resolve_item_pub_date(item)
     meta_text = f"信源：{outlet_label}" + (f" · {html.escape(pub_time)}" if pub_time else "")
 
-    title_text = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
+    title_text = _derive_editorial_headline(
+        item,
+        normalize_to_simplified=normalize_to_simplified,
+        clean_source=clean_source,
+    )
     raw_body = _to_simplified_zh(item.raw_text if item else "", enabled=normalize_to_simplified)
     paras = _split_article_paragraphs(raw_body, title_text)
 
@@ -1757,7 +1818,20 @@ def _render_clean_card_pillow(
         body_font = _load_footer_font(28 if continuation else 26)
         footer_font = _load_footer_font(19 if continuation else 20)
 
-        title_text = "" if continuation else _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
+        clean_src_p = clean_media_source_name(
+            (item.source_name if item and item.source_name else source_name) or "公开信源",
+            source_url=(item.url if item else ""),
+            fallback_name=source_name,
+        )
+        title_text = (
+            ""
+            if continuation
+            else _derive_editorial_headline(
+                item,
+                normalize_to_simplified=normalize_to_simplified,
+                clean_source=clean_src_p,
+            )
+        )
         raw_body = _to_simplified_zh(focus_paragraph or (item.raw_text if item else ""), enabled=normalize_to_simplified)
         lead_text = _clean_editorial_text(raw_body)[:180].replace("\n", " ").strip()
         lines_wrapped = [lead_text[idx : idx + 34] for idx in range(0, min(len(lead_text), 170), 34)] or ["公开报道"]
@@ -2296,7 +2370,12 @@ def _card_audit_text_for_quote(
     """Return the cleaned consumer-side text that actually appears on a quote card."""
     if item is None:
         return _clean_editorial_text(quote)
-    headline = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
+    clean_src = clean_media_source_name(item.source_name or "", source_url=(item.url or ""))
+    headline = _derive_editorial_headline(
+        item,
+        normalize_to_simplified=normalize_to_simplified,
+        clean_source=clean_src,
+    )
     prev_c, bef, m, aft, next_c = _extract_editorial_focus_and_context(
         item.raw_text or quote,
         quote,
@@ -2315,7 +2394,12 @@ def _card_audit_text_for_clean(
     """Return the cleaned consumer-side text (focus + filtered prev/next neighbor ctx) appearing on a clean card."""
     if item is None:
         return _clean_editorial_text(focus_paragraph or "")
-    title = _derive_editorial_headline(item, normalize_to_simplified=normalize_to_simplified)
+    clean_src = clean_media_source_name(item.source_name or "", source_url=(item.url or ""))
+    title = _derive_editorial_headline(
+        item,
+        normalize_to_simplified=normalize_to_simplified,
+        clean_source=clean_src,
+    )
     paras = _split_article_paragraphs(_to_simplified_zh(item.raw_text or "", enabled=normalize_to_simplified), title)
     focus_raw = _to_simplified_zh(focus_paragraph or "", enabled=normalize_to_simplified).strip()
     prev_ctx = ""

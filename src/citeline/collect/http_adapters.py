@@ -246,6 +246,7 @@ class RssHubAdapter(_BaseHttpAdapter):
                         collected_at=now,
                         url=link,
                         location_hint=self.location_hint,
+                        title=title or None,
                         raw_text=raw_text,
                     )
                 )
@@ -283,6 +284,7 @@ class RssHubAdapter(_BaseHttpAdapter):
                         collected_at=now,
                         url=link,
                         location_hint=self.location_hint,
+                        title=title or None,
                         raw_text=raw_text,
                     )
                 )

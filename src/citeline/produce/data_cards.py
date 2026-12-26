@@ -15,12 +15,31 @@ from citeline.produce.profiles import DEEP_DIVE_PROFILE, ShowProfile
 from citeline.schema.models import VisualDataCardSpec
 
 
+_DISCRETE_COUNT_UNITS = frozenset(
+    {"家", "人", "件", "起", "套", "辆", "款", "卷", "台", "个", "次", "名", "项", "座", "条", "所", "处", "名额", "例", "宗", "批"}
+)
+
+
+def should_use_integer_ticks(values: list[float], unit: str = "") -> bool:
+    """Return True when Y/X-axis ticks should be restricted to integer steps (e.g. '家/人/件')."""
+    if not values:
+        return False
+    if not all(abs(float(v) - round(float(v))) < 1e-6 for v in values):
+        return False
+    max_v = max(abs(float(v)) for v in values)
+    clean_u = html.unescape(unit or "").strip()
+    if clean_u in _DISCRETE_COUNT_UNITS:
+        return True
+    return 0.0 < max_v <= 20.0
+
+
 def _compute_nice_y_ticks(
     min_v: float,
     max_v: float,
     *,
     include_zero: bool = True,
     target_intervals: int = 4,
+    integer_only: bool = False,
 ) -> tuple[float, float, list[float]]:
     """Compute clean human-readable Y-axis ticks (e.g. 0, 3, 6, 9, 12 for max=11.5)."""
     lo = min(0.0, min_v) if include_zero else min_v
@@ -40,6 +59,8 @@ def _compute_nice_y_ticks(
             step = m * base_mag
             if step <= 0:
                 continue
+            if integer_only and (step < 1.0 or abs(step - round(step)) > 1e-6):
+                continue
             t_lo = math.floor(lo / step + 1e-9) * step
             t_hi = math.ceil(hi / step - 1e-9) * step
             if include_zero and min_v >= 0:
@@ -57,6 +78,12 @@ def _compute_nice_y_ticks(
 
     if best_tuple is not None:
         return best_tuple
+    if integer_only:
+        step = max(1.0, float(math.ceil(raw_span / max(2, target_intervals))))
+        t_lo = 0.0 if (include_zero and min_v >= 0) else float(math.floor(lo))
+        n_steps = max(2, int(math.ceil((hi - t_lo) / step)))
+        ticks = [t_lo + i * step for i in range(n_steps + 1)]
+        return (t_lo, ticks[-1], ticks)
     ticks = [round(lo + raw_span * (i / 4.0), 8) for i in range(5)]
     return (lo, hi, ticks)
 
@@ -245,7 +272,13 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
     min_raw = min(0.0, min(vals))
     max_raw = max(vals)
     y_unit = _common_series_unit(series)
-    lo, hi, ticks = _compute_nice_y_ticks(min_raw, max_raw, include_zero=True, target_intervals=4)
+    lo, hi, ticks = _compute_nice_y_ticks(
+        min_raw,
+        max_raw,
+        include_zero=True,
+        target_intervals=4,
+        integer_only=should_use_integer_ticks(vals, y_unit),
+    )
     span = max(1e-6, hi - lo)
     max_lbl_units = max(_visual_text_units(f"{tv:g}{y_unit}") for tv in ticks)
 

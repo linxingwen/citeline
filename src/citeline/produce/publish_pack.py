@@ -68,8 +68,9 @@ def _derive_article_title(item: UnifiedItem, snap: Optional[SnapshotRecord]) -> 
             raw = re.split(r"\s*[-_|—–]\s*(?=[^-_|—–]{2,18}$)", raw, maxsplit=1)[0].strip()
     if not raw or "\ufffd" in raw:
         txt = re.sub(r"【[^】]{1,16}】", "", item.raw_text or "")
-        txt = re.sub(r"\s+", " ", txt).strip()
-        first = re.split(r"[。！？\n]", txt, maxsplit=1)[0].strip()
+        lines = [ln.strip() for ln in re.split(r"[\r\n]+", txt) if ln.strip()]
+        first_line = re.sub(r"\s+", " ", lines[0]).strip() if lines else ""
+        first = re.split(r"[。！？]", first_line, maxsplit=1)[0].strip()
         raw = first[:42]
     return _clean_article_title(raw)
 
@@ -132,6 +133,8 @@ def _collect_cited_sources(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
+        from citeline.produce.evidence_shot import _resolve_item_pub_date
+
         entries.append(
             PublishedSourceEntry(
                 chapter_id=cid,
@@ -140,7 +143,7 @@ def _collect_cited_sources(
                 source_name=_clean_source_name(item.source_name, source_url=item.url),
                 title=_derive_article_title(item, snap),
                 url=item.url,
-                published_date=item.published_at.strftime("%Y-%m-%d") if item.published_at else "",
+                published_date=_resolve_item_pub_date(item),
                 collected_date=item.collected_at.strftime("%Y-%m-%d") if item.collected_at else "",
                 snapshot_path=str(spath) if spath else "",
                 snapshot_sha256=(snap.sha256[:12] if snap else ""),
