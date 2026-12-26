@@ -4,8 +4,8 @@
 # 使用方式：
 #   1. 国内 RSSHub 路由由 `citeline up` 自动拉起本地 Docker Desktop + RSSHub
 #   2. 标为 adapter: rss 的直连标准 RSS 完全不依赖 Docker，开箱即用（海外源走本机代理）
-#   3. 一键采集 + Stage 3 深度选品：
-#      `python -m citeline shortlist --sources config/sources.deep_dive.example.yaml --data-dir data/deep_dive_live --track deep_dive --llm-judge --synthesize`
+#   3. 一键采集 + 深度选品（主模型闭卷审稿，零外部云端 LLM）：
+#      `python -m citeline shortlist --sources config/sources.deep_dive.example.yaml --data-dir data/deep_dive_live --track deep_dive`
 
 sources:
   # === 1. 宏观统计、部委政策与央媒（central_gov / central_media） ===
@@ -29,7 +29,7 @@ sources:
     adapter: "rss"
     base_url: "http://www.people.com.cn"
     endpoint: "/rss/politics.xml"
-    enabled: true
+    enabled: false  # 已于 2025-06-05 停更，避免拉取陈旧条目
 
   # === 2. 国内深度调查、评论与硬核产经（local_media / commercial_media） ===
   - name: "RSSHub-南方周末"

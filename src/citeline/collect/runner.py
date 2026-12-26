@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import time
 from typing import Optional
@@ -38,6 +39,7 @@ class CollectRunner:
         snapshot_use_playwright: bool = True,
         retries: int = 1,
         retry_delay_s: float = 0.5,
+        max_workers: int = 8,
     ) -> None:
         self.store = store
         self.snapshot_store = snapshot_store or (SnapshotStore(store.root_dir) if save_snapshots else None)
@@ -45,22 +47,36 @@ class CollectRunner:
         self.snapshot_use_playwright = snapshot_use_playwright
         self.retries = max(0, retries)
         self.retry_delay_s = max(0.0, retry_delay_s)
+        self.max_workers = max(1, int(max_workers))
+
+    def _fetch_one(self, adapter: CollectorAdapter) -> tuple[list[UnifiedItem] | None, Optional[Exception]]:
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.retries + 1):
+            try:
+                return adapter.fetch(), None
+            except Exception as exc:  # noqa: BLE001 - isolate failing source adapter
+                last_exc = exc
+                if attempt < self.retries and self.retry_delay_s > 0:
+                    time.sleep(self.retry_delay_s)
+        return None, last_exc
 
     def run(self, adapters: list[CollectorAdapter]) -> CollectStats:
         stats = CollectStats(total_sources=len(adapters))
         newly_saved: list[UnifiedItem] = []
-        for adapter in adapters:
-            items: list[UnifiedItem] | None = None
-            last_exc: Optional[Exception] = None
-            for attempt in range(self.retries + 1):
-                try:
-                    items = adapter.fetch()
-                    last_exc = None
-                    break
-                except Exception as exc:  # noqa: BLE001 - isolate failing source adapter
-                    last_exc = exc
-                    if attempt < self.retries and self.retry_delay_s > 0:
-                        time.sleep(self.retry_delay_s)
+
+        results: list[tuple[list[UnifiedItem] | None, Optional[Exception]]] = [(None, None)] * len(adapters)
+        if self.max_workers > 1 and len(adapters) > 1:
+            workers = min(self.max_workers, len(adapters))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                fut_map = {pool.submit(self._fetch_one, ad): idx for idx, ad in enumerate(adapters)}
+                for fut in as_completed(fut_map):
+                    idx = fut_map[fut]
+                    results[idx] = fut.result()
+        else:
+            for idx, ad in enumerate(adapters):
+                results[idx] = self._fetch_one(ad)
+
+        for adapter, (items, last_exc) in zip(adapters, results):
             if last_exc is not None or items is None:
                 stats.errors.append(f"{adapter.name}: {last_exc}")
                 continue

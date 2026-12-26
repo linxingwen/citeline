@@ -432,6 +432,41 @@ class DirectListAdapter(_BaseHttpAdapter):
                 )
             )
 
+        try:
+            from bs4 import BeautifulSoup  # type: ignore[import-not-found]
+
+            try:
+                soup = BeautifulSoup(html_text, "lxml")
+            except Exception:
+                soup = BeautifulSoup(html_text, "html.parser")
+        except ImportError:
+            soup = None
+
+        if soup is not None:
+            for container in soup.find_all(["li", "tr", "dd", "article"]):
+                if len(items) >= self.max_items:
+                    break
+                ctx_text = container.get_text(" ", strip=True)
+                if not _INLINE_DATE_RE.search(ctx_text):
+                    continue
+                for a_tag in container.find_all("a", href=True):
+                    href_val = str(a_tag.get("href") or "")
+                    title_attr = str(a_tag.get("title") or "").strip()
+                    anchor_html = f'<a title="{title_attr}">' if len(title_attr) >= 6 else "<a>"
+                    _try_add(anchor_html, href_val, a_tag.get_text(" ", strip=True), ctx_text)
+                    if len(items) >= self.max_items:
+                        break
+            if len(items) < 5:
+                for a_tag in soup.find_all("a", href=True):
+                    if len(items) >= self.max_items:
+                        break
+                    href_val = str(a_tag.get("href") or "")
+                    title_attr = str(a_tag.get("title") or "").strip()
+                    anchor_html = f'<a title="{title_attr}">' if len(title_attr) >= 6 else "<a>"
+                    parent_ctx = a_tag.parent.get_text(" ", strip=True) if a_tag.parent else ""
+                    _try_add(anchor_html, href_val, a_tag.get_text(" ", strip=True), parent_ctx)
+            return items
+
         for blk in _LIST_BLOCK_RE.findall(html_text):
             if len(items) >= self.max_items:
                 break
