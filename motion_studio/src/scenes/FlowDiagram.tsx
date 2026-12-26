@@ -8,9 +8,10 @@ import {
   DEFAULT_THEME_ID,
   EDITORIAL_EASE,
   THEMES,
+  ThemeId,
 } from "../tokens";
 
-interface FlowBox {
+export interface FlowBox {
   id: string;
   cx: number;
   cy: number;
@@ -79,12 +80,24 @@ const BOXES: FlowBox[] = [
   },
 ];
 
-export const FlowDiagram: React.FC = () => {
+export interface FlowDiagramProps {
+  themeId?: ThemeId;
+  sourceNote?: string;
+  boxes?: FlowBox[];
+  durationInFrames?: number;
+  fps?: number;
+}
+
+export const FlowDiagram: React.FC<FlowDiagramProps> = ({
+  themeId = DEFAULT_THEME_ID,
+  sourceNote = "机制流向｜消费税后移与收入归属",
+  boxes = BOXES,
+}) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
-  const theme = THEMES[DEFAULT_THEME_ID];
+  const theme = THEMES[themeId] ?? THEMES[DEFAULT_THEME_ID];
   const isDark = theme.id === "editorial_slate";
-  const restoreStart = 252;
+  const restoreStart = Math.max(60, durationInFrames - 63);
 
   const endAll = interpolate(frame, [restoreStart, restoreStart + 18], [0, 1], {
     extrapolateLeft: "clamp",
@@ -121,7 +134,7 @@ export const FlowDiagram: React.FC = () => {
     <EditorialStage
       theme={theme}
       progress={frame / (durationInFrames - 1)}
-      sourceNote="机制流向｜消费税后移与收入归属"
+      sourceNote={sourceNote}
     >
       {/* Vector arrows with continuous stroke-dashoffset + opacity fade */}
       <svg width={1920} height={1080} style={{ position: "absolute", inset: 0 }}>
@@ -208,7 +221,7 @@ export const FlowDiagram: React.FC = () => {
       </div>
 
       {/* Nodes: EVERY property smoothly interpolated (zero hard switches) */}
-      {BOXES.map((b) => {
+      {(boxes.length ? boxes : BOXES).map((b) => {
         const op = computeFocusOpacity(frame, b.enterFrame, b.blurFrame, restoreStart, 0.42, 18);
         const actW = computeActiveWeight(frame, b.enterFrame, b.blurFrame, 16);
         const borderWeight = Math.max(actW, endAll);

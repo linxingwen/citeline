@@ -11,7 +11,25 @@ import { SubtractiveBarChart } from "./SubtractiveBarChart";
  * Zero ad-hoc styling or duplicate chrome: every scene shares <StageBackground/>,
  * <SpeakerBadge/>, and <StageShot/> Exit(8f)->Gap(2f)->Enter(14f) transitions.
  */
-export const ResearchVisualsDemo: React.FC = () => {
+import { ThemeId } from "../tokens";
+
+export interface ResearchVisualsDemoProps {
+  themeId?: ThemeId;
+  speakerLabel?: string;
+  cutoutHeading?: string;
+  svgHeading?: string;
+  chartHeading?: string;
+  durationInFrames?: number;
+  fps?: number;
+}
+
+export const ResearchVisualsDemo: React.FC<ResearchVisualsDemoProps> = ({
+  themeId = "brand_purple",
+  speakerLabel = "大维 · 主讲",
+  cutoutHeading = "2.5D/3D 先进封装结构拆解",
+  svgHeading = "专项资金与基层激励传导机制",
+  chartHeading = "医疗责任与成本分担口径对照",
+}) => {
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
   const pct = Math.min(100, (frame / Math.max(1, durationInFrames - 1)) * 100);
@@ -24,8 +42,8 @@ export const ResearchVisualsDemo: React.FC = () => {
         <StageShot exitFrames={8} enterGapFrames={0}>
           <CutoutAnnotated
             standaloneBg={false}
-            themeId="brand_purple"
-            heading="2.5D/3D 先进封装结构拆解"
+            themeId={themeId}
+            heading={cutoutHeading}
             cutoutSrc={staticFile("samples/chip_cutout_raw.jpg")}
             featherEdges={true}
             badgeText="示意图"
@@ -39,8 +57,8 @@ export const ResearchVisualsDemo: React.FC = () => {
         <StageShot exitFrames={8} enterGapFrames={2}>
           <LayeredSvgScene
             standaloneBg={false}
-            themeId="brand_purple"
-            heading="专项资金与基层激励传导机制"
+            themeId={themeId}
+            heading={svgHeading}
             badgeText="传导示意图"
             sourceLabel="信源：引线观察 · 机制分析示意"
             restoreAllAtSec={3.9}
@@ -52,14 +70,14 @@ export const ResearchVisualsDemo: React.FC = () => {
         <StageShot exitFrames={0} enterGapFrames={2}>
           <SubtractiveBarChart
             standaloneBg={false}
-            heading="医疗责任与成本分担口径对照"
+            heading={chartHeading}
             badgeText="口径示例"
             sourceLabel="信源：引线观察 · 样式演示口径"
           />
         </StageShot>
       </Sequence>
 
-      <SpeakerBadge label="大维 · 主讲" />
+      <SpeakerBadge label={speakerLabel} />
 
       {/* Subtle top edge progress indicator (avoids Bilibili bottom scrubber collision) */}
       <div

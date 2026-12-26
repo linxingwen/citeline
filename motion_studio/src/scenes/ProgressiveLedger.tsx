@@ -8,9 +8,10 @@ import {
   DEFAULT_THEME_ID,
   EDITORIAL_EASE,
   THEMES,
+  ThemeId,
 } from "../tokens";
 
-interface LedgerRow {
+export interface LedgerRow {
   idx: string;
   label: string;
   value: number;
@@ -54,18 +55,30 @@ const ROWS: LedgerRow[] = [
   },
 ];
 
-export const ProgressiveLedger: React.FC = () => {
+export interface ProgressiveLedgerProps {
+  themeId?: ThemeId;
+  sourceNote?: string;
+  rows?: LedgerRow[];
+  durationInFrames?: number;
+  fps?: number;
+}
+
+export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
+  themeId = DEFAULT_THEME_ID,
+  sourceNote = "数据来源：财政部 2021–2025 年财政收支情况 · 华泰证券测算",
+  rows = ROWS,
+}) => {
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
-  const theme = THEMES[DEFAULT_THEME_ID];
+  const theme = THEMES[themeId] ?? THEMES[DEFAULT_THEME_ID];
   const isDark = theme.id === "editorial_slate";
-  const restoreStart = 232;
+  const restoreStart = Math.max(60, durationInFrames - 68);
 
   return (
     <EditorialStage
       theme={theme}
-      progress={frame / (durationInFrames - 1)}
-      sourceNote="数据来源：财政部 2021–2025 年财政收支情况 · 华泰证券测算"
+      progress={frame / Math.max(1, durationInFrames - 1)}
+      sourceNote={sourceNote}
     >
       {/* Pure de-duplicated layout: zero redundant prose headlines or subtitles */}
       <div
@@ -78,7 +91,7 @@ export const ProgressiveLedger: React.FC = () => {
           gap: 34,
         }}
       >
-        {ROWS.map((row) => {
+        {rows.map((row) => {
           const opacity = computeFocusOpacity(frame, row.enterFrame, row.blurFrame, restoreStart, 0.36, 18);
           const actW = computeActiveWeight(frame, row.enterFrame, row.blurFrame, 16);
           const endHighlight = interpolate(frame, [restoreStart, restoreStart + 18], [0, 1], {
