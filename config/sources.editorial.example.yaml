@@ -571,6 +571,152 @@ sources:
     enabled: false
 
   # === 7. 一手公开记录、国际组织与垂直专业社区线索席位（分层双轨 · 免 Docker 直连） ===
+  # --- 7A. 中文非媒体一手公开记录源（统计局/央行/证监会/发改委/金融监管总局，2026-12 实测 HTTP 200 免反爬直连） ---
+  - name: "国家统计局-最新发布直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.stats.gov.cn"
+    endpoint: "/sj/zxfb/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "国家统计局-数据解读直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.stats.gov.cn"
+    endpoint: "/sj/sjjd/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "中国人民银行-沟通交流直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.pbc.gov.cn"
+    endpoint: "/goutongjiaoliu/113456/113469/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "中国人民银行-条法司政策发布直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.pbc.gov.cn"
+    endpoint: "/tiaofasi/144941/3581332/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "中国证监会-要闻直连JSON"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.csrc.gov.cn"
+    endpoint: "/searchList/a1a078ee0bc54721ab6b148884c784a8?_isAgg=true&_isJson=true&_pageSize=18&_template=index&page=1"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "国家发改委-新闻发布直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.ndrc.gov.cn"
+    endpoint: "/xwdt/xwfb/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "国家发改委-通知公告直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.ndrc.gov.cn"
+    endpoint: "/xxgk/zcfb/tz/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "国家发改委-发改委令直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.ndrc.gov.cn"
+    endpoint: "/xxgk/zcfb/fzggwl/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "国家发改委-政策解读直连"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.ndrc.gov.cn"
+    endpoint: "/xxgk/jd/jd/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  - name: "金融监管总局-动态发布直连JSON"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.nfra.gov.cn"
+    endpoint: "/cn/static/data/DocInfo/SelectDocByItemIdAndChild/data_itemId=915,pageIndex=1,pageSize=18.json"
+    source_tier: "primary_record"
+    visual_compliance: "allow"
+    seat: "primary_vertical"
+    enabled: true
+
+  # --- 7B. 强反爬官方一手源（2026-12 实测 HTTP 403/412 WAF，严禁绕过反爬，仅登记为 toolbox/verify_only，默认关闭不污染每日采集池） ---
+  - name: "市场监管总局-总局新闻（WAF仅核验）"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.samr.gov.cn"
+    endpoint: "/xw/zj/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "verify_only"
+    seat: "primary_vertical"
+    enabled: false
+
+  - name: "国家税务总局-最新文件（WAF仅核验）"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.chinatax.gov.cn"
+    endpoint: "/chinatax/n810341/n810755/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "verify_only"
+    seat: "primary_vertical"
+    enabled: false
+
+  - name: "海关总署-总署公告（WAF仅核验）"
+    channel: "gov"
+    actor_level: "central_gov"
+    adapter: "html_list"
+    base_url: "https://www.customs.gov.cn"
+    endpoint: "/customs/302249/2480148/index.html"
+    source_tier: "primary_record"
+    visual_compliance: "verify_only"
+    seat: "primary_vertical"
+    enabled: false
+
+  # --- 7C. 国际组织公开记录与垂直专业社区 ---
   - name: "World Bank-新闻RSS"
     channel: "gov"
     actor_level: "central_gov"

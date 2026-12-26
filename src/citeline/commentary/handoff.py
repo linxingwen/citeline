@@ -258,6 +258,33 @@ def _compute_md_diff_summary(prev_lines: list[str], curr_lines: list[str]) -> st
     return "\n".join(diffs)
 
 
+def _clean_commentary_for_slop_lint(script_text: str) -> str:
+    """Extract narrative dialogue lines from a commentary Markdown script for AI-ism linting."""
+    from citeline.commentary.audio import strip_script_anchors
+
+    body = strip_script_anchors(_strip_references_section(script_text))
+    cleaned_lines: list[str] = []
+    for raw_ln in body.splitlines():
+        s = raw_ln.strip()
+        if not s or s.startswith(("#", ">", "---", "|", "<!--")):
+            continue
+        if "http://" in s or "https://" in s:
+            continue
+        s = re.sub(r"^\*{0,2}(?:大维|小夏)\*{0,2}[：:]\s*", "", s)
+        s = re.sub(r"\[\d+\]", "", s).replace("**", "").strip()
+        if s:
+            cleaned_lines.append(s)
+    return "\n".join(cleaned_lines)
+
+
+def lint_commentary_script_ai_slop(script_text: str) -> dict[str, Any]:
+    """Run the shared serious-news Chinese AI-ism Linter on a commentary script."""
+    from citeline.produce.script_eval import lint_chinese_ai_slop
+
+    cleaned = _clean_commentary_for_slop_lint(script_text)
+    return lint_chinese_ai_slop(cleaned, check_ending=True)
+
+
 def write_commentary_script_handoff(
     *,
     episode_dir: Path,
@@ -321,6 +348,9 @@ def write_commentary_script_handoff(
     watchwords, repl_keys = _load_pronunciation_meta(pron_yaml_path, ep_pron_p if ep_pron_p.is_file() else None)
     watch_table = _scan_watchwords_in_text(script_body, watchwords, replacement_keys=repl_keys)
     cliche_table = _scan_cross_episode_cliches(script_body, ep_dir, max_recent=3, max_items=10)
+    from citeline.produce.script_eval import format_ai_slop_markdown
+
+    ai_slop_md = format_ai_slop_markdown(lint_commentary_script_ai_slop(script_body))
     facts_count, facts_summary = _summarize_verified_facts(ep_dir)
 
     rendered = _render_template(
@@ -334,6 +364,7 @@ def write_commentary_script_handoff(
             "locked_items": locked_items,
             "pronunciation_watch_table": watch_table,
             "cross_episode_cliches": cliche_table,
+            "ai_slop_warnings": ai_slop_md,
             "facts_summary": facts_summary,
             "script_name": script_name,
             "script_body": script_body.strip(),

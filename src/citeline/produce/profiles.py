@@ -41,6 +41,8 @@ class ShowProfile(BaseModel):
     show_chapter_bar: bool = Field(default=True)
     enable_intro_chime: bool = Field(default=True)
     enable_page_turn_sfx: bool = Field(default=True)
+    enable_remotion_data_cards: bool = Field(default=False)
+    max_remotion_cards_per_episode: int = Field(default=2, ge=0, le=4)
     host_avatar_path: Optional[str] = Field(default=None)
 
     single_opening_template: str = Field(

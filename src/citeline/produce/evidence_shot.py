@@ -33,6 +33,7 @@ class EvidenceCardAsset(BaseModel):
     is_transparent: bool = False
     rendered_text: str = ""
     dom_audit: dict[str, Any] = Field(default_factory=dict)
+    motion_clip_path: Optional[str] = None
 
 
 def _load_card_dom_audit(png_path: Path) -> dict[str, Any]:
