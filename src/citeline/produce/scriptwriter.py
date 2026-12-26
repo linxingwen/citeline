@@ -3011,7 +3011,7 @@ def write_review_pack(
                 ref_idx += 1
                 tag = f"[{ref_idx}]"
                 tags.append(tag)
-                src = clean_media_source_name(item.source_name or "公开信源")
+                src = clean_media_source_name(item.source_name or "公开信源", source_url=item.url or "")
                 pub = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
                 used_set = used_chunks_by_item.setdefault(eid, set())
                 excerpt = _locate_source_excerpt(item.raw_text or "", text, hq, used_chunks=used_set)

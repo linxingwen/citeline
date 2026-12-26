@@ -137,7 +137,7 @@ def _collect_cited_sources(
                 chapter_id=cid,
                 chapter_label=chapter_labels.get(cid, cid),
                 item_id=item.item_id,
-                source_name=_clean_source_name(item.source_name),
+                source_name=_clean_source_name(item.source_name, source_url=item.url),
                 title=_derive_article_title(item, snap),
                 url=item.url,
                 published_date=item.published_at.strftime("%Y-%m-%d") if item.published_at else "",

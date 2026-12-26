@@ -1144,7 +1144,7 @@ def build_evidence_card_html(
 ) -> str:
     """Editorial newspaper-clipping HTML card (1320x660) — full header on first card, transparent floating card on continuations."""
     raw_source = item.source_name if item else "公开信源"
-    clean_source = clean_media_source_name(raw_source)
+    clean_source = clean_media_source_name(raw_source, source_url=(item.url if item else ""))
     source_name = html.escape(_to_simplified_zh(clean_source, enabled=normalize_to_simplified))
     pub_time = (
         item.published_at.strftime("%Y-%m-%d")
@@ -1430,7 +1430,7 @@ def build_clean_card_html(
 ) -> str:
     """Newspaper-style clean contextual card — full header on first card, transparent floating card on continuations."""
     raw_source = (item.source_name if item and item.source_name else source_name) or "公开信源"
-    clean_source = clean_media_source_name(raw_source)
+    clean_source = clean_media_source_name(raw_source, source_url=(item.url if item else ""), fallback_name=source_name)
     outlet_label = html.escape(_to_simplified_zh(clean_source, enabled=normalize_to_simplified))
     pub_time = (
         item.published_at.strftime("%Y-%m-%d")
@@ -1825,11 +1825,86 @@ def _render_highlight_card_pillow(
     )
 
 
-def clean_media_source_name(raw_source: str) -> str:
+_DOMAIN_SOURCE_MAP: tuple[tuple[str, str], ...] = (
+    ("nfra.gov.cn", "国家金融监督管理总局"),
+    ("court.gov.cn", "最高人民法院"),
+    ("spp.gov.cn", "最高人民检察院"),
+    ("pbc.gov.cn", "中国人民银行"),
+    ("csrc.gov.cn", "中国证监会"),
+    ("stats.gov.cn", "国家统计局"),
+    ("ndrc.gov.cn", "国家发改委"),
+    ("mof.gov.cn", "财政部"),
+    ("miit.gov.cn", "工信部"),
+    ("ccdi.gov.cn", "中央纪委国家监委"),
+    ("nhsa.gov.cn", "国家医保局"),
+    ("nmpa.gov.cn", "国家药监局"),
+    ("samr.gov.cn", "市场监管总局"),
+    ("chinatax.gov.cn", "国家税务总局"),
+    ("customs.gov.cn", "海关总署"),
+    ("gov.cn", "中国政府网"),
+    ("thepaper.cn", "澎湃新闻"),
+    ("yicai.com", "第一财经"),
+    ("caixin.com", "财新"),
+    ("jiemian.com", "界面新闻"),
+    ("bjnews.com.cn", "新京报"),
+    ("chinanews.com.cn", "中国新闻网"),
+    ("zaobao.com", "联合早报"),
+    ("xinhuanet.com", "新华社"),
+    ("news.cn", "新华社"),
+    ("people.com.cn", "人民网"),
+    ("cctv.com", "央视新闻"),
+    ("36kr.com", "36氪"),
+    ("sina.com.cn", "新浪新闻"),
+    ("qq.com", "腾讯新闻"),
+    ("163.com", "网易新闻"),
+    ("worldbank.org", "World Bank"),
+    ("sec.gov", "SEC EDGAR"),
+    ("imf.org", "IMF"),
+)
+
+
+def resolve_source_name_from_url(url: str) -> str:
+    """Resolve a human-readable institution or media name from a source URL."""
+    from urllib.parse import urlparse
+
+    raw_u = (url or "").strip()
+    if not raw_u:
+        return ""
+    host = (urlparse(raw_u).hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    for suffix, label in _DOMAIN_SOURCE_MAP:
+        if host == suffix or host.endswith(f".{suffix}"):
+            return label
+    return host
+
+
+def clean_media_source_name(
+    raw_source: str,
+    *,
+    source_url: str = "",
+    fallback_name: str = "",
+) -> str:
     """Normalize internal feed/crawler names into clean public media or institution names."""
     s = (raw_source or "").strip()
     if not s:
-        return "公开信源"
+        resolved = resolve_source_name_from_url(source_url)
+        return resolved or "公开信源"
+
+    # 0. Never expose internal AgentReach-* transport labels as media/institution names
+    if re.match(r"^AgentReach(?:[-_:：/].*)?$", s, flags=re.IGNORECASE):
+        resolved = resolve_source_name_from_url(source_url)
+        if resolved:
+            return resolved
+        fb = (fallback_name or "").strip()
+        if fb and not re.match(r"^AgentReach(?:[-_:：/].*)?$", fb, flags=re.IGNORECASE):
+            return clean_media_source_name(fb)
+        stripped = re.sub(r"^AgentReach\s*[-_:：/]\s*", "", s, flags=re.IGNORECASE).strip()
+        if stripped.lower() in ("", "web", "rss", "feed", "html"):
+            return "公开信源"
+        return stripped
 
     # 1. Strip internal crawler / aggregator prefixes
     s = re.sub(
@@ -1886,7 +1961,7 @@ def clean_media_source_name(raw_source: str) -> str:
 def _format_source_footer(item: Optional[UnifiedItem], source_name: str = "") -> str:
     """Format a clean bottom-right attribution string like '信源：澎湃新闻 · 2026-12-05'."""
     raw_source = (item.source_name if item and item.source_name else source_name) or "公开信源"
-    clean_source = clean_media_source_name(raw_source)
+    clean_source = clean_media_source_name(raw_source, source_url=(item.url if item else ""), fallback_name=source_name)
     pub_time = (
         item.published_at.strftime("%Y-%m-%d")
         if (item and item.published_at)
@@ -2884,7 +2959,7 @@ def capture_evidence_cards(
                                 _save_clean_photo_from_data_uri(data_uri, out_dir / f"{p_key}_clean.png")
                                 photo_html = build_photo_card_html(
                                     data_uri,
-                                    source_name,
+                                    clean_media_source_name(source_name, source_url=url),
                                     pub_str,
                                     headline=p_headline,
                                     topic_label=p_label,

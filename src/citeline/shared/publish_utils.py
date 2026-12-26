@@ -25,11 +25,11 @@ TAG_STOPWORDS: frozenset[str] = frozenset(
 )
 
 
-def clean_source_name(name: str) -> str:
+def clean_source_name(name: str, *, source_url: str = "") -> str:
     """Normalize media source name and strip noisy `-全文` / `(全文)` suffixes."""
     from citeline.produce.evidence_shot import clean_media_source_name
 
-    cleaned = clean_media_source_name(name)
+    cleaned = clean_media_source_name(name, source_url=source_url)
     cleaned = re.sub(r"[-_（(]全文[)）]?$", "", cleaned).strip()
     return cleaned or "公开信源"
 
