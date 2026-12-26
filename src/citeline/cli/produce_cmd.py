@@ -811,6 +811,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             raise_on_critical=True,
         )
         manifest["visual_audit"] = visual_audit
+        manifest["wpm_audit"] = wpm_audit
         print(
             f"[produce] (3/5) 视觉防呆门禁：passed={visual_audit['passed']} | "
             f"跨章串卡={len(visual_audit['cross_chapter_violations'])} | "
@@ -858,6 +859,17 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             hl2 = (args.cover_line2 or "").strip() or (
                 make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
             )
+            if not (args.cover_line1 or "").strip():
+                from citeline.produce.cover import resolve_auto_cover_headlines
+
+                hl1, hl2 = resolve_auto_cover_headlines(
+                    list(script.chapters),
+                    manifest.get("sentences") or [],
+                    assets,
+                    out_dir / "evidence_cards",
+                    fallback_hl1=hl1,
+                    fallback_hl2=hl2,
+                )
             first_bg, cover_bg_warning = select_cover_background(
                 hl1,
                 chapters=list(script.chapters),

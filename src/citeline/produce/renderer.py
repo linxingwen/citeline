@@ -62,6 +62,12 @@ def _stabilize_shot_dwell_times(
             if str(out[k].get("claim_id") or "").strip()
         }
 
+    def _bigram_set(text: str) -> set[str]:
+        cleaned = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", text or "")
+        if len(cleaned) < 2:
+            return {cleaned} if cleaned else set()
+        return {cleaned[k : k + 2] for k in range(len(cleaned) - 1)}
+
     def _can_absorb_into_target(
         src_start: int,
         src_end: int,
@@ -75,7 +81,33 @@ def _stabilize_shot_dwell_times(
         if _is_redline_run(tgt_ak, tgt_st):
             src_claims = _run_claim_ids(src_start, src_end)
             tgt_claims = _run_claim_ids(tgt_start, tgt_end)
-            return bool(src_claims and tgt_claims and (src_claims & tgt_claims))
+            if not (src_claims and tgt_claims and (src_claims & tgt_claims)):
+                return False
+            # Class-C guard: never absorb a preceding context_clean short run forward into a
+            # later redline card unless it belongs to the same evidence_item_id AND matches its quote.
+            src_is_clean = any(str(out[k].get("shot_type") or "") == "context_clean" for k in range(src_start, src_end + 1))
+            if src_is_clean and tgt_start > src_end:
+                src_iids = {
+                    str(out[k].get("evidence_item_id") or "").strip()
+                    for k in range(src_start, src_end + 1)
+                    if str(out[k].get("evidence_item_id") or "").strip()
+                }
+                tgt_iids = {
+                    str(out[k].get("evidence_item_id") or "").strip()
+                    for k in range(tgt_start, tgt_end + 1)
+                    if str(out[k].get("evidence_item_id") or "").strip()
+                }
+                if not (src_iids and tgt_iids and (src_iids & tgt_iids)):
+                    return False
+                hq_text = "".join(str(out[k].get("highlight_quote") or "") for k in range(tgt_start, tgt_end + 1)).strip()
+                if hq_text:
+                    src_txt = "".join(str(out[k].get("text") or "") for k in range(src_start, src_end + 1))
+                    src_bg = _bigram_set(src_txt)
+                    hq_bg = _bigram_set(hq_text)
+                    ov = len(src_bg & hq_bg) / max(1, min(len(src_bg), len(hq_bg)))
+                    if ov < 0.15:
+                        return False
+            return True
         return True
 
     def _clean_key_for_run(start_i: int, end_i: int) -> Optional[str]:

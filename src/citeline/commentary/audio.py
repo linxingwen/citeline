@@ -946,6 +946,9 @@ def produce_commentary_audio(
     align_backend: str = "auto",
     external_audio_path: Path | None = None,
     skip_approval_check: bool = False,
+    enable_asr_audit: bool = False,
+    asr_auditor: Any = None,
+    asr_model_size: str = "base",
 ) -> dict[str, Any]:
     """Run end-to-end dual-host commentary TTS (or human-audio relay), RMS normalization,
     stitching, forced/Whisper alignment, and strict single-line subtitle manifest rebuild.
@@ -1057,6 +1060,7 @@ def produce_commentary_audio(
         from citeline.produce.audio_audit import detect_audio_dropout
 
         audio_audit_items: list[dict[str, Any]] = []
+        asr_anomalies: list[dict[str, Any]] = []
         for idx, it in enumerate(items):
             seg = wav_map[it["id"]]["wave"]
             dur = len(seg) / sr
@@ -1076,20 +1080,52 @@ def produce_commentary_audio(
                 cps < float(aud_cfg.get("min_cps_guard", 2.1))
                 or cps > float(aud_cfg.get("max_cps_guard", 8.5))
             )
+            asr_res: dict[str, Any] | None = None
+            if enable_asr_audit or asr_auditor is not None:
+                try:
+                    wav_path = wav_map[it["id"]].get("path")
+                    if wav_path is None:
+                        tmp_wav = out_dir / "_asr_tmp.wav"
+                        write_wav_mono(tmp_wav, sr, seg)
+                        cand_wav = tmp_wav
+                    else:
+                        cand_wav = Path(wav_path)
+                    if asr_auditor is not None:
+                        asr_res = asr_auditor(cand_wav, it["pron"])
+                    else:
+                        from citeline.produce.audio_audit import audit_utterance_asr_pinyin
+
+                        asr_res = audit_utterance_asr_pinyin(cand_wav, it["pron"], model_size=asr_model_size)
+                    if asr_res and asr_res.get("flagged"):
+                        asr_anomalies.append(
+                            {
+                                "key": it["id"],
+                                "speaker": it["speaker"],
+                                "speaker_cn": it["speaker_cn"],
+                                "text": it["display"][:60],
+                                "full_sentence": it["display"],
+                                "a": a,
+                                "b": b,
+                                "asr": asr_res,
+                            }
+                        )
+                except Exception:
+                    asr_res = None
             if drop.get("flagged") or cps_bad:
-                audio_audit_items.append(
-                    {
-                        "key": it["id"],
-                        "speaker": it["speaker"],
-                        "speaker_cn": it["speaker_cn"],
-                        "text": it["display"][:60],
-                        "full_sentence": it["display"],
-                        "cps": cps,
-                        "dropout": drop,
-                        "a": a,
-                        "b": b,
-                    }
-                )
+                entry_item: dict[str, Any] = {
+                    "key": it["id"],
+                    "speaker": it["speaker"],
+                    "speaker_cn": it["speaker_cn"],
+                    "text": it["display"][:60],
+                    "full_sentence": it["display"],
+                    "cps": cps,
+                    "dropout": drop,
+                    "a": a,
+                    "b": b,
+                }
+                if asr_res is not None:
+                    entry_item["asr"] = asr_res
+                audio_audit_items.append(entry_item)
 
             pause = (
                 float(aud_cfg["pause_sentence_sec"])
@@ -1153,7 +1189,9 @@ def produce_commentary_audio(
                 json.dumps(
                     {
                         "flagged_count": len(audio_audit_items),
+                        "asr_flagged_count": len(asr_anomalies),
                         "items": audio_audit_items,
+                        "asr_anomalies": asr_anomalies,
                         "prosody_splits": [],
                     },
                     ensure_ascii=False,
@@ -1201,11 +1239,13 @@ def produce_commentary_audio(
             manifest["whisper_align_stats"] = err_stats
             manifest["align_stats"] = err_stats
 
-    # Global onset lead for sentence-start clauses so the first spoken word never beats the subtitle
+    # Global onset lead: when forced alignment succeeded, idx >= 1 group starts ALREADY received
+    # lead_sec inside align_manifest_subtitles; only apply lead_sec to idx == 0 to avoid double-shifting.
+    aligned_ok = bool((manifest.get("align_stats") or {}).get("aligned"))
     sents = manifest["sentences"]
     for idx, s in enumerate(sents):
         is_group_start = (idx == 0) or (sents[idx - 1]["tts_group"] != s["tts_group"])
-        if is_group_start and lead_sec > 0:
+        if is_group_start and lead_sec > 0 and (not aligned_ok or idx == 0):
             min_allowed = 0.0 if idx == 0 else sents[idx - 1]["b"] + 0.02
             s["a"] = round(max(min_allowed, s["a"] - lead_sec), 3)
 

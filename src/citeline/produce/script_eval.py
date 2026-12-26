@@ -755,18 +755,20 @@ def _eval_narrative_structure(
             issues.append(msg)
 
         # 2. Closing / response / takeaway beat check
-        last_block_text = "，".join(x.display_text for x in blocks[-1][1])
-        has_closing = bool(_CLOSING_BEAT_RE.search(last_block_text))
-        if not has_closing and brief is not None and brief.closing_synthesis:
-            # Check if closing_synthesis text was emitted near end
-            tail_text = "，".join(ln.display_text for ln in t_lines[-4:])
-            if _bigram_overlap(tail_text, brief.closing_synthesis) >= 0.30:
-                has_closing = True
-        if not has_closing:
-            t_score -= 3.5
-            msg = f"[{title[:14]}] 结尾缺少回应、影响或收束落点，呈数据/事实悬空结束"
-            t_issues.append(msg)
-            issues.append(msg)
+        #    In strict_editorial mode (《引线简报》), stopping cleanly on a hard fact/quote is
+        #    preferred and intentionally NOT penalized (prevents stiff AI-authored takeaway lines).
+        if not strict_editorial:
+            last_block_text = "，".join(x.display_text for x in blocks[-1][1])
+            has_closing = bool(_CLOSING_BEAT_RE.search(last_block_text))
+            if not has_closing and brief is not None and brief.closing_synthesis:
+                tail_text = "，".join(ln.display_text for ln in t_lines[-4:])
+                if _bigram_overlap(tail_text, brief.closing_synthesis) >= 0.30:
+                    has_closing = True
+            if not has_closing:
+                t_score -= 3.5
+                msg = f"[{title[:14]}] 结尾缺少回应、影响或收束落点，呈数据/事实悬空结束"
+                t_issues.append(msg)
+                issues.append(msg)
 
         # 2b. Hollow macro-elevation ending redline
         full_topic_text = "，".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))

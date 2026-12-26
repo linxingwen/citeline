@@ -224,6 +224,22 @@ def _download_verified_photo_data_uri(
         return None
 
 
+def _save_clean_photo_from_data_uri(data_uri: str, out_path: Path) -> bool:
+    """Persist the caption-free raw photo decoded from a data URI for clean cover backgrounds."""
+    if not data_uri or not data_uri.startswith("data:") or "," not in data_uri:
+        return False
+    try:
+        _, b64_payload = data_uri.split(",", 1)
+        raw = base64.b64decode(b64_payload)
+        if len(raw) < 512:
+            return False
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(raw)
+        return True
+    except Exception:
+        return False
+
+
 def _resolve_archive_photo_data_uri(item: Optional[UnifiedItem]) -> Optional[str]:
     """Resolve a clean non-stock lead photo from item.media_refs (local file or HTTP URL)."""
     if item is None:
@@ -2820,6 +2836,7 @@ def capture_evidence_cards(
                 p_headline, p_label = photo_meta_by_item.get(item_id, ("", ""))
                 data_uri = _resolve_archive_photo_data_uri(item)
                 if data_uri:
+                    _save_clean_photo_from_data_uri(data_uri, out_dir / f"{p_key}_clean.png")
                     photo_html = build_photo_card_html(
                         data_uri,
                         source_name,
@@ -2857,6 +2874,7 @@ def capture_evidence_cards(
                             photo_url = live_page.evaluate(_extract_lead_photo_url_script())
                             data_uri = _download_verified_photo_data_uri(photo_url, url, timeout=6.0)
                             if data_uri:
+                                _save_clean_photo_from_data_uri(data_uri, out_dir / f"{p_key}_clean.png")
                                 photo_html = build_photo_card_html(
                                     data_uri,
                                     source_name,
