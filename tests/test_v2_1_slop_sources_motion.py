@@ -679,3 +679,352 @@ def _png_bytes(w: int, h: int, rgb: tuple[int, int, int]) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (w, h), rgb).save(buf, format="PNG")
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# 4. v2.1 Engineering Tail Cleanup Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_script_eval_rejoins_short_subtitle_lines_before_cv_check() -> None:
+    # 6 short display subtitle lines of nearly identical length (13-14 chars),
+    # which actually form 3 varied semantic sentences (8 chars, 34 chars, 18 chars).
+    script = VideoScript(
+        topic_id="ep_cv_rejoin",
+        title="测试简报 2026年12月26日",
+        chapters=[ChapterSpec(chapter_id="ep_t1", label="新规发布详情", title="多用途预付卡新规正式发布")],
+        lines=[
+            ScriptLine(
+                line_id=1,
+                chapter_id="ep_t1",
+                display_text="欢迎收看本期引线简报。",
+                spoken_text="欢迎收看本期引线简报。",
+                shot_type="host_center",
+            ),
+            ScriptLine(
+                line_id=2,
+                chapter_id="ep_t1",
+                claim_id="c1",
+                display_text="央行出台预付卡新规。",
+                spoken_text="央行出台预付卡新规。",
+                shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=3,
+                chapter_id="ep_t1",
+                claim_id="c1",
+                display_text="新规明确要求发卡机构将客户",
+                spoken_text="新规明确要求发卡机构将客户",
+                shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=4,
+                chapter_id="ep_t1",
+                claim_id="c1",
+                display_text="备付金全部存入指定银行专户",
+                spoken_text="备付金全部存入指定银行专户",
+                shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=5,
+                chapter_id="ep_t1",
+                claim_id="c1",
+                display_text="并按月披露资金托管余额。",
+                spoken_text="并按月披露资金托管余额。",
+                shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=6,
+                chapter_id="ep_t1",
+                claim_id="c2",
+                display_text="该规则将于2027年正式生效",
+                spoken_text="该规则将于2027年正式生效",
+                shot_type="context_clean",
+            ),
+            ScriptLine(
+                line_id=7,
+                chapter_id="ep_t1",
+                claim_id="c2",
+                display_text="并设置六个月过渡期。",
+                spoken_text="并设置六个月过渡期。",
+                shot_type="context_clean",
+            ),
+        ],
+    )
+    rep = evaluate_episode_script(script, briefs=[])
+    assert not any("句长方差过低" in w for w in rep.ai_slop_warnings)
+
+
+def test_http_adapters_gbk_json_worldbank_docs_and_sec_ua(monkeypatch) -> None:
+    import httpx
+    from citeline.collect.http_adapters import _BaseHttpAdapter
+
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+
+    # 1. GBK-encoded JSON payload parsed via decoded text
+    gbk_body = json.dumps(
+        {
+            "data": [
+                {
+                    "title": "金融监管总局发布行政复议新规实施细则",
+                    "url": "https://www.nfra.gov.cn/a.html",
+                    "publishDate": "2026-12-26",
+                    "summary": "中文摘要测试内容。",
+                }
+            ]
+        },
+        ensure_ascii=False,
+    ).encode("gb18030")
+
+    class _FakeResp:
+        url = httpx.URL("https://www.nfra.gov.cn/list.json")
+        headers = {"content-type": "application/json; charset=gbk"}
+        content = gbk_body
+        text = gbk_body.decode("latin1")
+
+        def json(self):
+            raise ValueError("resp.json() must not be called on GBK body")
+
+    ad_gbk = DirectListAdapter(
+        name="GBK测试",
+        base_url="https://www.nfra.gov.cn",
+        endpoint="/list.json",
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+    )
+    monkeypatch.setattr(ad_gbk, "_get", lambda: _FakeResp())
+    gbk_items = ad_gbk.fetch()
+    assert len(gbk_items) == 1
+    assert "行政复议新规" in gbk_items[0].raw_text
+
+    # 2. World Bank API v2 dict-of-dicts documents payload
+    wb_ad = DirectListAdapter(
+        name="World Bank-新闻API直连JSON",
+        base_url="https://search.worldbank.org",
+        endpoint="/api/v2/news?format=json",
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+    )
+    wb_payload = {
+        "rows": 1,
+        "documents": {
+            "doc_1": {
+                "id": "doc_1",
+                "display_title": {"cdata!": "World Bank Releases Global Economic Prospects Report"},
+                "url": "https://www.worldbank.org/en/news/press-release/2026/12/26/gep",
+                "lnchdt": "2026-12-26T00:00:00Z",
+                "descr": {"cdata!": "Global growth forecast updated for 2027."},
+            }
+        },
+    }
+    wb_items = wb_ad._parse_json_list(wb_payload, "https://search.worldbank.org/api/v2/news?format=json", now)
+    assert len(wb_items) == 1
+    assert wb_items[0].url == "https://www.worldbank.org/en/news/press-release/2026/12/26/gep"
+    assert "Global Economic Prospects" in wb_items[0].raw_text
+    assert wb_items[0].published_at.strftime("%Y-%m-%d") == "2026-12-26"
+
+    # 3. SEC EDGAR compliant User-Agent header sent only for sec.gov
+    captured_headers: list[Any] = []
+
+    class _FakeClient:
+        def __init__(self, **kw) -> None:
+            captured_headers.append(kw.get("headers"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            pass
+
+        def get(self, url: str):
+            req = httpx.Request("GET", url)
+            return httpx.Response(200, request=req, text="<feed/>")
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    _BaseHttpAdapter(
+        name="SEC",
+        base_url="https://www.sec.gov",
+        endpoint="/cgi-bin/browse-edgar?output=atom",
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+    )._get()
+    assert captured_headers[-1] and "CitelineResearch/" in captured_headers[-1]["User-Agent"]
+
+    _BaseHttpAdapter(
+        name="Other",
+        base_url="https://www.stats.gov.cn",
+        endpoint="/sj/zxfb/index.html",
+        channel=Channel.GOV,
+        actor_level=ActorLevel.CENTRAL_GOV,
+    )._get()
+    assert captured_headers[-1] is None
+
+    # 4. Editorial sources YAML reflects WB API, SEC Atom, and IMF verify_only
+    repo_root = Path(__file__).resolve().parents[1]
+    sources = load_sources_config(repo_root / "config/sources.editorial.example.yaml")
+    by_name = {s.name: s for s in sources}
+    assert by_name["World Bank-新闻API直连JSON"].enabled is True
+    assert by_name["SEC EDGAR-最新公告Atom"].enabled is True
+    assert by_name["IMF-新闻（Akamai WAF仅核验）"].enabled is False
+    assert by_name["IMF-新闻（Akamai WAF仅核验）"].visual_compliance == "verify_only"
+
+
+def test_renderer_outgoing_transition_preserves_last_motion_frame(tmp_path: Path, monkeypatch) -> None:
+    import citeline.produce.renderer as rend_mod
+
+    w, h = 640, 360
+    cx, cy, cw, ch = _card_slot_rect("reference_paper", width=w, height=h)
+    base_rgb = (232, 223, 211)
+    clip_rgb = (124, 92, 250)
+    to_rgb = (20, 180, 120)
+    base_from = np.full((h, w, 3), base_rgb, dtype=np.uint8)
+    base_to = np.full((h, w, 3), to_rgb, dtype=np.uint8)
+    raw_clip_bytes = np.full((ch, cw, 3), clip_rgb, dtype=np.uint8).tobytes()
+
+    clip_file = tmp_path / "m1.mp4"
+    clip_file.write_bytes(b"\x00\x00\x00\x20ftypisom" + b"M" * 2048)
+
+    png_from = tmp_path / "from.png"
+    png_to = tmp_path / "to.png"
+    Image.fromarray(base_from).save(png_from)
+    Image.fromarray(base_to).save(png_to)
+
+    manifest: dict[str, Any] = {
+        "topic_id": "t_tr_out",
+        "title": "切出过渡测试",
+        "visual_theme": "reference_paper",
+        "show_chapter_bar": True,
+        "duration": 0.6,
+        "chapters": [
+            {"chapter_id": "ch1", "label": "章节一", "title": "动效章节"},
+            {"chapter_id": "ch2", "label": "章节二", "title": "静态章节"},
+        ],
+        "sentences": [
+            {
+                "i": 0,
+                "text": "第一句动效。",
+                "a": 0.0,
+                "b": 0.3,
+                "chapter_id": "ch1",
+                "asset_key": "k_motion",
+                "shot_type": "editorial_clipping",
+            },
+            {
+                "i": 1,
+                "text": "第二句静态。",
+                "a": 0.3,
+                "b": 0.6,
+                "chapter_id": "ch2",
+                "asset_key": "k_static",
+                "shot_type": "context_clean",
+            },
+        ],
+        "images": {"k_motion": png_from.as_uri(), "k_static": png_to.as_uri()},
+        "motion_clips": {"k_motion": str(clip_file)},
+    }
+
+    png_from_bytes = _png_bytes(w, h, base_rgb)
+    png_to_bytes = _png_bytes(w, h, to_rgb)
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self._idx = 0
+
+        def set_content(self, *a, **kw) -> None:
+            pass
+
+        def wait_for_function(self, *a, **kw) -> None:
+            pass
+
+        def evaluate(self, js, args) -> None:
+            self._idx = args[0]
+
+        def screenshot(self, **kw) -> bytes:
+            return png_from_bytes if self._idx == 0 else png_to_bytes
+
+    class _FakeBrowser:
+        def new_page(self, **kw) -> _FakePage:
+            return _FakePage()
+
+        def close(self) -> None:
+            pass
+
+    class _FakePW:
+        def __enter__(self):
+            self.chromium = types.SimpleNamespace(launch=lambda **kw: _FakeBrowser())
+            return self
+
+        def __exit__(self, *a) -> None:
+            pass
+
+    fake_sync_api = types.ModuleType("playwright.sync_api")
+    fake_sync_api.sync_playwright = lambda: _FakePW()  # type: ignore[attr-defined]
+    fake_pw_pkg = types.ModuleType("playwright")
+    fake_pw_pkg.sync_api = fake_sync_api  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", fake_pw_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+    monkeypatch.setattr(rend_mod, "_detect_video_encoder", lambda: ["-c:v", "libx264"])
+
+    captured_from_pixels: list[tuple[int, int, int]] = []
+    orig_blend_crossfade = rend_mod._blend_crossfade
+    orig_blend_page_turn = rend_mod._blend_page_turn
+
+    def _spy_crossfade(a, b, prog, **kw):
+        captured_from_pixels.append(tuple(int(v) for v in a[cy + 5, cx + 5]))
+        return orig_blend_crossfade(a, b, prog, **kw)
+
+    def _spy_page_turn(a, b, prog, **kw):
+        captured_from_pixels.append(tuple(int(v) for v in a[cy + 5, cx + 5]))
+        return orig_blend_page_turn(a, b, prog, **kw)
+
+    monkeypatch.setattr(rend_mod, "_blend_crossfade", _spy_crossfade)
+    monkeypatch.setattr(rend_mod, "_blend_page_turn", _spy_page_turn)
+
+    class _FakeDecOut:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._done = False
+
+        def read(self, n: int) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return self._payload[:n]
+
+        def close(self) -> None:
+            pass
+
+    class _FakeEncIn:
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def close(self) -> None:
+            pass
+
+    class _FakePopen:
+        def __init__(self, cmd, *a, **kw) -> None:
+            if "pipe:1" in cmd:
+                self.stdout = _FakeDecOut(raw_clip_bytes)
+                self.stdin = None
+            else:
+                self.stdin = _FakeEncIn()
+                self.stdout = None
+
+        def poll(self):
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    audio = tmp_path / "vo.wav"
+    audio.write_bytes(b"RIFF")
+    render_video(manifest, tmp_path / "out_tr.mp4", audio, fps=10, width=w, height=h)
+    assert captured_from_pixels, "Expected outgoing transition to invoke blend"
+    assert all(px == clip_rgb for px in captured_from_pixels)

@@ -717,27 +717,28 @@ sources:
     enabled: false
 
   # --- 7C. 国际组织公开记录与垂直专业社区 ---
-  - name: "World Bank-新闻RSS"
+  - name: "World Bank-新闻API直连JSON"
     channel: "gov"
     actor_level: "central_gov"
-    adapter: "rss"
-    base_url: "https://www.worldbank.org"
-    endpoint: "/en/news/rss"
+    adapter: "html_list"
+    base_url: "https://search.worldbank.org"
+    endpoint: "/api/v2/news?format=json&rows=15&fl=id,display_title,url,lnchdt,descr"
     source_tier: "primary_record"
     visual_compliance: "allow"
     seat: "primary_vertical"
     enabled: true
 
-  - name: "IMF-新闻RSS"
+  # 2026-12 实测 HTTP 403 Akamai WAF，严禁绕过反爬，仅登记为 verify_only 默认关闭
+  - name: "IMF-新闻（Akamai WAF仅核验）"
     channel: "gov"
     actor_level: "central_gov"
     adapter: "rss"
     base_url: "https://www.imf.org"
     endpoint: "/en/News/RSS"
     source_tier: "primary_record"
-    visual_compliance: "allow"
+    visual_compliance: "verify_only"
     seat: "primary_vertical"
-    enabled: true
+    enabled: false
 
   - name: "SEC EDGAR-最新公告Atom"
     channel: "gov"

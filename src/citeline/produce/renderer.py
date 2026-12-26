@@ -1770,9 +1770,11 @@ def render_video(
     )
     active_motion_key: Optional[str] = None
     active_motion_decoder: Optional[_CardMotionClipDecoder] = None
+    last_motion_key: Optional[str] = None
+    last_motion_frame: Any = None
 
     def _motion_frame_for_state(st_key: tuple[int, bool]) -> Any:
-        nonlocal active_motion_key, active_motion_decoder
+        nonlocal active_motion_key, active_motion_decoder, last_motion_key, last_motion_frame
         s_idx = st_key[0]
         if not motion_clips or s_idx < 0 or s_idx >= len(sentences):
             if active_motion_decoder is not None:
@@ -1805,7 +1807,20 @@ def render_video(
                 height=card_h,
                 fps=fps,
             )
-        return active_motion_decoder.read_frame()
+        frame_out = active_motion_decoder.read_frame()
+        if frame_out is not None:
+            last_motion_key = ak
+            last_motion_frame = frame_out
+        return frame_out
+
+    def _state_asset_key(st_key: tuple[int, bool]) -> str:
+        s_idx = st_key[0]
+        if s_idx < 0 or s_idx >= len(sentences):
+            return ""
+        s_obj = sentences[s_idx]
+        if str(s_obj.get("shot_type") or "") == "host_center":
+            return ""
+        return str(s_obj.get("asset_key") or "")
 
     def _composite_card_motion(base_arr: Any, clip_frame: Any) -> Any:
         out_arr = base_arr.copy()
@@ -1826,14 +1841,17 @@ def render_video(
                 tr = transitions.get(frame_idx)
                 if tr is not None:
                     kind, from_k, to_k, prog = tr
+                    from_base = base_cache[from_k]
+                    if last_motion_frame is not None and _state_asset_key(from_k) == last_motion_key:
+                        from_base = _composite_card_motion(from_base, last_motion_frame)
                     to_base = base_cache[to_k]
                     mc_frame = _motion_frame_for_state(to_k)
                     if mc_frame is not None:
                         to_base = _composite_card_motion(to_base, mc_frame)
                     if kind == "page_turn":
-                        arr = _blend_page_turn(base_cache[from_k], to_base, prog, bar_y=bar_y if show_chapter_bar else height)
+                        arr = _blend_page_turn(from_base, to_base, prog, bar_y=bar_y if show_chapter_bar else height)
                     else:
-                        arr = _blend_crossfade(base_cache[from_k], to_base, prog, bar_y=bar_y if show_chapter_bar else height)
+                        arr = _blend_crossfade(from_base, to_base, prog, bar_y=bar_y if show_chapter_bar else height)
                     is_ephemeral = True
                 else:
                     mc_frame = _motion_frame_for_state(state_key)

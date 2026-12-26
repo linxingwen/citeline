@@ -2188,10 +2188,14 @@ def evaluate_episode_script(
         ]
         if not content_lines:
             continue
-        all_narrative_sents.extend(content_lines)
+        joined_topic = "".join(content_lines)
+        semantic_topic_sents = [
+            s.strip() for s in _SLOP_SENT_SPLIT_RE.split(joined_topic) if s.strip()
+        ]
+        all_narrative_sents.extend(semantic_topic_sents)
         topic_lint = lint_chinese_ai_slop(
             "\n".join(content_lines),
-            sentences=content_lines,
+            sentences=semantic_topic_sents,
             context_label=title[:14],
             check_ending=True,
         )
