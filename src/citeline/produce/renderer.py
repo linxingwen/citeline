@@ -540,7 +540,15 @@ def build_render_manifest(
         else:
             image_map["__host_avatar__"] = host_avatar_path.as_uri()
 
-    return {
+    motion_clips: dict[str, str] = {}
+    for key, asset in assets.items():
+        mc_raw = getattr(asset, "motion_clip_path", None)
+        if mc_raw:
+            mc_p = Path(str(mc_raw))
+            if mc_p.is_file() and mc_p.stat().st_size > 1024:
+                motion_clips[key] = str(mc_p)
+
+    manifest_out: dict[str, Any] = {
         "topic_id": script.topic_id,
         "title": script.title,
         "show_name": prof.show_name,
@@ -556,6 +564,9 @@ def build_render_manifest(
         "images": image_map,
         "transparent_cards": sorted(set(transparent_cards)),
     }
+    if motion_clips:
+        manifest_out["motion_clips"] = motion_clips
+    return manifest_out
 
 
 _AUDIT_DUP_LEAD_RE = re.compile(r"(?:^|(?<=[\n。！？]))([^\n。！？]{8,140}[。！？])\s*\1")
@@ -1513,6 +1524,116 @@ def _blend_crossfade(
     return out
 
 
+def _card_slot_rect(visual_theme: str, width: int = 1920, height: int = 1080) -> tuple[int, int, int, int]:
+    """Return `(x, y, w, h)` of the evidence/data card frame matching `drawEvidenceCard`."""
+    if visual_theme == "deep_dive_night":
+        bx, by, bw, bh = 130, 68, 1660, 796
+    else:
+        bx, by, bw, bh = 96, 148, 1320, 660
+    if width == 1920 and height == 1080:
+        return (bx, by, bw, bh)
+    sx, sy = width / 1920.0, height / 1080.0
+    x = int(round(bx * sx))
+    y = int(round(by * sy))
+    w = max(2, int(round(bw * sx)))
+    h = max(2, int(round(bh * sy)))
+    return (x, y, min(w, width - x), min(h, height - y))
+
+
+class _CardMotionClipDecoder:
+    """Streaming FFmpeg rawvideo decoder for card-slot Remotion MP4 clips (O(1) RAM, safe fallback)."""
+
+    def __init__(
+        self,
+        clip_path: Path,
+        *,
+        width: int,
+        height: int,
+        fps: int = 30,
+        pad_color: str = "#171522",
+    ) -> None:
+        self.clip_path = Path(clip_path)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = int(fps)
+        self.pad_color = pad_color
+        self._frame_bytes = self.width * self.height * 3
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._last_frame: Any = None
+        self._eof = False
+
+    def _start(self) -> None:
+        if self._proc is not None or self._eof:
+            return
+        if not self.clip_path.is_file() or self.clip_path.stat().st_size <= 0:
+            self._eof = True
+            return
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(self.clip_path),
+            "-vf",
+            (
+                f"fps={self.fps},"
+                f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+                f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color={self.pad_color}"
+            ),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except Exception:
+            self._eof = True
+            self._proc = None
+
+    def read_frame(self) -> Any:
+        import numpy as np
+
+        if self._eof:
+            return self._last_frame
+        self._start()
+        if self._proc is None or self._proc.stdout is None:
+            self._eof = True
+            return self._last_frame
+        try:
+            chunk = self._proc.stdout.read(self._frame_bytes)
+        except Exception:
+            chunk = b""
+        if len(chunk) < self._frame_bytes:
+            self._eof = True
+            self.close()
+            return self._last_frame
+        self._last_frame = np.frombuffer(chunk, dtype=np.uint8).reshape((self.height, self.width, 3)).copy()
+        return self._last_frame
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
 def render_video(
     manifest: dict[str, Any],
     out_mp4: Path,
@@ -1634,6 +1755,63 @@ def render_video(
                 if (fi + off) not in transitions:
                     transitions[fi + off] = ("crossfade", prev_key, curr_key, (off + 1) / (span + 1))
 
+    motion_clips_raw = manifest.get("motion_clips") or {}
+    motion_clips: dict[str, Path] = {}
+    if isinstance(motion_clips_raw, dict):
+        for mk, mv in motion_clips_raw.items():
+            mp = Path(str(mv or ""))
+            if mp.is_file() and mp.stat().st_size > 0:
+                motion_clips[str(mk)] = mp
+
+    card_x, card_y, card_w, card_h = _card_slot_rect(
+        str(manifest.get("visual_theme") or "reference_paper"),
+        width=width,
+        height=height,
+    )
+    active_motion_key: Optional[str] = None
+    active_motion_decoder: Optional[_CardMotionClipDecoder] = None
+
+    def _motion_frame_for_state(st_key: tuple[int, bool]) -> Any:
+        nonlocal active_motion_key, active_motion_decoder
+        s_idx = st_key[0]
+        if not motion_clips or s_idx < 0 or s_idx >= len(sentences):
+            if active_motion_decoder is not None:
+                active_motion_decoder.close()
+                active_motion_decoder = None
+                active_motion_key = None
+            return None
+        s_obj = sentences[s_idx]
+        if str(s_obj.get("shot_type") or "") == "host_center":
+            if active_motion_decoder is not None:
+                active_motion_decoder.close()
+                active_motion_decoder = None
+                active_motion_key = None
+            return None
+        ak = str(s_obj.get("asset_key") or "")
+        clip_p = motion_clips.get(ak)
+        if clip_p is None:
+            if active_motion_decoder is not None:
+                active_motion_decoder.close()
+                active_motion_decoder = None
+                active_motion_key = None
+            return None
+        if active_motion_key != ak or active_motion_decoder is None:
+            if active_motion_decoder is not None:
+                active_motion_decoder.close()
+            active_motion_key = ak
+            active_motion_decoder = _CardMotionClipDecoder(
+                clip_p,
+                width=card_w,
+                height=card_h,
+                fps=fps,
+            )
+        return active_motion_decoder.read_frame()
+
+    def _composite_card_motion(base_arr: Any, clip_frame: Any) -> Any:
+        out_arr = base_arr.copy()
+        out_arr[card_y : card_y + card_h, card_x : card_x + card_w] = clip_frame
+        return out_arr
+
     ffmpeg_log_path = out_mp4.with_suffix(".ffmpeg.log")
     with ffmpeg_log_path.open("wb") as log_fh:
         proc = subprocess.Popen(
@@ -1648,14 +1826,23 @@ def render_video(
                 tr = transitions.get(frame_idx)
                 if tr is not None:
                     kind, from_k, to_k, prog = tr
+                    to_base = base_cache[to_k]
+                    mc_frame = _motion_frame_for_state(to_k)
+                    if mc_frame is not None:
+                        to_base = _composite_card_motion(to_base, mc_frame)
                     if kind == "page_turn":
-                        arr = _blend_page_turn(base_cache[from_k], base_cache[to_k], prog, bar_y=bar_y if show_chapter_bar else height)
+                        arr = _blend_page_turn(base_cache[from_k], to_base, prog, bar_y=bar_y if show_chapter_bar else height)
                     else:
-                        arr = _blend_crossfade(base_cache[from_k], base_cache[to_k], prog, bar_y=bar_y if show_chapter_bar else height)
+                        arr = _blend_crossfade(base_cache[from_k], to_base, prog, bar_y=bar_y if show_chapter_bar else height)
                     is_ephemeral = True
                 else:
-                    arr = base_cache[state_key]
-                    is_ephemeral = False
+                    mc_frame = _motion_frame_for_state(state_key)
+                    if mc_frame is not None:
+                        arr = _composite_card_motion(base_cache[state_key], mc_frame)
+                        is_ephemeral = True
+                    else:
+                        arr = base_cache[state_key]
+                        is_ephemeral = False
                 ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
                 prog_px = int(round(width * ratio)) if show_chapter_bar else 0
                 if prog_px > 0:
@@ -1671,6 +1858,8 @@ def render_video(
                 err_tail = ffmpeg_log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                 raise RuntimeError(f"FFmpeg encode failed (code={ret}): {err_tail}")
         finally:
+            if active_motion_decoder is not None:
+                active_motion_decoder.close()
             if proc.poll() is None:
                 proc.kill()
 

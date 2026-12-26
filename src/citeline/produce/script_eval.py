@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import statistics
 from datetime import date, datetime
 from typing import Any, Optional
 
@@ -45,6 +46,7 @@ class ScriptEvalReport(BaseModel):
     compliance_warnings: list[str] = Field(default_factory=list)
     news_photo_warnings: list[str] = Field(default_factory=list)
     high_risk_pronunciations: list[str] = Field(default_factory=list)
+    ai_slop_warnings: list[str] = Field(default_factory=list)
     continuity_issues: list[dict[str, Any]] = Field(default_factory=list)
     ai_cliche_hits: int = Field(default=0)
     depth_ammo_coverage: float = Field(default=1.0)
@@ -146,6 +148,330 @@ _HOLLOW_ELEVATION_RE = re.compile(
 
 _DIRECT_QUOTE_RE = re.compile(r"(?:“[^”]{4,}”|「[^」]{4,}」|\"[^\"]{6,}\")")
 _DEPTH_AMMO_ROLES = frozenset({"rule_regulation", "historical_parallel", "media_commentary", "micro_account"})
+
+# ---------------------------------------------------------------------------
+# Deterministic Serious-News Chinese AI-ism Linter (warn-only, reusable across
+# 《引线简报》 script_eval & 《引线观察》 commentary QA)
+# Distilled from stop-slop-zh, Humanizer-zh (v3/PR39), humanizer-zh-plus,
+# anti-vibe-writing, and sloptotal StructuralEngine CV — strictly calibrated for
+# restrained, fact-driven broadcast/think-tank prose (zero marketing colloquialisms).
+# ---------------------------------------------------------------------------
+
+_SLOP_QUOTED_SPAN_RE = re.compile(r"(?:“[^”]*”|「[^」]*」|\"[^\"]*\")")
+
+_SLOP_FILLER_PHRASES: tuple[str, ...] = (
+    "值得注意的是",
+    "需要指出的是",
+    "不可否认",
+    "毋庸置疑",
+    "不难发现",
+    "不难看出",
+    "显而易见",
+    "众所周知",
+    "某种程度上",
+    "在很大程度上",
+    "一定程度上",
+    "某种意义上",
+    "总而言之",
+    "综上所述",
+    "一言以蔽之",
+    "换言之",
+    "归根结底",
+    "说到底",
+    "毫无疑问",
+    "释放信号",
+    "底层逻辑",
+    "赋能",
+    "生态位",
+    "全链路",
+    "重要抓手",
+    "核心抓手",
+    "有力抓手",
+    "形成闭环",
+    "重塑格局",
+    "引发广泛关注",
+    "引发社会广泛深思",
+    "敲响了警钟",
+    "写下浓墨重彩的一笔",
+)
+
+_SLOP_TEMPLATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("悬浮信号套话", re.compile(r"释放出?[^，。！？\n]{1,8}信号")),
+    ("对称递进堆砌", re.compile(r"不仅[^。！？\n]{2,26}而且")),
+    ("假对比递进", re.compile(r"不仅是?[^。！？\n]{2,22}更是")),
+    ("模板对比句式", re.compile(r"与其说[^。！？\n]{2,22}不如说")),
+    ("对称平衡模板", re.compile(r"一方面[^。！？\n]{4,48}另一方面")),
+    ("过度拔高套话", re.compile(r"标志着[^，。！？\n]{0,12}(?:进入|迈入|开启|新时代|新阶段)")),
+    ("假深刻万能动词", re.compile(r"(?:充分|深刻)?彰显了[^，。！？\n]{0,12}(?:决心|实力|价值|意义|追求|担当)")),
+    ("时代背景起手式", re.compile(r"随着[^，。！？\n]{2,16}的不断(?:发展|推进|深化|升级)")),
+)
+
+_SLOP_FOUR_CHAR_COMMA_RE = re.compile(
+    r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]{4}(?:，[\u4e00-\u9fff]{4})+)(?![\u4e00-\u9fff])"
+)
+_SLOP_FOUR_CHAR_DUN_RE = re.compile(r"([\u4e00-\u9fff]{4}(?:、[\u4e00-\u9fff]{4})+)")
+_SLOP_EMPTY_FOUR_CHAR_SET: frozenset[str] = frozenset(
+    {
+        "与此同时",
+        "毋庸置疑",
+        "不言而喻",
+        "显而易见",
+        "众所周知",
+        "持续深化",
+        "不断推进",
+        "逐步完善",
+        "全面提升",
+        "深度融合",
+        "高效协同",
+        "凝心聚力",
+        "统筹推进",
+        "扎实推进",
+        "稳步推进",
+        "加快推进",
+        "深入推进",
+        "大力推进",
+        "协同推进",
+        "提质增效",
+        "行稳致远",
+        "精准发力",
+        "多措并举",
+        "齐头并进",
+        "相得益彰",
+        "稳中向好",
+        "蓬勃发展",
+        "有力有效",
+        "息息相关",
+        "相辅相成",
+        "不可或缺",
+        "至关重要",
+        "事半功倍",
+        "得心应手",
+        "井井有条",
+        "游刃有余",
+        "任重道远",
+        "未来可期",
+        "势在必行",
+        "一脉相承",
+        "深远影响",
+        "深刻变革",
+    }
+)
+_SLOP_FACTUAL_LIST_SUFFIXES: tuple[str, ...] = (
+    "保险",
+    "银行",
+    "部门",
+    "公司",
+    "机构",
+    "系统",
+    "学院",
+    "大学",
+    "中心",
+    "基金",
+    "资金",
+    "集团",
+    "铁路",
+    "公路",
+    "机场",
+    "港口",
+    "医院",
+    "学校",
+    "企业",
+    "行业",
+    "地区",
+    "城市",
+    "省份",
+    "国家",
+    "市场",
+    "产品",
+    "证券",
+    "信托",
+    "期货",
+)
+
+_SLOP_ENDING_RHETORICAL_RE = re.compile(
+    r"(?:(?:吗|呢|走向何方)|(?:能否|会不会|是否|究竟|又该如何|该如何|值得|怎么看)[^。！？\n]{0,24})[？?]\s*$"
+)
+_SLOP_ENDING_ELEVATION_RE = re.compile(
+    r"(?:让我们拭目以待|拭目以待|未来可期|挑战与机遇并存|任重而道远|值得我们持续关注|"
+    r"很值得盯紧|见分晓|才是接下来的硬仗|有待时间检验|的边界正进一步收紧|"
+    r"亟待各方共同努力|相信在不久的将来|还有很长的路要走|值得全社会深思|值得深思|令人深思)"
+)
+
+_SLOP_SENT_SPLIT_RE = re.compile(r"(?<=[。！？；?])\s*|\n+")
+_SLOP_CORE_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
+def lint_chinese_ai_slop(
+    text: str,
+    *,
+    sentences: Optional[list[str]] = None,
+    context_label: str = "",
+    check_ending: bool = True,
+    min_sentences_for_variance: int = 6,
+    low_variance_cv_threshold: float = 0.22,
+) -> dict[str, Any]:
+    """Deterministic serious-news Chinese AI-ism linter (warnings-only).
+
+    Checks four high-precision dimensions on unquoted narrative prose (verbatim
+    quotes inside “...” / 「...」 are stripped so attributed speech is never
+    falsely flagged):
+      1. High-frequency filler/floating phrases & symmetric template stacking.
+      2. Low sentence-length variance (flat mechanical rhythm, CV = stdev / mean).
+      3. Consecutive 4-character idiom/phrase stacking (>=3 blocks, or >=2 when
+         hitting known empty AI 4-char fillers).
+      4. Ending rhetorical questions or forced macro-elevation / pundit closings.
+    """
+    prefix = f"[{context_label}] " if context_label else ""
+    raw_text = (text or "").strip()
+    unquoted_text = _SLOP_QUOTED_SPAN_RE.sub(" ", raw_text)
+
+    warnings: list[str] = []
+    filler_hits: list[dict[str, Any]] = []
+    four_char_hits: list[str] = []
+    ending_hits: list[dict[str, str]] = []
+    variance_hit: Optional[dict[str, Any]] = None
+
+    # 1. Filler phrases & symmetric template stacking
+    seen_fillers: set[str] = set()
+    for phrase in _SLOP_FILLER_PHRASES:
+        cnt = unquoted_text.count(phrase)
+        if cnt > 0 and phrase not in seen_fillers:
+            seen_fillers.add(phrase)
+            filler_hits.append({"kind": "套话/悬浮词", "match": phrase, "count": cnt})
+    for kind, pat in _SLOP_TEMPLATE_PATTERNS:
+        for m in pat.finditer(unquoted_text):
+            snippet = m.group(0).strip()
+            if snippet and snippet not in seen_fillers:
+                seen_fillers.add(snippet)
+                filler_hits.append({"kind": kind, "match": snippet[:32], "count": 1})
+
+    if filler_hits:
+        preview = "、".join(
+            f"「{h['match']}」" + (f"×{h['count']}" if h["count"] > 1 else "")
+            for h in filler_hits[:5]
+        )
+        extra = f" 等共 {len(filler_hits)} 项" if len(filler_hits) > 5 else ""
+        warnings.append(
+            f"{prefix}去AI味提醒（高频套话/对称堆砌）：命中 {preview}{extra}，建议直陈事实与数据"
+        )
+
+    # 2. Sentence length variance (burstiness CV on unquoted sentences)
+    if sentences is not None:
+        raw_sents = [s.strip() for s in sentences if (s or "").strip()]
+    else:
+        raw_sents = [s.strip() for s in _SLOP_SENT_SPLIT_RE.split(raw_text) if s.strip()]
+
+    sent_lengths: list[int] = []
+    for s in raw_sents:
+        core_n = len(_SLOP_CORE_CHAR_RE.findall(s))
+        if core_n >= 6:
+            sent_lengths.append(core_n)
+
+    mean_len = 0.0
+    stdev_len = 0.0
+    cv_val: Optional[float] = None
+    if len(sent_lengths) >= 2:
+        mean_len = statistics.mean(sent_lengths)
+        stdev_len = statistics.stdev(sent_lengths)
+        cv_val = (stdev_len / mean_len) if mean_len > 0 else 0.0
+        if len(sent_lengths) >= min_sentences_for_variance and cv_val < low_variance_cv_threshold:
+            variance_hit = {
+                "sentence_count": len(sent_lengths),
+                "mean_len": round(mean_len, 1),
+                "stdev_len": round(stdev_len, 1),
+                "cv": round(cv_val, 3),
+                "threshold": low_variance_cv_threshold,
+            }
+            warnings.append(
+                f"{prefix}去AI味提醒（句长方差过低）：共 {len(sent_lengths)} 句，均长 {mean_len:.1f} 字、"
+                f"变异系数 CV={cv_val:.3f}（< {low_variance_cv_threshold:.2f}），节奏过于均匀，建议混入短句断拍与长句展开"
+            )
+    elif len(sent_lengths) == 1:
+        mean_len = float(sent_lengths[0])
+
+    # 3. Consecutive 4-character idiom/phrase stacking
+    seen_4c: set[str] = set()
+    for m in _SLOP_FOUR_CHAR_COMMA_RE.finditer(unquoted_text):
+        run = m.group(1)
+        blocks = run.split("，")
+        if len(blocks) >= 3 or (len(blocks) == 2 and any(b in _SLOP_EMPTY_FOUR_CHAR_SET for b in blocks)):
+            if run not in seen_4c:
+                seen_4c.add(run)
+                four_char_hits.append(run)
+    for m in _SLOP_FOUR_CHAR_DUN_RE.finditer(unquoted_text):
+        run = m.group(1)
+        start, end = m.span(1)
+        left_is_cjk = start > 0 and "\u4e00" <= unquoted_text[start - 1] <= "\u9fff"
+        right_is_cjk = end < len(unquoted_text) and "\u4e00" <= unquoted_text[end] <= "\u9fff"
+        strict_bounded = (not left_is_cjk) and (not right_is_cjk)
+        blocks = run.split("、")
+        empty_hits = sum(1 for b in blocks if b in _SLOP_EMPTY_FOUR_CHAR_SET)
+        factual_hits = sum(1 for b in blocks if b.endswith(_SLOP_FACTUAL_LIST_SUFFIXES))
+        if (
+            empty_hits >= 2
+            or (len(blocks) >= 3 and empty_hits >= 1)
+            or (len(blocks) >= 3 and strict_bounded and factual_hits < len(blocks) - 1)
+            or (len(blocks) == 2 and empty_hits >= 1 and strict_bounded)
+        ):
+            if run not in seen_4c:
+                seen_4c.add(run)
+                four_char_hits.append(run)
+    if four_char_hits:
+        preview_4c = "、".join(f"「{x}」" for x in four_char_hits[:3])
+        warnings.append(
+            f"{prefix}去AI味提醒（连续四字格堆砌）：命中 {preview_4c}，建议改用具体动词与数字直白陈述"
+        )
+
+    # 4. Ending rhetorical question or forced elevation / pundit cliché
+    if check_ending and raw_sents:
+        tail_sents = [s for s in raw_sents[-2:] if len(_SLOP_CORE_CHAR_RE.findall(s)) >= 4]
+        seen_end: set[str] = set()
+        for ts in tail_sents:
+            ts_unquoted = _SLOP_QUOTED_SPAN_RE.sub(" ", ts).strip()
+            if not ts_unquoted:
+                continue
+            em = _SLOP_ENDING_ELEVATION_RE.search(ts_unquoted)
+            if em and em.group(0) not in seen_end:
+                seen_end.add(em.group(0))
+                ending_hits.append({"kind": "结尾升华/点评腔", "match": em.group(0), "sentence": ts[:36]})
+                warnings.append(
+                    f"{prefix}去AI味提醒（结尾升华/点评腔）：句尾含「{em.group(0)}」（{ts[:28]}），建议止步于硬事实或一手回应"
+                )
+            elif _SLOP_ENDING_RHETORICAL_RE.search(ts_unquoted) and ts[:28] not in seen_end:
+                seen_end.add(ts[:28])
+                ending_hits.append({"kind": "结尾反问腔", "match": ts_unquoted[-16:], "sentence": ts[:36]})
+                warnings.append(
+                    f"{prefix}去AI味提醒（结尾反问腔）：「{ts[:32]}」，严肃新闻/评述应以事实或明确判断收尾而非反问悬念"
+                )
+
+    return {
+        "passed": len(warnings) == 0,
+        "warning_count": len(warnings),
+        "warnings": warnings,
+        "hits": {
+            "filler_cliches": filler_hits,
+            "low_sentence_variance": variance_hit,
+            "four_char_stacking": four_char_hits,
+            "ending_rhetorical_or_elevation": ending_hits,
+        },
+        "stats": {
+            "sentence_count": len(sent_lengths),
+            "mean_sentence_len": round(mean_len, 2),
+            "stdev_sentence_len": round(stdev_len, 2),
+            "sentence_len_cv": round(cv_val, 3) if cv_val is not None else None,
+        },
+    }
+
+
+def format_ai_slop_markdown(lint_result: dict[str, Any], *, max_items: int = 12) -> str:
+    """Format `lint_chinese_ai_slop` output as concise Markdown bullet lines (warn-only)."""
+    warns = list(lint_result.get("warnings") or [])
+    if not warns:
+        return "（未检出明显 AI 套话、四字格堆砌、结尾反问/升华腔或句长均质告警）"
+    lines = [f"- {w}" for w in warns[:max_items]]
+    if len(warns) > max_items:
+        lines.append(f"- ……另有 {len(warns) - max_items} 条去 AI 味提醒")
+    return "\n".join(lines)
 
 _POLICY_SLOGAN_RE = re.compile(
     r"(?:支持.{0,14}调配|确保.{0,16}(?:治疗|及时|有效)|予以.{0,6}保障|良性运营|"
@@ -1851,6 +2177,38 @@ def evaluate_episode_script(
             if cw not in all_issues:
                 all_issues.append(cw)
 
+    # Non-blocking deterministic Chinese AI-ism Linter (warnings-only; never alters rubric scores)
+    ai_slop_warnings: list[str] = []
+    all_narrative_sents: list[str] = []
+    for _brief, _tid, title, t_lines in topics:
+        content_lines = [
+            (ln.display_text or "").strip()
+            for ln in t_lines
+            if not _is_greeting_or_outro(ln) and (ln.display_text or "").strip()
+        ]
+        if not content_lines:
+            continue
+        all_narrative_sents.extend(content_lines)
+        topic_lint = lint_chinese_ai_slop(
+            "\n".join(content_lines),
+            sentences=content_lines,
+            context_label=title[:14],
+            check_ending=True,
+        )
+        for w in topic_lint["warnings"]:
+            if w not in ai_slop_warnings:
+                ai_slop_warnings.append(w)
+    if len(topics) >= 2 and len(all_narrative_sents) >= 6:
+        ep_var_lint = lint_chinese_ai_slop(
+            "",
+            sentences=all_narrative_sents,
+            context_label="全片节奏",
+            check_ending=False,
+        )
+        for w in ep_var_lint["warnings"]:
+            if w not in ai_slop_warnings:
+                ai_slop_warnings.append(w)
+
     return ScriptEvalReport(
         total_score=total_score,
         grade=grade,
@@ -1863,6 +2221,7 @@ def evaluate_episode_script(
         compliance_warnings=compliance_warnings,
         news_photo_warnings=news_photo_warnings,
         high_risk_pronunciations=high_risk_pronunciations,
+        ai_slop_warnings=ai_slop_warnings,
         continuity_issues=continuity_issues,
         ai_cliche_hits=ai_cliche_hits,
         depth_ammo_coverage=depth_ammo_coverage,
@@ -1906,6 +2265,11 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         for ci in report.continuity_issues:
             df = f"｜delta_fact：「{ci['delta_fact']}」" if ci.get("delta_fact") else ""
             lines.append(f"- **[{ci.get('level', 'INFO')}]** {ci.get('message', '')}{df}")
+
+    if report.ai_slop_warnings:
+        lines.extend(["", "### 去 AI 味质检提醒（仅告警）", ""])
+        for sw in report.ai_slop_warnings:
+            lines.append(f"- {sw}")
 
     if report.top_issues:
         lines.extend(["", "### 优先修复项", ""])

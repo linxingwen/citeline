@@ -24,11 +24,17 @@ OFFICIAL_DATA_DOMAINS: tuple[str, ...] = (
     "gov.cn",
     "mof.gov.cn",
     "stats.gov.cn",
+    "pbc.gov.cn",
+    "csrc.gov.cn",
+    "ndrc.gov.cn",
+    "samr.gov.cn",
+    "nfra.gov.cn",
     "ccgp.gov.cn",
     "moe.gov.cn",
     "nhc.gov.cn",
     "nmpa.gov.cn",
     "chinatax.gov.cn",
+    "customs.gov.cn",
     "court.gov.cn",
 )
 

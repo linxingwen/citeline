@@ -581,6 +581,61 @@ def run_fact_gate(
                 )
             )
 
+    # 5k. Shared serious-news Chinese AI-ism Linter (reuses citeline.produce.script_eval.lint_chinese_ai_slop; WARN only)
+    if spoken_lines:
+        from citeline.produce.script_eval import lint_chinese_ai_slop
+
+        spoken_joined = "\n".join(ln for _, ln in spoken_lines)
+        slop_res = lint_chinese_ai_slop(spoken_joined, check_ending=True)
+        existing_style_msgs = "\n".join(i.message for i in issues if i.category == "STYLE")
+        # Emit new filler hits not already covered by AI_CLICHE_PATTERNS above
+        extra_fillers = [
+            h
+            for h in slop_res["hits"]["filler_cliches"]
+            if h["match"] not in existing_style_msgs
+        ]
+        if extra_fillers:
+            preview = "、".join(
+                f"「{h['match']}」" + (f"×{h['count']}" if h["count"] > 1 else "")
+                for h in extra_fillers[:5]
+            )
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"去AI味提醒（高频套话/悬浮词）：命中 {preview}，建议删去虚词并直陈事实与数据",
+                )
+            )
+        if slop_res["hits"]["low_sentence_variance"] is not None:
+            v = slop_res["hits"]["low_sentence_variance"]
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"去AI味提醒（句长方差过低）：共 {v['sentence_count']} 句，均长 {v['mean_len']} 字、"
+                    f"变异系数 CV={v['cv']:.3f}（< {v['threshold']:.2f}），节奏过于均匀，建议混入短句断拍与长句展开",
+                )
+            )
+        if slop_res["hits"]["four_char_stacking"]:
+            preview_4c = "、".join(f"「{x}」" for x in slop_res["hits"]["four_char_stacking"][:3])
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "STYLE",
+                    f"去AI味提醒（连续四字格堆砌）：命中 {preview_4c}，建议改用具体动词与数字直白陈述",
+                )
+            )
+        for eh in slop_res["hits"]["ending_rhetorical_or_elevation"]:
+            if eh["match"] not in existing_style_msgs:
+                issues.append(
+                    GateIssue(
+                        "WARN",
+                        "STYLE",
+                        f"去AI味提醒（{eh['kind']}）：句尾含「{eh['match']}」，建议止步于硬事实、明确判断或一手回应",
+                        eh["sentence"],
+                    )
+                )
+
     passed = all(i.severity != "FAIL" for i in issues)
     return GateReport(
         passed=passed,

@@ -192,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--whisper-model", default="base", help="Faster-Whisper model size for subtitle alignment (default: base)")
     p_prod.add_argument("--approve-script", action="store_true", help="Write SHA-256 script approval record (approval.json) for current script.json")
     p_prod.add_argument("--skip-approval-check", action="store_true", help="Bypass script approval gate for preview/testing runs")
+    p_prod.add_argument(
+        "--enable-remotion-cards",
+        action="store_true",
+        help="Optionally render 1-2 climax numeric visual_cards via motion_studio Remotion (auto-fallback to static PNG)",
+    )
 
     p_pub = sub.add_parser("publish-pack", help="Export Bilibili description (timestamps + per-story URLs) and source audit pack")
     p_pub.add_argument("--out-dir", type=Path, required=True, help="Episode output directory containing script.json and manifest.json")

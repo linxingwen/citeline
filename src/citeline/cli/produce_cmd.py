@@ -733,6 +733,32 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             available_assets=set(assets.keys()),
         )
 
+        use_remotion_cards = bool(getattr(args, "enable_remotion_cards", False)) or bool(
+            getattr(profile, "enable_remotion_data_cards", False)
+        )
+        if use_remotion_cards:
+            try:
+                from citeline.produce.remotion_cards import render_remotion_cards_for_manifest
+
+                remotion_audit = render_remotion_cards_for_manifest(
+                    [b for b, _ in briefs_and_stores],
+                    manifest,
+                    assets,
+                    out_dir=out_dir / "evidence_cards",
+                    profile=profile,
+                    fps=args.fps,
+                    force=args.force_recapture,
+                    enabled_override=True,
+                )
+                print(
+                    f"[produce] Remotion 数据动效：rendered={len(remotion_audit['rendered'])} | "
+                    f"fallback_png={len(remotion_audit['fallback'])} | skipped={len(remotion_audit['skipped'])}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[produce][INFO] Remotion 数据动效跳过（{exc}），全部无缝回退静态 PNG。", file=sys.stderr, flush=True)
+
         manifest["card_texts"] = {
             k: (a.rendered_text or a.quote or "")
             for k, a in assets.items()

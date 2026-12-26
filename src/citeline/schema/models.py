@@ -182,6 +182,10 @@ class VisualDataCardSpec(BaseModel):
     rows: list[list[str]] = Field(default_factory=list)
     series: list[dict[str, Any]] = Field(default_factory=list)
     note: str = Field(default="")
+    motion_composition: Optional[Literal["auto", "SubtractiveBarChart", "ProgressiveLedger", "none"]] = Field(
+        default=None,
+        description="Optional Remotion composition for key data climax clips (default None = static PNG unless enabled).",
+    )
 
 
 class InvestigationBrief(BaseModel):

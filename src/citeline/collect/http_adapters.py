@@ -348,18 +348,43 @@ class DirectListAdapter(_BaseHttpAdapter):
         if isinstance(payload, list):
             rows = [r for r in payload if isinstance(r, dict)]
         elif isinstance(payload, dict):
-            for key in ("data", "list", "items", "articles", "records"):
+            for key in ("data", "results", "rows", "list", "items", "articles", "records"):
                 val = payload.get(key)
                 if isinstance(val, list):
                     rows = [r for r in val if isinstance(r, dict)]
                     break
+                if isinstance(val, dict):
+                    for sub_key in ("results", "rows", "list", "items", "articles", "records"):
+                        sub_val = val.get(sub_key)
+                        if isinstance(sub_val, list):
+                            rows = [r for r in sub_val if isinstance(r, dict)]
+                            break
+                    if rows:
+                        break
         items: list[UnifiedItem] = []
         seen_urls: set[str] = set()
+        page_host = (urlparse(page_url).hostname or "").lower()
         for row in rows:
             title = strip_html(
-                str(row.get("TITLE") or row.get("title") or row.get("name") or "")
+                str(
+                    row.get("TITLE")
+                    or row.get("title")
+                    or row.get("docTitle")
+                    or row.get("docSubtitle")
+                    or row.get("name")
+                    or ""
+                )
             )
-            href = str(row.get("URL") or row.get("url") or row.get("link") or "").strip()
+            href = str(
+                row.get("URL")
+                or row.get("url")
+                or row.get("link")
+                or row.get("titleLink")
+                or ""
+            ).strip()
+            if not href and row.get("docId") and page_host.endswith("nfra.gov.cn"):
+                item_id = row.get("itemId") or "915"
+                href = f"/cn/view/pages/ItemDetail.html?docId={row['docId']}&itemId={item_id}"
             if len(title) < 6 or not href:
                 continue
             full_url = urljoin(page_url, href)
@@ -367,13 +392,29 @@ class DirectListAdapter(_BaseHttpAdapter):
                 continue
             seen_urls.add(full_url)
             desc = strip_html(
-                str(row.get("SUB_TITLE") or row.get("summary") or row.get("abstract") or row.get("desc") or "")
+                str(
+                    row.get("SUB_TITLE")
+                    or row.get("memo")
+                    or row.get("summary")
+                    or row.get("docSummary")
+                    or row.get("abstract")
+                    or row.get("desc")
+                    or row.get("content")
+                    or ""
+                )
             )
+            if desc.lower() == "none":
+                desc = ""
+            if len(desc) > 1200:
+                desc = desc[:1200]
             raw_date = (
                 row.get("DOCRELPUBTIME")
                 or row.get("PUBDATE")
+                or row.get("publishedTimeStr")
+                or row.get("publishDate")
                 or row.get("pubDate")
                 or row.get("publishTime")
+                or row.get("publishedTime")
                 or row.get("date")
                 or row.get("time")
             )
@@ -408,8 +449,10 @@ class DirectListAdapter(_BaseHttpAdapter):
                 return
             low_path = urlparse(full_url).path.lower()
             low_host = (urlparse(full_url).hostname or "").lower()
-            if low_host.endswith("beian.gov.cn") or low_path.endswith(
-                ("/", "/index.html", "/index.htm", "/index.shtml")
+            is_numeric_article_index = bool(re.search(r"/\d{10,}/index\.(?:s?html?|htm)$", low_path))
+            if low_host.endswith("beian.gov.cn") or (
+                not is_numeric_article_index
+                and low_path.endswith(("/", "/index.html", "/index.htm", "/index.shtml"))
             ):
                 return
             tm = _ATTR_TITLE_RE.search(anchor_html)

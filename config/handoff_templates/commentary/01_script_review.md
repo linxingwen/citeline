@@ -20,6 +20,9 @@
 ## 跨期高频套语提醒（近 3 期 Top 10，仅告警不自动改写）
 {cross_episode_cliches}
 
+## 去 AI 味质检提醒（仅告警，复用严肃新闻级 Linter）
+{ai_slop_warnings}
+
 ## 一手证据摘要（`verified_facts.json`）
 {facts_summary}
 

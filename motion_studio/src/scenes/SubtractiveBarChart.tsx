@@ -20,6 +20,18 @@ export interface SubtractiveBarChartProps {
   maxValue?: number;
   ticks?: number[];
   rows?: SubtractiveBarRow[];
+  durationInFrames?: number;
+  fps?: number;
+}
+
+function formatAnimatedBarValue(targetValue: number, progress: number): string {
+  const animated = targetValue * progress;
+  if (Number.isInteger(targetValue)) {
+    return Math.round(animated).toString();
+  }
+  const frac = String(targetValue).split(".")[1] ?? "";
+  const decimals = Math.min(2, Math.max(1, frac.length));
+  return animated.toFixed(decimals);
 }
 
 const DEFAULT_ROWS: SubtractiveBarRow[] = [
@@ -143,7 +155,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
               extrapolateRight: "clamp",
               easing: EDITORIAL_EASE,
             });
-            const curVal = Math.round(r.value * p);
+            const curVal = formatAnimatedBarValue(r.value, p);
             const barWidthPct = Math.min(100, (r.value / maxValue) * 100 * p);
 
             return (
