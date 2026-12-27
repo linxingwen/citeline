@@ -270,7 +270,7 @@ def _clean_commentary_for_slop_lint(script_text: str) -> str:
             continue
         if "http://" in s or "https://" in s:
             continue
-        s = re.sub(r"^\*{0,2}(?:大维|小夏)\*{0,2}[：:]\s*", "", s)
+        s = re.sub(r"^\*{0,2}(?:大维|沈清|小夏)\*{0,2}[：:]\s*", "", s)
         s = re.sub(r"\[\d+\]", "", s).replace("**", "").strip()
         if s:
             cleaned_lines.append(s)
@@ -406,6 +406,8 @@ def _collect_commentary_listen_rows(
         rid = str(raw_id or "").strip().lower()
         if "xiaoxia" in rid:
             return "小夏"
+        if "shenqing" in rid:
+            return "沈清"
         if "dawei" in rid:
             return "大维"
         return rid or "未知"
@@ -496,7 +498,7 @@ def _collect_commentary_listen_rows(
 
     rows = (anom_rows + word_rows)[:max_rows]
     if not rows:
-        rows.append("| `--:--` | 大维 / 小夏 | （未检出异常或观察词，建议抽听开场/收尾及关键数字句） | 常规抽听 | 核对气口与数字读法 | `-` |")
+        rows.append("| `--:--` | 小夏 / 沈清 | （未检出异常或观察词，建议抽听开场/收尾及关键数字句） | 常规抽听 | 核对气口与数字读法 | `-` |")
     return "\n".join(rows)
 
 

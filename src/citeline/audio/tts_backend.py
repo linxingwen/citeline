@@ -10,6 +10,7 @@ from typing import Optional
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 INDEXTTS_CLI_SCRIPT = Path(__file__).resolve().parent / "indextts_cli.py"
+QWEN3_TTS_CLI_SCRIPT = Path(__file__).resolve().parent / "qwen3_tts_cli.py"
 QWEN3_WORKER_SCRIPT = Path(__file__).resolve().parent / "qwen3_worker.py"
 
 DEFAULT_INDEXTTS_PYTHON = r"D:\ai_models\indextts_env\Scripts\python.exe"
@@ -33,6 +34,12 @@ class TTSBackendConfig:
     model_dir: Optional[str] = None
     repo_dir: Optional[str] = None
     cache_root: Optional[str] = None
+    ref_text: Optional[str] = None
+    blend_ref_wav: Optional[str] = None
+    blend_ref_text: Optional[str] = None
+    blend_weight: float = 0.0
+    temperature: float = 0.45
+    subtalker_temperature: float = 0.40
 
 
 def _resolve_existing_path(raw: Optional[str]) -> Optional[str]:
@@ -55,6 +62,12 @@ def resolve_tts_backend_config(
     tts_script: Optional[str] = None,
     voice: Optional[str] = None,
     tts_ref_wav: Optional[str] = None,
+    tts_ref_text: Optional[str] = None,
+    tts_blend_ref_wav: Optional[str] = None,
+    tts_blend_ref_text: Optional[str] = None,
+    tts_blend_weight: float = 0.0,
+    temperature: float = 0.45,
+    subtalker_temperature: float = 0.40,
     speed: float = 0.84,
     duration_factor: Optional[float] = None,
     pause_ms: int = 250,
@@ -71,6 +84,28 @@ def resolve_tts_backend_config(
             eff_engine = (os.getenv("CITELINE_TTS_ENGINE") or "omnivoice").strip().lower()
 
     cache_root = os.getenv("CITELINE_MODEL_CACHE") or DEFAULT_MODEL_CACHE
+
+    if eff_engine == "qwen3_tts":
+        py_exe = tts_python or os.getenv("CITELINE_GPU_PYTHON") or DEFAULT_GPU_PYTHON
+        script_file = tts_script or str(QWEN3_TTS_CLI_SCRIPT)
+        ref_wav = _resolve_existing_path(tts_ref_wav or voice or os.getenv("CITELINE_TTS_REF_WAV")) or ""
+        blend_wav = _resolve_existing_path(tts_blend_ref_wav) if tts_blend_ref_wav else None
+        return TTSBackendConfig(
+            engine="qwen3_tts",
+            python_exe=py_exe,
+            script_path=script_file,
+            voice_or_ref=ref_wav,
+            speed=speed,
+            duration_factor=duration_factor,
+            pause_ms=pause_ms,
+            cache_root=cache_root,
+            ref_text=tts_ref_text or "",
+            blend_ref_wav=blend_wav,
+            blend_ref_text=tts_blend_ref_text or "",
+            blend_weight=float(tts_blend_weight or 0.0),
+            temperature=float(temperature),
+            subtalker_temperature=float(subtalker_temperature),
+        )
 
     if eff_engine == "indextts25":
         py_exe = tts_python or os.getenv("CITELINE_INDEXTTS_PYTHON") or DEFAULT_INDEXTTS_PYTHON
@@ -112,6 +147,9 @@ def make_tts_cache_key(
     speed: float,
     spoken_text: str,
     duration_factor: Optional[float] = None,
+    blend_ref_wav: Optional[str] = None,
+    blend_weight: float = 0.0,
+    temperature: float = 0.45,
 ) -> str:
     """Compute per-utterance SHA-1 cache key.
 
@@ -121,6 +159,13 @@ def make_tts_cache_key(
     eff_engine = (engine or "omnivoice").strip().lower()
     if eff_engine == "omnivoice":
         payload = f"{voice_or_ref}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
+    elif eff_engine == "qwen3_tts":
+        voice_tag = Path(voice_or_ref).name if voice_or_ref else ""
+        blend_tag = Path(blend_ref_wav).name if (blend_ref_wav and float(blend_weight) > 0.0) else ""
+        payload = (
+            f"qwen3_tts_v1|{voice_tag}|{blend_tag}|{float(blend_weight):.3f}|"
+            f"{float(temperature):.2f}|{spoken_text.strip()}"
+        ).encode("utf-8")
     else:
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""
         df = 0.90 if duration_factor is None else float(duration_factor)
@@ -140,6 +185,42 @@ def build_tts_cli_command(
 ) -> list[str]:
     """Build subprocess argv for either IndexTTS-2.5 or legacy OmniVoice CLI."""
     eff_pause = cfg.pause_ms if pause_ms is None else pause_ms
+    if cfg.engine == "qwen3_tts":
+        cmd = [
+            cfg.python_exe,
+            cfg.script_path,
+            "--text-file",
+            str(text_file),
+            "--voice",
+            str(cfg.voice_or_ref),
+            "--ref-text",
+            str(cfg.ref_text or ""),
+            "--pause-ms",
+            str(eff_pause),
+            "--temperature",
+            f"{cfg.temperature:.2f}",
+            "--subtalker-temperature",
+            f"{cfg.subtalker_temperature:.2f}",
+            "--out",
+            str(out_wav),
+            "--timeline",
+            str(out_tl),
+        ]
+        if cfg.blend_ref_wav and float(cfg.blend_weight) > 0.0:
+            cmd.extend(
+                [
+                    "--blend-ref-wav",
+                    str(cfg.blend_ref_wav),
+                    "--blend-ref-text",
+                    str(cfg.blend_ref_text or ""),
+                    "--blend-weight",
+                    f"{float(cfg.blend_weight):.3f}",
+                ]
+            )
+        if cfg.cache_root:
+            cmd.extend(["--cache-root", str(cfg.cache_root)])
+        return cmd
+
     if cfg.engine == "indextts25":
         cmd = [
             cfg.python_exe,

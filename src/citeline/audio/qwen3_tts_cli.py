@@ -1,0 +1,396 @@
+"""Standalone Qwen3-TTS-12Hz-1.7B-Base batch synthesis CLI.
+
+Executed inside the isolated CUDA Python environment (CITELINE_GPU_PYTHON, e.g.
+``D:\\ai_models\\citeline_gpu\\python.exe``) so Citeline's main ``.venv`` stays lightweight.
+
+Features:
+- 100% offline Apache-2.0 synthesis via local HF snapshot resolution.
+- Optional speaker-embedding blending (e.g. W4: 70% Serena + 30% P1) preserving
+  single-studio acoustics and fast batched inference.
+- Relaxed natural breath/tail edge trimming (default ``-50 dB``, ``70ms`` lead,
+  ``110ms`` tail, ``22ms`` cosine/linear fade) to avoid clipped decay or abrupt jumps.
+- Proportional ``max_new_tokens`` EOS guard to prevent open-ended generation hangs.
+- Optional studio EQ + EBU R128 ``-16 LUFS`` loudness normalization via FFmpeg.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import gc
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+_CONTENT_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+DEFAULT_FEMALE_STUDIO_AF = (
+    "highpass=f=80,"
+    "equalizer=f=2500:t=q:w=1.2:g=1.5,"
+    "deesser=i=0.25,"
+    "acompressor=threshold=-20dB:ratio=2.2:attack=15:release=120,"
+    "loudnorm=I=-16:TP=-1.5:LRA=9"
+)
+
+
+def parse_vo_lines(vo_lines_path: Path) -> list[tuple[str, str]]:
+    """Parse ``display_text || spoken_text`` lines matching Citeline's TTS CLI contract."""
+    entries: list[tuple[str, str]] = []
+    for raw in vo_lines_path.read_text(encoding="utf-8").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "||" in s:
+            disp, spk = s.split("||", 1)
+            entries.append((disp.strip(), spk.strip()))
+        else:
+            entries.append((s, s))
+    return entries
+
+
+def compute_max_new_tokens(text: str, *, min_tokens: int = 128, max_tokens: int = 512) -> int:
+    """Compute a safe EOS cap proportional to spoken character count.
+
+    At 12.5 Hz codec rate, natural Chinese speech (~4.5 chars/s) uses ~2.8 tokens/char;
+    ``n_chars * 6 + 64`` gives >2x headroom while preventing runaway hangs on missed EOS.
+    """
+    n_chars = len(_CONTENT_CHAR_RE.findall(text or ""))
+    return min(max_tokens, max(min_tokens, n_chars * 6 + 64))
+
+
+def trim_natural_edges(
+    wav: Any,
+    sr: int,
+    *,
+    trim_thresh_db: float = -50.0,
+    lead_pad_ms: float = 70.0,
+    tail_pad_ms: float = 110.0,
+    fade_ms: float = 22.0,
+    frame_ms: float = 10.0,
+) -> Any:
+    """Trim outer dead air while preserving natural pre-speech breath and trailing decay.
+
+    Uses a relaxed RMS threshold (default ``-50 dB``) and asymmetric padding
+    (``70ms`` lead / ``110ms`` tail) with smooth ``22ms`` edge fades so sentence endings
+    never clip abruptly before decaying and the next onset never jumps harshly.
+    """
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32).squeeze()
+    if arr.size == 0:
+        return arr
+    hop = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_fr = arr.size // hop
+    if n_fr < 3:
+        return arr
+    thresh = 10.0 ** (float(trim_thresh_db) / 20.0)
+    rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+    idx = np.where(rms > thresh)[0]
+    if idx.size == 0:
+        return arr
+    lead_pad = int(round(sr * max(0.0, float(lead_pad_ms)) / 1000.0))
+    tail_pad = int(round(sr * max(0.0, float(tail_pad_ms)) / 1000.0))
+    start = max(0, int(idx[0]) * hop - lead_pad)
+    end = min(arr.size, int(idx[-1] + 1) * hop + tail_pad)
+    out = arr[start:end].copy()
+    fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
+    if fade_n > 1:
+        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        out[:fade_n] *= ramp
+        out[-fade_n:] *= ramp[::-1]
+    return out
+
+
+def _configure_env(cache_root: str) -> None:
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+    root = Path(cache_root)
+    os.environ.setdefault("HF_HOME", str(root / "hf"))
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("MODELSCOPE_CACHE", str(root / "ms"))
+    pkg_dir = os.getenv("CITELINE_QWEN_TTS_PKG") or r"D:\ai_models\repos\qwen_tts_pkg"
+    if os.path.isdir(pkg_dir) and pkg_dir not in sys.path:
+        sys.path.insert(0, pkg_dir)
+
+
+def _resolve_model_path(model_id: str) -> str:
+    try:
+        from citeline.audio.qwen3_worker import resolve_local_hf_snapshot
+
+        snap = resolve_local_hf_snapshot(model_id)
+        if snap:
+            return snap
+    except Exception:
+        pass
+    # Inline fallback when invoked directly as a standalone script outside package path
+    slug = "models--" + model_id.replace("/", "--")
+    roots = []
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        roots.append(Path(hf_home) / "hub")
+    roots.append(Path(r"D:\ai_models\cache\hf\hub"))
+    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    for root in roots:
+        snaps_dir = root / slug / "snapshots"
+        if not snaps_dir.is_dir():
+            continue
+        for snap in sorted(snaps_dir.iterdir(), reverse=True):
+            if snap.is_dir() and any(snap.glob("*.safetensors")):
+                return str(snap)
+    return model_id
+
+
+def _apply_studio_af(wav_path: Path, af: str, sr: int = 24000) -> None:
+    tmp = wav_path.with_suffix(".af_tmp.wav")
+    r = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(wav_path),
+            "-af",
+            af,
+            "-ar",
+            str(sr),
+            "-ac",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            str(tmp),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    if r.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"FFmpeg studio EQ failed: {r.stderr}")
+    tmp.replace(wav_path)
+
+
+def _blend_prompt_item(base_item: Any, blend_item: Any, blend_weight: float) -> Any:
+    import torch
+    import torch.nn.functional as F
+
+    w = max(0.0, min(1.0, float(blend_weight)))
+    if w <= 0.0:
+        return base_item
+    b_emb = base_item.ref_spk_embedding
+    o_emb = blend_item.ref_spk_embedding
+    b_norm = float(b_emb.detach().float().reshape(-1).norm().item())
+    b_n = F.normalize(b_emb.detach().float().reshape(-1), dim=0)
+    o_n = F.normalize(o_emb.detach().float().reshape(-1), dim=0)
+    vec = F.normalize((1.0 - w) * b_n + w * o_n, dim=0) * b_norm
+    emb = vec.reshape(b_emb.shape).to(dtype=b_emb.dtype, device=b_emb.device)
+    return dataclasses.replace(base_item, ref_spk_embedding=emb)
+
+
+def _synth_utterances(
+    args: argparse.Namespace,
+    entries: list[tuple[str, str]],
+) -> int:
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from qwen_tts import Qwen3TTSModel
+
+    if not entries:
+        sr = 24000
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.timeline.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(args.out), np.zeros(int(sr * 0.1), dtype=np.float32), sr, subtype="PCM_16")
+        args.timeline.write_text(json.dumps({"sentences": []}, ensure_ascii=False, indent=2), encoding="utf-8")
+        return 0
+
+    ref_wav = Path(args.voice)
+    if not ref_wav.is_file():
+        raise FileNotFoundError(f"Qwen3-TTS reference WAV not found: {ref_wav}")
+    if not args.ref_text.strip():
+        raise ValueError("Qwen3-TTS requires --ref-text matching the reference WAV transcript.")
+
+    use_cuda = torch.cuda.is_available()
+    dtype = torch.bfloat16 if use_cuda else torch.float32
+    dev_map = "cuda:0" if use_cuda else "cpu"
+    model_path = _resolve_model_path(args.model)
+
+    if use_cuda:
+        torch.cuda.empty_cache()
+    model = Qwen3TTSModel.from_pretrained(
+        model_path,
+        device_map=dev_map,
+        dtype=dtype,
+        attn_implementation="sdpa" if use_cuda else "eager",
+    )
+
+    try:
+        base_prompt = model.create_voice_clone_prompt(
+            ref_audio=str(ref_wav),
+            ref_text=args.ref_text.strip(),
+            x_vector_only_mode=False,
+        )[0]
+
+        eff_prompt = base_prompt
+        if args.blend_ref_wav and float(args.blend_weight) > 0.0:
+            blend_wav = Path(args.blend_ref_wav)
+            if not blend_wav.is_file():
+                raise FileNotFoundError(f"Qwen3-TTS blend reference WAV not found: {blend_wav}")
+            if not args.blend_ref_text.strip():
+                raise ValueError("Qwen3-TTS --blend-ref-wav requires --blend-ref-text.")
+            blend_item = model.create_voice_clone_prompt(
+                ref_audio=str(blend_wav),
+                ref_text=args.blend_ref_text.strip(),
+                x_vector_only_mode=False,
+            )[0]
+            eff_prompt = _blend_prompt_item(base_prompt, blend_item, float(args.blend_weight))
+
+        sampling = {
+            "non_streaming_mode": True,
+            "temperature": float(args.temperature),
+            "top_p": float(args.top_p),
+            "repetition_penalty": float(args.repetition_penalty),
+            "subtalker_dosample": True,
+            "subtalker_temperature": float(args.subtalker_temperature),
+            "subtalker_top_p": float(args.top_p),
+        }
+
+        texts = [spk for _, spk in entries]
+        raw_wavs: list[Any] = []
+        sr = 24000
+        step = max(1, int(args.batch_size))
+
+        for start in range(0, len(texts), step):
+            bt = texts[start : start + step]
+            cap_tokens = max(compute_max_new_tokens(t) for t in bt)
+            torch.manual_seed(int(args.seed))
+            if use_cuda:
+                torch.cuda.manual_seed_all(int(args.seed))
+            try:
+                ws, sr = model.generate_voice_clone(
+                    text=bt,
+                    language=["Chinese"] * len(bt),
+                    voice_clone_prompt=[eff_prompt] * len(bt),
+                    max_new_tokens=cap_tokens,
+                    **sampling,
+                )
+                raw_wavs.extend(ws)
+            except Exception as exc:
+                print(f"[qwen3_tts_cli] batch fallback ({exc}), running sequential", file=sys.stderr, flush=True)
+                for txt in bt:
+                    torch.manual_seed(int(args.seed))
+                    if use_cuda:
+                        torch.cuda.manual_seed_all(int(args.seed))
+                    w, sr = model.generate_voice_clone(
+                        text=txt,
+                        language="Chinese",
+                        voice_clone_prompt=[eff_prompt],
+                        max_new_tokens=compute_max_new_tokens(txt),
+                        **sampling,
+                    )
+                    raw_wavs.append(w[0])
+    finally:
+        del model
+        gc.collect()
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+    parts: list[Any] = []
+    sentences: list[dict[str, Any]] = []
+    pause_sec = max(0.0, float(args.pause_ms) / 1000.0)
+    pause_arr = np.zeros(int(round(sr * pause_sec)), dtype=np.float32) if pause_sec > 0 else None
+    cursor = 0.0
+
+    with tempfile.TemporaryDirectory(prefix="citeline_qwen3_eq_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, ((disp, spk), raw_w) in enumerate(zip(entries, raw_wavs)):
+            arr = trim_natural_edges(
+                raw_w,
+                sr,
+                trim_thresh_db=float(args.trim_thresh_db),
+                lead_pad_ms=float(args.lead_pad_ms),
+                tail_pad_ms=float(args.tail_pad_ms),
+                fade_ms=float(args.fade_ms),
+            )
+            if args.studio_eq and arr.size > 0:
+                seg_wav = tmp_root / f"seg_{idx:04d}.wav"
+                sf.write(str(seg_wav), arr, sr, subtype="PCM_16")
+                _apply_studio_af(seg_wav, args.studio_af or DEFAULT_FEMALE_STUDIO_AF, sr=sr)
+                arr, _ = sf.read(str(seg_wav), dtype="float32")
+                if arr.ndim > 1:
+                    arr = arr.mean(axis=1)
+            dur = len(arr) / float(sr)
+            sentences.append(
+                {
+                    "text": disp,
+                    "spoken": spk,
+                    "a": round(cursor, 3),
+                    "b": round(cursor + dur, 3),
+                }
+            )
+            parts.append(arr)
+            cursor += dur
+            if pause_arr is not None and idx + 1 < len(entries):
+                parts.append(pause_arr)
+                cursor += pause_sec
+
+    merged = np.concatenate(parts) if parts else np.zeros(int(sr * 0.1), dtype=np.float32)
+    peak = float(np.max(np.abs(merged))) if merged.size else 0.0
+    if peak > 0.89:
+        merged = merged * (0.89 / peak)
+
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.timeline.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(args.out), merged, sr, subtype="PCM_16")
+    args.timeline.write_text(
+        json.dumps({"engine": "qwen3_tts", "model": args.model, "sample_rate": sr, "sentences": sentences}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Citeline Qwen3-TTS-1.7B-Base batch synthesis CLI")
+    parser.add_argument("--text-file", required=True, type=Path)
+    parser.add_argument("--voice", required=True, help="Reference WAV path")
+    parser.add_argument("--ref-text", required=True, help="Exact transcript of reference WAV")
+    parser.add_argument("--blend-ref-wav", default="", help="Optional secondary reference WAV for speaker embedding blend")
+    parser.add_argument("--blend-ref-text", default="", help="Transcript for --blend-ref-wav")
+    parser.add_argument("--blend-weight", type=float, default=0.0, help="Blend weight toward --blend-ref-wav (0..1)")
+    parser.add_argument("--pause-ms", type=int, default=300)
+    parser.add_argument("--temperature", type=float, default=0.45)
+    parser.add_argument("--subtalker-temperature", type=float, default=0.40)
+    parser.add_argument("--top-p", type=float, default=0.85)
+    parser.add_argument("--repetition-penalty", type=float, default=1.05)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--trim-thresh-db", type=float, default=-50.0)
+    parser.add_argument("--lead-pad-ms", type=float, default=70.0)
+    parser.add_argument("--tail-pad-ms", type=float, default=110.0)
+    parser.add_argument("--fade-ms", type=float, default=22.0)
+    parser.add_argument("--studio-eq", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--studio-af", default=DEFAULT_FEMALE_STUDIO_AF)
+    parser.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-1.7B-Base")
+    parser.add_argument("--cache-root", default=os.getenv("CITELINE_MODEL_CACHE") or r"D:\ai_models\cache")
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--timeline", required=True, type=Path)
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    _configure_env(args.cache_root)
+    entries = parse_vo_lines(args.text_file)
+    return _synth_utterances(args, entries)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

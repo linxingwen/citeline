@@ -711,7 +711,23 @@ def _synth_speaker_batch(
 
     host_engine = str(host_cfg.get("tts_engine") or "").strip().lower()
     host_ref_wav = str(host_cfg.get("ref_wav") or "").strip()
-    if host_engine == "indextts25" and host_ref_wav:
+    if host_engine == "qwen3_tts" and host_ref_wav:
+        from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
+
+        q3_cfg = resolve_tts_backend_config(
+            engine="qwen3_tts",
+            tts_ref_wav=host_ref_wav,
+            tts_ref_text=str(host_cfg.get("ref_text") or "").strip(),
+            tts_blend_ref_wav=str(host_cfg.get("blend_ref_wav") or "").strip() or None,
+            tts_blend_ref_text=str(host_cfg.get("blend_ref_text") or "").strip() or None,
+            tts_blend_weight=float(host_cfg.get("blend_weight") or 0.0),
+            temperature=float(host_cfg.get("temperature") or 0.45),
+            subtalker_temperature=float(host_cfg.get("subtalker_temperature") or 0.40),
+            speed=float(host_cfg.get("speed", 1.0)),
+            pause_ms=int(host_cfg.get("pause_ms", 280)),
+        )
+        cmd = build_tts_cli_command(q3_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
+    elif host_engine == "indextts25" and host_ref_wav:
         from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
 
         idx_cfg = resolve_tts_backend_config(
@@ -745,7 +761,7 @@ def _synth_speaker_batch(
     with log_path.open("w", encoding="utf-8") as lf:
         proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(f"OmniVoice failed for {speaker} (exit {proc.returncode}), see {log_path}")
+        raise RuntimeError(f"TTS ({host_engine or 'omnivoice'}) failed for {speaker} (exit {proc.returncode}), see {log_path}")
 
     tl_raw = json.loads(tl_path.read_text(encoding="utf-8"))
     entries = (
@@ -1032,7 +1048,15 @@ def produce_commentary_audio(
                 )
                 c_cur = c_end
     else:
-        py_exe, tts_script = _resolve_omnivoice_paths(omnivoice_python, omnivoice_tts)
+        host_engines = {
+            str(c.get("tts_engine") or "omnivoice").strip().lower()
+            for c in (left_cfg, right_cfg)
+        }
+        needs_omnivoice = any(eng in ("", "omnivoice") for eng in host_engines)
+        if needs_omnivoice:
+            py_exe, tts_script = _resolve_omnivoice_paths(omnivoice_python, omnivoice_tts)
+        else:
+            py_exe, tts_script = "", ""
         cache_dir = out_dir / "tts_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
 

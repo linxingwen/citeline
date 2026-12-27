@@ -79,6 +79,12 @@ def synthesize_voiceover(
     tts_script: Optional[str] = None,
     voice: Optional[str] = None,
     tts_ref_wav: Optional[str] = None,
+    tts_ref_text: Optional[str] = None,
+    tts_blend_ref_wav: Optional[str] = None,
+    tts_blend_ref_text: Optional[str] = None,
+    tts_blend_weight: float = 0.0,
+    tts_temperature: float = 0.45,
+    tts_subtalker_temperature: float = 0.40,
     speed: float = 0.84,
     duration_factor: Optional[float] = None,
     pause_ms: int = 260,
@@ -97,6 +103,12 @@ def synthesize_voiceover(
         tts_script=tts_script,
         voice=voice,
         tts_ref_wav=tts_ref_wav,
+        tts_ref_text=tts_ref_text,
+        tts_blend_ref_wav=tts_blend_ref_wav,
+        tts_blend_ref_text=tts_blend_ref_text,
+        tts_blend_weight=tts_blend_weight,
+        temperature=tts_temperature,
+        subtalker_temperature=tts_subtalker_temperature,
         speed=speed,
         duration_factor=duration_factor,
         pause_ms=pause_ms,
@@ -119,7 +131,11 @@ def synthesize_voiceover(
     timeline_path.parent.mkdir(parents=True, exist_ok=True)
 
     raw_entries = _parse_vo_lines(vo_lines_path)
-    pron_map = load_tts_pronunciation_map(pronunciation_dict_path) if backend_cfg.engine == "omnivoice" else None
+    pron_map = (
+        load_tts_pronunciation_map(pronunciation_dict_path)
+        if backend_cfg.engine in ("omnivoice", "qwen3_tts")
+        else None
+    )
     entries = [
         (
             disp,
@@ -143,6 +159,9 @@ def synthesize_voiceover(
             speed=speed,
             spoken_text=spk,
             duration_factor=backend_cfg.duration_factor,
+            blend_ref_wav=backend_cfg.blend_ref_wav,
+            blend_weight=backend_cfg.blend_weight,
+            temperature=backend_cfg.temperature,
         )
         for _, spk in entries
     ]

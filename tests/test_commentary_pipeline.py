@@ -187,8 +187,8 @@ def test_audio_pronunciation_chunking_and_loudness_norm(tmp_path: Path):
     assert -18.5 <= rms_db <= -17.5
 
     prof = load_commentary_profile(Path("profiles/yinxian_guancha.yaml"))
-    assert prof["hosts"]["left"]["voice"] == "female_news_low"
-    assert prof["hosts"]["right"]["voice"] == "host_user_male"
+    assert prof["hosts"]["left"]["voice"] in ("female_news_low", "xiaoxia_p1_ref")
+    assert prof["hosts"]["right"]["voice"] in ("host_user_male", "shenqing_w4")
     assert prof["palette"]["paper_bg"] == "#7f7499"
 
 

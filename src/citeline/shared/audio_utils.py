@@ -377,7 +377,12 @@ def compile_tts_spoken_text(
         )
         return _apply_indextts_pinyin_overrides(s, ov)
     if eff_engine == "qwen3_tts":
-        return strip_tts_inline_pronunciation(s)
+        s = strip_tts_inline_pronunciation(s)
+        return apply_tts_pronunciation_map(
+            s,
+            pronunciation_dict_path=pronunciation_dict_path,
+            pronunciation_map=pronunciation_map,
+        )
     return s
 
 
