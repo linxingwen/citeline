@@ -471,28 +471,36 @@ def _align_manifest_with_qwen3(
     if not sentences or not Path(audio_path).is_file() or not _is_readable_pcm_wav(Path(audio_path)):
         return manifest, {"aligned": False, "backend": "qwen3", "reason": "no_sentences_or_audio"}
 
+    from citeline.audio.qwen3_worker import resolve_local_hf_snapshot
+    from citeline.audio.tts_backend import DEFAULT_GPU_PYTHON
+
     model = aligner_model
     used_device = device
     use_subprocess = False
     eff_gpu_py = gpu_python or os.getenv("CITELINE_GPU_PYTHON") or ""
+    if not eff_gpu_py and not os.getenv("PYTEST_CURRENT_TEST") and Path(DEFAULT_GPU_PYTHON).is_file():
+        eff_gpu_py = DEFAULT_GPU_PYTHON
+
     if model is None:
         os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-        try:
-            import torch  # type: ignore[import-not-found]
-            from qwen_asr import Qwen3ForcedAligner  # type: ignore[import-not-found]
-
-            use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
-            used_device = "cuda" if use_cuda else "cpu"
-            dtype = torch.bfloat16 if use_cuda else torch.float32
-            dev_map = "cuda:0" if use_cuda else "cpu"
+        # Prefer isolated CUDA subprocess so main .venv never loads a 0.6B CPU FP32 model (~2.5-3.5 GB RAM)
+        if device != "cpu" and eff_gpu_py and Path(eff_gpu_py).is_file():
+            use_subprocess = True
+        else:
             try:
-                model = Qwen3ForcedAligner.from_pretrained(model_id, dtype=dtype, device_map=dev_map)
-            except Exception as exc:
-                return manifest, {"aligned": False, "backend": "qwen3", "reason": f"model_load_failed: {exc}"}
-        except ImportError:
-            if eff_gpu_py and Path(eff_gpu_py).is_file():
-                use_subprocess = True
-            else:
+                import torch  # type: ignore[import-not-found]
+                from qwen_asr import Qwen3ForcedAligner  # type: ignore[import-not-found]
+
+                use_cuda = (device == "cuda") or (device == "auto" and torch.cuda.is_available())
+                used_device = "cuda" if use_cuda else "cpu"
+                dtype = torch.bfloat16 if use_cuda else torch.float32
+                dev_map = "cuda:0" if use_cuda else "cpu"
+                resolved_model = resolve_local_hf_snapshot(model_id) or model_id
+                try:
+                    model = Qwen3ForcedAligner.from_pretrained(resolved_model, dtype=dtype, device_map=dev_map)
+                except Exception as exc:
+                    return manifest, {"aligned": False, "backend": "qwen3", "reason": f"model_load_failed: {exc}"}
+            except ImportError:
                 return manifest, {"aligned": False, "backend": "qwen3", "reason": "qwen_asr_not_installed"}
 
     grouped_indices: dict[Any, list[int]] = {}
@@ -515,7 +523,7 @@ def _align_manifest_with_qwen3(
             g_end = float(updated[g_idxs[-1]]["b"])
             if g_end - g_start > 290.0:
                 continue
-            seg_wav = tmp_root / f"seg_{abs(hash(g_key))}.wav"
+            seg_wav = tmp_root / f"seg_{len(prepared_groups):04d}.wav"
             try:
                 if not _slice_wav_segment(Path(audio_path), g_start, g_end, seg_wav):
                     continue

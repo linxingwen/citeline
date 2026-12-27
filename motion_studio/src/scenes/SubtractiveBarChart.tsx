@@ -24,6 +24,8 @@ export interface SubtractiveBarChartProps {
   rows?: SubtractiveBarRow[];
   durationInFrames?: number;
   fps?: number;
+  width?: number;
+  height?: number;
 }
 
 function formatAnimatedBarValue(targetValue: number, progress: number): string {
@@ -45,9 +47,9 @@ const DEFAULT_ROWS: SubtractiveBarRow[] = [
 
 /**
  * Production subtractive HTML/SVG animated horizontal bar chart:
- * - Supports both `commentary_dark` (default) and `reference_paper` editorial light themes
+ * - Supports both `commentary_dark` (default, 1920x1080) and `reference_paper` (compact 1320x660 2:1 card slot)
  * - Full-width reference track + vertical dashed guide ticks
- * - End-anchored live-counting value label (zero 800px scan gap)
+ * - End-anchored live-counting value label (zero scan gap, zero right clipping)
  * - Subtle diagonal highlight sheen sweep on the focal bar during hold
  * - Renders both `sourceLabel` and `noteText` (口径说明) in the footer
  */
@@ -63,9 +65,54 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
   rows = DEFAULT_ROWS,
 }) => {
   const frame = useCurrentFrame();
-  const { fps, durationInFrames } = useVideoConfig();
+  const { fps, durationInFrames, height } = useVideoConfig();
   const safeMax = Math.max(1e-9, maxValue);
   const isLight = themeId === "reference_paper";
+  const isCompact = height <= 760;
+  const fewRows = rows.length <= 2;
+  const manyRows = rows.length >= 4;
+
+  const layout = isCompact
+    ? {
+        headTop: manyRows ? 28 : 38,
+        padX: 56,
+        headSize: manyRows ? 30 : 34,
+        badgeSize: manyRows ? 14 : 16,
+        chartTop: fewRows ? 168 : manyRows ? 104 : 128,
+        chartRight: 152,
+        labelColW: 280,
+        colGap: 28,
+        rowPadY: fewRows ? 48 : manyRows ? 14 : 26,
+        barH: fewRows ? 46 : manyRows ? 24 : 32,
+        labelSize: fewRows ? 28 : manyRows ? 20 : 24,
+        subSize: manyRows ? 14 : 17,
+        showSub: !(manyRows && rows.length >= 5),
+        valFocalSize: fewRows ? 36 : manyRows ? 24 : 30,
+        valSize: fewRows ? 32 : manyRows ? 22 : 26,
+        tickSize: 16,
+        footerBottom: 22,
+        footerSize: 15,
+      }
+    : {
+        headTop: 56,
+        padX: 88,
+        headSize: 40,
+        badgeSize: 19,
+        chartTop: 235,
+        chartRight: 210,
+        labelColW: 350,
+        colGap: 36,
+        rowPadY: 36,
+        barH: 36,
+        labelSize: 30,
+        subSize: 21,
+        showSub: true,
+        valFocalSize: 34,
+        valSize: 30,
+        tickSize: 18,
+        footerBottom: 42,
+        footerSize: 18,
+      };
 
   const palette = isLight
     ? {
@@ -124,19 +171,19 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
       <div
         style={{
           position: "absolute",
-          top: 56,
-          left: 88,
-          right: 88,
+          top: layout.headTop,
+          left: layout.padX,
+          right: layout.padX,
           display: "flex",
           alignItems: "center",
-          gap: 18,
+          gap: 16,
         }}
       >
-        <span style={{ fontSize: 40, fontWeight: 700, color: palette.fg }}>{heading}</span>
+        <span style={{ fontSize: layout.headSize, fontWeight: 700, color: palette.fg }}>{heading}</span>
         {badgeText && (
           <span
             style={{
-              fontSize: 19,
+              fontSize: layout.badgeSize,
               fontWeight: 600,
               color: palette.fgSecondary,
               border: `1px solid ${palette.badgeBorder}`,
@@ -150,11 +197,18 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
         )}
       </div>
 
-      <div style={{ position: "absolute", top: 235, left: 88, right: 210 }}>
+      <div style={{ position: "absolute", top: layout.chartTop, left: layout.padX, right: layout.chartRight }}>
         {/* Reference axis ticks header */}
-        <div style={{ display: "grid", gridTemplateColumns: "350px 1fr", gap: 36, marginBottom: 18 }}>
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: `${layout.labelColW}px 1fr`,
+            gap: layout.colGap,
+            marginBottom: isCompact ? 12 : 18,
+          }}
+        >
           <div />
-          <div style={{ position: "relative", height: 26 }}>
+          <div style={{ position: "relative", height: 24 }}>
             {ticks.map((t) => (
               <span
                 key={t}
@@ -162,7 +216,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                   position: "absolute",
                   left: `${(t / safeMax) * 100}%`,
                   transform: "translateX(-50%)",
-                  fontSize: 18,
+                  fontSize: layout.tickSize,
                   color: palette.muted,
                   fontVariantNumeric: "tabular-nums",
                 }}
@@ -179,7 +233,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
               position: "absolute",
               top: 0,
               bottom: 0,
-              left: 386,
+              left: layout.labelColW + layout.colGap,
               right: 0,
               pointerEvents: "none",
             }}
@@ -213,32 +267,34 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                 key={r.label}
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "350px 1fr",
+                  gridTemplateColumns: `${layout.labelColW}px 1fr`,
                   alignItems: "center",
-                  gap: 36,
-                  padding: "36px 0",
+                  gap: layout.colGap,
+                  padding: `${layout.rowPadY}px 0`,
                   borderBottom: i < rows.length - 1 ? `1px solid ${palette.rowDivider}` : "none",
                 }}
               >
                 <div>
                   <div
                     style={{
-                      fontSize: 30,
+                      fontSize: layout.labelSize,
                       fontWeight: r.focal ? 700 : 600,
                       color: r.focal ? palette.fg : palette.fgSecondary,
                     }}
                   >
                     {r.label}
                   </div>
-                  <div style={{ marginTop: 7, fontSize: 21, color: palette.muted }}>
-                    {r.sub}
-                  </div>
+                  {r.sub && layout.showSub && (
+                    <div style={{ marginTop: 6, fontSize: layout.subSize, color: palette.muted }}>
+                      {r.sub}
+                    </div>
+                  )}
                 </div>
 
                 <div
                   style={{
                     position: "relative",
-                    height: 36,
+                    height: layout.barH,
                     width: "100%",
                     borderRadius: 6,
                     backgroundColor: palette.trackBg,
@@ -272,11 +328,11 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                     style={{
                       position: "absolute",
                       top: "50%",
-                      left: `calc(${barWidthPct}% + 18px)`,
+                      left: `calc(${barWidthPct}% + 16px)`,
                       transform: "translateY(-50%)",
                       whiteSpace: "nowrap",
                       fontVariantNumeric: "tabular-nums",
-                      fontSize: r.focal ? 34 : 30,
+                      fontSize: r.focal ? layout.valFocalSize : layout.valSize,
                       fontWeight: 700,
                       color: r.focal ? palette.fg : palette.fgSecondary,
                     }}
@@ -285,7 +341,7 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
                     {r.unit && (
                       <span
                         style={{
-                          fontSize: 19,
+                          fontSize: isCompact ? 17 : 19,
                           fontWeight: 400,
                           color: palette.muted,
                           marginLeft: 6,
@@ -306,14 +362,14 @@ export const SubtractiveBarChart: React.FC<SubtractiveBarChartProps> = ({
         <div
           style={{
             position: "absolute",
-            left: 88,
-            right: 88,
-            bottom: 42,
+            left: layout.padX,
+            right: layout.padX,
+            bottom: layout.footerBottom,
             display: "flex",
             justifyContent: "space-between",
             alignItems: "center",
             gap: 24,
-            fontSize: 18,
+            fontSize: layout.footerSize,
             color: palette.muted,
           }}
         >

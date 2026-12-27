@@ -91,6 +91,34 @@ def split_indextts_sentences(text: str, max_chars: int = 75) -> list[str]:
     return [x for x in out if x]
 
 
+def merge_short_indextts_sentences(sentences: list[str], max_chars: int = 60) -> list[str]:
+    """Merge adjacent short sentences up to ``max_chars`` (excluding `<字|PINYIN>` tags).
+
+    Reduces the number of separate `tts.infer()` calls per utterance, cutting repeated
+    `stop_mel_token` / `fade_out_tail` trailing-tail artifacts while staying well under
+    the 75-char single-call budget on RTX 4060 8GB.
+    """
+    if not sentences or max_chars <= 0:
+        return [s for s in sentences if s and s.strip()]
+    merged: list[str] = []
+    cur = ""
+    for raw in sentences:
+        s = (raw or "").strip()
+        if not s:
+            continue
+        if not cur:
+            cur = s
+            continue
+        if _plain_char_len(cur) + _plain_char_len(s) <= max_chars:
+            cur = cur + s
+        else:
+            merged.append(cur)
+            cur = s
+    if cur:
+        merged.append(cur)
+    return merged
+
+
 def trim_vad_edges(
     arr: Any,
     sr: int,
@@ -193,6 +221,11 @@ def main() -> int:
     parser.add_argument("--duration-factor", type=float, default=0.90)
     parser.add_argument("--pause-ms", type=int, default=250)
     parser.add_argument("--intra-pause-ms", type=int, default=120)
+    parser.add_argument("--calm-alpha", type=float, default=0.0, help="Official 8-dim emo_vector calm weight (0.0-0.8)")
+    parser.add_argument("--temperature", type=float, default=0.8)
+    parser.add_argument("--top-p", type=float, default=0.8)
+    parser.add_argument("--merge-short-chars", type=int, default=0, help="Merge adjacent short sentences up to N plain chars")
+    parser.add_argument("--trail-ms", type=int, default=45)
     parser.add_argument("--model-dir", default=r"D:\ai_models\cache\IndexTTS-2.5")
     parser.add_argument("--repo-dir", default=r"D:\ai_models\repos\index-tts")
     parser.add_argument("--cache-root", default=r"D:\ai_models\cache")
@@ -252,28 +285,40 @@ def main() -> int:
     sr = 22050
     cursor_samples = 0
     intra_pause_ms = max(0, int(args.intra_pause_ms))
+    calm_alpha = max(0.0, min(0.8, float(args.calm_alpha)))
+    emo_vec = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, calm_alpha] if calm_alpha > 0.0 else None
+    merge_chars = max(0, int(args.merge_short_chars))
+    trail_ms = max(0, int(args.trail_ms))
 
     with tempfile.TemporaryDirectory(prefix="citeline_indextts_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         for idx, (disp, spk) in enumerate(entries):
             sub_texts = split_indextts_sentences(spk, max_chars=75) or [spk]
+            if merge_chars > 0:
+                sub_texts = merge_short_indextts_sentences(sub_texts, max_chars=merge_chars) or sub_texts
             sub_wavs: list[np.ndarray] = []
             for sub_idx, sub_spk in enumerate(sub_texts):
                 seg_wav = tmp_root / f"seg_{idx:04d}_{sub_idx:02d}.wav"
-                tts.infer(
-                    spk_audio_prompt=str(args.voice),
-                    text=sub_spk,
-                    output_path=str(seg_wav),
-                    lang="ZH",
-                    duration_factor=float(args.duration_factor),
-                    interval_silence=0,
-                    verbose=False,
-                )
+                infer_kwargs: dict[str, Any] = {
+                    "spk_audio_prompt": str(args.voice),
+                    "text": sub_spk,
+                    "output_path": str(seg_wav),
+                    "lang": "ZH",
+                    "duration_factor": float(args.duration_factor),
+                    "interval_silence": 0,
+                    "temperature": float(args.temperature),
+                    "top_p": float(args.top_p),
+                    "verbose": False,
+                }
+                if emo_vec is not None:
+                    infer_kwargs["emo_vector"] = emo_vec
+                    infer_kwargs["use_random"] = False
+                tts.infer(**infer_kwargs)
                 sub_arr, seg_sr = sf.read(str(seg_wav), dtype="float32")
                 if sub_arr.ndim > 1:
                     sub_arr = sub_arr.mean(axis=-1)
                 sr = int(seg_sr)
-                sub_wavs.append(trim_vad_edges(sub_arr, sr))
+                sub_wavs.append(trim_vad_edges(sub_arr, sr, trail_ms=trail_ms))
 
             if len(sub_wavs) > 1:
                 sub_wavs = align_subsentence_rms(sub_wavs)

@@ -1517,7 +1517,7 @@ def _detect_video_encoder() -> list[str]:
             timeout=5,
         )
         if probe.returncode == 0:
-            return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20"]
+            return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0"]
     except Exception:
         pass
     return ["-c:v", "libx264", "-preset", "fast", "-crf", "19"]
@@ -1826,6 +1826,8 @@ def render_video(
         "aac",
         "-b:a",
         "192k",
+        "-movflags",
+        "+faststart",
         "-shortest",
         str(out_mp4),
     ]

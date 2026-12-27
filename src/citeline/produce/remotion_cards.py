@@ -28,7 +28,7 @@ from citeline.produce.data_cards import (
 from citeline.produce.profiles import ShowProfile
 from citeline.schema.models import VisualDataCardSpec
 
-REMOTION_CARD_RENDER_VERSION = 2
+REMOTION_CARD_RENDER_VERSION = 3
 
 _LEDGER_COLORS: tuple[str, ...] = ("#6DA8D6", "#D9665E", "#52B79A", "#B08CFF")
 
@@ -202,22 +202,24 @@ def build_remotion_props_for_card(
         badge = badge[:21] + "…"
     note_txt = (getattr(spec, "note", None) or "").strip()
 
-    return (
-        "SubtractiveBarChart",
-        {
-            "heading": spec.title,
-            "badgeText": badge,
-            "sourceLabel": spec.source_attribution,
-            "noteText": note_txt,
-            "themeId": bar_theme_id,
-            "standaloneBg": True,
-            "maxValue": max_axis_val,
-            "ticks": clean_ticks,
-            "rows": rows_bar,
-            "durationInFrames": duration_in_frames,
-            "fps": eff_fps,
-        },
-    )
+    bar_props: dict[str, Any] = {
+        "heading": spec.title,
+        "badgeText": badge,
+        "sourceLabel": spec.source_attribution,
+        "noteText": note_txt,
+        "themeId": bar_theme_id,
+        "standaloneBg": True,
+        "maxValue": max_axis_val,
+        "ticks": clean_ticks,
+        "rows": rows_bar,
+        "durationInFrames": duration_in_frames,
+        "fps": eff_fps,
+    }
+    if bar_theme_id == "reference_paper":
+        bar_props["width"] = 1320
+        bar_props["height"] = 660
+
+    return ("SubtractiveBarChart", bar_props)
 
 
 def compute_remotion_card_hash(

@@ -455,11 +455,39 @@ def _fmt_mm_ss(sec: float) -> str:
     return f"{s // 60:02d}:{s % 60:02d}"
 
 
+def build_asr_hotword_context(max_chars: int = 240) -> str:
+    """Build a compact domain hotword string from `config/tts_pronunciation.yaml`.
+
+    Never passes expected sentence text (which would mask genuine misreads); supplies
+    only recurring proper nouns / polyphone terms to improve Qwen3-ASR stability.
+    """
+    try:
+        from citeline.shared.audio_utils import load_tts_watchwords
+
+        words = [str(w).strip() for w in load_tts_watchwords() if str(w).strip()]
+    except Exception:
+        return ""
+    picked: list[str] = []
+    total = 0
+    seen: set[str] = set()
+    for w in words:
+        if w in seen or len(w) < 2:
+            continue
+        add_len = len(w) + (1 if picked else 0)
+        if total + add_len > max_chars:
+            break
+        seen.add(w)
+        picked.append(w)
+        total += add_len
+    return "、".join(picked)
+
+
 def _run_qwen3_asr_subprocess(
     utterances: list[dict[str, Any]],
     *,
     gpu_python: str,
     model_id: str = "Qwen/Qwen3-ASR-0.6B",
+    context: Optional[str] = None,
 ) -> Optional[dict[str, str]]:
     """Batch-transcribe utterances in isolated CUDA Python via `qwen3_worker.py --mode asr`."""
     import json
@@ -477,11 +505,15 @@ def _run_qwen3_asr_subprocess(
             req_items.append({"key": req_key, "wav_path": str(raw_wav)})
     if not req_items:
         return {}
+    eff_context = build_asr_hotword_context() if context is None else str(context).strip()
+    payload: dict[str, Any] = {"items": req_items}
+    if eff_context:
+        payload["context"] = eff_context
     with tempfile.TemporaryDirectory(prefix="citeline_qwen3_asr_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         in_json = tmp_root / "in.json"
         out_json = tmp_root / "out.json"
-        in_json.write_text(json.dumps({"items": req_items}, ensure_ascii=False), encoding="utf-8")
+        in_json.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         proc = subprocess.run(
             [gpu_python, str(QWEN3_WORKER_SCRIPT), "--mode", "asr", "--in-json", str(in_json), "--out-json", str(out_json), "--model", model_id],
             capture_output=True,
@@ -526,6 +558,11 @@ def run_pinyin_asr_audit_for_utterances(
 
     eff_engine = (asr_engine or "auto").strip().lower()
     eff_gpu_py = gpu_python or os.getenv("CITELINE_GPU_PYTHON") or ""
+    if not eff_gpu_py and not os.getenv("PYTEST_CURRENT_TEST"):
+        from citeline.audio.tts_backend import DEFAULT_GPU_PYTHON
+
+        if Path(DEFAULT_GPU_PYTHON).is_file():
+            eff_gpu_py = DEFAULT_GPU_PYTHON
     qwen_transcripts: Optional[dict[str, str]] = None
     asr_backend = "custom" if asr_auditor is not None else "faster_whisper"
 

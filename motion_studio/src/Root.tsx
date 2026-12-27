@@ -13,12 +13,16 @@ import { ShowcaseFull } from "./scenes/ShowcaseFull";
 interface DynamicTimingProps {
   durationInFrames?: number;
   fps?: number;
+  width?: number;
+  height?: number;
   [key: string]: unknown;
 }
 
 function makeDynamicMeta<T extends Record<string, unknown>>(
   defaultDuration: number,
-  defaultFps = 30
+  defaultFps = 30,
+  defaultWidth = 1920,
+  defaultHeight = 1080
 ): CalculateMetadataFunction<T> {
   return ({ props }) => {
     const p = props as DynamicTimingProps | undefined;
@@ -31,6 +35,14 @@ function makeDynamicMeta<T extends Record<string, unknown>>(
         typeof p?.fps === "number" && p.fps > 0
           ? Math.round(p.fps)
           : defaultFps,
+      width:
+        typeof p?.width === "number" && p.width > 0
+          ? Math.round(p.width)
+          : defaultWidth,
+      height:
+        typeof p?.height === "number" && p.height > 0
+          ? Math.round(p.height)
+          : defaultHeight,
     };
   };
 }

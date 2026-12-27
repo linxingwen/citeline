@@ -57,12 +57,13 @@ def resolve_local_hf_snapshot(
     return None
 
 
-def _run_asr(in_json: Path, out_json: Path, model_id: str) -> int:
+def _run_asr(in_json: Path, out_json: Path, model_id: str, *, batch_size: int = 16) -> int:
     import torch
     from qwen_asr import Qwen3ASRModel
 
     payload = json.loads(in_json.read_text(encoding="utf-8"))
     items = payload.get("items") or []
+    context = str(payload.get("context") or "").strip()
     use_cuda = torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
     dev_map = "cuda:0" if use_cuda else "cpu"
@@ -71,10 +72,28 @@ def _run_asr(in_json: Path, out_json: Path, model_id: str) -> int:
 
     results: list[dict[str, str]] = []
     if items:
-        wavs = [str(it["wav_path"]) for it in items]
-        preds = model.transcribe(audio=wavs, language="Chinese")
-        for it, pred in zip(items, preds):
-            results.append({"key": str(it.get("key") or ""), "text": str(getattr(pred, "text", "") or "").strip()})
+        step = max(1, int(batch_size))
+        for start in range(0, len(items), step):
+            chunk = items[start : start + step]
+            wavs = [str(it["wav_path"]) for it in chunk]
+            try:
+                if context:
+                    try:
+                        preds = model.transcribe(audio=wavs, language="Chinese", context=context)
+                    except TypeError:
+                        preds = model.transcribe(audio=wavs, language="Chinese")
+                else:
+                    preds = model.transcribe(audio=wavs, language="Chinese")
+                for it, pred in zip(chunk, preds):
+                    results.append({"key": str(it.get("key") or ""), "text": str(getattr(pred, "text", "") or "").strip()})
+            except Exception:
+                for it in chunk:
+                    try:
+                        one = model.transcribe(audio=[str(it["wav_path"])], language="Chinese")
+                        txt = str(getattr(one[0], "text", "") or "").strip() if one else ""
+                    except Exception:
+                        txt = ""
+                    results.append({"key": str(it.get("key") or ""), "text": txt})
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(
@@ -84,7 +103,7 @@ def _run_asr(in_json: Path, out_json: Path, model_id: str) -> int:
     return 0
 
 
-def _run_align(in_json: Path, out_json: Path, model_id: str) -> int:
+def _run_align(in_json: Path, out_json: Path, model_id: str, *, batch_size: int = 16) -> int:
     import torch
     from qwen_asr import Qwen3ForcedAligner
 
@@ -96,19 +115,38 @@ def _run_align(in_json: Path, out_json: Path, model_id: str) -> int:
     resolved_model = resolve_local_hf_snapshot(model_id) or model_id
     model = Qwen3ForcedAligner.from_pretrained(resolved_model, dtype=dtype, device_map=dev_map)
 
+    valid_items = [
+        (str(it.get("group_id") or ""), str(it.get("wav_path") or ""), str(it.get("text") or ""))
+        for it in items
+        if str(it.get("group_id") or "") and str(it.get("wav_path") or "") and str(it.get("text") or "")
+    ]
+
     groups: dict[str, list[list]] = {}
-    for it in items:
-        g_id = str(it.get("group_id") or "")
-        wav_path = str(it.get("wav_path") or "")
-        full_text = str(it.get("text") or "")
-        if not g_id or not wav_path or not full_text:
-            continue
-        raw = model.align(audio=wav_path, text=full_text, language="Chinese")
-        words = raw[0] if raw else []
-        groups[g_id] = [
-            [str(getattr(w, "text", "") or ""), float(getattr(w, "start_time", 0.0)), float(getattr(w, "end_time", 0.0))]
-            for w in words
-        ]
+    step = max(1, int(batch_size))
+    for start in range(0, len(valid_items), step):
+        chunk = valid_items[start : start + step]
+        c_wavs = [c[1] for c in chunk]
+        c_texts = [c[2] for c in chunk]
+        c_langs = ["Chinese"] * len(chunk)
+        try:
+            batch_out = model.align(audio=c_wavs, text=c_texts, language=c_langs)
+            for (g_id, _, _), words in zip(chunk, batch_out):
+                groups[g_id] = [
+                    [str(getattr(w, "text", "") or ""), float(getattr(w, "start_time", 0.0)), float(getattr(w, "end_time", 0.0))]
+                    for w in (words or [])
+                ]
+        except Exception:
+            # Graceful per-item fallback if one utterance in the batch triggers an exception
+            for g_id, wav_path, full_text in chunk:
+                try:
+                    raw = model.align(audio=wav_path, text=full_text, language="Chinese")
+                    words = raw[0] if raw else []
+                    groups[g_id] = [
+                        [str(getattr(w, "text", "") or ""), float(getattr(w, "start_time", 0.0)), float(getattr(w, "end_time", 0.0))]
+                        for w in words
+                    ]
+                except Exception:
+                    groups[g_id] = []
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(
