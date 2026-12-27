@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 from pathlib import Path
 
 from citeline.commentary.cards import (
@@ -296,12 +297,12 @@ def test_commentary_retro_bootstrap_and_dynamic_rubric_update(tmp_path: Path):
         {
             "title": "国产AI实验室给储能电池配维C拿了科技奖，科研范式真变了吗",
             "summary": "上海人工智能实验室书生AI发现电池添加剂，引发学界关于AI科研效率与制度考核的争议",
-            "date": "2026-12-10",
+            "date": (date.today() - timedelta(days=4)).isoformat(),
         },
         {
             "title": "全国医保DRG2.0改革落地：基层医院亏损30%与财政补贴缺口谁来兜底",
             "summary": "医保支付制度改革与财政预算博弈导致多地医院出现亏损反差",
-            "date": "2026-12-12",
+            "date": (date.today() - timedelta(days=2)).isoformat(),
         },
     ]
     sc = score_candidate_with_rubric(ours[1], rubric)
