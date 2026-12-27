@@ -90,8 +90,26 @@ def test_qwen3_tts_cache_key_namespacing_and_legacy_compat():
         blend_weight=0.0,
         temperature=0.60,
     )
+    k_sub = make_tts_cache_key(
+        engine="qwen3_tts",
+        voice_or_ref="profiles/voices/xiaoxia_p1_ref.wav",
+        speed=1.0,
+        spoken_text="测试句子。",
+        blend_weight=0.0,
+        temperature=0.45,
+        subtalker_temperature=0.55,
+    )
+    k_reftxt = make_tts_cache_key(
+        engine="qwen3_tts",
+        voice_or_ref="profiles/voices/xiaoxia_p1_ref.wav",
+        speed=1.0,
+        spoken_text="测试句子。",
+        blend_weight=0.0,
+        temperature=0.45,
+        ref_text="不同参考文本。",
+    )
     assert len(legacy) == 16
-    assert len({legacy, k_solo, k_blend, k_temp}) == 4
+    assert len({legacy, k_solo, k_blend, k_temp, k_sub, k_reftxt}) == 6
 
 
 def test_compile_tts_spoken_text_qwen3_applies_dict_without_indextts_tags():

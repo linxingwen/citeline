@@ -565,7 +565,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             )
             pron_map_audio = (
                 load_tts_pronunciation_map(profile.pronunciation_dict_path)
-                if backend_cfg_audio.engine == "omnivoice"
+                if backend_cfg_audio.engine in ("omnivoice", "qwen3_tts")
                 else None
             )
             vo_parsed = _parse_vo_lines(vo_lines_path)
@@ -590,6 +590,12 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                         speed=profile.tts_speed,
                         spoken_text=eff_spk,
                         duration_factor=backend_cfg_audio.duration_factor,
+                        blend_ref_wav=backend_cfg_audio.blend_ref_wav,
+                        blend_weight=backend_cfg_audio.blend_weight,
+                        temperature=backend_cfg_audio.temperature,
+                        subtalker_temperature=backend_cfg_audio.subtalker_temperature,
+                        ref_text=backend_cfg_audio.ref_text,
+                        blend_ref_text=backend_cfg_audio.blend_ref_text,
                     )
                     cand_wav = cache_root / f"{key}.wav"
                     wav_p_str = str(cand_wav)

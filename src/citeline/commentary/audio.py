@@ -721,8 +721,8 @@ def _synth_speaker_batch(
             tts_blend_ref_wav=str(host_cfg.get("blend_ref_wav") or "").strip() or None,
             tts_blend_ref_text=str(host_cfg.get("blend_ref_text") or "").strip() or None,
             tts_blend_weight=float(host_cfg.get("blend_weight") or 0.0),
-            temperature=float(host_cfg.get("temperature") or 0.45),
-            subtalker_temperature=float(host_cfg.get("subtalker_temperature") or 0.40),
+            temperature=float(host_cfg["temperature"]) if host_cfg.get("temperature") is not None else 0.45,
+            subtalker_temperature=float(host_cfg["subtalker_temperature"]) if host_cfg.get("subtalker_temperature") is not None else 0.40,
             speed=float(host_cfg.get("speed", 1.0)),
             pause_ms=int(host_cfg.get("pause_ms", 280)),
         )
@@ -789,13 +789,18 @@ def _synth_speaker_batch(
         b = float(ent.get("end", ent.get("b", a)))
         i0 = max(0, int(round(a * sr)))
         i1 = min(len(full_wave), int(round(b * sr)))
-        seg = trim_edge_silence(
-            full_wave[i0:i1],
-            sr,
-            threshold_db=trim_silence_db,
-            pad_ms=trim_pad_ms,
-        )
-        seg = apply_edge_fade(seg, sr, fade_ms=edge_fade_ms)
+        # qwen3_tts_cli.py already trims with relaxed breath/tail margins (-50dB, 70ms/110ms, 22ms fade).
+        # Skip aggressive legacy re-trimming so natural trailing decay and pre-speech breath are preserved.
+        if host_engine == "qwen3_tts":
+            seg = full_wave[i0:i1].astype(np.float32, copy=True)
+        else:
+            seg = trim_edge_silence(
+                full_wave[i0:i1],
+                sr,
+                threshold_db=trim_silence_db,
+                pad_ms=trim_pad_ms,
+            )
+            seg = apply_edge_fade(seg, sr, fade_ms=edge_fade_ms)
         dur = len(seg) / sr
         is_cps_bad, cps, reason = check_chunk_speech_rate(
             it["pron"],

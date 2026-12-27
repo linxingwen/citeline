@@ -150,6 +150,9 @@ def make_tts_cache_key(
     blend_ref_wav: Optional[str] = None,
     blend_weight: float = 0.0,
     temperature: float = 0.45,
+    subtalker_temperature: float = 0.40,
+    ref_text: Optional[str] = None,
+    blend_ref_text: Optional[str] = None,
 ) -> str:
     """Compute per-utterance SHA-1 cache key.
 
@@ -162,9 +165,16 @@ def make_tts_cache_key(
     elif eff_engine == "qwen3_tts":
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""
         blend_tag = Path(blend_ref_wav).name if (blend_ref_wav and float(blend_weight) > 0.0) else ""
+        ref_hash = hashlib.sha1((ref_text or "").strip().encode("utf-8")).hexdigest()[:8]
+        blend_ref_hash = (
+            hashlib.sha1((blend_ref_text or "").strip().encode("utf-8")).hexdigest()[:8]
+            if blend_tag
+            else ""
+        )
         payload = (
-            f"qwen3_tts_v1|{voice_tag}|{blend_tag}|{float(blend_weight):.3f}|"
-            f"{float(temperature):.2f}|{spoken_text.strip()}"
+            f"qwen3_tts_v1|{voice_tag}|{ref_hash}|{blend_tag}|{blend_ref_hash}|"
+            f"{float(blend_weight):.3f}|{float(temperature):.2f}|{float(subtalker_temperature):.2f}|"
+            f"{spoken_text.strip()}"
         ).encode("utf-8")
     else:
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""

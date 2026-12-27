@@ -162,6 +162,9 @@ def synthesize_voiceover(
             blend_ref_wav=backend_cfg.blend_ref_wav,
             blend_weight=backend_cfg.blend_weight,
             temperature=backend_cfg.temperature,
+            subtalker_temperature=backend_cfg.subtalker_temperature,
+            ref_text=backend_cfg.ref_text,
+            blend_ref_text=backend_cfg.blend_ref_text,
         )
         for _, spk in entries
     ]

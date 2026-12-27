@@ -284,6 +284,8 @@ def _synth_utterances(
                 raw_wavs.extend(ws)
             except Exception as exc:
                 print(f"[qwen3_tts_cli] batch fallback ({exc}), running sequential", file=sys.stderr, flush=True)
+                if use_cuda:
+                    torch.cuda.empty_cache()
                 for txt in bt:
                     torch.manual_seed(int(args.seed))
                     if use_cuda:
