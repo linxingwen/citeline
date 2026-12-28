@@ -106,8 +106,8 @@ description: >-
 ## Step 5：B 站托管与双阶段记忆补录
 
 - **B 站直连托管**：走 `citeline ops check` / `login` / `publish` / `analytics`（单进程去代理直连；遵守 `PublishGuard` 防重发锁与真实 `bvid` 核验）。
-- **双阶段记忆入库闭环**：
+- **双阶段记忆入库与核销闭环**：
   - 阶段一（成片预入库）：`produce` 生成 `02_video_review.md` 时自动将本期按单条新闻粒度预入库 `data/memory/channel_memory.db`（`bvid` 先留空），次日 `shortlist` 立即生效防重；
-  - 阶段二（发片补录 BV）：拿到真实 BV 号后执行 `.venv\Scripts\python.exe -m citeline memory set-bvid --show jianbao --episode-num <N> --bvid <BV...>` 批量补录，并用 `citeline memory stats` 确认零缺失 BV 期次。
+  - 阶段二（发片补录 BV 与旧案核销）：拿到真实 BV 号后执行 `.venv\Scripts\python.exe -m citeline memory set-bvid --show jianbao --episode-num <N> --bvid <BV...>` 批量补录，并用 `citeline memory stats` 确认零缺失 BV 期次；若本期报道明确追踪并结案了往期未结 `claim`，执行 `citeline memory resolve` 核销旧案；后续运行 `citeline ops analytics` 同步播放、互动及 CTR/完播率等归因指标。
 - **参考文稿基准库**：`bedtimenews/bedtimenews-archive-contents`（刷新命令：`.venv\Scripts\python.exe -m citeline sync-benchmark --show reference --reference-episodes 150`）。
 

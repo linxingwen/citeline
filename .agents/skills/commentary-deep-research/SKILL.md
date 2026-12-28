@@ -87,7 +87,7 @@ description: >
    - 复跑 `fact_gate.py`（`fail_count == 0`）并导出 `handoff/01_script_review.md`（含高危读音与跨期套语 Top 10），预留制片人人工润色节点后再签锁。
 5. **步骤五（一键发布包 + 记忆库沉淀）**：
    - 渲染完成后自动生成 `publish_pack/publish_ready.md`（7 区块一键复制发布包：3 个备选标题/分区/标签/简介/置顶评论/动态/交付资产与补录命令；标题、封面、简介与置顶评论准则见 [docs/commentary_packaging_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_packaging_guide.md)），**结案回复中必须直接展示核心可复制文案**；
-   - 拿到真实 BV 号后执行 `citeline memory ingest --episode-dir <dir> --show guancha --episode-num <N> --bvid <BV...>`（或按 `memory stats` 提示的 `set-bvid` 命令补录），后续运行 `citeline ops analytics` 可自动将真实播放/留存摘要同步写入 `channel_memory.db` 并供 `commentary retro` 复盘调用。
+   - 拿到真实 BV 号后执行 `citeline memory ingest --episode-dir <dir> --show guancha --episode-num <N> --bvid <BV...>`（或按 `memory stats` 提示的 `set-bvid` 命令补录）；若本期追踪并结案了往期未结 `claim`，同步执行 `citeline memory resolve` 核销旧案；后续运行 `citeline ops analytics` 自动将真实播放、互动与 CTR/完播率等归因摘要写入 `channel_memory.db` 并供 `commentary retro` 复盘调用。
 
 ---
 
