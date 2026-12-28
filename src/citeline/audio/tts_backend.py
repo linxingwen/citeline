@@ -13,11 +13,11 @@ INDEXTTS_CLI_SCRIPT = Path(__file__).resolve().parent / "indextts_cli.py"
 QWEN3_TTS_CLI_SCRIPT = Path(__file__).resolve().parent / "qwen3_tts_cli.py"
 QWEN3_WORKER_SCRIPT = Path(__file__).resolve().parent / "qwen3_worker.py"
 
-DEFAULT_INDEXTTS_PYTHON = r"D:\ai_models\indextts_env\Scripts\python.exe"
-DEFAULT_INDEXTTS_MODEL_DIR = r"D:\ai_models\cache\IndexTTS-2.5"
-DEFAULT_INDEXTTS_REPO_DIR = r"D:\ai_models\repos\index-tts"
-DEFAULT_GPU_PYTHON = r"D:\ai_models\citeline_gpu\python.exe"
-DEFAULT_MODEL_CACHE = r"D:\ai_models\cache"
+DEFAULT_INDEXTTS_PYTHON = ""
+DEFAULT_INDEXTTS_MODEL_DIR = ""
+DEFAULT_INDEXTTS_REPO_DIR = ""
+DEFAULT_GPU_PYTHON = ""
+DEFAULT_MODEL_CACHE = ""
 
 
 @dataclass(frozen=True)

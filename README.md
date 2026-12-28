@@ -6,20 +6,22 @@
 面向时事简报与周末深度专题的开源**证据优先（Evidence-First）**信息采集、事实核查与视频生产流水线
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/Tests-161%20Tests-2ea44f?style=flat-square)](tests/)
-[![Tracks](https://img.shields.io/badge/Show%20Tracks-reference%20%7C%20deep__dive%20%7C%20commentary-c8102e?style=flat-square)](#双栏目分轨架构)
+[![Tests](https://img.shields.io/badge/Tests-370%2B%20Offline-2ea44f?style=flat-square)](tests/)
+[![Architecture](https://img.shields.io/badge/v2.4-editorial__html%20%7C%20Qwen3--TTS%2FASR-c8102e?style=flat-square)](#全链路流水线架构)
 [![FactGate](https://img.shields.io/badge/FactGate%20%2B%20VisualGate-Grounded-1f2937?style=flat-square)](#核心工程护栏)
 
 </div>
 
 ---
 
-**Citeline** 致力于把「每一句话都有一手出处、每一个数字都可回溯核验」做成可复现的代码门禁：
-- **双栏目分轨 + 长评演播室套件**：同一套代码底座，同时驱动快节奏多条简报（`reference`，5–7 条拼盘，对标《参考信息》）与 15–25 分钟双人深度社论（`deep_dive` / `commentary`，85:15 单核主讲 + Focus Mode 原生 `1560×796` 零拉伸大图表）。
+**Citeline（v2.4）** 致力于把「每一句话都有一手出处、每一个数字都可回溯核验」做成可复现的代码门禁：
+- **双栏目分轨 + 长评演播室套件**：同一套代码底座，同时驱动快节奏多条简报（`reference` / 《引线简报》，5–7 条拼盘）与 12–18 分钟双人深度社论（`deep_dive` / `commentary` / 《引线观察》，沈清 × 小夏 85:15 单核主讲 + Focus Mode 原生 `1560×796` 零拉伸大图表）。
 - **逐字溯源硬门禁（FactGate）**：每条事实声明必须精确绑定本地存档 `item_id` 与原文切片 `raw_text[char_start:char_end] == quote`，未通过校验直接拦截；同步支持同事件相关性隔离，防止无关独立新闻串进同一简报。
-- **数字零捏造 + 防删稿留档**：图表卡入图数值强制校验出自核验引文；支持 `.mhtml`/`.html` 网页快照与 `yt-dlp` 字幕/音轨 SHA-256 防删留档。
-- **Agent 总编导 + Studio 工作台 + 剪映 7 轨解耦**：支持由主 Agent 直出结构化分镜驱动确定性取证、**Faster-Whisper 毫秒级字幕精对齐**与 NVENC 渲染，也提供 Citeline Studio 本地 Web 工作台与可选一键导出 **剪映专业版 7 轨独立草稿**（`pyJianYingDraft`）。
-- **隐私与数据严格隔离**：`data/`、`profiles/`、`.env`、`.venv/` 全部默认 `.gitignore`，不内置任何账号凭证、Cookie、本地绝对路径或反爬破解逻辑。
+- **离线 `editorial_html` 证据卡 + 报刊级图卡**：彻底弃用不稳定易反爬的实时网页裁切，统一采用离线 `editorial_html` 报刊卡（高对比度原位红下划线 + 洁净原文卡）与印刷级 `1320×660` 柱状/折线/三线表图卡，配合 `.mhtml`/`.html` 防删快照留档。
+- **全离线 GPU 语音闭环（`Qwen3-TTS/ASR`）**：通过独立 `CITELINE_GPU_PYTHON` 环境运行离线 Apache-2.0 `Qwen3-TTS-12Hz-1.7B-Base`（支持声纹融合与宽松呼吸切边）、`Qwen3-ASR-0.6B` 逐句拼音审计与 `Qwen3-ForcedAligner-0.6B` 毫秒级字幕精对齐，配合 NVENC 1080p30 渲染与双遍 EBU R128（`-16 LUFS`）响度归一。
+- **跨期双时态记忆库（`ChannelMemoryStore`）**：统一收口至 `data/memory/channel_memory.db`，自动追踪历史选题三态分类（新事件 / `delta_fact` 增量进展 / 重复冷饭）、观点预测账本与 B 站单稿件数据复盘（含 CTR / 完播率 / 均播时长）。
+- **Agent 总编导 + Citeline Studio 工作台**：支持零外部云端 LLM 闭卷审校与结构化分镜直出，同时保留 Citeline Studio 本地 Web 工作台（选品、审稿、审图、热重渲）。
+- **隐私与数据严格隔离**：`data/`、`profiles/`、`.env`、`.venv/` 全部默认 `.gitignore`，源码零本地绝对路径，不内置任何账号凭证或反爬破解逻辑。
 
 ---
 
@@ -42,13 +44,13 @@ flowchart LR
   G(("人工审阅闸门<br/>script / review"))
 
   subgraph S3["03_produce 渲染与封面"]
-    C1["2x 真网页 DOM 隔离精裁<br/>克制标红 + 洁净原文卡 + 整句原子切镜"]
+    C1["离线 editorial_html 报刊卡<br/>克制标红 + 洁净原文卡 + 整句原子切镜"]
     C2["报刊级信息图数据卡<br/>柱状/折线/Booktabs 三线表"]
-    C3["OmniVoice 增量 TTS + Faster-Whisper 精对齐<br/>+ NVENC 1080p30 / 剪映 7 轨草稿"]
+    C3["Qwen3-TTS-1.7B + Qwen3-ASR/ForcedAligner<br/>+ NVENC 1080p30 + EBU R128 响度归一"]
   end
 
-  subgraph S4["04_publish 发布包"]
-    D1["1:1 章节时间戳简介<br/>+ 逐条信源审计表"]
+  subgraph S4["04_publish 发布包与记忆回流"]
+    D1["7区块一键发布包 + 信源审计表<br/>+ ChannelMemoryStore / B站数据复盘"]
   end
 
   S1 --> S2 --> G --> S3 --> S4
@@ -58,7 +60,7 @@ flowchart LR
 
 ## 视觉输出样例（报刊级信息图证据卡）
 
-在事实经过段默认展示 **Playwright 2× 视网膜真实网页 DOM 隔离精裁 + 原位红下划线**；在多组宏观数据、跨年趋势或跨区域方案对照段，自动切换为《经济学人》/ 财新风格的印刷级 1320×660 信息图卡片（零 AI SaaS 模板感，右下角统一标注 `信源：机构 · 日期`）：
+在事实经过段默认展示 **离线 `editorial_html` 报刊证据卡 + 原位红下划线**；在多组宏观数据、跨年趋势或跨区域方案对照段，自动切换为《经济学人》/ 财新风格的印刷级 1320×660 信息图卡片（零 AI SaaS 模板感，右下角统一标注 `信源：机构 · 日期`）：
 
 <table>
   <tr>
@@ -87,7 +89,7 @@ flowchart LR
 |---|---|---|
 | **定位与节奏** | 周更 2–3 期，**5–7 条（默认 6 条）**跨题材拼盘 / 期，6–10 分钟，240–300 字/分 | 周末 1 期，1 个主议题深挖，10–15 分钟，205–270 字/分 |
 | **默认信源模板** | [sources.editorial.example.yaml](config/sources.editorial.example.yaml)（全国均衡 6 层级 + 国际科技） | [sources.deep_dive.example.yaml](config/sources.deep_dive.example.yaml)（22 条免登录高稳定源：统计局、财新、南周、联合早报、日经、FT、经济学人、Rest of World、Carbon Brief 等） |
-| **聚类与新鲜度窗** | 72 小时聚类 / 14 天时间窗 + 跨期去重记忆（`ChannelHistoryIndex`） | 168 小时聚类 / 45 天长周期时间窗 + 深度长文加权 |
+| **聚类与新鲜度窗** | 72 小时聚类 / 14 天时间窗 + 跨期双时态记忆（`ChannelMemoryStore`） | 168 小时聚类 / 45 天长周期时间窗 + 深度长文加权 |
 | **编辑评分量表** | **8 维快讯量表** + 《参考信息》50 期黄金选品基准 | **7 维深度量表**（因果解释链、跨时空坐标、论点可争议性、结构长期影响、数据延展度、制度摩擦、可核查底线） |
 | **Stage 3 提案与深挖** | 自动去重生成 5–7 条跨题材拼盘 + Studio 四目录选品台（备选/精选/候选/已播） | **Stage 3 跨条合成提案**（3 层强模型冗余） + **历史 / 跨国 / 财政利益链三问自动补采** |
 | **视觉主题** | `reference_paper`（米白报刊网格 + 翻报转场音效 + 底部章节条） | `deep_dive_night`（深炭黑报刊底 + 数据图表 / 三线表证据卡） |
@@ -98,7 +100,7 @@ flowchart LR
 
 1. **逐字溯源门禁（`FactGate`）与同事件隔离**：所有 `FactClaim` 必须通过本地存档精确字符切片核验与权威度加权；召回关联报道时校验标题核心实体重合度，防止无关独立新闻串进同一简报。
 2. **克制标红与整句视觉原子性**：每条新闻精选 2–3 处核心数据/结论句做原位红下划线卡，其余过渡与背景句自动回退无红线洁净原文卡（`clean_*`）或实景照；同一完整自然句（`tts_group`）锁定单一画面，消除半句闪切与声画错位。
-3. **Faster-Whisper 毫秒级精对齐 + 严格单行广电字幕**：渲染前基于真实 WAV 词级时间戳自动校准多子句切点并施加 `120ms` 提前量；《引线简报》与《引线观察》统一采用严格单行自适应缩放字幕、原子实体防断词（年份区间/日期/量词/书名号）与 `< 0.18s` 微间隙防闪烁桥接。
+3. **Qwen3-ForcedAligner 毫秒级精对齐 + 严格单行广电字幕**：渲染前基于 `Qwen3-ForcedAligner-0.6B`（支持 Faster-Whisper 回退）自动校准字级时间戳、检测句内不当断拍，并施加 `120ms` 提前量；《引线简报》与《引线观察》统一采用严格单行自适应缩放字幕、原子实体防断词与 `< 0.18s` 微间隙防闪烁桥接。
 4. **双门禁零捏造（`fact_gate` + `visual_gate`）**：`fact_gate.py` 强制校验文章级直达 URL、数据口径与算术一致性（配合 `url_resolver.py` 批量还原搜索跳转链接）；`visual_gate.py` 强制校验画面裁切、屏占比与 WCAG 对比度（≥ 7.0:1）；自动过滤商业图库、侧栏与付费墙尾注。
 5. **防删稿双轨留档与一键运维自愈**：支持 `.mhtml`/`.html` 网页快照与 `yt-dlp` 字幕/音轨 SHA-256 留档；`citeline up` 与 `citeline doctor --deep` 一键拉起并体检全链路依赖。
 
@@ -143,12 +145,16 @@ python -m citeline eval-shortlist --benchmark data/benchmark/golden_topics.json 
 # 事实核查（reference 基础 L1-L3 / deep_dive 三问深挖 + 图表规格）
 python -m citeline investigate --topic-id demo-01 --title "示例选题" --mode deep_dive --data-dir data/deep_dive_live --brief-out data/demo/brief.json
 
-# 三道闸门生产视频（script 文稿 -> review 静态审片板 -> all 全量渲染 + Whisper 对齐 + 封面 + 发布包）
+# 四道闸门生产视频（script 文稿 -> review 静态审片板 -> audio 音频预检 -> all 全量渲染 + 对齐 + 封面 + 发布包）
 python -m citeline produce --profile reference --stage review --reuse-script --brief data/demo/brief.json --data-dir data/brief_live --out-dir data/demo/video
 python -m citeline produce --profile reference --stage all --reuse-script --brief data/demo/brief.json --data-dir data/brief_live --out-dir data/demo/video --cover
 
 # 修改单张证据卡后跳过 TTS 热重渲
 python -m citeline rerender --out-dir data/demo/video
+
+# 频道双时态记忆库与 B 站数据复盘
+python -m citeline memory stats
+python -m citeline ops analytics --platform bilibili
 
 # 长评社论套件（《引线观察》：URL 溯源还原 / 双人配音与响度归一化 / 单行字幕修复 / 视觉门禁 / 双安全区封面 / Focus Mode 渲染）
 python -m citeline commentary resolve-urls --input data/commentary/demo/verified_facts.json --out data/commentary/demo/verified_facts.json
@@ -158,9 +164,6 @@ python -m citeline commentary visual-gate --cards-dir data/commentary/demo/cards
 python -m citeline commentary cover --export-banana-prompt --topic "示例选题" --visual-metaphor "对应新闻场景空镜"
 python -m citeline commentary cover --headline "主标题八字内" --sub-headline "副标题补充冲突" --bg-image data/commentary/demo/bg.png --out data/commentary/demo/cover_16x9.png
 python -m citeline commentary render --episode-dir data/commentary/demo --out data/commentary/demo/out.mp4
-
-# 可选：导出剪映专业版 7 轨解耦草稿（需安装 pyJianYingDraft；可通过 CITELINE_JIANYING_DRAFTS_DIR 指定草稿目录）
-python -m citeline export-jianying --out-dir data/demo/video --draft-name citeline_demo
 ```
 
 更多日常操作、环境配置与人工审阅规范请参阅 [docs/USAGE.md](docs/USAGE.md) 与 [AGENTS.md](AGENTS.md)。
@@ -174,17 +177,19 @@ citeline/
 ├── config/                    # 全国均衡简报源、22条免登录深度源、关键词池模板
 ├── docs/                      # 使用指南、设计文档与 README 展示样例图
 ├── src/citeline/
+│   ├── audio/                 # 统一语音后端调度（Qwen3-TTS-1.7B-Base / Qwen3-ASR-0.6B / ForcedAligner-0.6B）
+│   ├── cli/                   # 模块化 CLI 子命令（collect / produce / commentary / memory / ops / studio）
 │   ├── collect/               # RSSHub / RSS / DailyHot / WeWeRSS / BiliNote / yt-dlp 与源验活
-│   ├── investigate/           # 双轨选品漏斗、8维/7维/Stage3评分器、黄金基准、频道连续性索引、三问深挖与 FactGate
+│   ├── commentary/            # 长评社论套件（双人配音响度归一、严格单行字幕、visual_gate、双安全区封面、Focus Mode 渲染）
+│   ├── investigate/           # 双轨选品漏斗、8维/7维评分器、黄金基准、三问深挖与 FactGate
+│   ├── memory/                # ChannelMemoryStore 双时态跨期记忆、预测账本与 B 站数据复盘
+│   ├── ops/                   # B 站创作者中心直连运维（扫码登录、数据归因抓取、幂等防重发）
+│   ├── produce/               # ShowProfile、口播脚本、离线 editorial_html 证据卡、报刊信息图卡、字幕精对齐、NVENC 渲染、封面与发布包
 │   ├── research/              # 全栈实证工具箱、fact_gate 确定性硬锁与 url_resolver 重定向直达还原
-│   ├── commentary/            # 长评社论套件（双人配音响度归一化、严格单行字幕、visual_gate、双安全区封面、Focus Mode 渲染）
-│   ├── produce/               # ShowProfile、口播脚本、2x网页精裁、报刊信息图卡、Whisper精对齐、NVENC渲染、剪映7轨导出、封面与发布包
-│   ├── studio/                # Citeline Studio 本地 Web 工作台（四目录选品、库外补证、100分文稿评测、一键出片）
-│   ├── review/                # 轻量人工审阅 Web UI
+│   ├── studio/                # Citeline Studio 本地 Web 工作台（选品、补证、文稿评测、热重渲）
 │   ├── storage/               # Append-Only 归档与防删 MHTML/HTML 快照存储
-│   ├── runtime_deps.py        # Docker Desktop / 采集容器 / Ollama 自动拉起与 yt-dlp 探测
-│   └── cli.py                 # 统一 CLI 入口
-└── tests/                     # 161 项全离线单元测试
+│   └── runtime_deps.py        # Docker Desktop / 采集容器 / Ollama 自动拉起与 yt-dlp 探测
+└── tests/                     # 370+ 项全离线单元测试
 ```
 
 ---

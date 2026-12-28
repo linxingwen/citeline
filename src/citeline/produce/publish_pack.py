@@ -302,6 +302,59 @@ def _build_recommended_tags(
     )
 
 
+def _format_issue_prefix(show_name: str, *, base_title: str = "", topic_id: str = "") -> str:
+    """Return unified issue prefix: ``【引线简报第N期】`` when issue number is known, else ``【引线简报】``."""
+    clean_show = re.sub(r"[【】《》\s]+", "", show_name or "").strip() or "引线简报"
+    m = re.search(r"第\s*(\d+)\s*期", base_title or "")
+    ep_num = m.group(1) if m else _extract_episode_num(topic_id)
+    if ep_num and ep_num.isdigit():
+        return f"【{clean_show}第{ep_num}期】"
+    return f"【{clean_show}】"
+
+
+def _smart_truncate_body(body: str, budget: int) -> str:
+    """Truncate a title body within ``budget`` chars along clause boundaries (；/，) without mid-word hard chops."""
+    text = re.sub(r"\s+", " ", (body or "").strip()).strip("；;，,、：: ")
+    if budget <= 0:
+        return ""
+    if len(text) <= budget:
+        return text
+
+    min_keep = max(4, budget // 3)
+    # 1. Prefer semicolon boundary, then comma boundary
+    for seps in ("；;", "，,", "、：:？！?! "):
+        best = -1
+        for sep in seps:
+            pos = text.rfind(sep, 0, budget + 1)
+            if pos >= min_keep and pos > best:
+                best = pos
+        if best >= min_keep:
+            return text[:best].rstrip("；;，,、：: ")
+
+    # 2. Fallback: trim cleanly with ellipsis inside budget
+    if budget <= 2:
+        return text[:budget]
+    cut = text[: budget - 1].rstrip("；;，,、：: 与和及的在被把从为了着过于向对等或而但却也都就还")
+    return (cut or text[: budget - 1]) + "…"
+
+
+def _join_clauses_within_budget(clauses: list[str], sep: str, budget: int) -> str:
+    """Join complete clauses by ``sep`` up to ``budget`` chars; smart-truncate only if the first clause alone overflows."""
+    cleaned = [re.sub(r"\s+", " ", c).strip().strip("；;，, ") for c in clauses if c and c.strip()]
+    if not cleaned:
+        return ""
+    kept: list[str] = []
+    for cl in cleaned:
+        candidate = sep.join([*kept, cl]) if kept else cl
+        if len(candidate) <= budget:
+            kept.append(cl)
+        else:
+            break
+    if kept:
+        return sep.join(kept)
+    return _smart_truncate_body(cleaned[0], budget)
+
+
 def _build_title_options(
     *,
     show_name: str,
@@ -309,8 +362,10 @@ def _build_title_options(
     chapters: list[dict[str, Any]],
     override_titles: Optional[list[str]] = None,
     is_commentary: bool = False,
+    topic_id: str = "",
+    max_len: int = 48,
 ) -> list[dict[str, Any]]:
-    """Build 3 distinct Bilibili title options with character counts (never bare date)."""
+    """Build 3 distinct Bilibili title options with unified issue prefix and clause-boundary truncation."""
     if override_titles:
         cleaned = [t.strip() for t in override_titles if t and t.strip()][:3]
         if cleaned:
@@ -320,24 +375,43 @@ def _build_title_options(
                 for i, t in enumerate(cleaned)
             ]
 
+    prefix = _format_issue_prefix(show_name, base_title=base_title, topic_id=topic_id)
+    budget = max(8, max_len - len(prefix))
     ch_labels = [str(c.get("label") or c.get("title") or "").strip() for c in chapters if (c.get("label") or c.get("title"))]
+
     if is_commentary:
         core = re.sub(r"^《[^》]+》\s*", "", base_title).strip() or (ch_labels[0] if ch_labels else "深度观察")
-        t1 = f"【{show_name}】{core}"[:48]
-        t2 = f"{core}：背后的真实账本与制度漏洞｜{show_name}"[:48]
-        t3 = f"为什么{core[:18]}反复发生？一层层拆透背后机制｜{show_name}"[:48]
+        t1 = prefix + _smart_truncate_body(core, budget)
+        t2_suffix = "：真实账本与制度漏洞"
+        if len(t2_suffix) + 6 <= budget:
+            t2 = prefix + _smart_truncate_body(core, budget - len(t2_suffix)) + t2_suffix
+        else:
+            t2 = prefix + _smart_truncate_body(core, budget)
+        q_lead = _smart_truncate_body(core, min(18, max(6, budget - 14)))
+        t3_body = f"为什么{q_lead}反复发生？一层层拆透背后机制"
+        t3 = prefix + _smart_truncate_body(t3_body, budget)
     else:
         p1 = ch_labels[0] if len(ch_labels) >= 1 else base_title
         p2 = ch_labels[1] if len(ch_labels) >= 2 else ""
         p3 = ch_labels[2] if len(ch_labels) >= 3 else ""
         p4 = ch_labels[3] if len(ch_labels) >= 4 else ""
-        hot_pair = "；".join(x for x in (p3 or p1, p4 or p2, p1 if p3 else "") if x)
-        t1 = f"【{show_name}】{hot_pair}"[:48]
-        macro_pair = "，".join(x for x in (p1, p2, p3) if x)
-        t2 = f"{macro_pair}｜{show_name}"[:48]
+        hot_clauses = [x for x in (p3 or p1, p4 or p2, p1 if p3 else "") if x]
+        t1 = prefix + _join_clauses_within_budget(hot_clauses, "；", budget)
+
+        macro_clauses = [x for x in (p1, p2, p3) if x]
+        t2 = prefix + _join_clauses_within_budget(macro_clauses, "，", budget)
+
         q_lead = p3 or p1
         q_sub = p4 or p2 or "背后有何信号"
-        t3 = f"{q_lead}之后，{q_sub}？本期硬核读报一次说清｜{show_name}"[:48]
+        q_full = f"{q_lead}之后，{q_sub}？硬核读报一次说清"
+        if len(q_full) <= budget:
+            t3 = prefix + q_full
+        else:
+            q_short = f"{q_lead}之后，{q_sub}？"
+            if len(q_short) <= budget:
+                t3 = prefix + q_short
+            else:
+                t3 = prefix + _smart_truncate_body(f"{q_lead}，{q_sub}", budget)
 
     return [
         {"style": "核心反差 / 热点直击", "title": t1, "chars": len(t1)},
@@ -417,6 +491,7 @@ def generate_publish_pack(
         chapters=chapters,
         override_titles=title_options_override,
         is_commentary=False,
+        topic_id=script.topic_id,
     )
     ready_md = render_publish_ready_md(
         show_type="jianbao",

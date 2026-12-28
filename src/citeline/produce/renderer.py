@@ -225,12 +225,94 @@ def stabilize_manifest_dwell_times(
     return updated
 
 
+def _guess_image_mime(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if ext == ".webp":
+        return "image/webp"
+    if ext == ".svg":
+        return "image/svg+xml"
+    return "image/png"
+
+
+def _encode_image_data_uri(path: Path) -> str:
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{_guess_image_mime(path)};base64,{b64}"
+
+
+def _format_manifest_image_ref(
+    path: Path,
+    *,
+    embed_base64: bool,
+    base_dir: Optional[Path] = None,
+) -> str:
+    """Format an image reference for manifest.json: inline data URI or compact relative path."""
+    if not path.exists():
+        return ""
+    if embed_base64:
+        return _encode_image_data_uri(path)
+    if base_dir is not None:
+        try:
+            import os
+
+            rel = os.path.relpath(path.resolve(), base_dir.resolve())
+            return rel.replace("\\", "/")
+        except ValueError:
+            # Different drive letters on Windows
+            pass
+    return path.as_uri()
+
+
+def _inline_manifest_images(
+    manifest: dict[str, Any],
+    *,
+    base_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Return a shallow copy of ``manifest`` with relative/file image refs inlined as Base64 data URIs on demand."""
+    images = manifest.get("images")
+    if not isinstance(images, dict) or not images:
+        return manifest
+
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+
+    inlined: dict[str, str] = {}
+    changed = False
+    for key, val in images.items():
+        if not isinstance(val, str) or not val or val.startswith(("data:", "http://", "https://")):
+            inlined[key] = val
+            continue
+        cand: Optional[Path] = None
+        if val.startswith("file://"):
+            parsed = urlparse(val)
+            raw_path = url2pathname(parsed.path)
+            if parsed.netloc and parsed.netloc not in ("", "localhost"):
+                raw_path = f"//{parsed.netloc}{raw_path}"
+            cand = Path(raw_path)
+        else:
+            p = Path(val)
+            cand = p if p.is_absolute() else ((base_dir / p) if base_dir is not None else p)
+        if cand is not None and cand.is_file():
+            inlined[key] = _encode_image_data_uri(cand)
+            changed = True
+        else:
+            inlined[key] = val
+
+    if not changed:
+        return manifest
+    out = dict(manifest)
+    out["images"] = inlined
+    return out
+
+
 def build_render_manifest(
     script: VideoScript,
     timeline: dict[str, Any],
     assets: dict[str, EvidenceCardAsset],
     *,
     embed_base64: bool = True,
+    base_dir: Optional[Path] = None,
     profile: Optional[ShowProfile] = None,
     host_avatar_path: Optional[Path] = None,
     skip_dwell_stabilize: bool = False,
@@ -248,11 +330,7 @@ def build_render_manifest(
         p = Path(asset.image_path)
         if getattr(asset, "is_transparent", False) or (p.exists() and is_png_transparent_floating(p)):
             transparent_cards.append(key)
-        if embed_base64 and p.exists():
-            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-            image_map[key] = f"data:image/png;base64,{b64}"
-        else:
-            image_map[key] = p.as_uri() if p.exists() else ""
+        image_map[key] = _format_manifest_image_ref(p, embed_base64=embed_base64, base_dir=base_dir)
 
     lines_by_idx = {ln.line_id: ln for ln in script.lines}
     has_tts_groups = any(ln.tts_group is not None for ln in script.lines)
@@ -533,12 +611,11 @@ def build_render_manifest(
 
     prof = profile or REFERENCE_PROFILE
     if host_avatar_path is not None and host_avatar_path.is_file():
-        if embed_base64:
-            mime = "image/jpeg" if host_avatar_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-            b64 = base64.b64encode(host_avatar_path.read_bytes()).decode("ascii")
-            image_map["__host_avatar__"] = f"data:{mime};base64,{b64}"
-        else:
-            image_map["__host_avatar__"] = host_avatar_path.as_uri()
+        image_map["__host_avatar__"] = _format_manifest_image_ref(
+            host_avatar_path,
+            embed_base64=embed_base64,
+            base_dir=base_dir,
+        )
 
     motion_clips: dict[str, str] = {}
     for key, asset in assets.items():
@@ -952,9 +1029,22 @@ def audit_rendered_manifest(
     return report
 
 
-def build_player_html(manifest: dict[str, Any], *, width: int = 1920, height: int = 1080) -> str:
-    """Generate standalone HTML5 Canvas player exposing deterministic `window.renderAt(t)`."""
-    manifest_json = json.dumps(manifest, ensure_ascii=False)
+def build_player_html(
+    manifest: dict[str, Any],
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    base_dir: Optional[Path] = None,
+    inline_images: bool = True,
+) -> str:
+    """Generate standalone HTML5 Canvas player exposing deterministic `window.renderAt(t)`.
+
+    When ``inline_images=True`` (default), relative/file image paths in ``manifest["images"]``
+    are Base64-inlined on demand so the exported single-file ``player.html`` is self-contained
+    while keeping ``manifest.json`` lightweight on disk.
+    """
+    html_manifest = _inline_manifest_images(manifest, base_dir=base_dir) if inline_images else manifest
+    manifest_json = json.dumps(html_manifest, ensure_ascii=False)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -1768,7 +1858,8 @@ def render_video(
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     render_manifest = _expand_long_subtitle_manifest(manifest)
-    html_text = build_player_html(render_manifest, width=width, height=height)
+    asset_base_dir = player_html_path.parent if player_html_path is not None else out_mp4.parent
+    html_text = build_player_html(render_manifest, width=width, height=height, base_dir=asset_base_dir, inline_images=True)
     if player_html_path is not None:
         player_html_path.parent.mkdir(parents=True, exist_ok=True)
         player_html_path.write_text(html_text, encoding="utf-8")

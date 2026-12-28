@@ -79,7 +79,6 @@ def main(argv: list[str] | None = None) -> int:
     p_short.add_argument("--export-synth-pack", type=Path, default=None, help="Export compact Stage-3 candidate JSON pack for external strong models (e.g. subq-savant-1.4)")
     p_short.add_argument("--export-editor-pool", type=Path, default=None, help="Fast O(N) export of high-signal veto-filtered candidates Markdown for 《引线观察》 editorial selection")
     p_short.add_argument("--editor-pool-limit", type=int, default=40, help="Max candidates in --export-editor-pool Markdown (default: 40)")
-    p_short.add_argument("--import-proposals", type=Path, default=None, help="Import externally synthesized Stage-3 proposals JSON and render into shortlist Markdown")
     p_short.add_argument("--benchmark", type=Path, default=Path("data/benchmark/golden_topics.json"), help="Optional golden benchmark JSON for Stage 2/3 style reference")
     p_short.add_argument("--no-auto-start", action="store_true", help="Do not auto-start stopped local Docker containers or Ollama")
 
@@ -307,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--omnivoice-tts", type=str, default=None, help="OmniVoice tts.py path (or env CITELINE_OMNIVOICE_TTS)")
     p_comm.add_argument("--topic", type=str, default="", help="Episode topic title (for audio / cover Banana prompt)")
     p_comm.add_argument("--no-whisper", action="store_true", help="Skip Faster-Whisper / forced alignment (for audio)")
-    p_comm.add_argument("--align-backend", choices=("auto", "qwen3", "whisper"), default="auto", help="Subtitle alignment backend (for audio)")
+    p_comm.add_argument("--align-backend", choices=("auto", "qwen3", "whisper"), default=None, help="Subtitle alignment backend (for audio; defaults to YAML audio.align_backend)")
     p_comm.add_argument("--external-audio", type=Path, default=None, help="Human-recorded WAV/MP3 path to skip TTS and relay directly to alignment (for audio)")
     p_comm.add_argument("--headline", type=str, default="", help="Primary poster headline (for cover)")
     p_comm.add_argument("--sub-headline", type=str, default="", help="Secondary poster headline (for cover)")

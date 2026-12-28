@@ -226,25 +226,26 @@ def main() -> int:
     parser.add_argument("--top-p", type=float, default=0.8)
     parser.add_argument("--merge-short-chars", type=int, default=0, help="Merge adjacent short sentences up to N plain chars")
     parser.add_argument("--trail-ms", type=int, default=45)
-    parser.add_argument("--model-dir", default=r"D:\ai_models\cache\IndexTTS-2.5")
-    parser.add_argument("--repo-dir", default=r"D:\ai_models\repos\index-tts")
-    parser.add_argument("--cache-root", default=r"D:\ai_models\cache")
+    parser.add_argument("--model-dir", default=os.getenv("CITELINE_INDEXTTS_MODEL_DIR", ""))
+    parser.add_argument("--repo-dir", default=os.getenv("CITELINE_INDEXTTS_REPO_DIR", ""))
+    parser.add_argument("--cache-root", default=os.getenv("CITELINE_MODEL_CACHE", ""))
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--timeline", required=True, type=Path)
     args = parser.parse_args()
 
-    cache_root = Path(args.cache_root)
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    os.environ["HF_HOME"] = str(cache_root / "hf")
-    os.environ["MODELSCOPE_CACHE"] = str(cache_root / "ms")
-    os.environ["HF_HUB_CACHE"] = str(cache_root / "hf" / "hub")
+    if args.cache_root:
+        cache_root = Path(args.cache_root)
+        os.environ["HF_HOME"] = str(cache_root / "hf")
+        os.environ["MODELSCOPE_CACHE"] = str(cache_root / "ms")
+        os.environ["HF_HUB_CACHE"] = str(cache_root / "hf" / "hub")
 
     if not args.voice or not Path(args.voice).is_file():
         print(f"[indextts_cli][ERROR] Reference WAV not found: {args.voice}", file=sys.stderr, flush=True)
         return 2
 
-    repo_dir = str(args.repo_dir)
-    if repo_dir not in sys.path:
+    repo_dir = str(args.repo_dir or "")
+    if repo_dir and repo_dir not in sys.path:
         sys.path.insert(0, repo_dir)
 
     import numpy as np

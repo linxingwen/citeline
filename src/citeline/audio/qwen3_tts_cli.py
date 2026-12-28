@@ -1,7 +1,7 @@
 """Standalone Qwen3-TTS-12Hz-1.7B-Base batch synthesis CLI.
 
-Executed inside the isolated CUDA Python environment (CITELINE_GPU_PYTHON, e.g.
-``D:\\ai_models\\citeline_gpu\\python.exe``) so Citeline's main ``.venv`` stays lightweight.
+Executed inside the isolated CUDA Python environment (``CITELINE_GPU_PYTHON``)
+so Citeline's main ``.venv`` stays lightweight.
 
 Features:
 - 100% offline Apache-2.0 synthesis via local HF snapshot resolution.
@@ -108,12 +108,13 @@ def trim_natural_edges(
 
 def _configure_env(cache_root: str) -> None:
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    root = Path(cache_root)
-    os.environ.setdefault("HF_HOME", str(root / "hf"))
+    if cache_root:
+        root = Path(cache_root)
+        os.environ.setdefault("HF_HOME", str(root / "hf"))
+        os.environ.setdefault("MODELSCOPE_CACHE", str(root / "ms"))
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    os.environ.setdefault("MODELSCOPE_CACHE", str(root / "ms"))
-    pkg_dir = os.getenv("CITELINE_QWEN_TTS_PKG") or r"D:\ai_models\repos\qwen_tts_pkg"
-    if os.path.isdir(pkg_dir) and pkg_dir not in sys.path:
+    pkg_dir = (os.getenv("CITELINE_QWEN_TTS_PKG") or "").strip()
+    if pkg_dir and os.path.isdir(pkg_dir) and pkg_dir not in sys.path:
         sys.path.insert(0, pkg_dir)
 
 
@@ -132,7 +133,9 @@ def _resolve_model_path(model_id: str) -> str:
     hf_home = os.environ.get("HF_HOME")
     if hf_home:
         roots.append(Path(hf_home) / "hub")
-    roots.append(Path(r"D:\ai_models\cache\hf\hub"))
+    model_cache = (os.environ.get("CITELINE_MODEL_CACHE") or "").strip()
+    if model_cache:
+        roots.append(Path(model_cache) / "hf" / "hub")
     roots.append(Path.home() / ".cache" / "huggingface" / "hub")
     for root in roots:
         snaps_dir = root / slug / "snapshots"
@@ -380,7 +383,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--studio-eq", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--studio-af", default=DEFAULT_FEMALE_STUDIO_AF)
     parser.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-1.7B-Base")
-    parser.add_argument("--cache-root", default=os.getenv("CITELINE_MODEL_CACHE") or r"D:\ai_models\cache")
+    parser.add_argument("--cache-root", default=os.getenv("CITELINE_MODEL_CACHE") or "")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--timeline", required=True, type=Path)
     return parser

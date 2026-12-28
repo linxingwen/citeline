@@ -87,8 +87,95 @@ def _build_adapters(config_path: Path, cfg: CitelineConfig) -> list:
 
 
 
+def _probe_gpu_audio_stack() -> dict[str, Any]:
+    """Probe active Qwen3-TTS / Qwen3-ASR / ForcedAligner GPU runtime and local weights."""
+    import os
+    import subprocess
+
+    from citeline.audio.qwen3_worker import resolve_local_hf_snapshot
+
+    gpu_py = (os.getenv("CITELINE_GPU_PYTHON") or "").strip()
+    model_cache = (os.getenv("CITELINE_MODEL_CACHE") or "").strip()
+    qwen_tts_pkg = (os.getenv("CITELINE_QWEN_TTS_PKG") or "").strip()
+
+    gpu_exists = bool(gpu_py) and Path(gpu_py).is_file()
+    info: dict[str, Any] = {
+        "gpu_python_configured": bool(gpu_py),
+        "gpu_python_exists": gpu_exists,
+        "gpu_python": gpu_py or None,
+        "model_cache_configured": bool(model_cache),
+        "model_cache_exists": bool(model_cache) and Path(model_cache).is_dir(),
+        "qwen_tts_pkg_configured": bool(qwen_tts_pkg),
+        "qwen_tts_pkg_exists": bool(qwen_tts_pkg) and Path(qwen_tts_pkg).is_dir(),
+        "cuda_available": False,
+        "cuda_device": None,
+        "qwen_tts": False,
+        "qwen_asr": False,
+        "weights": {},
+    }
+
+    if gpu_exists:
+        probe_code = (
+            "import importlib.util, json, os, sys; "
+            "pkg = os.getenv('CITELINE_QWEN_TTS_PKG', '').strip(); "
+            "sys.path.insert(0, pkg) if pkg and os.path.isdir(pkg) and pkg not in sys.path else None; "
+            "res = {'cuda_available': False, 'cuda_device': None, "
+            "'qwen_tts': importlib.util.find_spec('qwen_tts') is not None, "
+            "'qwen_asr': importlib.util.find_spec('qwen_asr') is not None}; "
+            "\ntry:\n"
+            " import torch\n"
+            " res['cuda_available'] = bool(torch.cuda.is_available())\n"
+            " res['cuda_device'] = torch.cuda.get_device_name(0) if res['cuda_available'] else None\n"
+            "except Exception as exc:\n"
+            " res['torch_error'] = str(exc)[:160]\n"
+            "print(json.dumps(res, ensure_ascii=False))"
+        )
+        try:
+            proc = subprocess.run(
+                [gpu_py, "-c", probe_code],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+                info["cuda_available"] = bool(parsed.get("cuda_available"))
+                info["cuda_device"] = parsed.get("cuda_device")
+                info["qwen_tts"] = bool(parsed.get("qwen_tts"))
+                info["qwen_asr"] = bool(parsed.get("qwen_asr"))
+                if parsed.get("torch_error"):
+                    info["torch_error"] = parsed["torch_error"]
+            else:
+                info["probe_error"] = (proc.stderr or proc.stdout or f"exit {proc.returncode}")[:200]
+        except Exception as exc:  # noqa: BLE001
+            info["probe_error"] = str(exc)[:200]
+
+    for key, repo_id in (
+        ("qwen3_tts_1_7b", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+        ("qwen3_asr_0_6b", "Qwen/Qwen3-ASR-0.6B"),
+        ("qwen3_forced_aligner_0_6b", "Qwen/Qwen3-ForcedAligner-0.6B"),
+    ):
+        snap = resolve_local_hf_snapshot(repo_id)
+        info["weights"][key] = {
+            "repo_id": repo_id,
+            "found": bool(snap),
+            "path": snap,
+        }
+
+    info["ready"] = bool(
+        info["gpu_python_exists"]
+        and info["cuda_available"]
+        and info["qwen_tts"]
+        and info["qwen_asr"]
+        and all(w.get("found") for w in info["weights"].values())
+    )
+    return info
+
+
 def _probe_toolchain(*, deep: bool = False) -> dict[str, Any]:
-    """Probe ffmpeg/NVENC, TTS env vars, and (optionally) Edge via Playwright for production readiness."""
+    """Probe ffmpeg/NVENC, active Qwen3 GPU audio stack, and (optionally) Edge via Playwright."""
     import os
     import shutil
     import subprocess
@@ -112,13 +199,20 @@ def _probe_toolchain(*, deep: bool = False) -> dict[str, Any]:
             ffmpeg_info["error"] = str(exc)
     tools["ffmpeg"] = ffmpeg_info
 
+    gpu_audio = _probe_gpu_audio_stack()
+    tools["gpu_audio"] = gpu_audio
+
     tts_py = os.getenv("CITELINE_TTS_PYTHON", "")
     tts_script = os.getenv("CITELINE_TTS_SCRIPT", "")
     tools["tts"] = {
-        "python_configured": bool(tts_py),
-        "python_exists": bool(tts_py) and Path(tts_py).is_file(),
-        "script_configured": bool(tts_script),
-        "script_exists": bool(tts_script) and Path(tts_script).is_file(),
+        "active_engine": "qwen3_tts",
+        "gpu_python_configured": gpu_audio["gpu_python_configured"],
+        "gpu_python_exists": gpu_audio["gpu_python_exists"],
+        "cuda_available": gpu_audio["cuda_available"],
+        "qwen_tts": gpu_audio["qwen_tts"],
+        "qwen_asr": gpu_audio["qwen_asr"],
+        "weights_ready": all(w.get("found") for w in gpu_audio["weights"].values()),
+        "legacy_omnivoice_configured": bool(tts_py) and bool(tts_script),
     }
 
     try:
