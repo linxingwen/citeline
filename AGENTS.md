@@ -4,6 +4,7 @@
 
 ## 1. 环境与高频命令（Windows PowerShell 5.1）
 - **Python 解释器**：统一使用项目虚拟环境 `.venv\Scripts\python.exe`（严禁使用或污染 Anaconda `base`）；PowerShell 5.1 禁用 `&&`/`||`，使用 `;` 并检查 `$LASTEXITCODE`。
+- **GPU 推理环境**：`CITELINE_GPU_PYTHON`（`D:\ai_models\citeline_gpu\python.exe`）承载本地离线 `Qwen3-TTS-12Hz-1.7B-Base`（含 `D:\ai_models\repos\qwen_tts_pkg`）与 `Qwen3-ASR-0.6B`，**严禁升级或破坏其中的 `transformers==4.57.6`**。
 - **全量回归单测**：`.venv\Scripts\python.exe -m pytest -q`
 - **代码改造验收单**：`.venv\Scripts\python.exe -m citeline handoff audit --base main --head HEAD --out <path>`
 - **频道记忆与 BV 核查**：`.venv\Scripts\python.exe -m citeline memory stats`

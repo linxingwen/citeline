@@ -1,15 +1,15 @@
 ---
 name: commentary-deep-research
 description: >
-  Standard operating procedure for Citeline's dual-host commentary show (大维 × 小夏, modeled on 睡前消息).
+  Standard operating procedure for Citeline's dual-host commentary show (沈清 × 小夏, all-female duo modeled on 睡前消息).
   Orchestrates 6-layer full-stack intelligence gathering (Chinese official budgets/procurement/regulations,
   Chinese social-science fieldwork via NSSD, global academic literature via Scientific Literature plugin,
   serious non-fiction media whitelist, live online fieldwork via agent-reach, and Python quantitative
   verification + STORM-style red-team critique) before drafting dual-host scripts.
-  Use whenever researching, fact-checking, or drafting a 《大维 × 小夏》 commentary episode.
+  Use whenever researching, fact-checking, or drafting a 《沈清 × 小夏》 commentary episode.
 ---
 
-# 《引线观察》（大维 × 小夏）全栈调研与双人社论 SOP
+# 《引线观察》（沈清 × 小夏）全栈调研与双人社论 SOP
 
 > **选品准则（SSOT）**：动笔选品与双题并置前，先按 [docs/editorial_selection_principles.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/editorial_selection_principles.md) 执行一票否决与 7 条硬尺子评估（7–21 天发酵窗口，不追 24 小时快讯）。
 
@@ -55,10 +55,10 @@ description: >
 > **口播写稿与听觉清晰度（SSOT）**：单主干右分支、数字尺度翻译、90 秒注意力重置与 `fact_gate` 口播 `STYLE WARN` 细则见 [docs/commentary_spoken_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_spoken_guide.md)。
 
 - **节目名称与体量**：**《引线观察》**（开场“各位观众好，欢迎收看《引线观察》”，结尾“本期《引线观察》就到这里，我们下期见”）；单主深题 **5,000–7,500 字（12–18 分钟）**，全期 **12–18 轮**，按题材自然组织结构。
-- **85:15 单核主讲结构**：
-  - **大维（~85%）**：`host_user_male.pt`（`speed=1.00`, `pause_ms=160`），`profiles/host_male_avatar.png`。唯一主讲，单块 400–900 字；接话首句 6–15 字直给回答（禁“先说结论/拆成三笔账”垫话），段尾讲完事实就戛然而止，留气口给小夏，不强行升华总结。
-  - **小夏（~15%，出场 5–8 次）**：`female_news_low.pt`（`speed=0.93`, `pause_ms=160`），`profiles/avatars/xiaoxia_default.png`。首轮交代新闻事实与时间锚点；中段以 15–60 字短打直插痛点或反常识质疑（全期喊 1–2 次“大维”即可，禁机械交棒与一惊一乍捧哏）。
-- **配音与播报基线**：纯中文口语正则化（禁中阿混排）；`max_tts_chunk_len=72`；句内 `90ms` / 句尾 `200ms` / 换段 `320ms` / 换人 `380ms`；`2.1–8.5 字/秒` 异常自动重试。拆掉双破折号长嵌套句，标明具体年月锚点，避免易粘连顿号简称与生硬多音词。
+- **85:15 单核主讲结构**（声纹、参考音频与头像唯一真相源见 `profiles/yinxian_guancha.yaml`）：
+  - **沈清（右主讲，~85%）**：`qwen3_tts`（`W4`：70% `shenqing_serena_ref.wav` + 30% `xiaoxia_p1_ref.wav` 声纹融合，`temperature=0.45 / subtalker_temperature=0.40`），`profiles/avatars/shenqing_v2.png`（严肃 Q 版圆框头像）。唯一主讲，单块 400–900 字；接话首句 6–15 字直给回答（禁“先说结论/拆成三笔账”垫话），段尾讲完事实就戛然而止，留气口给小夏，不强行升华总结。
+  - **小夏（左副播，~15%，出场 5–8 次）**：`qwen3_tts`（`P1`：`xiaoxia_p1_ref.wav`），`profiles/avatars/xiaoxia_v2.png`。首轮交代新闻事实与时间锚点；中段以 15–60 字短打直插痛点或反常识质疑（全期喊 1–2 次“沈清”即可，禁机械交棒与一惊一乍捧哏）。
+- **配音与播报基线**：纯中文口语正则化（禁中阿混排）；`max_tts_chunk_len=72`；句内 `110ms` / 句尾 `280ms` / 换段 `360ms` / 换人 `420ms`；宽松呼吸切边（`-50 dB` / 句前 `70ms` / 句尾 `110ms` / 淡入淡出 `22ms`）、比例式 `max_new_tokens` 防卡死与演播室 EQ/`-16 LUFS`；`2.1–8.5 字/秒` 异常自动重试，本地 `Qwen3-ASR-0.6B` 逐句审计。拆掉双破折号长嵌套句，标明具体年月锚点，避免易粘连顿号简称与生硬多音词。
 - **3 条通用文风红线**：
   1. **禁 AI 咨询/辩论套话与抽象空壳词**：不用“底层逻辑”“制度错位”“安全冗余”“正方/反方”“撕掉滤镜”“从来不是……而是……”等套话，改用具体的人、钱、动作和后果直说。
   2. **禁内部方法论黑话直进口播**：`ACH`、`事前验尸`、`系统动力学`、`防作弊补丁`、`工程防呆` 等仅限 `research_brief.md` 内部推演，绝不照搬进台词。
@@ -94,7 +94,7 @@ description: >
 ## 5. 视觉分镜、真图版权红绿灯与量化门禁
 
 ### 5.1 演播室基线与声明式图卡
-- **视觉基线**：4 档沉稳紫灰 48px 网格（`#7f7499` / `#6d6287`）；角标放左上角、**右上角 100% 留白避让 B 站水印**；底部真实时间轴进度条；左小夏 / 右大维圆框常驻，名牌极简只写 `小夏` / `大维`。
+- **视觉基线**：4 档沉稳紫灰 48px 网格（`#7f7499` / `#6d6287`）；角标放左上角、**右上角 100% 留白避让 B 站水印**；底部真实时间轴进度条；左小夏 / 右沈清圆框常驻（严肃 Q 版头像），名牌极简只写 `小夏` / `沈清`。
 - **锚点驱动分镜**：定稿中用独占行注释 `<!-- CHAPTER: ... -->` 与 `<!-- CARD: card_id [focus=true|false] -->` 标切点（须在 `commentary approve` 签锁前写入）；在 `cards_spec.yaml` 定义图卡后跑 `citeline commentary build-assets --episode-dir <dir>`。
 - **双规格画布与克制动效**：常规卡 `1920×1080` 贴合居中 `1260×708`；密集数据/机制图 Focus Mode 平滑放大至 `1560×796`（**原生 1:1 像素绘制，严禁拉扁**），头像缩至左下/右下角；保留 Focus 缩放、柱图生长、轻上浮切卡、发言态切换 4 种克制动效。
 - **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md)——默认锁定 `brand_purple` 沉稳紫灰演播室色系（预留多主题拓展）；执行 **「预演 `1080p30` → 终版 `1080p60`」**（`renderer.py` 已原生支持可选 `fps: 60` 与全屏 `motion_clip` 槽位）、去冗余原则（画面不是字幕）、纯干声友好（禁用慢推图表）；优先使用 `doc_scroll_highlight`、`progressive_ledger`、`timeline_progression`、`flow_diagram` 四大连续插值积木（受版本管理的独立工坊位于 `motion_studio/`，零额外 LLM 额度）。

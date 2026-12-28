@@ -372,6 +372,26 @@ def test_docs_and_skills_no_stale_paths_or_outdated_counts() -> None:
     assert "src/citeline/studio/`（本地 Web 审片台）与" not in combined
     assert "（`src/citeline/studio/` / `data/studio_episodes/yinxian7/`）" not in combined
 
+    # Verify v2.4 Qwen3-TTS-1.7B-Base & all-female (小夏 × 沈清) rules stay in sync
+    ref_skill_all = "\n".join(
+        [ref_skill]
+        + [p.read_text(encoding="utf-8") for p in sorted((repo_root / ".agents/skills/reference-video-production/references").glob("*.md"))]
+    )
+    active_rules = "\n".join([agents_md, ref_skill_all, comm_skill])
+    for stale_token in (
+        "IndexTTS-2.5",
+        "indextts25",
+        "tts_duration_factor",
+        "大维 × 小夏",
+        "host_user_male.pt",
+        "female_news_low.pt",
+        "xiaoxia_default.png",
+        "host_male_avatar.png",
+    ):
+        assert stale_token not in active_rules, f"Stale v2.3/legacy token '{stale_token}' found in active rules"
+    assert "Qwen3-TTS-1.7B-Base" in ref_skill
+    assert "沈清" in comm_skill and "qwen3_tts" in comm_skill
+
     # Core referenced repository paths must actually exist
     for rel_path in (
         ".agents/skills/reference-video-production/SKILL.md",

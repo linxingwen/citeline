@@ -65,11 +65,11 @@
   - 严禁把评论员推测改成既成事实，严禁将单家机构数据扩写为全行业结论；
   - 核实时间锚点与分母口径（初始预算 vs 修正预算、单次 vs 累计、同比 vs 环比）。
 
-### 5. TTS 读音核查与多音字双红线（`IndexTTS-2.5` 原生拼音优先）
-主引擎已升级为 `IndexTTS-2.5`（`profiles/yinxian_brief.yaml` 配置 `tts_engine: indextts25`、`tts_duration_factor: 0.90`）。`compile_tts_spoken_text` 会自动将 `config/tts_pronunciation.yaml` 的 **`pinyin_overrides`** 编译为原生 `<字|PINYIN>` 标注（如 `押<解|JIE4>`、`央<行|HANG2>`、`<少|SHAO3>子化`），并将 `10年期` 等前置转写为 `十年期`（规避内置 `wetext` 读作“一零年期”）。旧 `replacements:` 错别字谐音表仅保留兼容 `omnivoice` 回退。写稿与审核 `spoken_text` 时须严守**双向红线**：
-1. **正向必查（防漏错音）**：重点扫描多音字、司法/金融专词、生僻地名与英文缩写（例如 `押解` 正确读 **`yā jiè`**）。日常出片期按引擎冻结原则，遇新多音字仅在当期 `spoken_text` 用原生 `<字|PINYIN>` 定向覆盖（严禁再写 `押戒`/`银航` 等错别字）并记入 `data/bugs_todo.md`，集中维护窗口再补入 `pinyin_overrides:`。
-2. **反向红线（严禁拍脑袋错改标准音）**：`yinxian9` 教训——`少子化` 的“少”正确标准普通话读音为**三声 `shǎo`**（意为“子女数量少”），**不是**四声 `shào`（已在 `pinyin_overrides` 锁定为 `SHAO3`）。
-   - **铁律**：对任何词做读音标注前，必须同时满足两项条件：① 核实《现代汉语词典》标准词义与声调；② 确有 TTS 实测误读或 `tts_pronunciation.yaml` 既有记录。**严禁凭语感臆断声调或无依据批量改字。**
+### 5. TTS 读音核查与多音字双红线（`Qwen3-TTS-1.7B-Base` 基线）
+主引擎已切换为离线 Apache-2.0 `Qwen3-TTS-12Hz-1.7B-Base`（`profiles/yinxian_brief.yaml` 配置 `tts_engine: qwen3_tts`、`xiaoxia_p1_ref.wav`、`tts_temperature: 0.45`、`tts_subtalker_temperature: 0.40`、`tts_pause_ms: 300`）。`compile_tts_spoken_text(..., engine="qwen3_tts")` 会将 `10年期` 等前置转写为 `十年期`、自动剥离旧 `<字|PINYIN>` 标签（`qwen3_tts` 不使用行内拼音标签，也不再需要顿号/引号硬删补丁），并应用 `config/tts_pronunciation.yaml` 的 `replacements:` 词典。写稿与审核 `spoken_text` 时须严守**双向红线**：
+1. **正向必查（防漏错音）**：重点扫描多音字、司法/金融专词、生僻地名与英文缩写（例如 `押解` 正确读 **`yā jiè`**）。日常出片期按引擎冻结原则，遇新多音字仅在当期 `spoken_text` 绕过并记入 `data/bugs_todo.md`，集中维护窗口再补入 `config/tts_pronunciation.yaml` 的 `replacements:` / `watchwords:`。
+2. **反向红线（严禁拍脑袋错改标准音）**：`yinxian9` 教训——`少子化` 的“少”正确标准普通话读音为**三声 `shǎo`**（意为“子女数量少”），**不是**四声 `shào`。
+   - **铁律**：对任何词做读音标注或词典替换前，必须同时满足两项条件：① 核实《现代汉语词典》标准词义与声调；② 确有 TTS 实测误读或 `tts_pronunciation.yaml` 既有记录。**严禁凭语感臆断声调或无依据批量改字。**
 3. **生僻英文单位字幕括注规范**：对 `GW`、`TWh`、`bps` 等非日常英文计量单位，`spoken_text` 转写为规范中文读法（如“吉瓦”），`display_text` 首次出现时建议补充中文括注（如 `123.69GW（吉瓦）`），降低观众理解门槛。
 
 ---
