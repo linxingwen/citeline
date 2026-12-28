@@ -31,32 +31,33 @@ DEFAULT_PROFILE: dict[str, Any] = {
         "left": {
             "id": "xiaoxia",
             "name": "小夏",
-            "voice": "female_news_low",
-            "speed": 0.93,
-            "pause_ms": 160,
-            "target_rms_db": -18.8,
+            "voice": "xiaoxia_p1_ref",
+            "speed": 1.00,
+            "pause_ms": 280,
+            "target_rms_db": -18.5,
         },
         "right": {
-            "id": "dawei",
-            "name": "大维",
-            "voice": "host_user_male",
+            "id": "shenqing",
+            "name": "沈清",
+            "voice": "shenqing_w4",
             "speed": 1.00,
-            "pause_ms": 160,
-            "target_rms_db": -17.8,
+            "pause_ms": 280,
+            "target_rms_db": -18.5,
         },
     },
     "audio": {
         "max_tts_chunk_len": 72,
-        "intro_pad_sec": 0.30,
-        "pause_speaker_switch_sec": 0.38,
-        "pause_paragraph_sec": 0.32,
-        "pause_sentence_sec": 0.20,
-        "pause_intra_sentence_sec": 0.09,
-        "trim_silence_db": -40.0,
-        "trim_pad_ms": 22.0,
-        "edge_fade_ms": 12.0,
+        "intro_pad_sec": 0.35,
+        "pause_speaker_switch_sec": 0.42,
+        "pause_paragraph_sec": 0.36,
+        "pause_sentence_sec": 0.28,
+        "pause_intra_sentence_sec": 0.11,
+        "trim_silence_db": -50.0,
+        "trim_pad_ms": 85.0,
+        "edge_fade_ms": 22.0,
         "min_cps_guard": 2.1,
         "max_cps_guard": 8.5,
+        "align_backend": "qwen3",
         "whisper_model_size": "base",
         "whisper_onset_lead_sec": 0.12,
         "peak_ceiling_db": -1.0,
@@ -431,20 +432,28 @@ def parse_dual_host_script(
     script_md: Path,
     *,
     left_name: str = "小夏",
-    right_name: str = "大维",
+    right_name: str = "沈清",
     left_id: str = "xiaoxia",
-    right_id: str = "dawei",
+    right_id: str = "shenqing",
     max_tts_len: int = 72,
     extra_replacements: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse a Markdown dual-host script (`**大维**：...` / `**小夏**：...`) into TTS chunks.
+    """Parse a Markdown dual-host script (`**沈清**：...` / `**小夏**：...`) into TTS chunks.
 
     Standalone HTML anchor comments (``<!-- CARD: id [focus=true|false] -->`` and
     ``<!-- CHAPTER: label -->``) are stripped cleanly before TTS/subtitle/char-count
     processing, while preserving the active speaker across mid-monologue card switches.
+    Also preserves backward compatibility for legacy ``**大维**：`` archive scripts.
     """
     raw = script_md.read_text(encoding="utf-8").split("## 参考文献")[0]
-    turn_header_re = re.compile(rf"^\*\*({re.escape(right_name)}|{re.escape(left_name)})\*\*：(.*)$")
+    speaker_name_to_id: dict[str, str] = {
+        right_name: right_id,
+        left_name: left_id,
+    }
+    if "大维" not in speaker_name_to_id:
+        speaker_name_to_id["大维"] = "dawei"
+    name_pattern = "|".join(re.escape(n) for n in speaker_name_to_id)
+    turn_header_re = re.compile(rf"^\*\*({name_pattern})\*\*：(.*)$")
 
     items: list[dict[str, Any]] = []
     sent_global_idx = 0
@@ -524,7 +533,7 @@ def parse_dual_host_script(
             _flush_paragraph()
             turn_idx += 1
             cur_spk_cn = tm.group(1)
-            cur_speaker = right_id if cur_spk_cn == right_name else left_id
+            cur_speaker = speaker_name_to_id[cur_spk_cn]
             para_idx = -1
             rest = tm.group(2).strip()
             if rest:
@@ -978,7 +987,7 @@ def produce_commentary_audio(
     topic: str = "",
     preview_sec: float = 60.0,
     run_whisper: bool = True,
-    align_backend: str = "auto",
+    align_backend: str | None = None,
     external_audio_path: Path | None = None,
     skip_approval_check: bool = False,
     enable_asr_audit: bool = False,
@@ -1266,7 +1275,7 @@ def produce_commentary_audio(
         try:
             from citeline.produce.subtitle_align import align_manifest_subtitles
 
-            eff_backend = align_backend or str(aud_cfg.get("align_backend", "auto"))
+            eff_backend = align_backend or str(aud_cfg.get("align_backend") or "auto")
             manifest, align_stats = align_manifest_subtitles(
                 manifest,
                 vo_full_path,

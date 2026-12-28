@@ -9,20 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from citeline.collect.http_adapters import (
-    DailyHotApiAdapter,
-    DirectListAdapter,
-    RssHubAdapter,
-    WeweRssAdapter,
-)
-from citeline.collect.runner import CollectRunner
-from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
-from citeline.investigate.factgate import FactGate
-from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
-from citeline.investigate.renderer import render_brief_markdown
-from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
+from citeline.config import CitelineConfig
 from citeline.schema.models import InvestigationBrief
 from citeline.storage.archive import ArchiveStore
 
@@ -79,8 +66,12 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 continue
             png = cards_dir / f"{key}.png"
             if png.is_file():
-                b64 = base64.b64encode(png.read_bytes()).decode("ascii")
-                manifest_obj["images"][key] = f"data:image/png;base64,{b64}"
+                prev_val = str((manifest_obj.get("images") or {}).get(key) or "")
+                if prev_val.startswith("data:image/"):
+                    b64 = base64.b64encode(png.read_bytes()).decode("ascii")
+                    manifest_obj["images"][key] = f"data:image/png;base64,{b64}"
+                else:
+                    manifest_obj["images"][key] = f"evidence_cards/{key}.png"
                 refreshed += 1
                 if is_png_transparent_floating(png):
                     transparent_keys.append(key)
@@ -710,6 +701,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             script,
             timeline,
             assets,
+            embed_base64=False,
+            base_dir=out_dir,
             profile=profile,
             host_avatar_path=eff_host_avatar,
             skip_dwell_stabilize=True,

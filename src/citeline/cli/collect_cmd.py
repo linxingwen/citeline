@@ -4,25 +4,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from citeline.collect.http_adapters import (
-    DailyHotApiAdapter,
-    DirectListAdapter,
-    RssHubAdapter,
-    WeweRssAdapter,
-)
 from citeline.collect.runner import CollectRunner
-from citeline.config import CitelineConfig, load_keyword_pools, load_sources_config
+from citeline.config import CitelineConfig, load_keyword_pools
 from citeline.investigate.factgate import FactGate
 from citeline.investigate.funnel import RuleBasedTopicScorer, detect_resonance, prefilter_items
 from citeline.investigate.renderer import render_brief_markdown
-from citeline.investigate.web_retriever import CompositeRetriever, GovWebRetriever
 from citeline.schema.models import InvestigationBrief
 from citeline.storage.archive import ArchiveStore
 

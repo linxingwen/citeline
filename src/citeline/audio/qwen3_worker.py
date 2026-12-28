@@ -1,7 +1,7 @@
 """Batch CUDA worker for Qwen3-ASR-0.6B and Qwen3-ForcedAligner-0.6B.
 
-Executed inside the isolated CUDA Python environment (CITELINE_GPU_PYTHON, e.g.
-``D:\\ai_models\\citeline_gpu\\python.exe``) so Citeline's main ``.venv`` stays lightweight.
+Executed inside the isolated CUDA Python environment (``CITELINE_GPU_PYTHON``)
+so Citeline's main ``.venv`` stays lightweight.
 """
 
 from __future__ import annotations
@@ -15,9 +15,10 @@ from typing import Optional, Sequence
 
 def _configure_env(cache_root: str) -> None:
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-    root = Path(cache_root)
-    os.environ.setdefault("HF_HOME", str(root / "hf"))
-    os.environ.setdefault("MODELSCOPE_CACHE", str(root / "ms"))
+    if cache_root:
+        root = Path(cache_root)
+        os.environ.setdefault("HF_HOME", str(root / "hf"))
+        os.environ.setdefault("MODELSCOPE_CACHE", str(root / "ms"))
 
 
 def resolve_local_hf_snapshot(
@@ -26,7 +27,7 @@ def resolve_local_hf_snapshot(
 ) -> Optional[str]:
     """Locate a complete local HuggingFace snapshot containing ``*.safetensors`` weights.
 
-    Prevents unnecessary network lookups or stalls when ``D:\\ai_models\\cache\\hf\\hub``
+    Prevents unnecessary network lookups or stalls when ``CITELINE_MODEL_CACHE/hf/hub``
     contains an empty repo folder while complete weights live in ``~/.cache/huggingface/hub``.
     """
     if not repo_id or "/" not in repo_id:
@@ -39,7 +40,9 @@ def resolve_local_hf_snapshot(
         hf_home = os.environ.get("HF_HOME")
         if hf_home:
             roots.append(Path(hf_home) / "hub")
-        roots.append(Path(r"D:\ai_models\cache\hf\hub"))
+        model_cache = (os.environ.get("CITELINE_MODEL_CACHE") or "").strip()
+        if model_cache:
+            roots.append(Path(model_cache) / "hf" / "hub")
         roots.append(Path.home() / ".cache" / "huggingface" / "hub")
 
     seen: set[str] = set()
@@ -162,7 +165,7 @@ def main() -> int:
     parser.add_argument("--in-json", required=True, type=Path)
     parser.add_argument("--out-json", required=True, type=Path)
     parser.add_argument("--model", default="")
-    parser.add_argument("--cache-root", default=os.getenv("CITELINE_MODEL_CACHE") or r"D:\ai_models\cache")
+    parser.add_argument("--cache-root", default=os.getenv("CITELINE_MODEL_CACHE") or "")
     args = parser.parse_args()
 
     _configure_env(args.cache_root)

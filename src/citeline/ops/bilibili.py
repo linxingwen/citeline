@@ -15,6 +15,65 @@ BILIBILI_CREATOR_HOME = "https://member.bilibili.com/platform/home"
 BILIBILI_UPLOAD_URL = "https://member.bilibili.com/platform/upload/video/frame"
 BILIBILI_MANAGE_URL = "https://member.bilibili.com/platform/upload-manager/article"
 BILIBILI_NAV_API = "https://api.bilibili.com/x/web-interface/nav"
+BILIBILI_ARCHIVES_API = "https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=30"
+BILIBILI_DIAGNOSE_COMPARE_API = "https://member.bilibili.com/x/web/data/archive_diagnose/compare?size=30"
+
+
+def _bp_to_ratio(raw: Any) -> Optional[float]:
+    """Convert Bilibili basis-point integer (万分比, e.g. 483 -> 0.0483) to a [0, 1] ratio."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if val < 0:
+        return None
+    return round(val / 10000.0, 4)
+
+
+def parse_archive_attribution_map(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Parse per-bvid attribution metrics (CTR, retention, avg_watch_sec, etc.) from Bilibili diagnose compare API."""
+    items = ((payload.get("data") or {}).get("list") or []) if isinstance(payload, dict) else []
+    out: dict[str, dict[str, Any]] = {}
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        bvid = str(row.get("bvid") or "").strip()
+        if not bvid:
+            continue
+        stat = row.get("stat") if isinstance(row.get("stat"), dict) else {}
+        not_ready = set(str(x) for x in (stat.get("not_ready_field") or []))
+
+        ctr = None if "tm_rate" in not_ready else _bp_to_ratio(stat.get("tm_rate"))
+        retention = None if "full_play_ratio" in not_ready else _bp_to_ratio(stat.get("full_play_ratio"))
+
+        avg_watch_sec: Optional[float] = None
+        if "avg_play_time" not in not_ready and "avg_play_time_int" not in not_ready:
+            for key in ("avg_play_time", "avg_play_time_int"):
+                raw_avg = stat.get(key)
+                if raw_avg is not None and not isinstance(raw_avg, bool):
+                    try:
+                        fval = float(raw_avg)
+                        if fval > 0:
+                            avg_watch_sec = round(fval, 2)
+                            break
+                    except (TypeError, ValueError):
+                        pass
+
+        entry: dict[str, Any] = {
+            "duration": int(row.get("duration") or 0),
+            "ctr": ctr,
+            "retention": retention,
+            "avg_watch_sec": avg_watch_sec,
+            "crash_rate": None if "crash_rate" in not_ready else _bp_to_ratio(stat.get("crash_rate")),
+            "interact_rate": None if "interact_rate" in not_ready else _bp_to_ratio(stat.get("interact_rate")),
+            "play_trans_fan_rate": (
+                None if "play_trans_fan_rate" in not_ready else _bp_to_ratio(stat.get("play_trans_fan_rate"))
+            ),
+        }
+        out[bvid] = entry
+    return out
 
 
 def bilibili_state_path(data_dir: Optional[Path] = None) -> Path:
@@ -70,13 +129,17 @@ def write_daily_analytics_brief(history_path: Path, out_md: Path) -> Path:
         "",
         "## 近期稿件表现",
         "",
-        "| 标题 | 播放 | 点赞 | 投币 | 收藏 | 弹幕 | 评论 |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| 标题 | 播放 | CTR | 完播率 | 均播时长 | 点赞 | 投币 | 收藏 | 弹幕 | 评论 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for a in archives[:15]:
         title = str(a.get("title") or "").replace("|", "｜")[:36]
+        ctr_str = f"{float(a['ctr']) * 100:.2f}%" if a.get("ctr") is not None else "-"
+        ret_str = f"{float(a['retention']) * 100:.2f}%" if a.get("retention") is not None else "-"
+        avg_str = f"{float(a['avg_watch_sec']):.0f}s" if a.get("avg_watch_sec") is not None else "-"
         lines.append(
-            f"| {title} | {a.get('view', 0)} | {a.get('like', 0)} | {a.get('coin', 0)} | "
+            f"| {title} | {a.get('view', 0)} | {ctr_str} | {ret_str} | {avg_str} | "
+            f"{a.get('like', 0)} | {a.get('coin', 0)} | "
             f"{a.get('favorite', 0)} | {a.get('danmaku', 0)} | {a.get('reply', 0)} |"
         )
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -238,6 +301,51 @@ def bilibili_pull_analytics(*, data_dir: Optional[Path] = None) -> dict[str, Any
             page.wait_for_timeout(2000)
         except Exception:
             pass
+
+        # Direct API fallback if page interception missed /x/web/archives
+        if not archives:
+            try:
+                resp_arc = context.request.get(BILIBILI_ARCHIVES_API, timeout=15000)
+                if resp_arc.ok:
+                    arc_list = ((resp_arc.json().get("data") or {}).get("arc_audits") or [])
+                    for row in arc_list:
+                        arc = row.get("Archive") or {}
+                        stat = row.get("stat") or {}
+                        if not arc.get("title"):
+                            continue
+                        archives.append(
+                            {
+                                "bvid": arc.get("bvid", ""),
+                                "title": arc.get("title", ""),
+                                "state_desc": arc.get("state_desc", ""),
+                                "ptime": arc.get("ptime", 0),
+                                "view": int(stat.get("view", 0) or 0),
+                                "like": int(stat.get("like", 0) or 0),
+                                "coin": int(stat.get("coin", 0) or 0),
+                                "favorite": int(stat.get("favorite", 0) or 0),
+                                "danmaku": int(stat.get("danmaku", 0) or 0),
+                                "reply": int(stat.get("reply", 0) or 0),
+                                "share": int(stat.get("share", 0) or 0),
+                            }
+                        )
+            except Exception:
+                pass
+
+        # Enrich with per-video attribution metrics (CTR, completion rate, avg watch duration)
+        attribution_map: dict[str, dict[str, Any]] = {}
+        try:
+            resp_diag = context.request.get(BILIBILI_DIAGNOSE_COMPARE_API, timeout=15000)
+            if resp_diag.ok:
+                attribution_map = parse_archive_attribution_map(resp_diag.json())
+        except Exception:
+            pass
+
+        for arc in archives:
+            bvid = str(arc.get("bvid") or "").strip()
+            attr = attribution_map.get(bvid)
+            if attr:
+                arc.update(attr)
+
         browser.close()
 
     snapshot = {
