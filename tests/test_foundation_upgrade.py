@@ -404,3 +404,50 @@ def test_bilibili_attribution_parser_and_brief_rendering(tmp_path: Path) -> None
     assert "31.37%" in md
     assert "124s" in md or "125s" in md
     assert "42.00%" in md
+
+
+def test_publish_title_no_double_prefix_or_duplicate_issue_number() -> None:
+    """Regression: already-prefixed base_title or show_name with 第N期 must not double-prefix."""
+    from citeline.produce.publish_pack import _build_title_options, _format_issue_prefix
+
+    assert _format_issue_prefix("引线简报第9期", base_title="", topic_id="yinxian9") == "【引线简报第9期】"
+    assert _format_issue_prefix("引线简报第9期", base_title="", topic_id="") == "【引线简报第9期】"
+
+    opts_empty = _build_title_options(
+        show_name="引线简报",
+        base_title="【引线简报第9期】美联储暂停降息",
+        chapters=[],
+        topic_id="yinxian9",
+    )
+    for opt in opts_empty:
+        assert opt["title"].startswith("【引线简报第9期】")
+        assert opt["title"].count("【引线简报第9期】") == 1
+
+    opts_comm = _build_title_options(
+        show_name="引线观察",
+        base_title="【引线观察第1期】消费税后移改革",
+        chapters=[],
+        is_commentary=True,
+        topic_id="ep01_consumption_tax",
+    )
+    for opt in opts_comm:
+        assert opt["title"].startswith("【引线观察第1期】")
+        assert opt["title"].count("【引线观察第1期】") == 1
+
+
+def test_manifest_image_ref_relative_path_without_base_dir_and_spaces(tmp_path: Path, monkeypatch) -> None:
+    """Regression: relative path with base_dir=None must resolve to file:// URI without ValueError."""
+    from citeline.produce.renderer import _format_manifest_image_ref, _inline_manifest_images
+
+    card_dir = tmp_path / "evidence cards"
+    card_dir.mkdir()
+    img = card_dir / "card 01.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    monkeypatch.chdir(tmp_path)
+    rel_path = Path("evidence cards") / "card 01.png"
+    ref = _format_manifest_image_ref(rel_path, embed_base64=False, base_dir=None)
+    assert ref.startswith("file://")
+
+    inlined = _inline_manifest_images({"images": {"c1": ref}}, base_dir=None)
+    assert inlined["images"]["c1"].startswith("data:image/png;base64,")

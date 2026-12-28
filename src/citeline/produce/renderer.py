@@ -261,7 +261,7 @@ def _format_manifest_image_ref(
         except ValueError:
             # Different drive letters on Windows
             pass
-    return path.as_uri()
+    return path.resolve().as_uri()
 
 
 def _inline_manifest_images(

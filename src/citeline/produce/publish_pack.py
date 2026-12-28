@@ -304,9 +304,15 @@ def _build_recommended_tags(
 
 def _format_issue_prefix(show_name: str, *, base_title: str = "", topic_id: str = "") -> str:
     """Return unified issue prefix: ``【引线简报第N期】`` when issue number is known, else ``【引线简报】``."""
-    clean_show = re.sub(r"[【】《》\s]+", "", show_name or "").strip() or "引线简报"
-    m = re.search(r"第\s*(\d+)\s*期", base_title or "")
-    ep_num = m.group(1) if m else _extract_episode_num(topic_id)
+    raw_show = re.sub(r"[【】《》\s]+", "", show_name or "").strip() or "引线简报"
+    m_show = re.search(r"第\s*(\d+)\s*期", raw_show)
+    clean_show = re.sub(r"第\s*\d+\s*期$", "", raw_show).strip() or raw_show
+    m_title = re.search(r"第\s*(\d+)\s*期", base_title or "")
+    ep_num = (
+        m_title.group(1)
+        if m_title
+        else (m_show.group(1) if m_show else _extract_episode_num(topic_id))
+    )
     if ep_num and ep_num.isdigit():
         return f"【{clean_show}第{ep_num}期】"
     return f"【{clean_show}】"
@@ -378,9 +384,10 @@ def _build_title_options(
     prefix = _format_issue_prefix(show_name, base_title=base_title, topic_id=topic_id)
     budget = max(8, max_len - len(prefix))
     ch_labels = [str(c.get("label") or c.get("title") or "").strip() for c in chapters if (c.get("label") or c.get("title"))]
+    clean_base = re.sub(r"^(?:【[^】]+】|《[^》]+》)\s*", "", (base_title or "").strip()).strip()
 
     if is_commentary:
-        core = re.sub(r"^《[^》]+》\s*", "", base_title).strip() or (ch_labels[0] if ch_labels else "深度观察")
+        core = clean_base or (ch_labels[0] if ch_labels else "深度观察")
         t1 = prefix + _smart_truncate_body(core, budget)
         t2_suffix = "：真实账本与制度漏洞"
         if len(t2_suffix) + 6 <= budget:
@@ -391,7 +398,7 @@ def _build_title_options(
         t3_body = f"为什么{q_lead}反复发生？一层层拆透背后机制"
         t3 = prefix + _smart_truncate_body(t3_body, budget)
     else:
-        p1 = ch_labels[0] if len(ch_labels) >= 1 else base_title
+        p1 = ch_labels[0] if len(ch_labels) >= 1 else (clean_base or base_title)
         p2 = ch_labels[1] if len(ch_labels) >= 2 else ""
         p3 = ch_labels[2] if len(ch_labels) >= 3 else ""
         p4 = ch_labels[3] if len(ch_labels) >= 4 else ""
