@@ -105,6 +105,11 @@ def _apply_motion_preset_xml(
     scale_dur_sec = float(preset_cfg.get("scale_dur_sec") or 0.0)
     push_scale_end = float(preset_cfg.get("push_scale_end") or 1.0)
 
+    # On Resolve 18.6.6, <asset duration="0s"> still PNGs treat keyframe time="0s"
+    # as an uninitialized frame index (682563307) and stick <adjust-blend> at 0%.
+    if is_still:
+        return
+
     pos_kfs: list[tuple[int, str]] = []
     if abs(rise_y_pct) > 1e-4 and rise_dur_sec > 0.0:
         rf = max(1, min(dur_frames - 1, int(round(rise_dur_sec * fps)))) if dur_frames > 1 else 1
@@ -478,21 +483,9 @@ def export_commentary_fcpxml(
     spine = ET.SubElement(seq, "spine")
     spine_clip = ET.SubElement(
         spine,
-        "gap",
-        {
-            "name": "Gap",
-            "offset": "0s",
-            "start": "0s",
-            "duration": _ft(total_frames, eff_fps),
-        },
-    )
-    # V1_BG on lane="1" (connected to the gap anchor)
-    ET.SubElement(
-        spine_clip,
         "video",
         {
             "ref": bg_rid,
-            "lane": "1",
             "offset": "0s",
             "name": "bg_midnight_indigo",
             "start": "0s",
@@ -562,7 +555,7 @@ def export_commentary_fcpxml(
             tag,
             {
                 "ref": sh_rid,
-                "lane": "2",
+                "lane": "1",
                 "offset": _ft(start_f, eff_fps),
                 "name": clip_name,
                 "start": "0s",
@@ -623,7 +616,7 @@ def export_commentary_fcpxml(
                     "asset-clip",
                     {
                         "ref": sw_rid,
-                        "lane": "3",
+                        "lane": "2",
                         "offset": _ft(hl_start_f, eff_fps),
                         "name": f"{clip_name}_sweep_{hl_preset_name}",
                         "start": "0s",
@@ -644,7 +637,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": hl_rid,
-                        "lane": "3",
+                        "lane": "2",
                         "offset": _ft(hold_start_f, eff_fps),
                         "name": f"{clip_name}_hl",
                         "start": "0s",
@@ -760,17 +753,13 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": av_rid,
-                        "lane": "4",
+                        "lane": "3",
                         "offset": _ft(seg_a, eff_fps),
                         "name": f"avatars_{spk}_{'foc' if is_foc else 'std'}",
                         "start": "0s",
                         "duration": _ft(av_dur, eff_fps),
                     },
                 )
-                if av_fade_sec > 0.0 and av_dur > 1:
-                    of = max(1, min(av_dur - 1, int(round(av_fade_sec * eff_fps))))
-                    ab = ET.SubElement(av_el, "adjust-blend", {"amount": "1"})
-                    _add_keyframe_param(ab, "amount", [(0, "0.65"), (of, "1")], eff_fps)
                 avatar_clip_count += 1
 
         # V5_CHROME
@@ -805,7 +794,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": ch_rid,
-                        "lane": "5",
+                        "lane": "4",
                         "offset": _ft(c_cursor_f, eff_fps),
                         "name": f"chrome_ch{int(csp['cid']):02d}",
                         "start": "0s",
@@ -835,7 +824,7 @@ def export_commentary_fcpxml(
                     "asset-clip",
                     {
                         "ref": p_rid,
-                        "lane": "6",
+                        "lane": "5",
                         "offset": "0s",
                         "name": "progress_bar_smooth",
                         "start": "0s",
@@ -890,7 +879,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": s_rid,
-                        "lane": "7",
+                        "lane": "6",
                         "offset": _ft(sf, eff_fps),
                         "name": f"sub_{idx_b:04d}",
                         "start": "0s",
