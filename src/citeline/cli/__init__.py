@@ -334,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--fps", type=int, default=None, help="Timeline FPS override (default: 30, for export-otio)")
     p_comm.add_argument("--per-sentence-audio", action="store_true", help="Emit per-sentence A1 clips when individual WAVs exist (for export-otio)")
     p_comm.add_argument("--presets", type=Path, default=None, help="Optional custom resolve_motion_presets.yaml path (for export-fcpxml)")
+    p_comm.add_argument("--fcpxml-name", default=None, help="Optional output .fcpxml filename (for export-fcpxml)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))

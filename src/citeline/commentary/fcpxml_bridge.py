@@ -366,6 +366,7 @@ def export_commentary_fcpxml(
     presets_path: Path | str | None = None,
     custom_presets_path: Path | str | None = None,
     profile_path: Path | str | None = None,
+    overrides_path: Path | str | None = None,
     include_stage_layers: bool = True,
     include_progress_bar: bool = True,
     include_broadcast_subtitles: bool = True,
@@ -374,13 +375,24 @@ def export_commentary_fcpxml(
     reuse_cached_media: bool = True,
 ) -> dict[str, Any]:
     """Export an animated multi-track FCPXML 1.9 timeline + UTF-8 `.srt` for DaVinci Resolve 18.6."""
+    from citeline.commentary.overrides import (
+        apply_sentence_overrides,
+        find_shot_override,
+        load_overrides,
+        resolve_highlight_override,
+    )
+
     ep_dir = Path(episode_dir)
     sb_p = storyboard_path or (ep_dir / "storyboard.json")
     sb = json.loads(sb_p.read_text(encoding="utf-8"))
 
     m_p = _resolve_manifest_path(ep_dir, sb, manifest_path)
     manifest = json.loads(m_p.read_text(encoding="utf-8"))
-    sentences: list[dict[str, Any]] = list(manifest.get("sentences") or [])
+    raw_sentences: list[dict[str, Any]] = [dict(s) for s in (manifest.get("sentences") or [])]
+
+    ov_p = Path(overrides_path) if overrides_path is not None else (ep_dir / "overrides.json")
+    overrides = load_overrides(ov_p) if ov_p.is_file() else {"sentences": {}, "shots": {}, "highlights": {}, "extra_clips": []}
+    sentences: list[dict[str, Any]] = apply_sentence_overrides(raw_sentences, overrides)
     full_duration = float(manifest.get("duration_sec") or 0.0)
     if full_duration <= 0.0 and sentences:
         full_duration = max(float(s.get("b", 0.0)) for s in sentences)
@@ -499,16 +511,35 @@ def export_commentary_fcpxml(
     prev_preset: str | None = None
 
     for sp in spans:
-        sh = sp["shot"]
+        sh = dict(sp["shot"])
         shot_id = sp["shot_id"]
         card_id = sp["card_id"]
         clip_name = sp["clip_name"]
+        _, ov_sh = find_shot_override(overrides, sh, sp["index"] + 1)
+        ov_sh = ov_sh or {}
+        if ov_sh.get("enabled") is False:
+            continue
+
         start_f = sp["start_frame"]
         end_f = sp["end_frame"]
         dur_f = sp["duration_frames"]
+        if ov_sh.get("start_sec") is not None:
+            start_f = max(0, min(total_frames - 1, int(round(float(ov_sh["start_sec"]) * eff_fps))))
+        if ov_sh.get("delta_start_sec") is not None:
+            start_f = max(0, min(total_frames - 1, start_f + int(round(float(ov_sh["delta_start_sec"]) * eff_fps))))
+        if ov_sh.get("duration_sec") is not None:
+            dur_f = max(1, int(round(float(ov_sh["duration_sec"]) * eff_fps)))
+            end_f = min(total_frames, start_f + dur_f)
+        elif ov_sh.get("start_sec") is not None or ov_sh.get("delta_start_sec") is not None:
+            end_f = min(total_frames, max(start_f + 1, start_f + dur_f))
+        dur_f = max(1, end_f - start_f)
 
-        raw_motion = str(sh.get("motion_clip") or "").strip()
-        raw_asset = str(sh.get("asset") or "").strip()
+        raw_motion = str(ov_sh.get("motion_clip") or sh.get("motion_clip") or "").strip()
+        raw_asset = str(ov_sh.get("asset_path") or sh.get("asset") or "").strip()
+        if ov_sh.get("motion_preset"):
+            sh["motion_preset"] = ov_sh["motion_preset"]
+        if ov_sh.get("highlight_preset"):
+            sh["highlight_preset"] = ov_sh["highlight_preset"]
         is_motion = False
         media_path: Path | None = None
         if raw_motion:
@@ -522,8 +553,8 @@ def export_commentary_fcpxml(
             media_path = bg_png
 
         is_still = (not is_motion) and (media_path.suffix.lower() in _STILL_EXTENSIONS)
-        stage_mode = str(sh.get("stage_mode") or ("fullbleed" if is_motion else "studio")).strip().lower()
-        is_focus = bool(sh.get("focus", False))
+        stage_mode = str(ov_sh.get("stage_mode") or sh.get("stage_mode") or ("fullbleed" if is_motion else "studio")).strip().lower()
+        is_focus = bool(ov_sh.get("focus", sh.get("focus", False)))
 
         v2_media = media_path
         if include_stage_layers and is_still and stage_mode == "studio" and media_path.is_file() and media_path != bg_png:
@@ -576,16 +607,30 @@ def export_commentary_fcpxml(
             hl_meta_p = media_path.with_suffix(".hl.json")
 
         if hl_meta_p is not None and hl_start_raw is not None:
+            hl_start_val, hl_sweep_override = resolve_highlight_override(
+                overrides,
+                shot_key=shot_id,
+                card_id=card_id,
+                base_start_sec=float(hl_start_raw),
+                default_sweep_dur_sec=0.48,
+            )
+            hl_ov_entry = (overrides.get("highlights") or {}).get(shot_id) or (overrides.get("highlights") or {}).get(card_id) or {}
+            if hl_ov_entry.get("enabled") is False or hl_start_val is None:
+                continue
             try:
                 rect_count = len((json.loads(hl_meta_p.read_text(encoding="utf-8"))).get("rects") or [])
             except Exception:
                 rect_count = 1
             hl_preset_name, hl_preset_cfg = select_highlight_preset(sh, rect_count=rect_count, registry=registry)
-            hl_start_f = max(start_f, min(end_f - 1, int(round(float(hl_start_raw) * eff_fps))))
+            hl_start_f = max(start_f, min(end_f - 1, int(round(float(hl_start_val) * eff_fps))))
             hl_total_dur_f = max(1, end_f - hl_start_f)
 
             sweep_mov_p = assets_dir / f"{clip_name}_sweep.mov"
-            sweep_dur_sec = float(hl_preset_cfg.get("sweep_dur_sec", 0.48))
+            sweep_dur_sec = float(
+                hl_ov_entry.get("sweep_dur_sec")
+                if hl_ov_entry.get("sweep_dur_sec") is not None
+                else hl_preset_cfg.get("sweep_dur_sec", hl_sweep_override)
+            )
             sweep_f_expected = max(2, int(round(sweep_dur_sec * eff_fps)))
             sweep_mov: Path | None = None
             sweep_f = 0

@@ -247,6 +247,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 audio_path=args.audio,
                 fps=getattr(args, "fps", None),
                 presets_path=getattr(args, "presets", None),
+                overrides_path=getattr(args, "overrides", None),
+                fcpxml_name=getattr(args, "fcpxml_name", None),
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0

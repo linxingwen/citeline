@@ -90,10 +90,11 @@ Resolve 通过绝对路径引用外部媒体，**磁盘目录即唯一事实源*
 
 > **诚实口径声明**：必须严格区分**当前代码仓库现状（`feat/resolve-fcpxml-presets @ 075f2f6`）**与**后续补齐 `replace_clip` 后的目标态**，严禁把未实现能力当作现成功能使用。
 
-### 6.1 当前代码现状（As-Is）
-- **仅 `add_markers` 支持在活跃时间线上原地写入**：通过 `resolve_mcp.py` → `citeline_resolve_bridge.lua` 的 `add_markers` 指令可在当前时间线直接打标，不破坏已有剪辑。
-- **其余所有资产或结构修改均需重导新版本时间线**：当前 `citeline_resolve_bridge.lua` 尚未实现 `replace_clip` 指令；且 `fcpxml_bridge.py` **尚未消费 `overrides.json`**（目前仅 `otio_bridge.py` 支持反向导入写 `overrides.json`）。因此任何图卡、字幕或配音改动，现阶段均须运行 `citeline commentary export-fcpxml` 导出新版本并在 Resolve 中导入新版本时间线。
-- **导入通道现状提示**：当前 `resolve_mcp.py` 中的一键工具 `resolve_import_citeline_episode` 内部调用的是 `export_commentary_otio`（旧版 OTIO 导出），**尚未切换到 FCPXML 1.9**；导入 `.fcpxml` 时，应优先在 Resolve 内通过 `File -> Import -> Timeline...` 手动导入，或将 `.fcpxml` 路径传给底层 `resolve_import_otio`（其底层调用 Resolve `MediaPool:ImportTimelineFromFile`）。
+### 6.1 当前代码现状（As-Is，已落地 `replace_clip` + 6-Bin + FCPXML 一键导入）
+- **原地写入与热更新指令均已就绪**：`citeline_resolve_bridge.lua` 与 `resolve_mcp.py` 现已内置 `add_markers`（审片打标）与 `replace_clip`（调用 `TimelineItem:GetMediaPoolItem():ReplaceClip(newAbsPath)`），`import_otio` 导入前默认自动建立并切换至 `01_TIMELINES` 6-Bin 结构。
+- **一键导入已切换 FCPXML 1.9 默认通道**：`resolve_import_citeline_episode` 默认导出并导入 7+1 轨 FCPXML 1.9（`<ep>_main_16x9_v01`），仅在显式传 `format="otio"` 时走旧版 OTIO + SRT；同时修复了此前 `resolve_mcp.py` 调用 `export_commentary_otio` / `import_otio_overrides` 的位置参数 `TypeError`。
+- **`fcpxml_bridge.py` 已接入 `overrides.json` 与 `--fcpxml-name`**：结构迭代期运行 `citeline commentary export-fcpxml --episode-dir <dir> --overrides <ov> --fcpxml-name <ep>_v02.fcpxml` 可直接消费补丁层（镜头启停/起止/模式/预设、高亮偏移/启停、字幕 `display`）。
+- **实机复核提醒**：`ReplaceClip` 在 Windows Resolve 18.6.6 下对透明 `qtrle` `.mov` 及渲染缓存的刷新表现，首次实机调用时需按第 7.2 节确认无旧缓存残留。
 
 ### 6.2 补齐 `replace_clip` 后的目标态（To-Be）
 在 `citeline_resolve_bridge.lua` 与 `resolve_mcp.py` 补齐基于 Resolve API **`TimelineItem:GetMediaPoolItem():ReplaceClip(newAbsPath)`** 的热更新命令后，人机协作按是否改变时间结构分为两类：
@@ -135,8 +136,8 @@ Resolve 通过绝对路径引用外部媒体，**磁盘目录即唯一事实源*
 ## 八、常用入口命令速查
 
 ```powershell
-# 1. 导出 FCPXML 1.9 + UTF-8 SRT（默认写入 <episode-dir>/otio/）
-.venv\Scripts\python.exe -m citeline commentary export-fcpxml --episode-dir <dir>
+# 1. 导出 FCPXML 1.9 + UTF-8 SRT（默认写入 <episode-dir>/otio/，可选 --overrides 与 --fcpxml-name）
+.venv\Scripts\python.exe -m citeline commentary export-fcpxml --episode-dir <dir> --overrides <dir>\overrides.json --fcpxml-name <ep>_v02.fcpxml
 
 # 2. 安装 / 检查 Resolve 18.6 内置 Lua 桥接状态
 .venv\Scripts\python.exe -m citeline.ops.resolve_mcp --install-bridge

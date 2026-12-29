@@ -241,15 +241,32 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "resolve_import_citeline_episode",
-        "description": "One-shot helper: ensure a Citeline commentary episode has exported .otio + .srt, open/create the Resolve project, import the timeline and .srt, and save the project.",
+        "description": "One-shot helper: ensure a Citeline commentary episode has exported FCPXML 1.9 (default) or OTIO, open/create the Resolve project, import into 6-Bin structure, and save the project.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "episode_dir": {"type": "string", "description": "Path to the episode directory (e.g. data/commentary/ep03_spring_autumn_break)."},
                 "project_name": {"type": "string", "description": "Optional Resolve project name (defaults to episode folder name)."},
-                "force_export": {"type": "boolean", "default": False, "description": "Re-export .otio and .srt even if already present."},
+                "timeline_name": {"type": "string", "description": "Optional versioned timeline name (defaults to <ep>_main_16x9_v01)."},
+                "format": {"type": "string", "enum": ["fcpxml", "otio"], "default": "fcpxml", "description": "Interchange format (default: fcpxml with pixel-identical subtitles)."},
+                "force_export": {"type": "boolean", "default": False, "description": "Re-export even if already present."},
             },
             "required": ["episode_dir"],
+        },
+    },
+    {
+        "name": "resolve_replace_clip",
+        "description": "Hot-reload a timeline item's backing MediaPoolItem via ReplaceClip(new_path) without losing manual transitions, grades, or cuts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "new_path": {"type": "string", "description": "Absolute path to the new immutable versioned media file."},
+                "clip_name": {"type": "string", "description": "Exact TimelineItem name (e.g. sub_0042 or shot_02_web_mee_policy)."},
+                "current_path": {"type": "string", "description": "Optional current file path fallback for matching."},
+                "track_type": {"type": "string", "enum": ["video", "audio"], "default": "video"},
+                "track_index": {"type": "integer", "description": "Optional 1-based track index."},
+            },
+            "required": ["new_path"],
         },
     },
     {
@@ -375,18 +392,34 @@ def handle_tool_call(
         ep_dir = Path(ep_dir_raw).resolve()
         if not ep_dir.exists():
             return {"ok": False, "error": f"Episode directory not found: {ep_dir}"}
+        fmt = str(args.get("format") or "fcpxml").strip().lower()
+        if fmt not in ("fcpxml", "otio"):
+            return {"ok": False, "error": f"Unsupported format: {fmt} (expected fcpxml or otio)"}
         otio_dir = ep_dir / "otio"
-        otio_path = otio_dir / f"{ep_dir.name}.otio"
-        srt_path = otio_dir / f"{ep_dir.name}.srt"
         force_export = bool(args.get("force_export", False))
+        tl_name = str(args.get("timeline_name") or f"{ep_dir.name}_main_16x9_v01").strip()
 
         export_info: dict[str, Any] | None = None
-        if force_export or not otio_path.exists():
-            from citeline.commentary.otio_bridge import export_commentary_otio
+        if fmt == "fcpxml":
+            timeline_file = otio_dir / f"{ep_dir.name}.fcpxml"
+            srt_path = otio_dir / f"{ep_dir.name}.srt"
+            if force_export or not timeline_file.exists():
+                from citeline.commentary.fcpxml_bridge import export_commentary_fcpxml
 
-            export_info = export_commentary_otio(ep_dir, out_dir=otio_dir)
-            otio_path = Path(str(export_info["otio_path"])).resolve()
-            srt_path = Path(str(export_info["srt_path"])).resolve()
+                export_info = export_commentary_fcpxml(episode_dir=ep_dir, out_dir=otio_dir)
+                timeline_file = Path(str(export_info["fcpxml_path"])).resolve()
+                srt_path = Path(str(export_info["srt_path"])).resolve()
+            import_srt = ""
+        else:
+            timeline_file = otio_dir / f"{ep_dir.name}.otio"
+            srt_path = otio_dir / f"{ep_dir.name}.srt"
+            if force_export or not timeline_file.exists():
+                from citeline.commentary.otio_bridge import export_commentary_otio
+
+                export_info = export_commentary_otio(episode_dir=ep_dir, out_dir=otio_dir)
+                timeline_file = Path(str(export_info["otio_path"])).resolve()
+                srt_path = Path(str(export_info["srt_path"])).resolve()
+            import_srt = str(srt_path) if srt_path.exists() else ""
 
         proj_name = str(args.get("project_name") or ep_dir.name).strip()
         proj_res = send_bridge_request(
@@ -401,10 +434,11 @@ def handle_tool_call(
         imp_res = send_bridge_request(
             "import_otio",
             {
-                "otio_path": str(otio_path),
-                "timeline_name": ep_dir.name,
-                "srt_path": str(srt_path) if srt_path.exists() else "",
+                "otio_path": str(timeline_file),
+                "timeline_name": tl_name,
+                "srt_path": import_srt,
                 "import_source_clips": True,
+                "organize_bins": True,
             },
             bridge_dir=bridge_dir,
             timeout_sec=timeout_sec,
@@ -415,13 +449,37 @@ def handle_tool_call(
         save_res = send_bridge_request("save_project", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
         return {
             "ok": True,
+            "format": fmt,
             "project": proj_res,
             "import": imp_res,
             "save": save_res,
             "exported": export_info is not None,
-            "otio_path": str(otio_path),
+            "timeline_file": str(timeline_file),
+            "otio_path": str(timeline_file) if fmt == "otio" else None,
+            "fcpxml_path": str(timeline_file) if fmt == "fcpxml" else None,
             "srt_path": str(srt_path) if srt_path.exists() else None,
         }
+
+    if name == "resolve_replace_clip":
+        new_path_raw = str(args.get("new_path", "")).strip()
+        if not new_path_raw:
+            return {"ok": False, "error": "new_path is required"}
+        new_path = Path(new_path_raw).resolve()
+        if not new_path.is_file():
+            return {"ok": False, "error": f"Replacement file not found: {new_path}"}
+        clip_name = str(args.get("clip_name") or "").strip()
+        current_path = str(args.get("current_path") or "").strip()
+        if not clip_name and not current_path:
+            return {"ok": False, "error": "Either clip_name or current_path is required"}
+        req_args: dict[str, Any] = {
+            "new_path": str(new_path),
+            "clip_name": clip_name,
+            "current_path": current_path,
+            "track_type": str(args.get("track_type") or "video"),
+        }
+        if args.get("track_index") is not None:
+            req_args["track_index"] = int(args["track_index"])
+        return send_bridge_request("replace_clip", req_args, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
 
     if name == "resolve_get_timeline_info":
         return send_bridge_request("get_timeline_info", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
@@ -447,7 +505,7 @@ def handle_tool_call(
             ov_path = ep_dir / "overrides.json"
             base_ov = ov_path if ov_path.exists() else None
             ov_res = import_otio_overrides(
-                out_path,
+                otio_path=out_path,
                 episode_dir=ep_dir,
                 out_overrides_path=ov_path,
                 base_overrides_path=base_ov,

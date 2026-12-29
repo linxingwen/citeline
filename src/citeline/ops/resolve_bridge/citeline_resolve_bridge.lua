@@ -509,6 +509,36 @@ local function handle_command(res, req)
         if not mp then
             return { ok = false, error = 'Failed to get MediaPool' }
         end
+        local organized_bins = false
+        if args.organize_bins ~= false and mp.GetRootFolder and mp.AddSubFolder and mp.SetCurrentFolder then
+            local root = mp:GetRootFolder()
+            if root then
+                local existing = {}
+                local subs = root:GetSubFolderList() or {}
+                for i = 1, #subs do
+                    existing[subs[i]:GetName()] = subs[i]
+                end
+                local bin_names = {
+                    '01_TIMELINES',
+                    '02_SHOTS',
+                    '03_AUDIO',
+                    '04_OVERLAYS_VFX',
+                    '05_SUBTITLES',
+                    '06_IMPORTS_ARCHIVE',
+                }
+                for i = 1, #bin_names do
+                    local bname = bin_names[i]
+                    if not existing[bname] then
+                        local created = mp:AddSubFolder(root, bname)
+                        if created then existing[bname] = created end
+                    end
+                end
+                if existing['01_TIMELINES'] then
+                    mp:SetCurrentFolder(existing['01_TIMELINES'])
+                    organized_bins = true
+                end
+            end
+        end
         local opts = {
             importSourceClips = (args.import_source_clips ~= false),
         }
@@ -533,6 +563,7 @@ local function handle_command(res, req)
             project = proj:GetName(),
             timeline = tl:GetName(),
             video_tracks = tl:GetTrackCount('video'),
+            organized_bins = organized_bins,
             audio_tracks = tl:GetTrackCount('audio'),
             subtitle_tracks = tl:GetTrackCount('subtitle'),
             srt_imported = srt_imported,
@@ -690,6 +721,76 @@ local function handle_command(res, req)
         }
     end
 
+    if cmd == 'replace_clip' then
+        local new_path = tostring(args.new_path or '')
+        if new_path == '' then
+            return { ok = false, error = 'new_path is required' }
+        end
+        local proj = pm:GetCurrentProject()
+        if not proj then
+            return { ok = false, error = 'No current project open in Resolve' }
+        end
+        local tl = proj:GetCurrentTimeline()
+        if not tl then
+            return { ok = false, error = 'No current timeline active' }
+        end
+        local clip_name = tostring(args.clip_name or '')
+        local current_path = tostring(args.current_path or ''):lower():gsub('\\', '/')
+        local track_type = tostring(args.track_type or 'video')
+        local req_idx = tonumber(args.track_index)
+        local t_count = tl:GetTrackCount(track_type) or 0
+        local start_idx = req_idx or 1
+        local end_idx = req_idx or t_count
+
+        local matched_item = nil
+        local matched_idx = nil
+        local matched_name = nil
+        for ti = start_idx, end_idx do
+            if ti >= 1 and ti <= t_count then
+                local items = tl:GetItemListInTrack(track_type, ti) or {}
+                for j = 1, #items do
+                    local it = items[j]
+                    local nm = (it.GetName and it:GetName()) or ''
+                    local mpi = (it.GetMediaPoolItem and it:GetMediaPoolItem()) or nil
+                    local fp = ''
+                    if mpi and mpi.GetClipProperty then
+                        fp = tostring(mpi:GetClipProperty('File Path') or ''):lower():gsub('\\', '/')
+                    end
+                    local hit = false
+                    if clip_name ~= '' and nm == clip_name then
+                        hit = true
+                    elseif current_path ~= '' and fp ~= '' and fp == current_path then
+                        hit = true
+                    end
+                    if hit and mpi then
+                        matched_item = it
+                        matched_idx = ti
+                        matched_name = nm
+                        break
+                    end
+                end
+            end
+            if matched_item then break end
+        end
+        if not matched_item then
+            return {
+                ok = false,
+                error = 'No matching TimelineItem found for clip_name=' .. clip_name .. ' current_path=' .. current_path,
+            }
+        end
+        local mpi = matched_item:GetMediaPoolItem()
+        local ok_rep = (mpi and mpi.ReplaceClip and mpi:ReplaceClip(new_path)) == true
+        return {
+            ok = ok_rep,
+            replaced = ok_rep,
+            clip_name = matched_name,
+            track_type = track_type,
+            track_index = matched_idx,
+            new_path = new_path,
+            timeline = tl:GetName(),
+        }
+    end
+
     if cmd == 'save_project' then
         local ok_save = pm:SaveProject()
         local st = get_state_summary(res)
@@ -697,10 +798,6 @@ local function handle_command(res, req)
             ok = (ok_save == true),
             project = st.project,
         }
-    end
-
-    if cmd == 'stop_bridge' then
-        return { ok = true, stopping = true }
     end
 
     return { ok = false, error = 'Unknown command: ' .. tostring(cmd) }

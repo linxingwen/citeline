@@ -196,3 +196,32 @@ def test_export_fcpxml_structure_and_keyframes(tmp_path: Path) -> None:
     assert sim.getpixel((960, 540))[3] == 0
     band_alphas = [sim.getpixel((x, 924))[3] for x in range(600, 1320, 4)]
     assert max(band_alphas) > 200
+
+    # Verify overrides.json + fcpxml_name support (disable shot_01 and disable highlight)
+    ov_path = ep / "overrides.json"
+    ov_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "shots": {"shot_01": {"enabled": False}},
+                "highlights": {"shot_02": {"enabled": False}},
+                "sentences": {"S001": {"display": "覆盖后字幕"}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    res_ov = export_commentary_fcpxml(
+        episode_dir=ep,
+        out_dir=tmp_path / "out_ov",
+        overrides_path=ov_path,
+        fcpxml_name="ep_fcpxml_demo_v02.fcpxml",
+        include_progress_bar=False,
+    )
+    assert res_ov["ok"] is True
+    assert Path(res_ov["fcpxml_path"]).name == "ep_fcpxml_demo_v02.fcpxml"
+    root_ov = ET.parse(res_ov["fcpxml_path"]).getroot()
+    lane1_ov = [el for el in root_ov.iter() if el.attrib.get("lane") == "1"]
+    lane2_ov = [el for el in root_ov.iter() if el.attrib.get("lane") == "2"]
+    assert len(lane1_ov) == 1
+    assert len(lane2_ov) == 0
