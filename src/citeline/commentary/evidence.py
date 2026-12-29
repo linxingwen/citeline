@@ -8,10 +8,21 @@ and safe margins compliant with ``visual_gate.py``.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Sequence
+
+
+def compute_evidence_fingerprint(url: str, quotes: Sequence[str]) -> str:
+    """Return a stable short SHA-256 fingerprint for `(url, quotes)` to detect stale evidence cards."""
+    payload = json.dumps(
+        {"url": str(url or "").strip(), "quotes": [str(q or "").strip() for q in (quotes or [])]},
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -371,7 +382,7 @@ def build_fullbleed_evidence_extract_js() -> str:
       const h1 = document.querySelector('h1')
         || document.querySelector('.arti_title, #title, .content_title, .xl_tit')
         || document.querySelector('.title');
-      const rawTitle = (h1 ? h1.innerText : document.title || '').trim();
+      const rawTitle = (h1 ? h1.innerText : document.title || '').replace(/\s+/g, ' ').replace(/\[\d{1,3}\]/g, '').trim();
       const pageTitle = document.title || '';
 
       const isInsideNoise = (el) => {
@@ -673,6 +684,7 @@ def capture_webpage_context_card(
                         hl_meta = {
                             "version": 2,
                             "schema_version": 2,
+                            "content_fingerprint": compute_evidence_fingerprint(url, quote_substrings),
                             "stage_size": [stage_size[0], stage_size[1]],
                             "matched_quote": str(res.get("matchedQuote") or ""),
                             "title": title_found,

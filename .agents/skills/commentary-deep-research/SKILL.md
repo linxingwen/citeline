@@ -79,7 +79,7 @@ description: >
    - **一手原件**（公文/法规/论文/财报）→ `editorial_html` / Remotion `DocScrollHighlight`；
    - **精确数据/账本/时间轴/流向** → HTML/SVG 2x 减法图卡 + Remotion 积木（`ProgressiveLedger` / `TimelineProgression` / `FlowDiagram`）；
    - **硬件/工程剖面、医疗/生物结构、地图、概念隐喻** → 调用 `.agents/skills/research-visuals/SKILL.md`（优先使用无字 RGBA 透明底 `cutout` 接入 `CutoutAnnotated`，或多层 SVG 接入 `LayeredSvgScene`）；
-   - **Citeline 专属覆盖规则**：画布统一适配 `brand_purple` `#2D2938` 暗底（不再套官方默认白底）；AI 示意类资产强制无文字纯图形、标注 **「示意图」** / **「分层示意图」**，绝不冒充实景证据，所有数字与中文标注统一由 HTML/Remotion 外围细引线叠加。
+   - **Citeline 专属覆盖规则**：画布统一适配午夜靛紫 `#16182C` + `48px` `#1E213B` 网格暗底（不再套官方默认白底）；AI 示意类资产强制无文字纯图形、标注 **「示意图」** / **「分层示意图」**，绝不冒充实景证据，所有数字与中文标注统一由 HTML/Remotion 外围细引线叠加。
 3. **步骤三（单核起草 + 文章级直达 URL）**：起草 `script_final.md`，关键数字与法条带连续角标（`[1]`、`[2]`…），`verified_facts.json` 与文末参考文献必须提供文章级直达 URL（严禁域名首页）。
 4. **步骤四（`fact_gate` + 非破坏性去 AI 味 + 人工润色门）**：
    - 运行 `.venv\Scripts\python.exe -m citeline.research.fact_gate --script <script_final.md> --facts <verified_facts.json>`，要求 `fail_count == 0`；

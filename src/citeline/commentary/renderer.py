@@ -1191,7 +1191,15 @@ def render_commentary_episode(
             from citeline.commentary.visual_gate import audit_rendered_video, audit_storyboard_transitions
 
             vid_health = audit_rendered_video(target_out)
-            trans_audit = audit_storyboard_transitions(sb, episode_dir, manifest=manifest)
+            spec_obj = None
+            spec_yaml = Path(episode_dir) / "cards_spec.yaml"
+            if spec_yaml.is_file():
+                try:
+                    import yaml
+                    spec_obj = yaml.safe_load(spec_yaml.read_text(encoding="utf-8"))
+                except Exception:
+                    spec_obj = None
+            trans_audit = audit_storyboard_transitions(sb, episode_dir, manifest=manifest, cards_spec=spec_obj)
         audit_p = target_out.parent / "render_audit.json"
         audit_p.write_text(
             json.dumps(

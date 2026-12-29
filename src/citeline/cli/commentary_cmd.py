@@ -205,7 +205,30 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             return 0
 
         if args.commentary_action == "visual-gate":
-            report = run_visual_gate(cards_dir=args.cards_dir, charts_dir=args.charts_dir, report_path=args.report)
+            ep_root = args.cards_dir.parent if args.cards_dir is not None else (args.charts_dir.parent if args.charts_dir is not None else None)
+            sb_obj = None
+            spec_obj = None
+            vo_obj = None
+            if ep_root is not None and ep_root.is_dir():
+                sb_p = ep_root / "storyboard.json"
+                if sb_p.is_file():
+                    sb_obj = json.loads(sb_p.read_text(encoding="utf-8"))
+                sp_p = ep_root / "cards_spec.yaml"
+                if sp_p.is_file():
+                    import yaml
+                    spec_obj = yaml.safe_load(sp_p.read_text(encoding="utf-8"))
+                vo_p = ep_root / str((sb_obj or {}).get("manifest") or (spec_obj or {}).get("manifest") or "audio/vo_manifest.json")
+                if vo_p.is_file():
+                    vo_obj = json.loads(vo_p.read_text(encoding="utf-8"))
+            report = run_visual_gate(
+                cards_dir=args.cards_dir,
+                charts_dir=args.charts_dir,
+                report_path=args.report,
+                storyboard=sb_obj,
+                episode_dir=ep_root if sb_obj is not None else None,
+                cards_spec=spec_obj,
+                vo_manifest=vo_obj,
+            )
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["fail_count"] == 0 else 1
 

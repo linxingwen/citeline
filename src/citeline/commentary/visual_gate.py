@@ -345,6 +345,8 @@ def audit_storyboard_transitions(
     storyboard: dict[str, Any],
     episode_dir: Path,
     manifest: dict[str, Any] | None = None,
+    *,
+    cards_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pre-render deterministic audit for shot continuity, assets, and motion_clip framing/duration.
 
@@ -502,9 +504,17 @@ def audit_storyboard_transitions(
                 }
             )
 
+    used_png_names = {
+        Path(str(sh.get("asset") or "")).stem
+        for sh in sorted_shots
+        if sh.get("asset")
+    }
     if manifest:
-        fails.extend(check_visual_sync_spoilers(storyboard, manifest))
-        fails.extend(check_dirty_evidence_titles(ep / "cards"))
+        fails.extend(check_visual_sync_spoilers(storyboard, manifest, cards_spec=cards_spec))
+    fails.extend(check_dirty_evidence_titles(ep / "cards", used_stems=used_png_names))
+    fails.extend(check_highlight_readability(ep / "cards", min_height_px=32, used_stems=used_png_names))
+    if cards_spec is not None:
+        fails.extend(check_webpage_evidence_hl_coverage(cards_spec, ep, storyboard=storyboard))
 
     return {
         "passed": len(fails) == 0,
@@ -559,9 +569,16 @@ def run_visual_gate(
 
     gate_issues: list[str] = []
     eff_cards_dir = cards_dir or ((Path(episode_dir) / "cards") if episode_dir is not None else None)
+    used_stems: set[str] | None = None
+    if storyboard is not None:
+        used_stems = {
+            Path(str(sh.get("asset") or "")).stem
+            for sh in storyboard.get("shots") or []
+            if sh.get("asset")
+        }
     if eff_cards_dir and eff_cards_dir.is_dir():
-        gate_issues.extend(check_dirty_evidence_titles(eff_cards_dir))
-        gate_issues.extend(check_highlight_readability(eff_cards_dir, min_height_px=32))
+        gate_issues.extend(check_dirty_evidence_titles(eff_cards_dir, used_stems=used_stems))
+        gate_issues.extend(check_highlight_readability(eff_cards_dir, min_height_px=32, used_stems=used_stems))
     if storyboard is not None and vo_manifest is not None:
         gate_issues.extend(check_visual_sync_spoilers(storyboard, vo_manifest, cards_spec=cards_spec))
     if cards_spec is not None:
@@ -610,7 +627,11 @@ _GEO_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def check_dirty_evidence_titles(cards_dir: Path) -> list[str]:
+def check_dirty_evidence_titles(
+    cards_dir: Path,
+    *,
+    used_stems: set[str] | None = None,
+) -> list[str]:
     """Fail if any evidence card `.hl.json` metadata holds an anti-bot or error page title."""
     from citeline.commentary.evidence import is_dirty_page_title
 
@@ -619,6 +640,9 @@ def check_dirty_evidence_titles(cards_dir: Path) -> list[str]:
     if not cd.is_dir():
         return issues
     for meta_p in sorted(cd.glob("*.hl.json")):
+        stem = meta_p.name[: -len(".hl.json")]
+        if used_stems is not None and stem not in used_stems:
+            continue
         try:
             data = json.loads(meta_p.read_text(encoding="utf-8"))
         except Exception as exc:
@@ -630,13 +654,21 @@ def check_dirty_evidence_titles(cards_dir: Path) -> list[str]:
     return issues
 
 
-def check_highlight_readability(cards_dir: Path, *, min_height_px: int = 32) -> list[str]:
+def check_highlight_readability(
+    cards_dir: Path,
+    *,
+    min_height_px: int = 32,
+    used_stems: set[str] | None = None,
+) -> list[str]:
     """Fail if any evidence highlight rectangle is too small to read comfortably on mobile."""
     issues: list[str] = []
     cd = Path(cards_dir)
     if not cd.is_dir():
         return issues
     for meta_p in sorted(cd.glob("*.hl.json")):
+        stem = meta_p.name[: -len(".hl.json")]
+        if used_stems is not None and stem not in used_stems:
+            continue
         try:
             data = json.loads(meta_p.read_text(encoding="utf-8"))
         except Exception:

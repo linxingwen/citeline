@@ -647,22 +647,27 @@ def build_cards_from_spec(
             continue
 
         if ctype == "webpage_evidence":
+            url = str(entry.get("url") or "").strip()
+            quotes = entry.get("quotes") or entry.get("highlight_quote") or []
+            if isinstance(quotes, str):
+                quotes = [quotes]
+            from citeline.commentary.evidence import compute_evidence_fingerprint
+            want_fp = compute_evidence_fingerprint(url, quotes)
             hl_path = target_path.with_suffix(".hl.json")
             hl_ok = False
             if hl_path.is_file():
                 try:
                     hl_meta = json.loads(hl_path.read_text(encoding="utf-8"))
-                    hl_ok = int(hl_meta.get("schema_version") or 1) >= 2
+                    ver_ok = int(hl_meta.get("schema_version") or 1) >= 2
+                    fp_val = hl_meta.get("content_fingerprint")
+                    fp_ok = (fp_val is None) or (fp_val == want_fp)
+                    hl_ok = ver_ok and fp_ok
                 except Exception:
                     hl_ok = False
             should_skip = target_path.is_file() and hl_ok and (not force) and (only_id != cid)
             if should_skip:
                 skipped.append(cid)
                 continue
-            url = str(entry.get("url") or "").strip()
-            quotes = entry.get("quotes") or entry.get("highlight_quote") or []
-            if isinstance(quotes, str):
-                quotes = [quotes]
             footer = str(entry.get("source_footer") or entry.get("source") or "").strip()
             title_hint = str(entry.get("title_hint") or "").strip()
             kicker = str(entry.get("kicker") or "一手信源原件 · 正文摘录").strip()
