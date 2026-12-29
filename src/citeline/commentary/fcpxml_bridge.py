@@ -62,9 +62,10 @@ def _ft(frames: int, fps: int) -> str:
 
 
 def _fcpxml_src_uri(path: Path | str) -> str:
-    """Format a local Windows/POSIX path as a standards-compliant FCPXML `file://` URI."""
+    """Format a local Windows/POSIX path as a Resolve 18.6-compatible FCPXML 1.9 URI."""
     uri = path_to_file_uri(path)
-    # Escape any stray chars while keeping valid file:///C:/... URI
+    if uri.startswith("file:///"):
+        return "file://localhost/" + uri[len("file:///"):]
     return uri
 
 
@@ -429,12 +430,13 @@ def export_commentary_fcpxml(
         rid = f"r{next_rid}"
         next_rid += 1
         dur_f = int(duration_frames if duration_frames is not None else total_frames)
+        # Still images MUST declare duration="0s" in FCPXML 1.9 for DaVinci Resolve 18.6.6
+        is_still_asset = has_video and (not has_audio) and (path.suffix.lower() in _STILL_EXTENSIONS)
         attrs: dict[str, str] = {
             "id": rid,
             "name": path.name,
-            "src": _fcpxml_src_uri(path),
             "start": "0s",
-            "duration": _ft(max(1, dur_f), eff_fps),
+            "duration": "0s" if is_still_asset else _ft(max(1, dur_f), eff_fps),
             "hasVideo": "1" if has_video else "0",
             "hasAudio": "1" if has_audio else "0",
         }
@@ -444,7 +446,12 @@ def export_commentary_fcpxml(
             attrs["audioSources"] = "1"
             attrs["audioChannels"] = "2"
             attrs["audioRate"] = "48000"
-        ET.SubElement(resources, "asset", attrs)
+        asset_el = ET.SubElement(resources, "asset", attrs)
+        ET.SubElement(
+            asset_el,
+            "media-rep",
+            {"kind": "original-media", "src": _fcpxml_src_uri(path)},
+        )
         asset_map[key] = rid
         return rid
 
@@ -471,9 +478,21 @@ def export_commentary_fcpxml(
     spine = ET.SubElement(seq, "spine")
     spine_clip = ET.SubElement(
         spine,
+        "gap",
+        {
+            "name": "Gap",
+            "offset": "0s",
+            "start": "0s",
+            "duration": _ft(total_frames, eff_fps),
+        },
+    )
+    # V1_BG on lane="1" (connected to the gap anchor)
+    ET.SubElement(
+        spine_clip,
         "video",
         {
             "ref": bg_rid,
+            "lane": "1",
             "offset": "0s",
             "name": "bg_midnight_indigo",
             "start": "0s",
@@ -543,7 +562,7 @@ def export_commentary_fcpxml(
             tag,
             {
                 "ref": sh_rid,
-                "lane": "1",
+                "lane": "2",
                 "offset": _ft(start_f, eff_fps),
                 "name": clip_name,
                 "start": "0s",
@@ -604,7 +623,7 @@ def export_commentary_fcpxml(
                     "asset-clip",
                     {
                         "ref": sw_rid,
-                        "lane": "2",
+                        "lane": "3",
                         "offset": _ft(hl_start_f, eff_fps),
                         "name": f"{clip_name}_sweep_{hl_preset_name}",
                         "start": "0s",
@@ -625,7 +644,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": hl_rid,
-                        "lane": "2",
+                        "lane": "3",
                         "offset": _ft(hold_start_f, eff_fps),
                         "name": f"{clip_name}_hl",
                         "start": "0s",
@@ -741,7 +760,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": av_rid,
-                        "lane": "3",
+                        "lane": "4",
                         "offset": _ft(seg_a, eff_fps),
                         "name": f"avatars_{spk}_{'foc' if is_foc else 'std'}",
                         "start": "0s",
@@ -786,7 +805,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": ch_rid,
-                        "lane": "4",
+                        "lane": "5",
                         "offset": _ft(c_cursor_f, eff_fps),
                         "name": f"chrome_ch{int(csp['cid']):02d}",
                         "start": "0s",
@@ -816,7 +835,7 @@ def export_commentary_fcpxml(
                     "asset-clip",
                     {
                         "ref": p_rid,
-                        "lane": "5",
+                        "lane": "6",
                         "offset": "0s",
                         "name": "progress_bar_smooth",
                         "start": "0s",
@@ -871,7 +890,7 @@ def export_commentary_fcpxml(
                     "video",
                     {
                         "ref": s_rid,
-                        "lane": "6",
+                        "lane": "7",
                         "offset": _ft(sf, eff_fps),
                         "name": f"sub_{idx_b:04d}",
                         "start": "0s",

@@ -183,12 +183,12 @@ def test_export_fcpxml_structure_and_keyframes(tmp_path: Path) -> None:
     assert len(transforms) >= 2
     assert len(blends) >= 2
 
-    # Verify highlight sweep lane="2", broadcast subtitles lane="6", and audio lane="-1"
-    lane2 = [el for el in root.iter() if el.attrib.get("lane") == "2"]
-    lane6 = [el for el in root.iter() if el.attrib.get("lane") == "6"]
+    # Verify highlight sweep lane="3", broadcast subtitles lane="7", and audio lane="-1"
+    lane3 = [el for el in root.iter() if el.attrib.get("lane") == "3"]
+    lane7 = [el for el in root.iter() if el.attrib.get("lane") == "7"]
     lane_a = [el for el in root.iter() if el.attrib.get("lane") == "-1"]
-    assert len(lane2) >= 1
-    assert len(lane6) == 2
+    assert len(lane3) >= 1
+    assert len(lane7) == 2
     assert res["broadcast_sub_count"] == 2
     assert len(lane_a) == 1
     # Check subtitle PNG is transparent RGBA with visible pixels near y=924
