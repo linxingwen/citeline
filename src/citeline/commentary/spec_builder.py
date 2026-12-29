@@ -133,7 +133,6 @@ def _build_shot_entry(
         "to_s": to_s,
         "asset": rel_path,
         "focus": focus,
-        "card_type": ctype,
     }
     if ctype == "cutout_annotated":
         shot["illustrative"] = True
