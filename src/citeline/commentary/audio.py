@@ -999,7 +999,8 @@ def scan_high_risk_pronunciations(
     pron_dict_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Pre-TTS / post-TTS scanner flagging chunks containing polyphones, watchwords, or foreign terms."""
-    watch_terms: set[str] = set(_COMMON_POLYPHONE_TERMS)
+    low_noise_skip = {"教育", "教师", "提供", "应该", "回应", "相应", "对应", "增长", "长期", "长远", "家长", "小学", "初中", "高中", "中小学", "假期", "放假", "暑假", "寒假", "请假", "年假", "休假", "处理", "集中", "当中", "县中", "省市"}
+    watch_terms: set[str] = {t for t in _COMMON_POLYPHONE_TERMS if t not in low_noise_skip}
     for dict_p in (DEFAULT_GLOBAL_PRON_DICT, pron_dict_path):
         if dict_p is None or not Path(dict_p).is_file():
             continue
@@ -1018,9 +1019,7 @@ def scan_high_risk_pronunciations(
         except Exception:
             pass
 
-    # Focus on genuinely ambiguous/high-risk terms (exclude ultra-common safe words unless flagged by dict)
-    low_noise_skip = {"教育", "教师", "提供", "应该", "回应", "相应", "对应", "增长", "长期", "长远", "家长", "小学", "初中", "高中", "中小学", "假期", "放假", "暑假", "寒假", "请假", "年假", "休假", "处理", "集中", "当中", "县中", "省市"}
-    active_terms = sorted((t for t in watch_terms if t and t not in low_noise_skip), key=len, reverse=True)
+    active_terms = sorted((t for t in watch_terms if t), key=len, reverse=True)
 
     flagged: list[dict[str, Any]] = []
     for it in items:
@@ -1090,10 +1089,15 @@ def build_pronunciation_review_reel(
     #           2. RMS/dropout/CPS anomalies
     #           3. High-risk polyphone/foreign terms
     # Pure homophone matches (mismatch_ratio == 0) are excluded so they don't crowd out real defects.
-    real_asr = [
-        row for row in (asr_anomalies or [])
-        if float(((row.get("asr") or {}).get("mismatch_ratio")) or 0.0) > 0.0 or not row.get("asr")
-    ]
+    real_asr = []
+    for row in (asr_anomalies or []):
+        asr_info = row.get("asr")
+        if not asr_info:
+            real_asr.append(row)
+            continue
+        ratio = asr_info.get("mismatch_ratio")
+        if ratio is None or float(ratio) > 0.0:
+            real_asr.append(row)
     real_asr.sort(key=lambda r: float(((r.get("asr") or {}).get("mismatch_ratio")) or 0.0), reverse=True)
     for row in real_asr:
         _add(str(row.get("key") or ""), "asr_anomaly")

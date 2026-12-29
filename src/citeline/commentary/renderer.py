@@ -480,11 +480,14 @@ def render_commentary_episode(
             clip_p = Path(raw_clip)
             if not clip_p.is_absolute():
                 clip_p = episode_dir / clip_p
-            if not clip_p.is_file() and not s["asset_path"]:
+            clip_exists = clip_p.is_file()
+            if not clip_exists and not s["asset_path"]:
                 raise FileNotFoundError(f"motion_clip not found: {clip_p}")
             s["motion_clip_path"] = str(clip_p)
+            s["is_fullbleed"] = clip_exists
         else:
             s["motion_clip_path"] = ""
+            s["is_fullbleed"] = False
 
         s["stage_mode"] = str(matched.get("stage_mode") or ("fullbleed" if s["motion_clip_path"] else "studio")).strip().lower()
         s["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
@@ -764,7 +767,7 @@ def render_commentary_episode(
     last_asset = sentences[sent_idx]["asset_path"]
     last_spk = sentences[sent_idx]["speaker"]
     last_focus = sentences[sent_idx]["focus_mode"]
-    last_stage_fullbleed = bool(sentences[sent_idx].get("motion_clip_path")) and Path(sentences[sent_idx]["motion_clip_path"]).is_file()
+    last_stage_fullbleed = bool(sentences[sent_idx].get("is_fullbleed"))
     prev_asset: str | None = None
     prev_focus, prev_spk = last_focus, last_spk
     asset_change_f = spk_change_f = stage_change_f = -999
@@ -806,7 +809,7 @@ def render_commentary_episode(
                 cid = cur["chapter_id"]
                 cur_asset, cur_spk, cur_focus = cur["asset_path"], cur["speaker"], cur["focus_mode"]
                 cur_clip = cur.get("motion_clip_path") or ""
-                cur_is_fullbleed = bool(cur_clip) and Path(cur_clip).is_file()
+                cur_is_fullbleed = bool(cur.get("is_fullbleed"))
 
                 # Track stage transitions (studio <-> fullbleed) for smooth crossfade & clean reset
                 if cur_is_fullbleed != last_stage_fullbleed:

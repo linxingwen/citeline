@@ -129,14 +129,29 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   const a2Op = computeFocusOpacity(frame, 112, 198, restoreStart, 0.45, 18);
   const a3Op = computeFocusOpacity(frame, 172, null, restoreStart, 0.45, 18);
 
-  const l1 = 248;
-  const l2 = 248;
-  const l3 = 221 + 365; // L-shaped path down then left
+  const effBoxes = boxes.length ? boxes : BOXES;
+  const b0 = effBoxes[0];
+  const b1 = effBoxes[1];
+  const b2 = effBoxes[2];
+  const b3 = effBoxes[3];
+  const x1Start = b0 ? b0.cx + b0.w / 2 + 11 : 526;
+  const x1End = b1 ? b1.cx - b1.w / 2 - 11 : 774;
+  const y1 = b0 ? b0.cy : 470;
+  const x2Start = b1 ? b1.cx + b1.w / 2 + 11 : 1146;
+  const x2End = b2 ? b2.cx - b2.w / 2 - 11 : 1394;
+  const y2 = b1 ? b1.cy : 470;
+  const x3Start = b2 ? b2.cx : 1580;
+  const y3Start = b2 ? b2.cy + b2.h / 2 + 3 : 578;
+  const x3End = b3 ? b3.cx + b3.w / 2 + 11 : 1216;
+  const y3End = b3 ? b3.cy : 796;
+  const l1 = Math.max(1, Math.abs(x1End - x1Start));
+  const l2 = Math.max(1, Math.abs(x2End - x2Start));
+  const l3 = Math.max(1, Math.abs(y3End - y3Start) + Math.abs(x3Start - x3End));
 
   return (
     <EditorialStage
       theme={theme}
-      progress={frame / (durationInFrames - 1)}
+      progress={frame / Math.max(1, durationInFrames - 1)}
       sourceNote={sourceNote}
     >
       {/* Vector arrows with continuous stroke-dashoffset + opacity fade */}
@@ -153,52 +168,58 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
           </marker>
         </defs>
 
-        {/* Arrow 1: Old -> New */}
-        <path
-          d="M 526 470 L 774 470"
-          fill="none"
-          stroke="#6DA8D6"
-          strokeWidth={4}
-          strokeDasharray={l1}
-          strokeDashoffset={l1 * (1 - a1Prog)}
-          markerEnd={a1Prog > 0.85 ? "url(#arrBlue)" : undefined}
-          opacity={a1Op}
-        />
+        {/* Arrow 1: Node 0 -> Node 1 */}
+        {b0 && b1 ? (
+          <path
+            d={`M ${x1Start} ${y1} L ${x1End} ${b1.cy}`}
+            fill="none"
+            stroke="#6DA8D6"
+            strokeWidth={4}
+            strokeDasharray={l1}
+            strokeDashoffset={l1 * (1 - a1Prog)}
+            markerEnd={a1Prog > 0.85 ? "url(#arrBlue)" : undefined}
+            opacity={a1Op}
+          />
+        ) : null}
 
-        {/* Arrow 2: New -> Gate */}
-        <path
-          d="M 1146 470 L 1394 470"
-          fill="none"
-          stroke="#D9665E"
-          strokeWidth={4}
-          strokeDasharray={l2}
-          strokeDashoffset={l2 * (1 - a2Prog)}
-          markerEnd={a2Prog > 0.85 ? "url(#arrRed)" : undefined}
-          opacity={a2Op}
-        />
+        {/* Arrow 2: Node 1 -> Node 2 */}
+        {b1 && b2 ? (
+          <path
+            d={`M ${x2Start} ${y2} L ${x2End} ${b2.cy}`}
+            fill="none"
+            stroke="#D9665E"
+            strokeWidth={4}
+            strokeDasharray={l2}
+            strokeDashoffset={l2 * (1 - a2Prog)}
+            markerEnd={a2Prog > 0.85 ? "url(#arrRed)" : undefined}
+            opacity={a2Op}
+          />
+        ) : null}
 
-        {/* Arrow 3: Gate down -> Impact */}
-        <path
-          d="M 1580 578 L 1580 796 L 1216 796"
-          fill="none"
-          stroke="#E0AE4E"
-          strokeWidth={4}
-          strokeLinejoin="round"
-          strokeDasharray={l3}
-          strokeDashoffset={l3 * (1 - a3Prog)}
-          markerEnd={a3Prog > 0.85 ? "url(#arrAmber)" : undefined}
-          opacity={a3Op}
-        />
+        {/* Arrow 3: Node 2 down -> Node 3 */}
+        {b2 && b3 ? (
+          <path
+            d={`M ${x3Start} ${y3Start} L ${x3Start} ${y3End} L ${x3End} ${y3End}`}
+            fill="none"
+            stroke="#E0AE4E"
+            strokeWidth={4}
+            strokeLinejoin="round"
+            strokeDasharray={l3}
+            strokeDashoffset={l3 * (1 - a3Prog)}
+            markerEnd={a3Prog > 0.85 ? "url(#arrAmber)" : undefined}
+            opacity={a3Op}
+          />
+        ) : null}
       </svg>
 
       {/* Edge labels */}
-      {edgeLabels[0] ? (
+      {edgeLabels[0] && b0 && b1 ? (
         <div
           style={{
             position: "absolute",
-            left: 590,
+            left: (x1Start + x1End) / 2 - 60,
             width: 120,
-            top: 430,
+            top: (y1 + b1.cy) / 2 - 40,
             textAlign: "center",
             fontSize: 21,
             fontWeight: 700,
@@ -209,13 +230,13 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
           {edgeLabels[0]}
         </div>
       ) : null}
-      {edgeLabels[1] ? (
+      {edgeLabels[1] && b1 && b2 ? (
         <div
           style={{
             position: "absolute",
-            left: 1210,
+            left: (x2Start + x2End) / 2 - 60,
             width: 120,
-            top: 430,
+            top: (y2 + b2.cy) / 2 - 40,
             textAlign: "center",
             fontSize: 21,
             fontWeight: 700,
@@ -228,7 +249,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
       ) : null}
 
       {/* Nodes: EVERY property smoothly interpolated (zero hard switches) */}
-      {(boxes.length ? boxes : BOXES).map((b) => {
+      {effBoxes.map((b) => {
         const op = computeFocusOpacity(frame, b.enterFrame, b.blurFrame, restoreStart, 0.42, 18);
         const actW = computeActiveWeight(frame, b.enterFrame, b.blurFrame, 16);
         const borderWeight = Math.max(actW, endAll);
@@ -293,7 +314,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
             </div>
             <div
               style={{
-                fontSize: isBottom ? 38 : 38,
+                fontSize: 38,
                 fontWeight: 700,
                 color: isBottom ? b.color : theme.ink,
                 marginTop: 10,

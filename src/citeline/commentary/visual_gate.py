@@ -447,18 +447,32 @@ def audit_storyboard_transitions(
     rhythm_items: list[dict[str, Any]] = []
     if group_bounds:
         chapters_cfg = storyboard.get("chapters") or []
+        turn_to_cid: dict[int, int] = {}
+        for ch in chapters_cfg:
+            for t_i in ch.get("turns") or []:
+                turn_to_cid[int(t_i)] = int(ch["id"])
+        group_cid: dict[int, int] = {}
+        for s in sentences:
+            m = re.match(r"S(\d+)", str(s.get("tts_group") or ""))
+            if m:
+                sn = int(m.group(1))
+                if sn not in group_cid and "turn_idx" in s:
+                    group_cid[sn] = turn_to_cid.get(int(s["turn_idx"]), 0)
         for idx, sh in enumerate(sorted_shots):
             fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
             in_range = [group_bounds[k] for k in range(fs, ts + 1) if k in group_bounds]
             if not in_range:
                 continue
+            cid_val = sh.get("chapter_id")
+            if cid_val is None:
+                cid_val = next((group_cid[k] for k in range(fs, ts + 1) if k in group_cid), 0)
             rhythm_items.append(
                 {
                     "asset": str(sh.get("asset") or ""),
                     "motion_clip": str(sh.get("motion_clip") or ""),
                     "a": min(b[0] for b in in_range),
                     "b": max(b[1] for b in in_range),
-                    "chapter_id": sh.get("chapter_id", 0),
+                    "chapter_id": cid_val,
                 }
             )
 
