@@ -53,6 +53,23 @@ def parse_vo_lines(vo_lines_path: Path) -> list[tuple[str, str]]:
     return entries
 
 
+def compute_safe_batch_size(
+    requested_batch_size: int,
+    cap_tokens: int,
+    *,
+    vram_gib: float = 0.0,
+) -> int:
+    """Clamp batch size on <= 10 GiB GPUs to avoid silent Windows WDDM VRAM thrashing."""
+    bs = max(1, int(requested_batch_size))
+    if vram_gib <= 0.0 or vram_gib > 10.5:
+        return bs
+    if cap_tokens >= 420:
+        return min(bs, 1)
+    if cap_tokens >= 280:
+        return min(bs, 2)
+    return bs
+
+
 def compute_max_new_tokens(text: str, *, min_tokens: int = 128, max_tokens: int = 512) -> int:
     """Compute a safe EOS cap proportional to spoken character count.
 
@@ -145,6 +162,17 @@ def _resolve_model_path(model_id: str) -> str:
             if snap.is_dir() and any(snap.glob("*.safetensors")):
                 return str(snap)
     return model_id
+
+
+def build_effective_af(base_af: str, *, speed: float = 1.0, use_studio_eq: bool = True) -> str:
+    """Combine optional studio EQ chain with pitch-preserving FFmpeg ``atempo`` speed adjustment."""
+    eff_speed = max(0.5, min(2.0, float(speed)))
+    parts: list[str] = []
+    if abs(eff_speed - 1.0) > 0.01:
+        parts.append(f"atempo={eff_speed:.3f}")
+    if use_studio_eq and base_af:
+        parts.append(base_af)
+    return ",".join(parts)
 
 
 def _apply_studio_af(wav_path: Path, af: str, sr: int = 24000) -> None:
@@ -254,6 +282,17 @@ def _synth_utterances(
                 x_vector_only_mode=False,
             )[0]
             eff_prompt = _blend_prompt_item(base_prompt, blend_item, float(args.blend_weight))
+            del blend_item, base_prompt
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        vram_gib = 0.0
+        if use_cuda:
+            try:
+                vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            except Exception:
+                vram_gib = 0.0
 
         sampling = {
             "non_streaming_mode": True,
@@ -268,11 +307,20 @@ def _synth_utterances(
         texts = [spk for _, spk in entries]
         raw_wavs: list[Any] = []
         sr = 24000
-        step = max(1, int(args.batch_size))
+        req_step = max(1, int(args.batch_size))
 
-        for start in range(0, len(texts), step):
-            bt = texts[start : start + step]
+        pos = 0
+        while pos < len(texts):
+            peek_bt = texts[pos : pos + req_step]
+            peek_cap = max(compute_max_new_tokens(t) for t in peek_bt)
+            step = compute_safe_batch_size(req_step, peek_cap, vram_gib=vram_gib)
+            bt = texts[pos : pos + step]
             cap_tokens = max(compute_max_new_tokens(t) for t in bt)
+            print(
+                f"[qwen3_tts_cli] chunk {pos + 1}-{pos + len(bt)}/{len(texts)} (bs={step}, cap={cap_tokens})",
+                file=sys.stderr,
+                flush=True,
+            )
             torch.manual_seed(int(args.seed))
             if use_cuda:
                 torch.cuda.manual_seed_all(int(args.seed))
@@ -301,6 +349,9 @@ def _synth_utterances(
                         **sampling,
                     )
                     raw_wavs.append(w[0])
+            if use_cuda:
+                torch.cuda.empty_cache()
+            pos += len(bt)
     finally:
         del model
         gc.collect()
@@ -324,10 +375,15 @@ def _synth_utterances(
                 tail_pad_ms=float(args.tail_pad_ms),
                 fade_ms=float(args.fade_ms),
             )
-            if args.studio_eq and arr.size > 0:
+            eff_af = build_effective_af(
+                args.studio_af or DEFAULT_FEMALE_STUDIO_AF,
+                speed=float(args.speed),
+                use_studio_eq=bool(args.studio_eq),
+            )
+            if eff_af and arr.size > 0:
                 seg_wav = tmp_root / f"seg_{idx:04d}.wav"
                 sf.write(str(seg_wav), arr, sr, subtype="PCM_16")
-                _apply_studio_af(seg_wav, args.studio_af or DEFAULT_FEMALE_STUDIO_AF, sr=sr)
+                _apply_studio_af(seg_wav, eff_af, sr=sr)
                 arr, _ = sf.read(str(seg_wav), dtype="float32")
                 if arr.ndim > 1:
                     arr = arr.mean(axis=1)
@@ -370,6 +426,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--blend-ref-text", default="", help="Transcript for --blend-ref-wav")
     parser.add_argument("--blend-weight", type=float, default=0.0, help="Blend weight toward --blend-ref-wav (0..1)")
     parser.add_argument("--pause-ms", type=int, default=300)
+    parser.add_argument("--speed", type=float, default=1.0, help="Pitch-preserving FFmpeg atempo speed multiplier (0.5..2.0)")
     parser.add_argument("--temperature", type=float, default=0.45)
     parser.add_argument("--subtalker-temperature", type=float, default=0.40)
     parser.add_argument("--top-p", type=float, default=0.85)

@@ -29,12 +29,12 @@ from .subtitles import format_broadcast_subtitle
 W, H, FPS = 1920, 1080, 30
 
 DEFAULT_PALETTE = {
-    "paper_bg": (127, 116, 153),
-    "paper_grid": (109, 98, 135),
-    "accent_light": (196, 181, 253),
-    "chapter_bg": (20, 22, 26),
-    "chapter_active": (57, 60, 112),
-    "divider": (43, 48, 58),
+    "paper_bg": (22, 24, 44),       # #16182C Midnight Indigo
+    "paper_grid": (30, 33, 59),     # #1E213B subtle grid
+    "accent_light": (182, 160, 240),# #B6A0F0 soft indigo progress line
+    "chapter_bg": (15, 17, 33),     # #0F1121 deep indigo chapter bar
+    "chapter_active": (34, 36, 68), # #222444 active chapter block
+    "divider": (42, 45, 74),        # #2A2D4A clean hairline divider
 }
 
 
@@ -112,6 +112,7 @@ def _build_round_avatar_sprite(
     top_pad_ratio: float,
     pal: dict[str, tuple[int, int, int]],
     compact: bool = False,
+    x_offset_ratio: float = 0.0,
 ) -> tuple[Image.Image, int, int]:
     pad = int(r * 1.95) if active else (r + 30)
     sw = pad * 2
@@ -120,26 +121,26 @@ def _build_round_avatar_sprite(
     sprite = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
 
     if active:
-        glow_r = int(r * 1.8)
-        sprite.alpha_composite(_make_radial_glow(glow_r, (232, 224, 255), 155), (cx - glow_r, cy - glow_r))
+        # Clean studio shadow only — zero mystical radial glow halo
+        pass
 
     sh_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     ImageDraw.Draw(sh_layer).ellipse(
-        [cx - r, cy - r + 5, cx + r, cy + r + 7], fill=(22, 16, 36, 95 if active else 65)
+        [cx - r, cy - r + 5, cx + r, cy + r + 8], fill=(8, 10, 22, 110 if active else 75)
     )
     sprite.alpha_composite(sh_layer.filter(ImageFilter.GaussianBlur(10)))
 
     d = r * 2
-    disc = Image.new("RGBA", (d, d), (247, 244, 252, 255) if active else (108, 100, 128, 255))
+    disc = Image.new("RGBA", (d, d), (244, 245, 250, 255) if active else (106, 104, 130, 255))
     im = Image.open(avatar_path).convert("RGBA")
     scale = (d * h_ratio) / im.height
     nw, nh = int(im.width * scale), int(im.height * scale)
     im_r = im.resize((nw, nh), Image.Resampling.LANCZOS)
 
     if active:
-        rgb = ImageEnhance.Contrast(ImageEnhance.Brightness(im_r.convert("RGB")).enhance(1.05)).enhance(1.03)
+        rgb = ImageEnhance.Contrast(ImageEnhance.Brightness(im_r.convert("RGB")).enhance(1.04)).enhance(1.02)
     else:
-        rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.52)
+        rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.54)
     im_proc = rgb.convert("RGBA")
     alpha_ch = im_r.getchannel("A")
     im_proc.putalpha(alpha_ch)
@@ -147,23 +148,46 @@ def _build_round_avatar_sprite(
     head_band = alpha_ch.crop((0, 0, nw, max(1, int(nh * 0.55))))
     h_bbox = head_band.getbbox()
     head_cx = (h_bbox[0] + h_bbox[2]) // 2 if h_bbox else nw // 2
-    paste_x = (d // 2) - head_cx
+    paste_x = (d // 2) - head_cx + int(round(d * float(x_offset_ratio)))
     disc.alpha_composite(im_proc, (paste_x, int(d * top_pad_ratio)))
 
-    mask = Image.new("L", (d, d), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, d - 1, d - 1], fill=255)
+    # 4x supersampled antialiased circular mask eliminates stair-step jaggies
+    ss = 4
+    mask_hi = Image.new("L", (d * ss, d * ss), 0)
+    ImageDraw.Draw(mask_hi).ellipse([0, 0, d * ss - 1, d * ss - 1], fill=255)
+    mask = mask_hi.resize((d, d), Image.Resampling.LANCZOS)
     clipped = Image.new("RGBA", (d, d), (0, 0, 0, 0))
     clipped.paste(disc, (0, 0), mask)
     sprite.alpha_composite(clipped, (cx - r, cy - r))
 
-    ring = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(ring)
+    # 4x supersampled antialiased ring border (clean, crisp, zero fuzzy halos)
+    ring_pad = 12
+    rd_box = (r + ring_pad) * 2
+    ring_hi = Image.new("RGBA", (rd_box * ss, rd_box * ss), (0, 0, 0, 0))
+    rhd = ImageDraw.Draw(ring_hi)
+    rc = (r + ring_pad) * ss
     if active:
-        rd.ellipse([cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2], outline=(255, 255, 255, 245), width=4 if compact else 5)
-        rd.ellipse([cx - r - 5, cy - r - 5, cx + r + 5, cy + r + 5], outline=(*pal["accent_light"], 210), width=2 if compact else 3)
+        outer_r = (r + 3) * ss
+        rhd.ellipse(
+            [rc - outer_r, rc - outer_r, rc + outer_r, rc + outer_r],
+            outline=(*pal["accent_light"], 215),
+            width=max(2, int(round((1.5 if compact else 2.0) * ss))),
+        )
+        inner_r = (r + 1) * ss
+        rhd.ellipse(
+            [rc - inner_r, rc - inner_r, rc + inner_r, rc + inner_r],
+            outline=(238, 240, 248, 245),
+            width=max(4, int(round((3.0 if compact else 3.5) * ss))),
+        )
     else:
-        rd.ellipse([cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1], outline=(165, 156, 188, 130), width=2 if compact else 3)
-    sprite.alpha_composite(ring)
+        in_r = (r + 1) * ss
+        rhd.ellipse(
+            [rc - in_r, rc - in_r, rc + in_r, rc + in_r],
+            outline=(118, 120, 158, 165),
+            width=max(3, int(round((2.0 if compact else 2.5) * ss))),
+        )
+    ring_aa = ring_hi.resize((rd_box, rd_box), Image.Resampling.LANCZOS)
+    sprite.alpha_composite(ring_aa, (cx - r - ring_pad, cy - r - ring_pad))
 
     draw = ImageDraw.Draw(sprite)
     font_name = load_cjk_font(18 if compact else 24, True)
@@ -334,6 +358,7 @@ class _MotionClipReader:
         self._proc: subprocess.Popen[bytes] | None = None
         self._last_frame: Image.Image | None = None
         self._eof = False
+        self.eof_hold_frames = 0
 
     def _start(self) -> None:
         if self._proc is not None or self._eof:
@@ -361,10 +386,14 @@ class _MotionClipReader:
 
     def read_frame(self) -> Image.Image | None:
         if self._eof:
+            if self._last_frame is not None:
+                self.eof_hold_frames += 1
             return self._last_frame
         self._start()
         if self._proc is None or self._proc.stdout is None:
             self._eof = True
+            if self._last_frame is not None:
+                self.eof_hold_frames += 1
             return self._last_frame
         try:
             chunk = self._proc.stdout.read(self._frame_bytes)
@@ -373,6 +402,8 @@ class _MotionClipReader:
         if len(chunk) < self._frame_bytes:
             self._eof = True
             self.close()
+            if self._last_frame is not None:
+                self.eof_hold_frames += 1
             return self._last_frame
         self._last_frame = Image.frombytes("RGB", (self.width, self.height), chunk).convert("RGBA")
         return self._last_frame
@@ -398,6 +429,52 @@ class _MotionClipReader:
                 pass
 
 
+def _apply_dynamic_highlight_sweep(
+    canvas_rgba: Image.Image,
+    rects: list[dict[str, Any]],
+    t_sec: float,
+    start_sec: float,
+    *,
+    sweep_dur: float = 0.48,
+    fill_rgba: tuple[int, int, int, int] = (244, 211, 94, 108),
+    underline_rgba: tuple[int, int, int, int] = (200, 50, 43, 238),
+    underline_h: int = 4,
+) -> Image.Image:
+    """Apply a word-synced left-to-right highlighter sweep across ``rects`` without baking spoilers into PNGs."""
+    if not rects or t_sec < start_sec:
+        return canvas_rgba
+    raw_p = min(1.0, max(0.0, (t_sec - start_sec) / max(0.05, sweep_dur)))
+    # Cubic ease-out for calm editorial marker feel
+    prog = 1.0 - (1.0 - raw_p) ** 3
+
+    widths = [max(1.0, float(r.get("w", 0.0))) for r in rects]
+    total_w = sum(widths)
+    if total_w <= 1.0:
+        return canvas_rgba
+    budget = total_w * prog
+
+    overlay = Image.new("RGBA", canvas_rgba.size, (0, 0, 0, 0))
+    dr = ImageDraw.Draw(overlay)
+    drawn = 0.0
+    for r, rw in zip(rects, widths):
+        rem = budget - drawn
+        if rem <= 0:
+            break
+        cur_w = min(rw, rem)
+        x0 = int(round(float(r.get("x", 0)))) - 3
+        y0 = int(round(float(r.get("y", 0)))) - 2
+        x1 = int(round(float(r.get("x", 0)) + cur_w)) + 3
+        y1 = int(round(float(r.get("y", 0)) + float(r.get("h", 0)))) + 2
+        if x1 > x0 and y1 > y0:
+            dr.rectangle([x0, y0, x1, y1], fill=fill_rgba)
+            dr.rectangle([x0, y1 - underline_h, x1, y1], fill=underline_rgba)
+        drawn += rw
+
+    out = canvas_rgba.copy()
+    out.alpha_composite(overlay)
+    return out
+
+
 def render_commentary_episode(
     *,
     episode_dir: Path,
@@ -406,6 +483,7 @@ def render_commentary_episode(
     audio_path: Path | None = None,
     out_video: Path | None = None,
     profile_path: Path | None = None,
+    overrides_path: Path | None = None,
     start_sec: float = 0.0,
     duration_sec: float | None = None,
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
@@ -413,12 +491,30 @@ def render_commentary_episode(
     fps: int | None = None,
 ) -> Path:
     """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
+    from .overrides import (
+        apply_shot_overrides,
+        has_active_overrides,
+        load_overrides,
+        resolve_highlight_override,
+        resolve_sentence_snum,
+    )
+
     if not skip_approval_check and duration_sec is None and resolve_episode_script_path(episode_dir) is not None:
         require_approval(episode_dir, stage="script")
     prof = load_commentary_profile(profile_path)
     sb_path = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
-    eff_fps = _resolve_fps(fps, sb, prof)
+    overrides = load_overrides(overrides_path)
+    overrides_applied = has_active_overrides(overrides)
+    fps_arg = fps
+    if fps_arg is None and overrides_path is not None and Path(overrides_path).is_file():
+        try:
+            raw_ovr_obj = json.loads(Path(overrides_path).read_text(encoding="utf-8"))
+            if isinstance(raw_ovr_obj, dict) and "fps" in raw_ovr_obj:
+                fps_arg = int(overrides["fps"])
+        except Exception:
+            pass
+    eff_fps = _resolve_fps(fps_arg, sb, prof)
 
     m_path = manifest_path or (episode_dir / sb.get("manifest", "audio/vo_manifest.json"))
     if not m_path.is_file():
@@ -447,25 +543,72 @@ def render_commentary_episode(
         for k, default_rgb in DEFAULT_PALETTE.items()
     }
 
-    # Resolve shot bindings (supports standard studio/focus cards and fullscreen `motion_clip` MP4 slots)
-    shots = sb["shots"]
+    # Resolve shot bindings (non-destructive overlay from overrides.json)
+    shots = apply_shot_overrides(sb["shots"], overrides)
+    extra_clips_v2: list[dict[str, Any]] = [
+        c for c in (overrides.get("extra_clips") or []) if str(c.get("track", "V2")).upper() == "V2"
+    ]
+
+    # Precompute base sentence->shot mapping & base time bounds for timing overrides
+    shot_base_bounds: dict[str, list[float]] = {}
+    base_match_by_idx: list[dict[str, Any]] = []
     for s in sentences:
-        m = re.match(r"S(\d+)", s.get("tts_group", ""))
-        snum = int(m.group(1)) if m else 1
+        snum = resolve_sentence_snum(s)
         matched = shots[0]
         for sh in shots:
             if int(sh["from_s"]) <= snum <= int(sh["to_s"]):
                 matched = sh
                 break
+        base_match_by_idx.append(matched)
+        sk = str(matched.get("_shot_key") or "")
+        sa, sb_t = float(s["a"]), float(s["b"])
+        if sk not in shot_base_bounds:
+            shot_base_bounds[sk] = [sa, sb_t]
+        else:
+            shot_base_bounds[sk][0] = min(shot_base_bounds[sk][0], sa)
+            shot_base_bounds[sk][1] = max(shot_base_bounds[sk][1], sb_t)
+
+    timed_override_shots: list[tuple[float, float, int, dict[str, Any]]] = []
+    for idx_ord, sh in enumerate(shots):
+        has_time_ovr = any(k in sh for k in ("_ovr_start_sec", "_ovr_duration_sec", "_ovr_delta_start_sec"))
+        if not has_time_ovr:
+            continue
+        sk = str(sh.get("_shot_key") or "")
+        b_start, b_end = shot_base_bounds.get(sk, [0.0, 0.0])
+        delta = float(sh.get("_ovr_delta_start_sec", 0.0))
+        eff_start = float(sh["_ovr_start_sec"]) if "_ovr_start_sec" in sh else max(0.0, b_start + delta)
+        if "_ovr_duration_sec" in sh:
+            eff_end = eff_start + float(sh["_ovr_duration_sec"])
+        else:
+            eff_end = max(eff_start + 0.1, b_end + delta)
+        sort_order = int(sh.get("_order", idx_ord))
+        timed_override_shots.append((eff_start, eff_end, sort_order, sh))
+    timed_override_shots.sort(key=lambda x: (x[2], x[0]))
+
+    def _apply_shot_fields_to_sent(sent_obj: dict[str, Any], matched: dict[str, Any]) -> None:
+        if not matched.get("_enabled", True):
+            sent_obj["asset_path"] = ""
+            sent_obj["motion_clip_path"] = ""
+            sent_obj["is_fullbleed"] = False
+            sent_obj["is_static_fullbleed"] = False
+            sent_obj["stage_mode"] = "studio"
+            sent_obj["focus_mode"] = False
+            sent_obj["highlight_start_sec"] = None
+            sent_obj["highlight_sweep_dur_sec"] = 0.48
+            sent_obj["highlight_meta_path"] = ""
+            sent_obj["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
+            sent_obj["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
+            return
+
         raw_asset = str(matched.get("asset") or "").strip()
         if raw_asset:
             asset_p = Path(raw_asset)
             if not asset_p.is_absolute():
                 asset_p = episode_dir / asset_p
-            s["asset_path"] = str(asset_p)
+            sent_obj["asset_path"] = str(asset_p)
             default_focus = asset_p.name.startswith("chart")
         else:
-            s["asset_path"] = ""
+            sent_obj["asset_path"] = ""
             default_focus = False
 
         raw_clip = str(matched.get("motion_clip") or "").strip()
@@ -473,16 +616,77 @@ def render_commentary_episode(
             clip_p = Path(raw_clip)
             if not clip_p.is_absolute():
                 clip_p = episode_dir / clip_p
-            if not clip_p.is_file() and not s["asset_path"]:
+            clip_exists = clip_p.is_file()
+            if not clip_exists and not sent_obj["asset_path"]:
                 raise FileNotFoundError(f"motion_clip not found: {clip_p}")
-            s["motion_clip_path"] = str(clip_p)
+            sent_obj["motion_clip_path"] = str(clip_p)
+            sent_obj["is_fullbleed"] = clip_exists
         else:
-            s["motion_clip_path"] = ""
+            sent_obj["motion_clip_path"] = ""
+            sent_obj["is_fullbleed"] = False
 
-        s["stage_mode"] = str(matched.get("stage_mode") or ("fullbleed" if s["motion_clip_path"] else "studio")).strip().lower()
-        s["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
-        s["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
-        s["focus_mode"] = bool(matched.get("focus", default_focus))
+        sent_obj["stage_mode"] = str(
+            matched.get("stage_mode") or ("fullbleed" if sent_obj["motion_clip_path"] else "studio")
+        ).strip().lower()
+        sent_obj["is_static_fullbleed"] = (
+            (not sent_obj["is_fullbleed"]) and (sent_obj["stage_mode"] == "fullbleed") and bool(sent_obj["asset_path"])
+        )
+        base_hl_start = (
+            float(matched["highlight_start_sec"])
+            if matched.get("highlight_start_sec") is not None
+            else None
+        )
+        eff_hl_start, eff_hl_sweep = resolve_highlight_override(
+            overrides,
+            shot_key=str(matched.get("_shot_key") or ""),
+            card_id=str(matched.get("_card_id") or ""),
+            base_start_sec=base_hl_start,
+        )
+        sent_obj["highlight_start_sec"] = eff_hl_start
+        sent_obj["highlight_sweep_dur_sec"] = eff_hl_sweep
+        raw_hl_meta = str(matched.get("highlight_meta") or "").strip()
+        if raw_hl_meta:
+            hm_p = Path(raw_hl_meta)
+            sent_obj["highlight_meta_path"] = str(hm_p if hm_p.is_absolute() else (episode_dir / hm_p))
+        elif sent_obj["asset_path"]:
+            cand_hm = Path(sent_obj["asset_path"]).with_suffix(".hl.json")
+            sent_obj["highlight_meta_path"] = str(cand_hm) if cand_hm.is_file() else ""
+        else:
+            sent_obj["highlight_meta_path"] = ""
+        sent_obj["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
+        sent_obj["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
+        sent_obj["focus_mode"] = bool(matched.get("focus", default_focus))
+
+    for s_idx, s in enumerate(sentences):
+        matched = base_match_by_idx[s_idx]
+        t_mid = 0.5 * (float(s["a"]) + float(s["b"]))
+        if timed_override_shots:
+            for eff_st, eff_en, _ord, osh in timed_override_shots:
+                if eff_st <= t_mid < eff_en:
+                    matched = osh
+        _apply_shot_fields_to_sent(s, matched)
+
+        # Overlay any V2 extra_clips (e.g. Resolve-inserted B-roll) matching sentence midpoint
+        if extra_clips_v2:
+            for ec in extra_clips_v2:
+                ec_st = float(ec["start_sec"])
+                ec_en = ec_st + float(ec["duration_sec"])
+                if ec_st <= t_mid < ec_en:
+                    ec_p = Path(ec["asset_path"])
+                    if not ec_p.is_absolute():
+                        ec_p = episode_dir / ec_p
+                    if ec_p.suffix.lower() == ".mp4" and ec_p.is_file():
+                        s["motion_clip_path"] = str(ec_p)
+                        s["is_fullbleed"] = True
+                        s["is_static_fullbleed"] = False
+                    else:
+                        s["asset_path"] = str(ec_p)
+                        s["motion_clip_path"] = ""
+                        s["is_fullbleed"] = False
+                        s["stage_mode"] = str(ec.get("stage_mode") or "fullbleed").lower()
+                        s["is_static_fullbleed"] = s["stage_mode"] == "fullbleed"
+                    s["highlight_start_sec"] = None
+                    break
 
     # Chapter spans
     chapters_cfg = sb.get("chapters") or [{"id": 1, "label": "正文", "turns": [1]}]
@@ -526,14 +730,16 @@ def render_commentary_episode(
         "avatar": p_left.get("avatar_path", "profiles/host_avatar.png"),
         "h_ratio": float(p_left.get("h_ratio", 1.44)),
         "top_pad": float(p_left.get("top_pad", 0.04)),
+        "x_offset_ratio": float(p_left.get("x_offset_ratio", 0.0)),
         **(hosts_cfg.get("left") or {}),
     }
     right_cfg = {
-        "id": p_right.get("id", "dawei"),
-        "name": p_right.get("name", "大维"),
-        "avatar": p_right.get("avatar_path", "profiles/host_male_avatar.png"),
-        "h_ratio": float(p_right.get("h_ratio", 1.48)),
-        "top_pad": float(p_right.get("top_pad", 0.05)),
+        "id": p_right.get("id", "shenqing"),
+        "name": p_right.get("name", "沈清"),
+        "avatar": p_right.get("avatar_path", "profiles/avatars/shenqing_v2.png"),
+        "h_ratio": float(p_right.get("h_ratio", 1.46)),
+        "top_pad": float(p_right.get("top_pad", 0.04)),
+        "x_offset_ratio": float(p_right.get("x_offset_ratio", 0.0)),
         **(hosts_cfg.get("right") or {}),
     }
 
@@ -564,13 +770,13 @@ def render_commentary_episode(
         l_act = active_spk == left_cfg["id"]
         r_act = active_spk == right_cfg["id"]
         if focus:
-            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True)
-            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True)
+            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True, x_offset_ratio=left_cfg["x_offset_ratio"])
+            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True, x_offset_ratio=right_cfg["x_offset_ratio"])
             b.alpha_composite(lsp, (90 - lax, 732 - lay))
             b.alpha_composite(rsp, (1830 - rax, 732 - ray))
         else:
-            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False)
-            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False)
+            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False, x_offset_ratio=left_cfg["x_offset_ratio"])
+            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False, x_offset_ratio=right_cfg["x_offset_ratio"])
             b.alpha_composite(lsp, (165 - lax, 450 - lay))
             b.alpha_composite(rsp, (1755 - rax, 450 - ray))
         return b
@@ -583,10 +789,32 @@ def render_commentary_episode(
     }
 
     card_cache: dict[tuple[str, bool], Image.Image] = {}
+    fullbleed_static_cache: dict[str, Image.Image] = {}
+    hl_rects_cache: dict[str, list[dict[str, Any]]] = {}
     motion_cache: dict[tuple[str, bool], list[Image.Image]] = {}
     sub_fonts: dict[int, ImageFont.FreeTypeFont] = {}
     chap_fonts: dict[int, ImageFont.FreeTypeFont] = {21: load_cjk_font(21, True)}
     chapter_slots = _compute_chapter_slots(spans, full_duration, bar_w=W, min_slot_w=140)
+
+    def _get_fullbleed_static(path_str: str) -> Image.Image:
+        if path_str not in fullbleed_static_cache:
+            im = Image.open(path_str).convert("RGB")
+            if im.size != (W, H):
+                im = im.resize((W, H), Image.Resampling.LANCZOS)
+            fullbleed_static_cache[path_str] = im.convert("RGBA")
+        return fullbleed_static_cache[path_str]
+
+    def _get_hl_rects(meta_path_str: str) -> list[dict[str, Any]]:
+        if not meta_path_str:
+            return []
+        if meta_path_str not in hl_rects_cache:
+            try:
+                p = Path(meta_path_str)
+                data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+                hl_rects_cache[meta_path_str] = list(data.get("rects") or [])
+            except Exception:
+                hl_rects_cache[meta_path_str] = []
+        return hl_rects_cache[meta_path_str]
 
     def _get_motion_frames(path_str: str, focus: bool) -> list[Image.Image]:
         """Decode a short (3-5s) HyperFrames MP4 data card into rounded RGBA frames once per render."""
@@ -730,7 +958,12 @@ def render_commentary_episode(
         eff_audio_path = a_path
         tmp_norm_audio = None
 
-    end_sec = min(full_duration, start_sec + duration_sec) if duration_sec else full_duration
+    start_sec = max(0.0, float(start_sec))
+    end_sec = (
+        min(full_duration, start_sec + max(0.1, float(duration_sec)))
+        if duration_sec is not None
+        else full_duration
+    )
     clip_dur = max(0.5, end_sec - start_sec)
     start_f = int(round(start_sec * eff_fps))
     total_frames = int(round(clip_dur * eff_fps))
@@ -757,13 +990,31 @@ def render_commentary_episode(
     last_asset = sentences[sent_idx]["asset_path"]
     last_spk = sentences[sent_idx]["speaker"]
     last_focus = sentences[sent_idx]["focus_mode"]
+    last_stage_fullbleed = bool(sentences[sent_idx].get("is_fullbleed") or sentences[sent_idx].get("is_static_fullbleed"))
     prev_asset: str | None = None
     prev_focus, prev_spk = last_focus, last_spk
-    asset_change_f = spk_change_f = -999
+    asset_change_f = spk_change_f = stage_change_f = -999
+    prev_stage_bg: Image.Image | None = None
     builders = animated_builders or {}
+    transition_ledger: list[dict[str, Any]] = []
+    motion_clip_eof_holds: list[dict[str, Any]] = []
+    dynamic_highlights_applied: list[dict[str, Any]] = []
+    hl_seen_keys: set[str] = set()
+
+    def _record_eof_hold(reader: _MotionClipReader | None, clip_p: str | None) -> None:
+        if reader is not None and clip_p and reader.eof_hold_frames > 0:
+            motion_clip_eof_holds.append(
+                {
+                    "clip": str(Path(clip_p).name),
+                    "path": clip_p,
+                    "eof_hold_frames": reader.eof_hold_frames,
+                    "eof_hold_sec": round(reader.eof_hold_frames / float(eff_fps), 3),
+                }
+            )
 
     last_key: tuple[Any, ...] | None = None
     last_bytes = b""
+    last_clean_stage: Image.Image | None = None
     active_clip_path: str | None = None
     active_clip_reader: _MotionClipReader | None = None
 
@@ -783,11 +1034,117 @@ def render_commentary_episode(
                 cid = cur["chapter_id"]
                 cur_asset, cur_spk, cur_focus = cur["asset_path"], cur["speaker"], cur["focus_mode"]
                 cur_clip = cur.get("motion_clip_path") or ""
+                cur_is_fullbleed = bool(cur.get("is_fullbleed"))
+                cur_is_static_fb = bool(cur.get("is_static_fullbleed"))
+                cur_any_fb = cur_is_fullbleed or cur_is_static_fb
+
+                # Track stage transitions (studio <-> fullbleed) for smooth crossfade & clean reset
+                if cur_any_fb != last_stage_fullbleed:
+                    prev_stage_bg = last_clean_stage.copy() if last_clean_stage is not None else None
+                    stage_change_f = f_idx
+                    kind = "studio_to_fullbleed" if cur_any_fb else "fullbleed_to_studio"
+                    from_name = (
+                        Path(active_clip_path).name
+                        if (last_stage_fullbleed and active_clip_path)
+                        else (Path(last_asset).name if last_asset else "")
+                    )
+                    to_name = (
+                        Path(cur_clip).name
+                        if cur_is_fullbleed
+                        else (Path(cur_asset).name if cur_asset else "")
+                    )
+                    transition_ledger.append(
+                        {
+                            "t": round(t, 3),
+                            "frame": f_idx,
+                            "kind": kind,
+                            "from_asset": from_name,
+                            "to_asset": to_name,
+                            "from_focus": bool(last_focus),
+                            "to_focus": bool(cur_focus),
+                            "from_stage": "fullbleed" if last_stage_fullbleed else "studio",
+                            "to_stage": "fullbleed" if cur_any_fb else "studio",
+                        }
+                    )
+                    if not cur_any_fb:
+                        # Reset card transition state when returning from fullbleed so stale card never flashes
+                        prev_asset = None
+                        last_asset = cur_asset
+                        last_focus = cur_focus
+                        prev_focus = cur_focus
+                        asset_change_f = -999
+                    last_stage_fullbleed = cur_any_fb
+
+                se_stage = f_idx - stage_change_f
+                in_stage_fade = (prev_stage_bg is not None) and (0 <= se_stage < card_frames)
+
+                # Fullscreen static editorial evidence / html_svg (zero avatar nesting + optional dynamic highlight sweep)
+                if cur_is_static_fb:
+                    if active_clip_reader is not None:
+                        _record_eof_hold(active_clip_reader, active_clip_path)
+                        active_clip_reader.close()
+                        active_clip_reader = None
+                        active_clip_path = None
+                    if cur_asset != last_asset:
+                        prev_stage_bg = last_clean_stage.copy() if last_clean_stage is not None else None
+                        stage_change_f = f_idx
+                        se_stage = 0
+                        in_stage_fade = prev_stage_bg is not None
+                        last_asset = cur_asset
+                    hl_start = cur.get("highlight_start_sec")
+                    hl_sweep_dur = float(cur.get("highlight_sweep_dur_sec", 0.48))
+                    hl_rects = _get_hl_rects(cur.get("highlight_meta_path", "")) if hl_start is not None else []
+                    in_hl_sweep = bool(hl_rects) and (hl_start is not None) and (float(hl_start) <= t <= float(hl_start) + hl_sweep_dur + 0.07)
+                    hl_done = bool(hl_rects) and (hl_start is not None) and (t > float(hl_start) + hl_sweep_dur + 0.07)
+                    if hl_rects and hl_start is not None and t >= float(hl_start):
+                        hl_key = f"{cur_asset}@{hl_start}"
+                        if hl_key not in hl_seen_keys:
+                            hl_seen_keys.add(hl_key)
+                            dynamic_highlights_applied.append(
+                                {"asset": Path(cur_asset).name, "highlight_start_sec": round(float(hl_start), 3), "rects": len(hl_rects)}
+                            )
+                    if not in_stage_fade and not in_hl_sweep:
+                        key = ("static_fb", cur_asset, hl_done, sub_text, cid, int(t * 2.0))
+                        if key == last_key:
+                            proc.stdin.write(last_bytes)
+                            continue
+                        stage_canvas = _get_fullbleed_static(cur_asset)
+                        if hl_done and hl_start is not None:
+                            stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start), sweep_dur=hl_sweep_dur)
+                        last_clean_stage = stage_canvas
+                        canvas = stage_canvas.copy()
+                        if cur.get("overlay_subtitles", True):
+                            _draw_sub(canvas, sub_text)
+                        if cur.get("overlay_chapters", True):
+                            _draw_chapters(canvas, cid, t)
+                        last_bytes = canvas.convert("RGB").tobytes()
+                        last_key = key
+                        proc.stdin.write(last_bytes)
+                        continue
+                    last_key = None
+                    last_spk = cur_spk
+                    prev_spk = cur_spk
+                    stage_canvas = _get_fullbleed_static(cur_asset)
+                    if hl_rects and hl_start is not None and t >= float(hl_start):
+                        stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start), sweep_dur=hl_sweep_dur)
+                    if in_stage_fade and prev_stage_bg is not None:
+                        tp_s = _ease_out((se_stage + 1) / card_frames)
+                        stage_canvas = Image.blend(prev_stage_bg, stage_canvas, tp_s)
+                    last_clean_stage = stage_canvas
+                    canvas = stage_canvas.copy()
+                    if cur.get("overlay_subtitles", True):
+                        _draw_sub(canvas, sub_text)
+                    if cur.get("overlay_chapters", True):
+                        _draw_chapters(canvas, cid, t)
+                    last_bytes = canvas.convert("RGB").tobytes()
+                    proc.stdin.write(last_bytes)
+                    continue
 
                 # Fullscreen external motion MP4 clip slot (fullbleed Remotion scene)
-                if cur_clip and Path(cur_clip).is_file():
+                if cur_is_fullbleed:
                     if cur_clip != active_clip_path:
                         if active_clip_reader is not None:
+                            _record_eof_hold(active_clip_reader, active_clip_path)
                             active_clip_reader.close()
                         active_clip_reader = _MotionClipReader(Path(cur_clip), width=W, height=H, fps=eff_fps)
                         active_clip_path = cur_clip
@@ -797,7 +1154,12 @@ def render_commentary_episode(
                         last_key = None
                         last_spk = cur_spk
                         prev_spk = cur_spk
-                        canvas = clip_frame.copy()
+                        stage_canvas = clip_frame.copy()
+                        if in_stage_fade and prev_stage_bg is not None:
+                            tp_s = _ease_out((se_stage + 1) / card_frames)
+                            stage_canvas = Image.blend(prev_stage_bg, stage_canvas, tp_s)
+                        last_clean_stage = stage_canvas
+                        canvas = stage_canvas.copy()
                         if cur.get("overlay_subtitles", True):
                             _draw_sub(canvas, sub_text)
                         if cur.get("overlay_chapters", True):
@@ -806,11 +1168,30 @@ def render_commentary_episode(
                         proc.stdin.write(last_bytes)
                         continue
                 elif active_clip_reader is not None:
+                    _record_eof_hold(active_clip_reader, active_clip_path)
                     active_clip_reader.close()
                     active_clip_reader = None
                     active_clip_path = None
 
                 if cur_asset != last_asset:
+                    kind = (
+                        "focus_enter"
+                        if (not last_focus and cur_focus)
+                        else ("focus_exit" if (last_focus and not cur_focus) else "studio_card_cut")
+                    )
+                    transition_ledger.append(
+                        {
+                            "t": round(t, 3),
+                            "frame": f_idx,
+                            "kind": kind,
+                            "from_asset": Path(last_asset).name if last_asset else "",
+                            "to_asset": Path(cur_asset).name if cur_asset else "",
+                            "from_focus": bool(last_focus),
+                            "to_focus": bool(cur_focus),
+                            "from_stage": "studio",
+                            "to_stage": "studio",
+                        }
+                    )
                     prev_asset, prev_focus, asset_change_f = last_asset, last_focus, f_idx
                     last_asset, last_focus = cur_asset, cur_focus
                 if cur_spk != last_spk:
@@ -826,14 +1207,17 @@ def render_commentary_episode(
                 mframes_len = len(_get_motion_frames(cur_asset, cur_focus)) if is_motion_mp4 else 0
                 in_motion = is_motion_mp4 and (0 <= ae < mframes_len)
 
-                if not (in_focus or in_card or in_spk or in_grow or in_motion):
+                if not (in_focus or in_card or in_spk or in_grow or in_motion or in_stage_fade):
                     key = (cur_spk, cur_focus, cur_asset, sub_text, cid, int(t * 2.0))
                     if key == last_key:
                         proc.stdin.write(last_bytes)
                         continue
-                    canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
+                    stage_canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
                     cx, cy = (180, 56) if cur_focus else (330, 96)
-                    canvas.alpha_composite(_get_card(cur_asset, cur_focus, rel_frame=ae), (cx, cy))
+                    if cur_asset:
+                        stage_canvas.alpha_composite(_get_card(cur_asset, cur_focus, rel_frame=ae), (cx, cy))
+                    last_clean_stage = stage_canvas
+                    canvas = stage_canvas.copy()
                     _draw_sub(canvas, sub_text)
                     _draw_chapters(canvas, cid, t)
                     last_bytes = canvas.convert("RGB").tobytes()
@@ -842,34 +1226,68 @@ def render_commentary_episode(
                     continue
 
                 last_key = None
-                if in_focus:
-                    canvas = Image.blend(host_bases[(cur_spk, prev_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((ae + 1) / focus_frames))
+                # Unified base blend handles simultaneous in_focus + in_spk without snapping
+                start_spk = prev_spk if in_spk else cur_spk
+                start_focus = prev_focus if in_focus else cur_focus
+                if in_focus and in_spk:
+                    alpha_b = _ease_out(min((ae + 1) / focus_frames, (se + 1) / spk_frames))
+                    stage_canvas = Image.blend(
+                        host_bases.get((start_spk, start_focus), host_bases[(right_cfg["id"], start_focus)]),
+                        host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        alpha_b,
+                    )
+                elif in_focus:
+                    stage_canvas = Image.blend(
+                        host_bases.get((cur_spk, prev_focus), host_bases[(right_cfg["id"], prev_focus)]),
+                        host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        _ease_out((ae + 1) / focus_frames),
+                    )
                 elif in_spk:
-                    canvas = Image.blend(host_bases[(prev_spk, cur_focus)], host_bases[(cur_spk, cur_focus)], _ease_out((se + 1) / spk_frames))
+                    stage_canvas = Image.blend(
+                        host_bases.get((prev_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        _ease_out((se + 1) / spk_frames),
+                    )
                 else:
-                    canvas = host_bases[(cur_spk, cur_focus)].copy()
+                    stage_canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
 
                 cx, cy = (180, 56) if cur_focus else (330, 96)
                 cw, ch = (1560, 796) if cur_focus else (1260, 708)
-                card_im = _round_card_image(builders[aname]((ae + 1) / grow_frames), cw, ch) if in_grow else _get_card(cur_asset, cur_focus, rel_frame=ae)
-                if in_card and prev_asset:
-                    tp = _ease_out((ae + 1) / card_frames)
-                    if prev_focus == cur_focus:
-                        canvas.alpha_composite(_get_card(prev_asset, prev_focus), (cx, cy))
-                    dy = int((1.0 - tp) * 16)
-                    if tp < 0.99:
-                        r_c, g_c, b_c, a_c = card_im.split()
-                        card_im = Image.merge("RGBA", (r_c, g_c, b_c, a_c.point(lambda v: int(v * tp))))
-                    canvas.alpha_composite(card_im, (cx, cy + dy))
-                else:
-                    canvas.alpha_composite(card_im, (cx, cy))
+                prev_cx, prev_cy = (180, 56) if prev_focus else (330, 96)
+                if cur_asset:
+                    card_im = _round_card_image(builders[aname]((ae + 1) / grow_frames), cw, ch) if in_grow else _get_card(cur_asset, cur_focus, rel_frame=ae)
+                    if in_card and prev_asset:
+                        tp = _ease_out((ae + 1) / card_frames)
+                        if prev_focus == cur_focus:
+                            stage_canvas.alpha_composite(_get_card(prev_asset, prev_focus), (cx, cy))
+                        else:
+                            # Crossfade outgoing card at its previous slot so Focus transitions never flash an empty shadow
+                            old_im = _get_card(prev_asset, prev_focus)
+                            r_o, g_o, b_o, a_o = old_im.split()
+                            inv_tp = max(0.0, 1.0 - tp)
+                            old_fade = Image.merge("RGBA", (r_o, g_o, b_o, a_o.point(lambda v: int(v * inv_tp))))
+                            stage_canvas.alpha_composite(old_fade, (prev_cx, prev_cy))
+                        dy = int((1.0 - tp) * 16)
+                        if tp < 0.99:
+                            r_c, g_c, b_c, a_c = card_im.split()
+                            card_im = Image.merge("RGBA", (r_c, g_c, b_c, a_c.point(lambda v: int(v * tp))))
+                        stage_canvas.alpha_composite(card_im, (cx, cy + dy))
+                    else:
+                        stage_canvas.alpha_composite(card_im, (cx, cy))
 
+                if in_stage_fade and prev_stage_bg is not None:
+                    tp_s = _ease_out((se_stage + 1) / card_frames)
+                    stage_canvas = Image.blend(prev_stage_bg, stage_canvas, tp_s)
+
+                last_clean_stage = stage_canvas
+                canvas = stage_canvas.copy()
                 _draw_sub(canvas, sub_text)
                 _draw_chapters(canvas, cid, t)
                 last_bytes = canvas.convert("RGB").tobytes()
                 proc.stdin.write(last_bytes)
         finally:
             if active_clip_reader is not None:
+                _record_eof_hold(active_clip_reader, active_clip_path)
                 active_clip_reader.close()
             proc.stdin.close()
         ret = proc.wait()
@@ -882,12 +1300,45 @@ def render_commentary_episode(
         from citeline.produce.audio_sfx import measure_ebur128_loudness
 
         loud = measure_ebur128_loudness(target_out)
-        if loud is not None:
-            audit_p = target_out.parent / "render_audit.json"
-            audit_p.write_text(
-                json.dumps({"video": str(target_out), "fps": eff_fps, "loudness_audit": loud}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+        vid_health = None
+        trans_audit = None
+        if target_out.is_file():
+            from citeline.commentary.visual_gate import audit_rendered_video, audit_storyboard_transitions
+
+            vid_health = audit_rendered_video(target_out)
+            spec_obj = None
+            spec_yaml = Path(episode_dir) / "cards_spec.yaml"
+            if spec_yaml.is_file():
+                try:
+                    import yaml
+                    spec_obj = yaml.safe_load(spec_yaml.read_text(encoding="utf-8"))
+                except Exception:
+                    spec_obj = None
+            trans_audit = audit_storyboard_transitions(sb, episode_dir, manifest=manifest, cards_spec=spec_obj)
+        audit_p = target_out.parent / "render_audit.json"
+        audit_p.write_text(
+            json.dumps(
+                {
+                    "video": str(target_out),
+                    "fps": eff_fps,
+                    "overrides_applied": overrides_applied,
+                    "partial_render": (
+                        {"start_sec": round(start_sec, 3), "duration_sec": round(clip_dur, 3)}
+                        if duration_sec is not None or start_sec > 0.0
+                        else None
+                    ),
+                    "loudness_audit": loud,
+                    "video_health": vid_health,
+                    "transition_audit": trans_audit,
+                    "transition_ledger": transition_ledger,
+                    "motion_clip_eof_holds": motion_clip_eof_holds,
+                    "dynamic_highlights_applied": dynamic_highlights_applied,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     except Exception:
         pass
     return target_out

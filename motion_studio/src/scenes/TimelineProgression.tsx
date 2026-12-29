@@ -71,10 +71,18 @@ export const TimelineProgression: React.FC<TimelineProgressionProps> = ({
   });
 
   return (
-    <EditorialStage
-      theme={theme}
-      progress={frame / Math.max(1, durationInFrames - 1)}
-      sourceNote={sourceNote}
+    <div
+      style={{
+        position: "relative",
+        width: 1920,
+        height: 1080,
+        overflow: "hidden",
+        backgroundColor: "#16182C",
+        backgroundImage:
+          "linear-gradient(to right, #1E213B 1px, transparent 1px), linear-gradient(to bottom, #1E213B 1px, transparent 1px)",
+        backgroundSize: "48px 48px",
+        fontFamily: '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif',
+      }}
     >
       <svg width={1920} height={1080} style={{ position: "absolute", inset: 0 }}>
         {/* Base axis track */}
@@ -182,6 +190,21 @@ export const TimelineProgression: React.FC<TimelineProgressionProps> = ({
           </div>
         );
       })}
-    </EditorialStage>
+      {sourceNote ? (
+        <div
+          style={{
+            position: "absolute",
+            left: 152,
+            right: 152,
+            top: 858,
+            height: 26,
+            fontSize: 18,
+            color: "#A6A8C6",
+          }}
+        >
+          {sourceNote}
+        </div>
+      ) : null}
+    </div>
   );
 };

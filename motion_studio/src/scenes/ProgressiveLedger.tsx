@@ -1,13 +1,10 @@
 import React from "react";
-import { interpolate, useCurrentFrame, useVideoConfig } from "remotion";
-import { EditorialStage } from "../components/EditorialStage";
+import { AbsoluteFill, interpolate, useCurrentFrame, useVideoConfig } from "remotion";
 import {
-  borderColorForState,
   computeActiveWeight,
   computeFocusOpacity,
-  DEFAULT_THEME_ID,
   EDITORIAL_EASE,
-  THEMES,
+  FONT_STACK,
   ThemeId,
 } from "../tokens";
 
@@ -20,6 +17,7 @@ export interface LedgerRow {
   color: string;
   enterFrame: number;
   blurFrame: number | null;
+  decimals?: number;
 }
 
 const ROWS: LedgerRow[] = [
@@ -29,7 +27,7 @@ const ROWS: LedgerRow[] = [
     value: 87051,
     unit: "亿元",
     ratio: 1.0,
-    color: "#6DA8D6",
+    color: "#7DD3FC",
     enterFrame: 18,
     blurFrame: 92,
   },
@@ -39,7 +37,7 @@ const ROWS: LedgerRow[] = [
     value: 45533,
     unit: "亿元",
     ratio: 0.523,
-    color: "#D9665E",
+    color: "#F0645A",
     enterFrame: 90,
     blurFrame: 162,
   },
@@ -49,7 +47,7 @@ const ROWS: LedgerRow[] = [
     value: 1200,
     unit: "亿元",
     ratio: 0.026,
-    color: "#52B79A",
+    color: "#F2C14E",
     enterFrame: 160,
     blurFrame: null,
   },
@@ -57,78 +55,130 @@ const ROWS: LedgerRow[] = [
 
 export interface ProgressiveLedgerProps {
   themeId?: ThemeId;
+  headline?: string;
+  kicker?: string;
   sourceNote?: string;
   rows?: LedgerRow[];
   durationInFrames?: number;
   fps?: number;
 }
 
+/**
+ * Midnight Indigo editorial data ledger (zero top color banner, zero SaaS cards, zero glow).
+ */
 export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
-  themeId = DEFAULT_THEME_ID,
-  sourceNote = "数据来源：财政部 2021–2025 年财政收支情况 · 华泰证券测算",
+  themeId = "brand_purple",
+  headline = "",
+  kicker = "DATA BRIEF · 关键账本",
+  sourceNote = "",
   rows = ROWS,
 }) => {
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
-  const theme = THEMES[themeId] ?? THEMES[DEFAULT_THEME_ID];
-  const isDark = theme.id === "editorial_slate";
-  const restoreStart = Math.max(60, durationInFrames - 68);
+  const isWarm = themeId === "editorial_warm";
+  const bg = isWarm ? "#F6F7F9" : "#16182C";
+  const bgGrid = isWarm
+    ? "none"
+    : "linear-gradient(to right, #1E213B 1px, transparent 1px), linear-gradient(to bottom, #1E213B 1px, transparent 1px)";
+  const ink = isWarm ? "#111827" : "#F1F5F9";
+  const inkMuted = isWarm ? "#5C6B7F" : "#A6A8C6";
+  const kickerColor = isWarm ? "#475569" : "#B6A0F0";
+  const rule = isWarm ? "#D8DFE8" : "rgba(182, 174, 232, 0.18)";
+  const track = isWarm ? "#E5E9F0" : "rgba(182, 174, 232, 0.12)";
+
+  const restoreStart = Math.max(60, durationInFrames - 60);
 
   return (
-    <EditorialStage
-      theme={theme}
-      progress={frame / Math.max(1, durationInFrames - 1)}
-      sourceNote={sourceNote}
+    <AbsoluteFill
+      style={{
+        backgroundColor: bg,
+        backgroundImage: bgGrid,
+        backgroundSize: "48px 48px",
+        color: ink,
+        fontFamily: FONT_STACK,
+        padding: "0 152px 200px 152px",
+        boxSizing: "border-box",
+      }}
     >
-      {/* Pure de-duplicated layout: zero redundant prose headlines or subtitles */}
+      {/* Clean masthead — zero top colored bar */}
       <div
         style={{
-          position: "absolute",
-          inset: "152px 150px 130px",
+          paddingTop: 56,
+          paddingBottom: 20,
+          borderBottom: `2px solid ${rule}`,
+          display: "flex",
+          flexDirection: "column",
+          gap: 10,
+        }}
+      >
+        <span
+          style={{
+            fontSize: 20,
+            fontWeight: 700,
+            color: kickerColor,
+            letterSpacing: "0.08em",
+          }}
+        >
+          {kicker}
+        </span>
+        {headline ? (
+          <div style={{ fontSize: 44, fontWeight: 800, color: ink, lineHeight: 1.2 }}>
+            {headline}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Horizontal ruled rows — Big Number + sharp proportional bar */}
+      <div
+        style={{
+          flex: 1,
           display: "flex",
           flexDirection: "column",
           justifyContent: "center",
-          gap: 34,
+          gap: 0,
         }}
       >
-        {rows.map((row) => {
-          const opacity = computeFocusOpacity(frame, row.enterFrame, row.blurFrame, restoreStart, 0.36, 18);
-          const actW = computeActiveWeight(frame, row.enterFrame, row.blurFrame, 16);
-          const endHighlight = interpolate(frame, [restoreStart, restoreStart + 18], [0, 1], {
+        {rows.map((row, idx) => {
+          const opacity = computeFocusOpacity(
+            frame,
+            row.enterFrame,
+            row.blurFrame,
+            restoreStart,
+            0.34,
+            16
+          );
+          const actW = computeActiveWeight(frame, row.enterFrame, row.blurFrame, 14);
+          const enterY = interpolate(frame, [row.enterFrame, row.enterFrame + 18], [18, 0], {
             extrapolateLeft: "clamp",
             extrapolateRight: "clamp",
             easing: EDITORIAL_EASE,
           });
-          const borderMix = Math.max(actW, endHighlight * 0.7);
-
-          const enterY = interpolate(frame, [row.enterFrame, row.enterFrame + 22], [28, 0], {
+          const barProg = interpolate(frame, [row.enterFrame + 4, row.enterFrame + 32], [0, 1], {
             extrapolateLeft: "clamp",
             extrapolateRight: "clamp",
             easing: EDITORIAL_EASE,
           });
 
-          const barProg = interpolate(frame, [row.enterFrame + 8, row.enterFrame + 42], [0, 1], {
-            extrapolateLeft: "clamp",
-            extrapolateRight: "clamp",
-            easing: EDITORIAL_EASE,
-          });
+          const decimals = typeof row.decimals === "number" && row.decimals > 0 ? row.decimals : 0;
+          const rawVal = row.value * barProg;
+          const shownText =
+            decimals > 0
+              ? Number(rawVal.toFixed(decimals)).toLocaleString("en-US", {
+                  minimumFractionDigits: decimals,
+                  maximumFractionDigits: decimals,
+                })
+              : Math.round(rawVal).toLocaleString("en-US");
 
-          const shownVal = Math.round(row.value * barProg);
+          const barColor = actW > 0.25 ? row.color : isWarm ? "#94A3B8" : "#5F6388";
 
           return (
             <div
-              key={row.idx}
+              key={row.idx || idx}
               style={{
                 opacity,
-                transform: `translateY(${enterY}px) scale(${0.992 + 0.008 * actW})`,
-                backgroundColor: theme.surface,
-                borderRadius: 12,
-                padding: "38px 46px 40px",
-                border: `2px solid ${borderColorForState(isDark, row.color, borderMix)}`,
-                boxShadow:
-                  actW > 0.05
-                    ? `0 20px 44px rgba(0, 0, 0, ${0.32 * actW})`
-                    : "0 6px 16px rgba(0, 0, 0, 0.16)",
+                transform: `translateY(${enterY}px)`,
+                padding: "28px 0 26px 0",
+                borderBottom: `1px solid ${rule}`,
               }}
             >
               <div
@@ -136,46 +186,49 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
                   display: "flex",
                   alignItems: "baseline",
                   justifyContent: "space-between",
-                  marginBottom: 24,
+                  marginBottom: 14,
                 }}
               >
-                <div style={{ display: "flex", alignItems: "baseline", gap: 20 }}>
-                  <span style={{ fontSize: 26, fontWeight: 700, color: row.color }}>{row.idx}</span>
-                  <span style={{ fontSize: 38, fontWeight: 700, color: theme.ink, letterSpacing: "0.01em" }}>
-                    {row.label}
-                  </span>
-                </div>
+                <span
+                  style={{
+                    fontSize: 33,
+                    fontWeight: 700,
+                    color: ink,
+                    letterSpacing: "0.01em",
+                  }}
+                >
+                  {row.label}
+                </span>
                 <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
                   <span
                     style={{
-                      fontSize: 52,
-                      fontWeight: 700,
+                      fontSize: 68,
+                      fontWeight: 800,
+                      lineHeight: 1.0,
                       color: row.color,
                       fontVariantNumeric: "tabular-nums",
                     }}
                   >
-                    {shownVal.toLocaleString("en-US")}
+                    {shownText}
                   </span>
-                  <span style={{ fontSize: 24, fontWeight: 600, color: theme.inkMuted }}>{row.unit}</span>
+                  <span style={{ fontSize: 25, fontWeight: 600, color: inkMuted }}>
+                    {row.unit}
+                  </span>
                 </div>
               </div>
 
-              {/* Clean proportional SVG bar */}
               <div
                 style={{
                   width: "100%",
-                  height: 22,
-                  borderRadius: 11,
-                  backgroundColor: theme.surfaceMuted,
-                  overflow: "hidden",
+                  height: 12,
+                  backgroundColor: track,
                 }}
               >
                 <div
                   style={{
-                    width: `${Math.max(0.014, row.ratio * barProg) * 100}%`,
+                    width: `${Math.max(0.012, row.ratio * barProg) * 100}%`,
                     height: "100%",
-                    backgroundColor: row.color,
-                    borderRadius: 11,
+                    backgroundColor: barColor,
                   }}
                 />
               </div>
@@ -183,6 +236,23 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
           );
         })}
       </div>
-    </EditorialStage>
+
+      {/* Footer source line seated strictly above subtitle safe zone (y=858px) */}
+      {sourceNote ? (
+        <div
+          style={{
+            position: "absolute",
+            left: 152,
+            right: 152,
+            top: 858,
+            height: 26,
+            fontSize: 18,
+            color: inkMuted,
+          }}
+        >
+          {sourceNote}
+        </div>
+      ) : null}
+    </AbsoluteFill>
   );
 };

@@ -271,11 +271,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_comm = sub.add_parser(
         "commentary",
-        help="Long-form commentary (《引线观察》) tools: approve, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render",
+        help="Long-form commentary (《引线观察》) tools: approve, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render, export-otio, import-otio",
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets"),
+        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets", "export-otio", "import-otio"),
         help="Commentary pipeline action",
     )
     p_comm.add_argument("--handoff-stage", choices=("script", "video"), default="script", help="Handoff sheet stage (for handoff)")
@@ -328,6 +328,11 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--audio", type=Path, default=None, help="Override master WAV path (for render)")
     p_comm.add_argument("--start-sec", type=float, default=0.0, help="Clip start timestamp in seconds (for preview render)")
     p_comm.add_argument("--duration-sec", type=float, default=None, help="Clip duration in seconds (omit for full episode)")
+    p_comm.add_argument("--overrides", type=Path, default=None, help="Optional overrides.json path (for render / import-otio)")
+    p_comm.add_argument("--otio", type=Path, default=None, help="Input .otio timeline path (for import-otio)")
+    p_comm.add_argument("--bgm", type=Path, default=None, help="Optional BGM audio path for A2 track (for export-otio)")
+    p_comm.add_argument("--fps", type=int, default=None, help="Timeline FPS override (default: 30, for export-otio)")
+    p_comm.add_argument("--per-sentence-audio", action="store_true", help="Emit per-sentence A1 clips when individual WAVs exist (for export-otio)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))

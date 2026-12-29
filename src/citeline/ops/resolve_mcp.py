@@ -1,0 +1,597 @@
+"""Local MCP stdio server + file-IPC bridge for DaVinci Resolve 18.6 Free.
+
+DaVinci Resolve Free blocks external socket connections to ``DaVinciResolveScript``.
+This module implements a zero-dependency MCP JSON-RPC 2.0 server over stdio that
+communicates with an internal Lua bridge script running inside Resolve:
+    Workspace (工作区) -> Scripts (脚本) -> Utility -> citeline_resolve_bridge
+
+CLI helpers:
+    python -m citeline.ops.resolve_mcp --install-bridge
+    python -m citeline.ops.resolve_mcp --bridge-status
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+BRIDGE_SCRIPT_NAME = "citeline_resolve_bridge.lua"
+MCP_PROTOCOL_VERSION = "2024-11-05"
+SERVER_NAME = "citeline-resolve"
+SERVER_VERSION = "0.1.0"
+HEARTBEAT_MAX_AGE_SEC = 5.0
+
+
+def get_bridge_dir() -> Path:
+    """Return the local file-IPC directory shared with the Lua bridge."""
+    env_dir = os.environ.get("CITELINE_RESOLVE_BRIDGE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or "."
+        return Path(base) / "citeline" / "resolve_bridge"
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or "/tmp"
+    return Path(base) / "citeline" / "resolve_bridge"
+
+
+def get_default_lua_source_path() -> Path:
+    return Path(__file__).resolve().parent / "resolve_bridge" / BRIDGE_SCRIPT_NAME
+
+
+def get_default_resolve_utility_scripts_dir() -> Path:
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return (
+            Path(appdata)
+            / "Blackmagic Design"
+            / "DaVinci Resolve"
+            / "Support"
+            / "Fusion"
+            / "Scripts"
+            / "Utility"
+        )
+    if sys.platform == "darwin":
+        return (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "Blackmagic Design"
+            / "DaVinci Resolve"
+            / "Fusion"
+            / "Scripts"
+            / "Utility"
+        )
+    return (
+        Path.home()
+        / ".local"
+        / "share"
+        / "DaVinciResolve"
+        / "Fusion"
+        / "Scripts"
+        / "Utility"
+    )
+
+
+def install_lua_bridge(target_dir: Path | None = None) -> dict[str, Any]:
+    """Copy ``citeline_resolve_bridge.lua`` into Resolve's Utility Scripts dir."""
+    src = get_default_lua_source_path()
+    if not src.exists():
+        raise FileNotFoundError(f"Lua bridge source not found: {src}")
+    dst_dir = Path(target_dir) if target_dir is not None else get_default_resolve_utility_scripts_dir()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / BRIDGE_SCRIPT_NAME
+    shutil.copy2(src, dst)
+    return {
+        "ok": True,
+        "source": str(src),
+        "installed_to": str(dst),
+        "bridge_dir": str(get_bridge_dir()),
+        "activation_steps": (
+            "在 DaVinci Resolve 18.6 中点击: 工作区 (Workspace) -> 脚本 (Scripts) "
+            "-> Utility -> citeline_resolve_bridge"
+        ),
+    }
+
+
+def read_heartbeat(bridge_dir: Path | None = None, max_age_sec: float = HEARTBEAT_MAX_AGE_SEC) -> dict[str, Any]:
+    """Inspect heartbeat.json and report whether the Lua bridge is alive."""
+    bdir = Path(bridge_dir) if bridge_dir is not None else get_bridge_dir()
+    hb_path = bdir / "heartbeat.json"
+    if not hb_path.exists():
+        return {
+            "online": False,
+            "bridge_dir": str(bdir),
+            "hint": (
+                "未检测到运行中的达芬奇桥接脚本。请打开 DaVinci Resolve 18.6，点击 "
+                "工作区 (Workspace) -> 脚本 (Scripts) -> Utility -> citeline_resolve_bridge 启动桥接。"
+            ),
+        }
+    try:
+        data = json.loads(hb_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "online": False,
+            "bridge_dir": str(bdir),
+            "error": f"Failed to parse heartbeat.json: {exc}",
+        }
+    ts = float(data.get("ts", 0.0) or 0.0)
+    age = max(0.0, time.time() - ts)
+    if age > max_age_sec:
+        return {
+            "online": False,
+            "bridge_dir": str(bdir),
+            "heartbeat_age_sec": round(age, 2),
+            "last_project": data.get("project"),
+            "last_timeline": data.get("timeline"),
+            "hint": (
+                "达芬奇桥接心跳已超时，请在 DaVinci Resolve 中重新运行 "
+                "工作区 (Workspace) -> 脚本 (Scripts) -> Utility -> citeline_resolve_bridge。"
+            ),
+        }
+    return {
+        "online": True,
+        "bridge_dir": str(bdir),
+        "heartbeat_age_sec": round(age, 2),
+        "bridge_version": data.get("bridge_version"),
+        "project": data.get("project"),
+        "timeline": data.get("timeline"),
+    }
+
+
+def send_bridge_request(
+    command: str,
+    args: dict[str, Any] | None = None,
+    *,
+    bridge_dir: Path | None = None,
+    timeout_sec: float = 20.0,
+    poll_interval_sec: float = 0.1,
+) -> dict[str, Any]:
+    """Write a JSON request into ``requests/`` and await ``responses/<id>.json``."""
+    bdir = Path(bridge_dir) if bridge_dir is not None else get_bridge_dir()
+    req_dir = bdir / "requests"
+    resp_dir = bdir / "responses"
+    req_dir.mkdir(parents=True, exist_ok=True)
+    resp_dir.mkdir(parents=True, exist_ok=True)
+
+    req_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+    payload = {
+        "id": req_id,
+        "command": command,
+        "args": args or {},
+    }
+    req_tmp = req_dir / f"{req_id}.tmp"
+    req_path = req_dir / f"{req_id}.json"
+    resp_path = resp_dir / f"{req_id}.json"
+
+    req_tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    req_tmp.replace(req_path)
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if resp_path.exists():
+            try:
+                raw = resp_path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+            except Exception as exc:
+                return {"ok": False, "error": f"Invalid bridge response JSON: {exc}"}
+            finally:
+                try:
+                    resp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return data if isinstance(data, dict) else {"ok": False, "error": "Non-object response"}
+        time.sleep(poll_interval_sec)
+
+    # Clean up stale unconsumed request
+    try:
+        req_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {
+        "ok": False,
+        "error": (
+            f"Bridge request timed out after {timeout_sec:.1f}s (command={command}). "
+            "请确认 DaVinci Resolve 已打开并运行了 Utility -> citeline_resolve_bridge。"
+        ),
+    }
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "resolve_status",
+        "description": "Check whether the DaVinci Resolve 18.6 internal Lua bridge is online, plus the active project and timeline.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "resolve_list_projects",
+        "description": "List DaVinci Resolve projects in the current database folder.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "resolve_open_or_create_project",
+        "description": "Open an existing DaVinci Resolve project by name, or create it if it does not exist.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_name": {"type": "string", "description": "Project name in DaVinci Resolve."},
+            },
+            "required": ["project_name"],
+        },
+    },
+    {
+        "name": "resolve_import_otio",
+        "description": "Import an .otio timeline (and optional .srt subtitle file into Media Pool) into the active Resolve project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "otio_path": {"type": "string", "description": "Path to the .otio timeline file."},
+                "timeline_name": {"type": "string", "description": "Optional timeline name override."},
+                "srt_path": {"type": "string", "description": "Optional UTF-8 .srt path to import into Media Pool."},
+                "import_source_clips": {"type": "boolean", "default": True},
+            },
+            "required": ["otio_path"],
+        },
+    },
+    {
+        "name": "resolve_import_citeline_episode",
+        "description": "One-shot helper: ensure a Citeline commentary episode has exported .otio + .srt, open/create the Resolve project, import the timeline and .srt, and save the project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "episode_dir": {"type": "string", "description": "Path to the episode directory (e.g. data/commentary/ep03_spring_autumn_break)."},
+                "project_name": {"type": "string", "description": "Optional Resolve project name (defaults to episode folder name)."},
+                "force_export": {"type": "boolean", "default": False, "description": "Re-export .otio and .srt even if already present."},
+            },
+            "required": ["episode_dir"],
+        },
+    },
+    {
+        "name": "resolve_get_timeline_info",
+        "description": "Inspect the currently active DaVinci Resolve timeline (frame range and per-track clip counts).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "resolve_export_current_otio",
+        "description": "Export the active Resolve timeline to .otio; if episode_dir is provided, also run import_otio_overrides to update overrides.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "out_path": {"type": "string", "description": "Destination .otio file path."},
+                "episode_dir": {"type": "string", "description": "Optional episode directory to sync edited cuts back into overrides.json."},
+            },
+            "required": ["out_path"],
+        },
+    },
+    {
+        "name": "resolve_add_markers",
+        "description": "Add one or more review markers to the currently active Resolve timeline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "markers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "frame": {"type": "integer"},
+                            "sec": {"type": "number"},
+                            "color": {"type": "string", "default": "Blue"},
+                            "name": {"type": "string"},
+                            "note": {"type": "string"},
+                            "duration": {"type": "integer", "default": 1},
+                        },
+                    },
+                },
+                "fps": {"type": "number", "default": 30},
+            },
+            "required": ["markers"],
+        },
+    },
+    {
+        "name": "resolve_render_mp4",
+        "description": "Queue (and optionally start) an H.264 MP4 render of the currently active Resolve timeline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_dir": {"type": "string", "description": "Output directory for the rendered MP4."},
+                "custom_name": {"type": "string", "description": "Optional output filename without extension."},
+                "start_rendering": {"type": "boolean", "default": True},
+            },
+            "required": ["target_dir"],
+        },
+    },
+    {
+        "name": "resolve_save_project",
+        "description": "Save the currently active DaVinci Resolve project.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "resolve_stop_bridge",
+        "description": "Gracefully stop the running citeline_resolve_bridge.lua loop inside DaVinci Resolve.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def handle_tool_call(
+    name: str,
+    arguments: dict[str, Any] | None,
+    *,
+    bridge_dir: Path | None = None,
+    timeout_sec: float = 20.0,
+) -> dict[str, Any]:
+    """Execute one MCP tool call and return a JSON-serializable result dict."""
+    args = arguments or {}
+
+    if name == "resolve_status":
+        hb = read_heartbeat(bridge_dir=bridge_dir)
+        if not hb.get("online"):
+            return {"ok": False, **hb}
+        ping = send_bridge_request("status", {}, bridge_dir=bridge_dir, timeout_sec=min(timeout_sec, 5.0))
+        return {**hb, **ping}
+
+    if name == "resolve_list_projects":
+        return send_bridge_request("list_projects", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
+
+    if name == "resolve_open_or_create_project":
+        project_name = str(args.get("project_name", "")).strip()
+        if not project_name:
+            return {"ok": False, "error": "project_name is required"}
+        return send_bridge_request(
+            "open_or_create_project",
+            {"project_name": project_name},
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+
+    if name == "resolve_import_otio":
+        otio_path = str(args.get("otio_path", "")).strip()
+        if not otio_path:
+            return {"ok": False, "error": "otio_path is required"}
+        resolved_otio = str(Path(otio_path).resolve())
+        if not Path(resolved_otio).exists():
+            return {"ok": False, "error": f"OTIO file not found: {resolved_otio}"}
+        req_args: dict[str, Any] = {
+            "otio_path": resolved_otio,
+            "import_source_clips": bool(args.get("import_source_clips", True)),
+        }
+        if args.get("timeline_name"):
+            req_args["timeline_name"] = str(args["timeline_name"])
+        if args.get("srt_path"):
+            req_args["srt_path"] = str(Path(str(args["srt_path"])).resolve())
+        return send_bridge_request("import_otio", req_args, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
+
+    if name == "resolve_import_citeline_episode":
+        ep_dir_raw = str(args.get("episode_dir", "")).strip()
+        if not ep_dir_raw:
+            return {"ok": False, "error": "episode_dir is required"}
+        ep_dir = Path(ep_dir_raw).resolve()
+        if not ep_dir.exists():
+            return {"ok": False, "error": f"Episode directory not found: {ep_dir}"}
+        otio_dir = ep_dir / "otio"
+        otio_path = otio_dir / f"{ep_dir.name}.otio"
+        srt_path = otio_dir / f"{ep_dir.name}.srt"
+        force_export = bool(args.get("force_export", False))
+
+        export_info: dict[str, Any] | None = None
+        if force_export or not otio_path.exists():
+            from citeline.commentary.otio_bridge import export_commentary_otio
+
+            export_info = export_commentary_otio(ep_dir, out_dir=otio_dir)
+            otio_path = Path(str(export_info["otio_path"])).resolve()
+            srt_path = Path(str(export_info["srt_path"])).resolve()
+
+        proj_name = str(args.get("project_name") or ep_dir.name).strip()
+        proj_res = send_bridge_request(
+            "open_or_create_project",
+            {"project_name": proj_name},
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+        if not proj_res.get("ok"):
+            return {"ok": False, "step": "open_or_create_project", "detail": proj_res}
+
+        imp_res = send_bridge_request(
+            "import_otio",
+            {
+                "otio_path": str(otio_path),
+                "timeline_name": ep_dir.name,
+                "srt_path": str(srt_path) if srt_path.exists() else "",
+                "import_source_clips": True,
+            },
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+        if not imp_res.get("ok"):
+            return {"ok": False, "step": "import_otio", "detail": imp_res, "project": proj_res}
+
+        save_res = send_bridge_request("save_project", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
+        return {
+            "ok": True,
+            "project": proj_res,
+            "import": imp_res,
+            "save": save_res,
+            "exported": export_info is not None,
+            "otio_path": str(otio_path),
+            "srt_path": str(srt_path) if srt_path.exists() else None,
+        }
+
+    if name == "resolve_get_timeline_info":
+        return send_bridge_request("get_timeline_info", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
+
+    if name == "resolve_export_current_otio":
+        out_path_raw = str(args.get("out_path", "")).strip()
+        if not out_path_raw:
+            return {"ok": False, "error": "out_path is required"}
+        out_path = Path(out_path_raw).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        exp_res = send_bridge_request(
+            "export_current_otio",
+            {"out_path": str(out_path)},
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+        if not exp_res.get("ok"):
+            return exp_res
+        if args.get("episode_dir"):
+            from citeline.commentary.otio_bridge import import_otio_overrides
+
+            ep_dir = Path(str(args["episode_dir"])).resolve()
+            ov_path = ep_dir / "overrides.json"
+            base_ov = ov_path if ov_path.exists() else None
+            ov_res = import_otio_overrides(
+                out_path,
+                episode_dir=ep_dir,
+                out_overrides_path=ov_path,
+                base_overrides_path=base_ov,
+            )
+            return {"ok": True, "export": exp_res, "overrides": ov_res}
+        return exp_res
+
+    if name == "resolve_add_markers":
+        markers = args.get("markers") or []
+        if not isinstance(markers, list) or not markers:
+            return {"ok": False, "error": "markers must be a non-empty list"}
+        return send_bridge_request(
+            "add_markers",
+            {"markers": markers, "fps": float(args.get("fps", 30.0))},
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+
+    if name == "resolve_render_mp4":
+        target_dir_raw = str(args.get("target_dir", "")).strip()
+        if not target_dir_raw:
+            return {"ok": False, "error": "target_dir is required"}
+        target_dir = str(Path(target_dir_raw).resolve())
+        Path(target_dir).mkdir(parents=True, exist_ok=True)
+        req_args = {
+            "target_dir": target_dir,
+            "start_rendering": bool(args.get("start_rendering", True)),
+        }
+        if args.get("custom_name"):
+            req_args["custom_name"] = str(args["custom_name"])
+        return send_bridge_request(
+            "render_mp4",
+            req_args,
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+
+    if name == "resolve_save_project":
+        return send_bridge_request("save_project", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
+
+    if name == "resolve_stop_bridge":
+        bdir = Path(bridge_dir) if bridge_dir is not None else get_bridge_dir()
+        res = send_bridge_request("stop_bridge", {}, bridge_dir=bdir, timeout_sec=min(timeout_sec, 5.0))
+        if not res.get("ok"):
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / "stop.flag").write_text("stop", encoding="utf-8")
+            return {"ok": True, "via": "stop_flag"}
+        return res
+
+    return {"ok": False, "error": f"Unknown tool: {name}"}
+
+
+def handle_rpc_message(
+    msg: dict[str, Any],
+    *,
+    bridge_dir: Path | None = None,
+    timeout_sec: float = 20.0,
+) -> dict[str, Any] | None:
+    """Process one JSON-RPC 2.0 message; return response dict or None for notifications."""
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "notifications/initialized":
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        tool_name = str(params.get("name", ""))
+        tool_args = params.get("arguments") or {}
+        result = handle_tool_call(tool_name, tool_args, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
+        is_error = not bool(result.get("ok", True))
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+                "isError": is_error,
+            },
+        }
+    if msg_id is None:
+        return None
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def serve_stdio() -> int:
+    """Run MCP JSON-RPC 2.0 server over stdin/stdout (newline-delimited JSON)."""
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+    while True:
+        raw_line = stdin.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            stdout.write((json.dumps(err_resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            stdout.flush()
+            continue
+        resp = handle_rpc_message(msg)
+        if resp is not None:
+            stdout.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            stdout.flush()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Citeline DaVinci Resolve 18.6 Free MCP Server")
+    parser.add_argument("--install-bridge", action="store_true", help="Install Lua bridge into Resolve Utility Scripts dir.")
+    parser.add_argument("--bridge-status", action="store_true", help="Print bridge heartbeat status as JSON.")
+    args = parser.parse_args(argv)
+
+    if args.install_bridge:
+        print(json.dumps(install_lua_bridge(), ensure_ascii=False, indent=2))
+        return 0
+    if args.bridge_status:
+        print(json.dumps(read_heartbeat(), ensure_ascii=False, indent=2))
+        return 0
+    return serve_stdio()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

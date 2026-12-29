@@ -688,6 +688,36 @@ def _resolve_omnivoice_paths(
     return py, tts
 
 
+def _compute_item_cache_key(it: dict[str, Any], host_cfg: dict[str, Any]) -> str:
+    """Compute a deterministic per-sentence TTS cache key for `it` under `host_cfg`."""
+    from citeline.audio.tts_backend import make_tts_cache_key
+
+    engine = str(host_cfg.get("tts_engine") or "omnivoice").strip().lower()
+    if engine in ("qwen3_tts", "indextts25"):
+        voice_or_ref = str(host_cfg.get("ref_wav") or "").strip()
+    else:
+        voice_or_ref = str(host_cfg.get("voice") or "").strip()
+    eff_speed = float(it["speed_override"]) if it.get("speed_override") is not None else float(host_cfg.get("speed", 1.0))
+    return make_tts_cache_key(
+        engine=engine,
+        voice_or_ref=voice_or_ref,
+        speed=eff_speed,
+        spoken_text=str(it.get("pron") or ""),
+        duration_factor=host_cfg.get("duration_factor"),
+        blend_ref_wav=str(host_cfg.get("blend_ref_wav") or "").strip() or None,
+        blend_weight=float(host_cfg.get("blend_weight") or 0.0),
+        temperature=float(host_cfg["temperature"]) if host_cfg.get("temperature") is not None else 0.45,
+        subtalker_temperature=(
+            float(host_cfg["subtalker_temperature"])
+            if host_cfg.get("subtalker_temperature") is not None
+            else 0.40
+        ),
+        ref_text=str(host_cfg.get("ref_text") or "").strip(),
+        blend_ref_text=str(host_cfg.get("blend_ref_text") or "").strip(),
+        seed=int(host_cfg.get("seed", 42)),
+    )
+
+
 def _synth_speaker_batch(
     speaker: str,
     speaker_items: list[dict[str, Any]],
@@ -711,106 +741,26 @@ def _synth_speaker_batch(
     from citeline.produce.audio_audit import detect_audio_dropout
 
     suffix = f"_{batch_tag}" if batch_tag else ""
-    txt_path = audio_dir / f"batch_{speaker}{suffix}.txt"
-    wav_path = audio_dir / f"batch_{speaker}{suffix}.wav"
-    tl_path = audio_dir / f"batch_{speaker}{suffix}_timeline.json"
-
-    lines = [f"{it['display']} || {it['pron']}" for it in speaker_items]
-    txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
     host_engine = str(host_cfg.get("tts_engine") or "").strip().lower()
     host_ref_wav = str(host_cfg.get("ref_wav") or "").strip()
-    if host_engine == "qwen3_tts" and host_ref_wav:
-        from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
+    use_per_sentence_cache = host_engine in ("qwen3_tts", "indextts25") and bool(host_ref_wav)
 
-        q3_cfg = resolve_tts_backend_config(
-            engine="qwen3_tts",
-            tts_ref_wav=host_ref_wav,
-            tts_ref_text=str(host_cfg.get("ref_text") or "").strip(),
-            tts_blend_ref_wav=str(host_cfg.get("blend_ref_wav") or "").strip() or None,
-            tts_blend_ref_text=str(host_cfg.get("blend_ref_text") or "").strip() or None,
-            tts_blend_weight=float(host_cfg.get("blend_weight") or 0.0),
-            temperature=float(host_cfg["temperature"]) if host_cfg.get("temperature") is not None else 0.45,
-            subtalker_temperature=float(host_cfg["subtalker_temperature"]) if host_cfg.get("subtalker_temperature") is not None else 0.40,
-            speed=float(host_cfg.get("speed", 1.0)),
-            pause_ms=int(host_cfg.get("pause_ms", 280)),
-        )
-        cmd = build_tts_cli_command(q3_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
-    elif host_engine == "indextts25" and host_ref_wav:
-        from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
-
-        idx_cfg = resolve_tts_backend_config(
-            engine="indextts25",
-            tts_ref_wav=host_ref_wav,
-            speed=float(host_cfg.get("speed", 0.93)),
-            duration_factor=host_cfg.get("duration_factor"),
-            pause_ms=int(host_cfg.get("pause_ms", 160)),
-        )
-        cmd = build_tts_cli_command(idx_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
-    else:
-        cmd = [
-            omnivoice_python,
-            omnivoice_tts,
-            "--text-file",
-            str(txt_path),
-            "--voice",
-            str(host_cfg["voice"]),
-            "--speed",
-            str(host_cfg["speed"]),
-            "--pause-ms",
-            str(host_cfg["pause_ms"]),
-            "--cache-dir",
-            str(cache_dir),
-            "--out",
-            str(wav_path),
-            "--timeline",
-            str(tl_path),
-        ]
-    log_path = audio_dir / f"tts_{speaker}{suffix}.log"
-    with log_path.open("w", encoding="utf-8") as lf:
-        proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"TTS ({host_engine or 'omnivoice'}) failed for {speaker} (exit {proc.returncode}), see {log_path}")
-
-    tl_raw = json.loads(tl_path.read_text(encoding="utf-8"))
-    entries = (
-        tl_raw
-        if isinstance(tl_raw, list)
-        else tl_raw.get("items") or tl_raw.get("lines") or tl_raw.get("sentences") or []
-    )
-    if len(entries) != len(speaker_items):
-        raise RuntimeError(f"Timeline length mismatch for {speaker}: {len(entries)} vs {len(speaker_items)}")
-
-    sr, full_wave = read_wav_mono(wav_path)
-    full_wave = normalize_speaker_wave(
-        full_wave,
-        target_rms_db=float(host_cfg.get("target_rms_db", -18.0)),
-        peak_ceiling_db=peak_ceiling_db,
-    )
     out_map: dict[str, dict[str, Any]] = {}
     anomalies: list[dict[str, Any]] = []
     pending_retries: list[dict[str, Any]] = []
     item_by_id: dict[str, dict[str, Any]] = {it["id"]: it for it in speaker_items}
     anom_by_id: dict[str, dict[str, Any]] = {}
 
-    for it, ent in zip(speaker_items, entries):
-        a = float(ent.get("start", ent.get("a", 0.0)))
-        b = float(ent.get("end", ent.get("b", a)))
-        i0 = max(0, int(round(a * sr)))
-        i1 = min(len(full_wave), int(round(b * sr)))
-        # qwen3_tts_cli.py already trims with relaxed breath/tail margins (-50dB, 70ms/110ms, 22ms fade).
-        # Skip aggressive legacy re-trimming so natural trailing decay and pre-speech breath are preserved.
-        if host_engine == "qwen3_tts":
-            seg = full_wave[i0:i1].astype(np.float32, copy=True)
-        else:
-            seg = trim_edge_silence(
-                full_wave[i0:i1],
-                sr,
-                threshold_db=trim_silence_db,
-                pad_ms=trim_pad_ms,
-            )
-            seg = apply_edge_fade(seg, sr, fade_ms=edge_fade_ms)
-        dur = len(seg) / sr
+    def _register_segment(
+        it: dict[str, Any],
+        sr_val: int,
+        seg_wave: np.ndarray,
+        *,
+        seg_path: Path | None = None,
+        cache_hit: bool = False,
+        cache_key: str = "",
+    ) -> None:
+        dur = len(seg_wave) / sr_val
         is_cps_bad, cps, reason = check_chunk_speech_rate(
             it["pron"],
             dur,
@@ -818,19 +768,22 @@ def _synth_speaker_batch(
             max_cps=max_cps_guard,
         )
         try:
-            drop = detect_audio_dropout((1, 2, sr, _float_wave_to_pcm16(seg)), it["pron"])
+            drop = detect_audio_dropout((1, 2, sr_val, _float_wave_to_pcm16(seg_wave)), it["pron"])
         except Exception:
             drop = {"flagged": False, "max_dead_air_sec": 0.0, "reason": ""}
         max_dead_air = float(drop.get("max_dead_air_sec", 0.0) or 0.0)
         is_dead_air_bad = max_dead_air >= dead_air_retry_sec
 
         out_map[it["id"]] = {
-            "sr": sr,
-            "wave": seg,
+            "sr": sr_val,
+            "wave": seg_wave,
             "dur": dur,
             "cps": cps,
             "max_dead_air_sec": max_dead_air,
             "dropout": drop,
+            "path": str(seg_path) if seg_path is not None else None,
+            "cache_hit": cache_hit,
+            "cache_key": cache_key,
         }
         if is_cps_bad or is_dead_air_bad:
             full_reason = (
@@ -858,6 +811,166 @@ def _synth_speaker_batch(
             anom_by_id[it["id"]] = anom
             if allow_retry and max_retries > 0:
                 pending_retries.append(dict(it))
+
+    items_to_synth: list[dict[str, Any]] = []
+    item_cache_keys: dict[str, str] = {}
+    if use_per_sentence_cache:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for it in speaker_items:
+            ck = _compute_item_cache_key(it, host_cfg)
+            item_cache_keys[it["id"]] = ck
+            cached_wav = cache_dir / f"{ck}.wav"
+            if not it.get("skip_cache_override") and cached_wav.is_file():
+                try:
+                    c_sr, c_wave = read_wav_mono(cached_wav)
+                    if len(c_wave) > 0:
+                        _register_segment(
+                            it,
+                            c_sr,
+                            c_wave.astype(np.float32, copy=False),
+                            seg_path=cached_wav,
+                            cache_hit=True,
+                            cache_key=ck,
+                        )
+                        continue
+                except Exception:
+                    pass
+            items_to_synth.append(it)
+    else:
+        items_to_synth = list(speaker_items)
+
+    def _run_tts_subbatch(sub_items: list[dict[str, Any]], *, eff_speed: float, tag_suffix: str) -> None:
+        if not sub_items:
+            return
+        sub_tag = f"{suffix}{tag_suffix}"
+        txt_path = audio_dir / f"batch_{speaker}{sub_tag}.txt"
+        wav_path = audio_dir / f"batch_{speaker}{sub_tag}.wav"
+        tl_path = audio_dir / f"batch_{speaker}{sub_tag}_timeline.json"
+
+        lines = [f"{it['display']} || {it['pron']}" for it in sub_items]
+        txt_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        if host_engine == "qwen3_tts" and host_ref_wav:
+            from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
+
+            q3_cfg = resolve_tts_backend_config(
+                engine="qwen3_tts",
+                tts_ref_wav=host_ref_wav,
+                tts_ref_text=str(host_cfg.get("ref_text") or "").strip(),
+                tts_blend_ref_wav=str(host_cfg.get("blend_ref_wav") or "").strip() or None,
+                tts_blend_ref_text=str(host_cfg.get("blend_ref_text") or "").strip() or None,
+                tts_blend_weight=float(host_cfg.get("blend_weight") or 0.0),
+                temperature=float(host_cfg["temperature"]) if host_cfg.get("temperature") is not None else 0.45,
+                subtalker_temperature=float(host_cfg["subtalker_temperature"]) if host_cfg.get("subtalker_temperature") is not None else 0.40,
+                speed=eff_speed,
+                pause_ms=int(host_cfg.get("pause_ms", 280)),
+            )
+            cmd = build_tts_cli_command(q3_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
+        elif host_engine == "indextts25" and host_ref_wav:
+            from citeline.audio.tts_backend import build_tts_cli_command, resolve_tts_backend_config
+
+            idx_cfg = resolve_tts_backend_config(
+                engine="indextts25",
+                tts_ref_wav=host_ref_wav,
+                speed=eff_speed,
+                duration_factor=host_cfg.get("duration_factor"),
+                pause_ms=int(host_cfg.get("pause_ms", 160)),
+            )
+            cmd = build_tts_cli_command(idx_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
+        else:
+            cmd = [
+                omnivoice_python,
+                omnivoice_tts,
+                "--text-file",
+                str(txt_path),
+                "--voice",
+                str(host_cfg["voice"]),
+                "--speed",
+                str(eff_speed),
+                "--pause-ms",
+                str(host_cfg["pause_ms"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--out",
+                str(wav_path),
+                "--timeline",
+                str(tl_path),
+            ]
+        log_path = audio_dir / f"tts_{speaker}{sub_tag}.log"
+        with log_path.open("w", encoding="utf-8") as lf:
+            proc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"TTS ({host_engine or 'omnivoice'}) failed for {speaker} (exit {proc.returncode}), see {log_path}")
+
+        tl_raw = json.loads(tl_path.read_text(encoding="utf-8"))
+        entries = (
+            tl_raw
+            if isinstance(tl_raw, list)
+            else tl_raw.get("items") or tl_raw.get("lines") or tl_raw.get("sentences") or []
+        )
+        if len(entries) != len(sub_items):
+            raise RuntimeError(f"Timeline length mismatch for {speaker}: {len(entries)} vs {len(sub_items)}")
+
+        sr, full_wave = read_wav_mono(wav_path)
+        full_wave = normalize_speaker_wave(
+            full_wave,
+            target_rms_db=float(host_cfg.get("target_rms_db", -18.0)),
+            peak_ceiling_db=peak_ceiling_db,
+        )
+
+        for it, ent in zip(sub_items, entries):
+            a = float(ent.get("start", ent.get("a", 0.0)))
+            b = float(ent.get("end", ent.get("b", a)))
+            i0 = max(0, int(round(a * sr)))
+            i1 = min(len(full_wave), int(round(b * sr)))
+            # qwen3_tts_cli.py already trims with relaxed breath/tail margins (-50dB, 70ms/110ms, 22ms fade).
+            # Skip aggressive legacy re-trimming so natural trailing decay and pre-speech breath are preserved.
+            if host_engine == "qwen3_tts":
+                seg = full_wave[i0:i1].astype(np.float32, copy=True)
+            else:
+                seg = trim_edge_silence(
+                    full_wave[i0:i1],
+                    sr,
+                    threshold_db=trim_silence_db,
+                    pad_ms=trim_pad_ms,
+                )
+                seg = apply_edge_fade(seg, sr, fade_ms=edge_fade_ms)
+
+            saved_path: Path | None = None
+            ck = item_cache_keys.get(it["id"], "")
+            if use_per_sentence_cache and ck:
+                saved_path = cache_dir / f"{ck}.wav"
+                write_wav_mono(saved_path, sr, seg)
+
+            _register_segment(
+                it,
+                sr,
+                seg,
+                seg_path=saved_path,
+                cache_hit=False,
+                cache_key=ck,
+            )
+
+    if items_to_synth:
+        if use_per_sentence_cache:
+            speed_groups: dict[float, list[dict[str, Any]]] = {}
+            for it in items_to_synth:
+                eff_sp = round(
+                    float(it["speed_override"])
+                    if it.get("speed_override") is not None
+                    else float(host_cfg.get("speed", 1.0)),
+                    3,
+                )
+                speed_groups.setdefault(eff_sp, []).append(it)
+            for g_idx, (eff_sp, grp) in enumerate(speed_groups.items()):
+                gtag = "" if len(speed_groups) == 1 else f"_sp{g_idx}"
+                _run_tts_subbatch(grp, eff_speed=eff_sp, tag_suffix=gtag)
+        else:
+            _run_tts_subbatch(
+                items_to_synth,
+                eff_speed=float(host_cfg.get("speed", 1.0)),
+                tag_suffix="",
+            )
 
     # Bounded auto-retry (at most max_retries=2 rounds) in isolated cache dirs.
     # Dead-air triggers pick the candidate with the smallest max_dead_air_sec;
@@ -976,12 +1089,195 @@ def _load_external_audio_mono(external_audio_path: Path, out_wav: Path, *, targe
     return sr, normed
 
 
+_RARE_UNIT_OR_FOREIGN_RE = re.compile(
+    r"(?<![A-Za-z])(?:GW|TWh|GWh|MWh|bps|PISA|hagwon|juku|OECD|GDP|CPI|PPI|WTO|IMF|Suneung)(?![A-Za-z])"
+)
+_COMMON_POLYPHONE_TERMS: tuple[str, ...] = (
+    "银行", "世行", "央行", "行长", "调拨", "供给侧", "重创", "两重", "少子化",
+    "罚没", "稽查", "泊位", "着陆", "藏匿", "押解", "返还", "转炉", "吃空饷",
+    "角色", "模范", "处理", "处分", "差别", "参差", "弹劾", "债券", "折旧",
+    "复辟", "强制", "勉强", "倔强", "重新", "重叠", "重复", "承担", "承受",
+    "数额", "数学", "数落", "假期", "放假", "暑假", "寒假", "请假", "年假",
+    "休假", "调休", "差额", "差异", "落差", "出差", "转嫁", "转让", "转移",
+    "转化", "长远", "长期", "增长", "长大", "家长", "校长", "班长",
+    "中小学", "初中", "高中", "当中", "集中", "县中",
+    "教导", "教育", "教师", "教书", "提供", "供需", "供给",
+    "给予", "给付", "应享", "应该", "回应", "相应", "对应",
+    "省市", "节省", "反省", "重排", "重构", "权重",
+)
+
+
+def scan_high_risk_pronunciations(
+    items: list[dict[str, Any]],
+    pron_dict_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Pre-TTS / post-TTS scanner flagging chunks containing polyphones, watchwords, or foreign terms."""
+    low_noise_skip = {"教育", "教师", "提供", "应该", "回应", "相应", "对应", "增长", "长期", "长远", "家长", "小学", "初中", "高中", "中小学", "假期", "放假", "暑假", "寒假", "请假", "年假", "休假", "处理", "集中", "当中", "县中", "省市"}
+    watch_terms: set[str] = {t for t in _COMMON_POLYPHONE_TERMS if t not in low_noise_skip}
+    for dict_p in (DEFAULT_GLOBAL_PRON_DICT, pron_dict_path):
+        if dict_p is None or not Path(dict_p).is_file():
+            continue
+        try:
+            raw = yaml.safe_load(Path(dict_p).read_text(encoding="utf-8")) or {}
+            if isinstance(raw, dict):
+                for section in ("replacements", "pinyin_overrides"):
+                    sec = raw.get(section)
+                    if isinstance(sec, dict):
+                        watch_terms.update(str(k) for k in sec.keys() if k)
+                ww = raw.get("watchwords")
+                if isinstance(ww, list):
+                    watch_terms.update(str(x) for x in ww if x)
+                elif isinstance(ww, dict):
+                    watch_terms.update(str(k) for k in ww.keys() if k)
+        except Exception:
+            pass
+
+    active_terms = sorted((t for t in watch_terms if t), key=len, reverse=True)
+
+    flagged: list[dict[str, Any]] = []
+    for it in items:
+        disp = str(it.get("display") or it.get("text") or "")
+        if not disp:
+            continue
+        matched: list[str] = []
+        for term in active_terms:
+            if term in disp and term not in matched:
+                matched.append(term)
+        for m in _RARE_UNIT_OR_FOREIGN_RE.finditer(disp):
+            tok = m.group(0)
+            if tok not in matched:
+                matched.append(tok)
+        if matched:
+            flagged.append(
+                {
+                    "key": str(it.get("id") or ""),
+                    "speaker": str(it.get("speaker") or ""),
+                    "speaker_cn": str(it.get("speaker_cn") or ""),
+                    "text": disp[:64],
+                    "full_sentence": disp,
+                    "matched_terms": matched[:8],
+                    "reason": "high_risk_term",
+                }
+            )
+    return flagged
+
+
+def build_pronunciation_review_reel(
+    out_dir: Path,
+    items: list[dict[str, Any]],
+    wav_map: dict[str, dict[str, Any]],
+    sr: int,
+    *,
+    high_risk_items: list[dict[str, Any]] | None = None,
+    asr_anomalies: list[dict[str, Any]] | None = None,
+    audio_audit_items: list[dict[str, Any]] | None = None,
+    item_bounds: dict[str, tuple[float, float]] | None = None,
+    max_reel_sec: float = 75.0,
+    gap_sec: float = 0.45,
+) -> dict[str, Any]:
+    """Concatenate unique risky/flagged utterance WAVs into one short review reel for rapid ear QA."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bounds = item_bounds or {}
+    item_by_id = {str(it.get("id") or ""): it for it in items}
+
+    ordered_keys: list[str] = []
+    reasons_by_key: dict[str, list[str]] = {}
+    terms_by_key: dict[str, list[str]] = {}
+
+    def _add(k: str, reason: str, terms: list[str] | None = None) -> None:
+        if not k or k not in wav_map:
+            return
+        if k not in reasons_by_key:
+            ordered_keys.append(k)
+            reasons_by_key[k] = []
+            terms_by_key[k] = []
+        if reason not in reasons_by_key[k]:
+            reasons_by_key[k].append(reason)
+        for t in (terms or []):
+            if t and t not in terms_by_key[k]:
+                terms_by_key[k].append(t)
+
+    # Priority: 1. Real ASR mismatches (mismatch_ratio > 0, highest first)
+    #           2. RMS/dropout/CPS anomalies
+    #           3. High-risk polyphone/foreign terms
+    # Pure homophone matches (mismatch_ratio == 0) are excluded so they don't crowd out real defects.
+    real_asr = []
+    for row in (asr_anomalies or []):
+        asr_info = row.get("asr")
+        if not asr_info:
+            real_asr.append(row)
+            continue
+        ratio = asr_info.get("mismatch_ratio")
+        if ratio is None or float(ratio) > 0.0:
+            real_asr.append(row)
+    real_asr.sort(key=lambda r: float(((r.get("asr") or {}).get("mismatch_ratio")) or 0.0), reverse=True)
+    for row in real_asr:
+        _add(str(row.get("key") or ""), "asr_anomaly")
+    for row in (audio_audit_items or []):
+        _add(str(row.get("key") or ""), "rms_or_cps_anomaly")
+    for row in (high_risk_items or []):
+        _add(str(row.get("key") or ""), "high_risk_term", list(row.get("matched_terms") or []))
+
+    reel_waves: list[np.ndarray] = []
+    entries: list[dict[str, Any]] = []
+    gap_wave = np.zeros(int(sr * gap_sec), dtype=np.float32)
+    cur_t = 0.0
+    for k in ordered_keys:
+        seg = np.asarray(wav_map[k]["wave"], dtype=np.float32)
+        seg_dur = len(seg) / float(sr)
+        if entries and (cur_t + seg_dur) > max_reel_sec:
+            break
+        if reel_waves:
+            reel_waves.append(gap_wave)
+            cur_t += gap_sec
+        reel_a = round(cur_t, 3)
+        reel_b = round(cur_t + seg_dur, 3)
+        reel_waves.append(seg)
+        cur_t += seg_dur
+        it = item_by_id.get(k, {})
+        ep_a, ep_b = bounds.get(k, (None, None))
+        entries.append(
+            {
+                "chunk_id": k,
+                "speaker_cn": str(it.get("speaker_cn") or ""),
+                "reel_a": reel_a,
+                "reel_b": reel_b,
+                "ep_a": ep_a,
+                "ep_b": ep_b,
+                "reasons": reasons_by_key[k],
+                "matched_terms": terms_by_key[k],
+                "text": str(it.get("display") or it.get("text") or ""),
+            }
+        )
+
+    reel_wav = out_dir / "pronunciation_review_reel.wav"
+    reel_json = out_dir / "pronunciation_review_reel.json"
+    if reel_waves:
+        write_wav_mono(reel_wav, sr, np.concatenate(reel_waves))
+        duration_sec = round(cur_t, 3)
+    else:
+        duration_sec = 0.0
+        reel_wav = None  # type: ignore[assignment]
+
+    payload = {
+        "reel_wav": str(reel_wav) if reel_wav is not None else None,
+        "duration_sec": duration_sec,
+        "selected_count": len(entries),
+        "total_candidates": len(ordered_keys),
+        "entries": entries,
+    }
+    reel_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {**payload, "reel_json": str(reel_json)}
+
+
 def produce_commentary_audio(
     script_md: Path,
     out_dir: Path,
     *,
     profile_path: Path | None = None,
     pron_dict_path: Path | None = None,
+    overrides_path: Path | None = None,
     omnivoice_python: str | None = None,
     omnivoice_tts: str | None = None,
     topic: str = "",
@@ -997,12 +1293,17 @@ def produce_commentary_audio(
     """Run end-to-end dual-host commentary TTS (or human-audio relay), RMS normalization,
     stitching, forced/Whisper alignment, and strict single-line subtitle manifest rebuild.
     """
+    from .overrides import apply_sentence_overrides, has_active_overrides, load_overrides
+
     require_approval(script_md.parent, stage="script", script_path=script_md, skip_check=skip_approval_check)
     profile = load_commentary_profile(profile_path)
     left_cfg = profile["hosts"]["left"]
     right_cfg = profile["hosts"]["right"]
     aud_cfg = profile["audio"]
     sub_cfg = profile["subtitles"]
+
+    overrides = load_overrides(overrides_path)
+    overrides_applied = has_active_overrides(overrides)
 
     extra_pron = load_merged_pronunciation_dict(pron_dict_path)
     items = parse_dual_host_script(
@@ -1016,6 +1317,8 @@ def produce_commentary_audio(
     )
     if not items:
         raise ValueError(f"No dual-host turns found in {script_md}")
+    if overrides_applied:
+        items = apply_sentence_overrides(items, overrides)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     max_clause_len = int(sub_cfg["max_clause_len"])
@@ -1179,19 +1482,22 @@ def produce_commentary_audio(
                     entry_item["asr"] = asr_res
                 audio_audit_items.append(entry_item)
 
-            pause = (
-                float(aud_cfg["pause_sentence_sec"])
-                if it["display"][-1] in "。！？”’"
-                else float(aud_cfg["pause_intra_sentence_sec"])
-            )
-            if idx + 1 < len(items):
-                nxt = items[idx + 1]
-                if nxt["turn_idx"] != it["turn_idx"]:
-                    pause = float(aud_cfg["pause_speaker_switch_sec"])
-                elif nxt["para_idx"] != it["para_idx"]:
-                    pause = float(aud_cfg["pause_paragraph_sec"])
+            if it.get("pause_after_sec_override") is not None:
+                pause = max(0.0, float(it["pause_after_sec_override"]))
             else:
-                pause = 0.60
+                pause = (
+                    float(aud_cfg["pause_sentence_sec"])
+                    if it["display"][-1] in "。！？”’"
+                    else float(aud_cfg["pause_intra_sentence_sec"])
+                )
+                if idx + 1 < len(items):
+                    nxt = items[idx + 1]
+                    if nxt["turn_idx"] != it["turn_idx"]:
+                        pause = float(aud_cfg["pause_speaker_switch_sec"])
+                    elif nxt["para_idx"] != it["para_idx"]:
+                        pause = float(aud_cfg["pause_paragraph_sec"])
+                else:
+                    pause = 0.60
             stitched.append(np.zeros(int(sr * pause), dtype=np.float32))
             cursor += pause
 
@@ -1258,14 +1564,60 @@ def produce_commentary_audio(
     if preview_sec > 0:
         write_wav_mono(preview_path, sr, full_audio[: int(sr * preview_sec)])
 
+    high_risk_items = scan_high_risk_pronunciations(items, pron_dict_path=pron_dict_path)
+    review_reel_info: dict[str, Any] | None = None
+    if external_audio_path is None:
+        item_bounds_map: dict[str, tuple[float, float]] = {}
+        for ms in manifest_sentences:
+            gk = str(ms.get("tts_group") or "")
+            ma, mb = float(ms.get("a", 0.0)), float(ms.get("b", 0.0))
+            if gk not in item_bounds_map:
+                item_bounds_map[gk] = (ma, mb)
+            else:
+                item_bounds_map[gk] = (min(item_bounds_map[gk][0], ma), max(item_bounds_map[gk][1], mb))
+        try:
+            review_reel_info = build_pronunciation_review_reel(
+                out_dir,
+                items,
+                wav_map,
+                sr,
+                high_risk_items=high_risk_items,
+                asr_anomalies=asr_anomalies,
+                audio_audit_items=audio_audit_items,
+                item_bounds=item_bounds_map,
+            )
+            audit_path = out_dir / "audio_audit.json"
+            existing_audit = (
+                json.loads(audit_path.read_text(encoding="utf-8"))
+                if audit_path.is_file()
+                else {"flagged_count": 0, "items": []}
+            )
+            existing_audit["high_risk_count"] = len(high_risk_items)
+            existing_audit["high_risk_items"] = high_risk_items
+            existing_audit["review_reel_wav"] = review_reel_info.get("reel_wav")
+            existing_audit["review_reel_json"] = review_reel_info.get("reel_json")
+            existing_audit["review_reel_duration_sec"] = review_reel_info.get("duration_sec")
+            audit_path.write_text(json.dumps(existing_audit, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            review_reel_info = None
+
+    tts_cache_hits = 0
+    tts_cache_misses = 0
+    if external_audio_path is None:
+        tts_cache_hits = sum(1 for v in wav_map.values() if v.get("cache_hit") is True)
+        tts_cache_misses = sum(1 for v in wav_map.values() if v.get("cache_hit") is False)
+
     manifest: dict[str, Any] = {
         "topic": topic or script_md.stem,
         "sample_rate": sr,
         "duration_sec": round(len(full_audio) / sr, 3),
+        "overrides_applied": overrides_applied,
         "audio_qa_report": {
             "total_chunks": len(items),
             "anomaly_count": len(qa_anomalies),
             "anomalies": qa_anomalies,
+            "tts_cache_hits": tts_cache_hits,
+            "tts_cache_misses": tts_cache_misses,
         },
         "sentences": manifest_sentences,
     }
@@ -1342,4 +1694,10 @@ def produce_commentary_audio(
         "tts_chunks": len(items),
         "subtitle_clauses": sub_stats["new_count"],
         "whisper_align_stats": manifest.get("whisper_align_stats"),
+        "high_risk_count": len(high_risk_items),
+        "review_reel_wav": review_reel_info.get("reel_wav") if review_reel_info else None,
+        "review_reel_json": review_reel_info.get("reel_json") if review_reel_info else None,
+        "overrides_applied": overrides_applied,
+        "tts_cache_hits": tts_cache_hits,
+        "tts_cache_misses": tts_cache_misses,
     }

@@ -79,7 +79,7 @@ description: >
    - **一手原件**（公文/法规/论文/财报）→ `editorial_html` / Remotion `DocScrollHighlight`；
    - **精确数据/账本/时间轴/流向** → HTML/SVG 2x 减法图卡 + Remotion 积木（`ProgressiveLedger` / `TimelineProgression` / `FlowDiagram`）；
    - **硬件/工程剖面、医疗/生物结构、地图、概念隐喻** → 调用 `.agents/skills/research-visuals/SKILL.md`（优先使用无字 RGBA 透明底 `cutout` 接入 `CutoutAnnotated`，或多层 SVG 接入 `LayeredSvgScene`）；
-   - **Citeline 专属覆盖规则**：画布统一适配 `brand_purple` `#2D2938` 暗底（不再套官方默认白底）；AI 示意类资产强制无文字纯图形、标注 **「示意图」** / **「分层示意图」**，绝不冒充实景证据，所有数字与中文标注统一由 HTML/Remotion 外围细引线叠加。
+   - **Citeline 专属覆盖规则**：画布统一适配午夜靛紫 `#16182C` + `48px` `#1E213B` 网格暗底（不再套官方默认白底）；AI 示意类资产强制无文字纯图形、标注 **「示意图」** / **「分层示意图」**，绝不冒充实景证据，所有数字与中文标注统一由 HTML/Remotion 外围细引线叠加。
 3. **步骤三（单核起草 + 文章级直达 URL）**：起草 `script_final.md`，关键数字与法条带连续角标（`[1]`、`[2]`…），`verified_facts.json` 与文末参考文献必须提供文章级直达 URL（严禁域名首页）。
 4. **步骤四（`fact_gate` + 非破坏性去 AI 味 + 人工润色门）**：
    - 运行 `.venv\Scripts\python.exe -m citeline.research.fact_gate --script <script_final.md> --facts <verified_facts.json>`，要求 `fail_count == 0`；
@@ -94,13 +94,15 @@ description: >
 ## 5. 视觉分镜、真图版权红绿灯与量化门禁
 
 ### 5.1 演播室基线与声明式图卡
-- **视觉基线**：4 档沉稳紫灰 48px 网格（`#7f7499` / `#6d6287`）；角标放左上角、**右上角 100% 留白避让 B 站水印**；底部真实时间轴进度条；左小夏 / 右沈清圆框常驻（严肃 Q 版头像），名牌极简只写 `小夏` / `沈清`。
+- **视觉宪法（SSOT）**：全部分镜规划、原件实拍、信息图设计、声画同步与反模板疲劳细则唯一收口至 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——先定内容类型（公文法条 / 新闻实拍 / Big Number / 结构拆解 / 因果机制 / 历史演进），再选呈现手法；**严禁让写死模板绑架表达**。
+- **双人头像与全屏原则**：沈清 × 小夏圆框头像仅在开场破题、双人交锋、小夏反问与结语收束等对话短镜保留；公文、新闻原件、数据图表与机制图默认 **`stage_mode: fullbleed` 全屏隐去头像**（底部预留 `168px` 给字幕与章节进度条）。
 - **锚点驱动分镜**：定稿中用独占行注释 `<!-- CHAPTER: ... -->` 与 `<!-- CARD: card_id [focus=true|false] -->` 标切点（须在 `commentary approve` 签锁前写入）；在 `cards_spec.yaml` 定义图卡后跑 `citeline commentary build-assets --episode-dir <dir>`。
-- **双规格画布与克制动效**：常规卡 `1920×1080` 贴合居中 `1260×708`；密集数据/机制图 Focus Mode 平滑放大至 `1560×796`（**原生 1:1 像素绘制，严禁拉扁**），头像缩至左下/右下角；保留 Focus 缩放、柱图生长、轻上浮切卡、发言态切换 4 种克制动效。
-- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md)——默认锁定 `brand_purple` 沉稳紫灰演播室色系（预留多主题拓展）；执行 **「预演 `1080p30` → 终版 `1080p60`」**（`renderer.py` 已原生支持可选 `fps: 60` 与全屏 `motion_clip` 槽位）、去冗余原则（画面不是字幕）、纯干声友好（禁用慢推图表）；优先使用 `doc_scroll_highlight`、`progressive_ledger`、`timeline_progression`、`flow_diagram` 四大连续插值积木（受版本管理的独立工坊位于 `motion_studio/`，零额外 LLM 额度）。
+- **词级动态划线与反模板疲劳**：原件实拍输出无高亮干净底图 PNG + `.hl.json`（`schema_version: 2`）坐标，`renderer.py` 按 `vo_manifest.json` 词级时间戳实时扫出荧光黄+朱红下划线（严禁提前 > 1.5s 静态剧透）；**同集内任意固定 Remotion 骨架（如 `ProgressiveLedger`、`FlowDiagram`）限用 1 次**，机制/多维对比优先按当期论证定制专属 `html_svg`；默认配色统一为**午夜靛紫 `#16182C` + `48px` `#1E213B` 网格 + 冷白原件 `#F6F7F9`**（零顶部杂色横条、零光斑光晕、零圆角 SaaS 卡片/胶囊进度条/`01-03` 装饰序号），严格遵守四段垂直安全区（来源小字 `y=858px`）。
+- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md) 与 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——执行 **「预演 `1080p30` → 终版 `1080p60`」**、去冗余原则（画面不是字幕）、纯干声友好；`DocScrollHighlight`、`ProgressiveLedger`、`FlowDiagram`（可选备选）均须严格受词级时间戳驱动且无残文、无悬空箭头。
 
 ### 5.2 去播客化节奏与真图索引红绿灯
-- **切卡节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡），多要点总表拆为递进式多卡，单卡只留 1 个核心数字 / 红线原句 / 结构图；纯文字 PPT 卡（`dark_chapter` / `two_col_contrast`）占比 **≤30%**，常规自制卡 `≤35` 字、零套娃。
+- **去播客化节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡）。**彻底弃用 `two_col_contrast`（`VS` 模板卡）作为常规卡**——凡口播引用公文、统计公报、新闻报道或民间原话，**必须直接展示保留真实网页报头/版式上下文的原件截图（`webpage_evidence`）**，通过压暗周边 + 红框/荧光高亮锁定当前句；只有“截图说不清”的机制/走势/结构才按内容现场设计 **单期自由 `html_svg` 信息图**、精确数据柱图或 Remotion 动态组件。
+- **声画严密咬合**：数据图与动效**严禁挂在副播 2–6 秒过渡问句上**，必须绑定到主讲实际报出对应数据/机制的段落；优先采用**音频先行**流程（先跑 `vo_manifest.json` 拿到真实镜头时长，再按真实时长生成 Remotion `durationInFrames`），杜绝演到一半硬切或超长定格。
 - **真图版权红绿灯**：
   - 🟢 **绿灯（优先）**：政府公文/处罚书/招采原件截图；新闻标题+关键段落/表格截图（标出处）；官方发布会定格图（标出处）；Unsplash / Pexels / Wikimedia 无版权实景底图 + 自绘图表。
   - 🟡 **黄灯（少量）**：无商业图库署名的独家现场图，仅在评述该事件时展示 10–20 秒并标来源，**禁用于封面**。
@@ -109,4 +111,4 @@ description: >
 ### 5.3 量化体检与交付验收
 - **门禁 3（`visual_gate.py`，0 FAIL）**：边缘 0 裁切、密集图有效占比 `≥75%`、WCAG 对比度 `≥7.0:1`、有效字高 `≥30–36px`。
 - **音频与交付交接单**：默认加载 `config/tts_pronunciation.yaml`，输出 `audio_audit.json`、`loudness_audit`（`-16.0 LUFS`）、`render_audit.json`、`handoff/02_video_review.md` 与 `publish_pack/publish_ready.md`。
-- **门禁 4（网页端切片验货 + 静音测试）**：默认不用 `read_file` 直读 `.mp4`；先裁 1–2 段核心切片，提示用户上传至网页端多模态模型并附上详细审片提示词（覆盖：精确时间戳 `MM:SS`、画面文字/排版/溢出/裁切、右上角水印留白、动效连续性与硬跳、音画对位、疑似错音/多音字、**静音测试：关声看懂 70%+ 脉络**，以及修改优先级），回传结果确认无瑕后再全量 `h264_nvenc` 渲染。
+- **门禁 4（视觉原件核验 + 网页端切片验货）**：遵循 **「一手证据流与按需自由展现原则」**（对标《睡前消息》文献流与 Vox/Johnny Harris 原件聚焦手法，**已废除“静音关声看懂 70%”的旧规则**——口播讲逻辑，画面只放当前提到的真实原件或必要信息图，严禁为无声可读把口播改写成 bullet PPT）。默认不用 `read_file` 直读 `.mp4`；先裁 1–2 段核心切片，提示用户上传至网页端多模态模型并附上审片提示词（覆盖：精确时间戳 `MM:SS`、真实原件高亮是否清晰、排版/溢出/裁切、右上角水印留白、动效连续性与声画对位、疑似错音/多音字，以及修改优先级），回传结果确认无瑕后再全量 `h264_nvenc` 渲染。

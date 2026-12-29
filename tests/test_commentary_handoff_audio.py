@@ -77,7 +77,7 @@ def test_commentary_script_handoff_header_budget_and_round_tracking(tmp_path: Pa
     txt1 = p1.read_text(encoding="utf-8")
     header = txt1.split("\n---\n", 1)[0]
     assert len(header) <= 600
-    assert "大维85%/小夏15%" in header
+    assert "沈清85%/小夏15%" in header
     assert "罚没" in txt1
     assert "F01" in txt1
     assert "财政部公告" in txt1

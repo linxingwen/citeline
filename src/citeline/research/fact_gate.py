@@ -89,7 +89,7 @@ QUOTE_RE = re.compile(r"“([^”]+)”")
 
 # Spoken-clarity STYLE WARN helpers (non-blocking, low false positive)
 _REFERENCES_HEADING_RE = re.compile(r"^\s*#{1,6}\s*(?:参考(?:文献|资料|来源)|References)\b", re.IGNORECASE)
-_SPEAKER_PREFIX_RE = re.compile(r"^\s*\*{0,2}(?:大维|小夏)\*{0,2}[：:]\s*")
+_SPEAKER_PREFIX_RE = re.compile(r"^\s*\*{0,2}(?:沈清|大维|小夏)\*{0,2}[：:]\s*")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _CITATION_TAG_RE = re.compile(r"\[\d+\]")
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？；：、…\n,.;:!?—]+")
@@ -99,6 +99,7 @@ _DATE_OR_ORDINAL_UNITS: frozenset[str] = frozenset({"年", "月", "日", "号令
 _WRITTEN_ATTRIBUTION_RE = re.compile(
     r"(?:根据|数据显示|报告指出|报告显示|统计显示|资料显示|研究表明)"
 )
+_LONG_LEFT_MODIFIER_RE = re.compile(r"[^，。！？；：\n]{2,}的[^，。！？；：\n]{2,}的[^，。！？；：\n]{2,}的")
 
 SPOKEN_MAX_UNPUNCTUATED_CLAUSE_CHARS = 38
 SPOKEN_MAX_NUMBERS_PER_SENTENCE = 3
@@ -232,6 +233,7 @@ class GateReport:
     checked_numbers: int = 0
     checked_assertions: int = 0
     issues: list[GateIssue] = field(default_factory=list)
+    style_metrics: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -241,6 +243,7 @@ class GateReport:
             "checked_assertions": self.checked_assertions,
             "fail_count": sum(1 for i in self.issues if i.severity == "FAIL"),
             "warn_count": sum(1 for i in self.issues if i.severity == "WARN"),
+            "style_metrics": self.style_metrics,
             "issues": [
                 {
                     "severity": i.severity,
@@ -251,6 +254,110 @@ class GateReport:
                 for i in self.issues
             ],
         }
+
+
+def compute_style_metrics(script_text: str, *, ai_cliche_count: int = 0, style_warn_count: int = 0) -> dict[str, Any]:
+    """Compute quantitative spoken-style and De-AI metrics for a commentary script."""
+    spoken_lines = _iter_spoken_lines(script_text)
+    total_chars = 0
+    clause_lens: list[int] = []
+    sent_lens: list[int] = []
+    written_attr_count = 0
+    metric_count = 0
+    long_left_mod_count = 0
+
+    for _, ln in spoken_lines:
+        non_quote = QUOTE_RE.sub("", ln)
+        total_chars += len(re.sub(r"\s+", "", ln))
+        written_attr_count += len(_WRITTEN_ATTRIBUTION_RE.findall(non_quote))
+        long_left_mod_count += len(_LONG_LEFT_MODIFIER_RE.findall(non_quote))
+        for seg in _CLAUSE_SPLIT_RE.split(non_quote):
+            c = re.sub(r"\s+", "", seg)
+            if len(c) >= 2:
+                clause_lens.append(len(c))
+        for sent in _SENTENCE_SPLIT_RE.split(ln):
+            s_clean = re.sub(r"\s+", "", sent)
+            if len(s_clean) >= 4:
+                sent_lens.append(len(s_clean))
+            metric_count += sum(
+                1 for m in NUMBER_WITH_UNIT_RE.finditer(sent) if m.group(2) not in _DATE_OR_ORDINAL_UNITS
+            )
+
+    k_chars = max(0.001, total_chars / 1000.0)
+    avg_clause = round(sum(clause_lens) / len(clause_lens), 2) if clause_lens else 0.0
+    if clause_lens:
+        s_clauses = sorted(clause_lens)
+        p90_idx = min(len(s_clauses) - 1, int(round(0.9 * (len(s_clauses) - 1))))
+        p90_clause = float(s_clauses[p90_idx])
+    else:
+        p90_clause = 0.0
+
+    if len(sent_lens) >= 2:
+        mean_s = sum(sent_lens) / len(sent_lens)
+        var_s = sum((x - mean_s) ** 2 for x in sent_lens) / len(sent_lens)
+        cv_s = round((var_s ** 0.5) / max(1e-6, mean_s), 3)
+        avg_sent = round(mean_s, 2)
+    else:
+        cv_s = 0.0
+        avg_sent = round(sent_lens[0], 2) if sent_lens else 0.0
+
+    return {
+        "total_spoken_chars": total_chars,
+        "sentence_count": len(sent_lens),
+        "avg_sentence_len": avg_sent,
+        "sentence_len_cv": cv_s,
+        "clause_count": len(clause_lens),
+        "avg_clause_len": avg_clause,
+        "p90_clause_len": p90_clause,
+        "written_attribution_per_1k": round(written_attr_count / k_chars, 2),
+        "metrics_per_1k": round(metric_count / k_chars, 2),
+        "long_left_modifier_count": long_left_mod_count,
+        "long_left_modifier_per_1k": round(long_left_mod_count / k_chars, 2),
+        "ai_cliche_count": ai_cliche_count,
+        "style_warn_count": style_warn_count,
+    }
+
+
+def compute_corpus_style_baseline(corpus_dir: Path, max_files: int = 144) -> dict[str, Any]:
+    """Measure average spoken-style baseline metrics across reference transcripts (e.g. Bedtime News)."""
+    cdir = Path(corpus_dir)
+    if not cdir.is_dir():
+        return {"files_analyzed": 0}
+    files = sorted(cdir.glob("*.txt"))[:max_files]
+    if not files:
+        files = sorted(cdir.glob("*.md"))[:max_files]
+    per_doc: list[dict[str, Any]] = []
+    for fp in files:
+        try:
+            txt = fp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        m = compute_style_metrics(txt)
+        if m["total_spoken_chars"] < 500:
+            continue
+        cliche_hits = sum(len(pat.findall(txt)) for _, pat in AI_CLICHE_PATTERNS)
+        m["ai_cliche_per_1k"] = round(cliche_hits / max(0.001, m["total_spoken_chars"] / 1000.0), 2)
+        per_doc.append(m)
+    if not per_doc:
+        return {"files_analyzed": 0}
+
+    keys = (
+        "avg_sentence_len",
+        "sentence_len_cv",
+        "avg_clause_len",
+        "p90_clause_len",
+        "written_attribution_per_1k",
+        "metrics_per_1k",
+        "long_left_modifier_per_1k",
+        "ai_cliche_per_1k",
+    )
+    avg_out = {k: round(sum(d[k] for d in per_doc) / len(per_doc), 2) for k in keys}
+    return {
+        "corpus_dir": str(cdir),
+        "files_analyzed": len(per_doc),
+        "avg_spoken_chars": round(sum(d["total_spoken_chars"] for d in per_doc) / len(per_doc), 0),
+        **avg_out,
+    }
 
 
 def run_fact_gate(
@@ -465,14 +572,14 @@ def run_fact_gate(
                 )
             )
 
-    # 5c. Mechanical co-host name-calling check (e.g. calling '大维，' in >= 4 separate turns)
-    dawei_calls = re.findall(r"大维[，,]", body_text)
-    if len(dawei_calls) >= 4:
+    # 5c. Mechanical co-host name-calling check (e.g. calling '沈清，' or '大维，' in >= 4 separate turns)
+    host_calls = re.findall(r"(?:沈清|大维)[，,]", body_text)
+    if len(host_calls) >= 4:
         issues.append(
             GateIssue(
                 "WARN",
                 "STYLE",
-                f"副播机械呼唤主讲 `大维，` 达 {len(dawei_calls)} 次（建议全期 ≤ 2 次，其余回合自然接话）",
+                f"副播机械呼唤主讲 `沈清/大维，` 达 {len(host_calls)} 次（建议全期 ≤ 2 次，其余回合自然接话）",
             )
         )
 
@@ -489,7 +596,7 @@ def run_fact_gate(
         )
 
     # 5e. Non-opening co-host turn turning into a long data-reciting wall (> 180 chars)
-    cohost_turns = re.findall(r"\*\*小夏\*\*：(.*?)(?=\n\*\*(?:大维|小夏)\*\*：|\n---|\Z)", body_text, re.S)
+    cohost_turns = re.findall(r"\*\*小夏\*\*：(.*?)(?=\n\*\*(?:沈清|大维|小夏)\*\*：|\n---|\Z)", body_text, re.S)
     for idx, turn_body in enumerate(cohost_turns[1:], start=2):
         clean_len = len(re.sub(r"\[\d+\]|\s+", "", turn_body))
         if clean_len > 180:
@@ -497,7 +604,7 @@ def run_fact_gate(
                 GateIssue(
                     "WARN",
                     "STYLE",
-                    f"小夏第 {idx} 次出场长达 {clean_len} 字（中段追问建议 ≤ 180 字短打，大段统计数据交由大维算账展开）",
+                    f"小夏第 {idx} 次出场长达 {clean_len} 字（中段追问建议 ≤ 180 字短打，大段统计数据交由主讲算账展开）",
                     turn_body.strip()[:48].replace("\n", " "),
                 )
             )
@@ -637,12 +744,20 @@ def run_fact_gate(
                 )
 
     passed = all(i.severity != "FAIL" for i in issues)
+    ai_cliche_count = sum(1 for i in issues if i.category == "STYLE" and "AI 机械腔" in i.message)
+    style_warn_count = sum(1 for i in issues if i.category == "STYLE")
+    style_metrics = compute_style_metrics(
+        script_text,
+        ai_cliche_count=ai_cliche_count,
+        style_warn_count=style_warn_count,
+    )
     return GateReport(
         passed=passed,
         checked_quotes=checked_quotes,
         checked_numbers=checked_numbers,
         checked_assertions=len(assertions),
         issues=issues,
+        style_metrics=style_metrics,
     )
 
 
