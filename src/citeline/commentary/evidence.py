@@ -633,7 +633,41 @@ def capture_webpage_context_card(
                     raise ValueError(f"dirty_page_title: {title_found}")
                 ok_ctx = bool(res.get("ok"))
                 if ok_ctx:
-                    page.wait_for_timeout(120)
+                    page.wait_for_timeout(180)
+                    try:
+                        # Re-measure highlight rects after webfonts finish loading so highlight never shifts vertically
+                        re_rects = page.evaluate(
+                            """async () => {
+                              try { await document.fonts.ready; } catch (_) {}
+                              const hlSpan = document.getElementById('__citeline_hl_target');
+                              if (!hlSpan) return null;
+                              const range = document.createRange();
+                              range.selectNodeContents(hlSpan);
+                              const rawRects = Array.from(range.getClientRects());
+                              const merged = [];
+                              for (const r of rawRects) {
+                                if (r.width < 2 || r.height < 6) continue;
+                                const obj = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+                                const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+                                if (prev && Math.abs(prev.y - obj.y) < 12) {
+                                  const x1 = Math.max(prev.x + prev.w, obj.x + obj.w);
+                                  const y1 = Math.max(prev.y + prev.h, obj.y + obj.h);
+                                  prev.x = Math.min(prev.x, obj.x);
+                                  prev.y = Math.min(prev.y, obj.y);
+                                  prev.w = x1 - prev.x;
+                                  prev.h = y1 - prev.y;
+                                } else {
+                                  merged.push(obj);
+                                }
+                              }
+                              return merged;
+                            }"""
+                        )
+                        if isinstance(re_rects, list) and re_rects:
+                            res["rects"] = re_rects
+                            res["minRectHeight"] = min(int(r["h"]) for r in re_rects)
+                    except Exception:
+                        pass
                     rects = list(res.get("rects") or [])
                     if emit_highlight_meta and dynamic_highlight:
                         hl_meta = {
