@@ -312,6 +312,11 @@ def test_cli_export_import_and_render_overrides_flag(tmp_path: Path) -> None:
     assert otio_file.is_file()
 
     out_ov = tmp_path / "cli_overrides.json"
+    out_ov.write_text(
+        json.dumps({"schema_version": 1, "sentences": {"S002": {"pron": "定制读音", "pause_after_sec": 0.5}}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    # In-place update using --overrides (without --out) must preserve existing sentences overrides
     rc = main(
         [
             "commentary",
@@ -320,12 +325,38 @@ def test_cli_export_import_and_render_overrides_flag(tmp_path: Path) -> None:
             str(otio_file),
             "--episode-dir",
             str(ep),
-            "--out",
+            "--overrides",
             str(out_ov),
         ]
     )
     assert rc == 0
     assert out_ov.is_file()
+    merged = json.loads(out_ov.read_text(encoding="utf-8"))
+    assert merged["sentences"]["S002"]["pron"] == "定制读音"
+    assert merged["sentences"]["S002"]["pause_after_sec"] == 0.5
+
+    # Default ep/overrides.json without --out or --overrides must also preserve existing sentences
+    ep_ov = ep / "overrides.json"
+    ep_ov.write_text(
+        json.dumps({"schema_version": 1, "sentences": {"S003": {"pause_after_sec": 0.3}}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    rc = main(["commentary", "import-otio", "--otio", str(otio_file), "--episode-dir", str(ep)])
+    assert rc == 0
+    merged_ep = json.loads(ep_ov.read_text(encoding="utf-8"))
+    assert merged_ep["sentences"]["S003"]["pause_after_sec"] == 0.3
+
+    # Verify delta_start_sec falls back to metadata orig_start_sec when manifest is absent
+    sb_only_dir = tmp_path / "sb_only"
+    sb_only_dir.mkdir(parents=True, exist_ok=True)
+    sb_only_path = sb_only_dir / "storyboard.json"
+    sb_only_path.write_text((ep / "storyboard.json").read_text(encoding="utf-8"), encoding="utf-8")
+    ov_no_manifest = import_otio_overrides(
+        otio_path=otio_file,
+        episode_dir=sb_only_dir,
+        storyboard_path=sb_only_path,
+    )
+    assert ov_no_manifest["shots"]["shot_02"]["delta_start_sec"] == pytest.approx(0.0, abs=0.05)
 
     def _fake_render(**kwargs):
         return tmp_path / "fake.mp4"

@@ -1086,7 +1086,7 @@ def import_otio_overrides(
                 sh = matched["shot"]
                 seen_shot_ids.add(sid)
                 base_start = float(matched.get("start_sec", 0.0))
-                if not baseline_spans and isinstance(c_meta, dict) and c_meta.get("orig_start_sec") is not None:
+                if not manifest and isinstance(c_meta, dict) and c_meta.get("orig_start_sec") is not None:
                     base_start = float(c_meta["orig_start_sec"])
 
                 entry: dict[str, Any] = {

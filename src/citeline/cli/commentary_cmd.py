@@ -262,13 +262,18 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             out_ov = args.out or getattr(args, "overrides", None)
             if out_ov is None and args.episode_dir is not None:
                 out_ov = args.episode_dir / "overrides.json"
+            base_ov = getattr(args, "overrides", None)
+            if base_ov is None and out_ov is not None and Path(out_ov).is_file():
+                base_ov = Path(out_ov)
+            elif base_ov is not None and not Path(base_ov).is_file():
+                base_ov = None
             overrides = import_otio_overrides(
                 otio_path=Path(otio_in),
                 out_overrides_path=out_ov,
                 episode_dir=args.episode_dir,
                 storyboard_path=args.storyboard,
                 manifest_path=args.manifest,
-                base_overrides_path=getattr(args, "overrides", None) if args.out else None,
+                base_overrides_path=base_ov,
             )
             print(
                 json.dumps(
