@@ -34,6 +34,8 @@ replacements:
   "角色": "决色"
   "罚没": "罚莫"
   "莒县": "举县"
+  "行，": "形，"
+  "行！": "形！"
 
 # 现代神经 TTS 原生拼音标注覆盖表（供 IndexTTS-2.5 等支持 <字|PINYIN> 的引擎使用，绝不写入错别字谐音）
 pinyin_overrides:
@@ -79,6 +81,12 @@ pinyin_overrides:
   "行长":
     target: "行"
     pinyin: "HANG2"
+  "行，":
+    target: "行"
+    pinyin: "XING2"
+  "行！":
+    target: "行"
+    pinyin: "XING2"
   "两重两新":
     target: "重"
     pinyin: "ZHONG4"

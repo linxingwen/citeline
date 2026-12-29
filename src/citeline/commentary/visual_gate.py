@@ -502,6 +502,10 @@ def audit_storyboard_transitions(
                 }
             )
 
+    if manifest:
+        fails.extend(check_visual_sync_spoilers(storyboard, manifest))
+        fails.extend(check_dirty_evidence_titles(ep / "cards"))
+
     return {
         "passed": len(fails) == 0,
         "shot_count": len(sorted_shots),
@@ -519,26 +523,64 @@ def run_visual_gate(
     charts_dir: Path | None = None,
     report_path: Path | None = None,
     storyboard_items: list[dict[str, Any]] | None = None,
+    *,
+    storyboard: dict[str, Any] | None = None,
+    episode_dir: Path | None = None,
+    cards_spec: dict[str, Any] | None = None,
+    vo_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     targets: list[tuple[Path, bool]] = []
-    if cards_dir and cards_dir.is_dir():
-        for p in sorted(cards_dir.glob("*.png")):
-            if not p.name.startswith("_"):
-                targets.append((p, False))
-    if charts_dir and charts_dir.is_dir():
-        for p in sorted(charts_dir.glob("*.png")):
-            if not p.name.startswith("_"):
-                targets.append((p, True))
+    if storyboard is not None and episode_dir is not None:
+        ep = Path(episode_dir)
+        seen_paths: set[Path] = set()
+        for sh in storyboard.get("shots") or []:
+            raw_asset = str(sh.get("asset") or "").strip()
+            if not raw_asset:
+                continue
+            ap = Path(raw_asset) if Path(raw_asset).is_absolute() else (ep / raw_asset)
+            if ap.suffix.lower() == ".png" and ap.is_file() and ap.resolve() not in seen_paths:
+                seen_paths.add(ap.resolve())
+                is_dense = (ap.parent.name.lower() == "charts") or ap.name.startswith("chart")
+                targets.append((ap, is_dense))
+    else:
+        if cards_dir and cards_dir.is_dir():
+            for p in sorted(cards_dir.glob("*.png")):
+                if not p.name.startswith("_"):
+                    targets.append((p, False))
+        if charts_dir and charts_dir.is_dir():
+            for p in sorted(charts_dir.glob("*.png")):
+                if not p.name.startswith("_"):
+                    targets.append((p, True))
 
     results = [audit_card(p, is_dense_chart=is_dense) for p, is_dense in targets]
     fails = [r for r in results if not r["passed"]]
     warned = [r for r in results if r.get("warnings")]
     dense_rows = [r for r in results if r["type"] == "dense_chart"]
+
+    gate_issues: list[str] = []
+    eff_cards_dir = cards_dir or ((Path(episode_dir) / "cards") if episode_dir is not None else None)
+    if eff_cards_dir and eff_cards_dir.is_dir():
+        gate_issues.extend(check_dirty_evidence_titles(eff_cards_dir))
+        gate_issues.extend(check_highlight_readability(eff_cards_dir, min_height_px=32))
+    if storyboard is not None and vo_manifest is not None:
+        gate_issues.extend(check_visual_sync_spoilers(storyboard, vo_manifest, cards_spec=cards_spec))
+    if cards_spec is not None:
+        gate_issues.extend(check_template_repetition(cards_spec))
+        if storyboard is not None and vo_manifest is not None:
+            gate_issues.extend(check_entity_consistency(storyboard, cards_spec, vo_manifest))
+        if episode_dir is not None:
+            gate_issues.extend(check_webpage_evidence_hl_coverage(cards_spec, episode_dir, storyboard=storyboard))
+
+    total_fail_count = len(fails) + len(gate_issues)
     report: dict[str, Any] = {
         "total_cards": len(results),
         "passed_count": len(results) - len(fails),
-        "fail_count": len(fails),
+        "fail_count": total_fail_count,
+        "card_fail_count": len(fails),
+        "gate_issue_count": len(gate_issues),
+        "gate_issues": gate_issues,
         "warning_count": len(warned),
+        "scoped_to_storyboard": bool(storyboard is not None and episode_dir is not None),
         "avg_dense_chart_occupancy_pct": round(
             sum(r["occupancy_pct"] for r in dense_rows) / max(1, len(dense_rows)), 1
         ),
@@ -608,33 +650,107 @@ def check_highlight_readability(cards_dir: Path, *, min_height_px: int = 32) -> 
     return issues
 
 
+def check_webpage_evidence_hl_coverage(
+    cards_spec: dict[str, Any],
+    episode_dir: Path,
+    *,
+    storyboard: dict[str, Any] | None = None,
+    min_schema_version: int = 2,
+) -> list[str]:
+    """Fail if any referenced `webpage_evidence` card lacks a current `.hl.json` sidecar."""
+    ep = Path(episode_dir)
+    used_assets: set[str] | None = None
+    if storyboard is not None:
+        used_assets = {
+            str(sh.get("asset") or "").replace("\\", "/")
+            for sh in storyboard.get("shots") or []
+            if sh.get("asset")
+        }
+    issues: list[str] = []
+    for entry in cards_spec.get("cards") or []:
+        if not isinstance(entry, dict) or str(entry.get("type") or "").lower() != "webpage_evidence":
+            continue
+        rel = str(entry.get("out") or f"cards/{entry.get('id')}.png").replace("\\", "/")
+        if used_assets is not None and rel not in used_assets:
+            continue
+        hl_p = (ep / rel).with_suffix(".hl.json")
+        if not hl_p.is_file():
+            issues.append(f"missing_hl_meta={rel} (stale legacy card)")
+            continue
+        try:
+            meta = json.loads(hl_p.read_text(encoding="utf-8"))
+        except Exception:
+            issues.append(f"invalid_hl_meta={rel}")
+            continue
+        if int(meta.get("schema_version") or 1) < min_schema_version:
+            issues.append(
+                f"stale_hl_schema={rel} (v{meta.get('schema_version', 1)} < v{min_schema_version})"
+            )
+    return issues
+
+
 def check_visual_sync_spoilers(
     storyboard: dict[str, Any],
     vo_manifest: dict[str, Any] | None,
     *,
     max_lead_sec: float = 1.5,
+    cards_spec: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Fail if a dynamic highlight triggers > max_lead_sec before its spoken keyword."""
+    """Fail if a dynamic highlight or motion_clip node/row triggers > max_lead_sec before its spoken keyword."""
     if not vo_manifest:
         return []
-    from citeline.commentary.spec_builder import resolve_keyword_time_sec
+    from citeline.commentary.spec_builder import _shot_time_bounds, resolve_keyword_time_sec
 
     issues: list[str] = []
     for idx, sh in enumerate(storyboard.get("shots") or []):
         hl_sec = sh.get("highlight_start_sec")
         kw = sh.get("highlight_trigger")
-        if hl_sec is None or not kw:
-            continue
-        fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
-        t_kw = resolve_keyword_time_sec(vo_manifest, fs, ts, str(kw))
-        if t_kw is None:
-            continue
-        lead = t_kw - float(hl_sec)
-        if lead > max_lead_sec:
-            issues.append(
-                f"visual_spoiler_early=shot[{idx}]({fs}..{ts}) kw='{kw}' "
-                f"hl={float(hl_sec):.2f}s vs spoken={t_kw:.2f}s (lead={lead:.2f}s > {max_lead_sec:.1f}s)"
-            )
+        if hl_sec is not None and kw:
+            fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
+            t_kw = resolve_keyword_time_sec(vo_manifest, fs, ts, str(kw))
+            if t_kw is not None:
+                lead = t_kw - float(hl_sec)
+                if lead > max_lead_sec:
+                    issues.append(
+                        f"visual_spoiler_early=shot[{idx}]({fs}..{ts}) kw='{kw}' "
+                        f"hl={float(hl_sec):.2f}s vs spoken={t_kw:.2f}s (lead={lead:.2f}s > {max_lead_sec:.1f}s)"
+                    )
+
+    if cards_spec is not None:
+        clip_map: dict[str, dict[str, Any]] = {}
+        for entry in cards_spec.get("cards") or []:
+            if isinstance(entry, dict) and str(entry.get("type") or "").lower() == "motion_clip":
+                src = str(entry.get("src") or entry.get("motion_clip") or f"motion/{entry.get('id')}.mp4").replace("\\", "/")
+                clip_map[src] = entry
+        for idx, sh in enumerate(storyboard.get("shots") or []):
+            mc = str(sh.get("motion_clip") or "").replace("\\", "/")
+            card = clip_map.get(mc)
+            if not card:
+                continue
+            fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
+            bounds = _shot_time_bounds(vo_manifest, fs, ts)
+            if bounds is None:
+                continue
+            shot_a = bounds[0]
+            props = card.get("props") or {}
+            fps = int(props.get("fps") or 30)
+            for list_key in ("rows", "nodes", "boxes"):
+                for item in props.get(list_key) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    ikw = item.get("trigger_keyword")
+                    if not ikw:
+                        continue
+                    t_kw = resolve_keyword_time_sec(vo_manifest, fs, ts, str(ikw))
+                    if t_kw is None:
+                        continue
+                    t_enter = shot_a + float(item.get("enterFrame", 0)) / max(1, fps)
+                    lead = t_kw - t_enter
+                    if lead > max_lead_sec:
+                        issues.append(
+                            f"motion_spoiler_early=shot[{idx}]({fs}..{ts}) {list_key} kw='{ikw}' "
+                            f"enter={t_enter:.2f}s vs spoken={t_kw:.2f}s (lead={lead:.2f}s > {max_lead_sec:.1f}s)"
+                        )
     return issues
 
 

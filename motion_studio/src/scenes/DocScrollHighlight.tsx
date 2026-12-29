@@ -208,29 +208,18 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
                 {targetPrefix}{" "}
                 <span
                   style={{
-                    position: "relative",
-                    display: "inline",
                     fontWeight: 700,
-                    padding: "2px 6px",
-                    borderRadius: 4,
+                    padding: "2px 4px",
+                    borderRadius: 2,
+                    backgroundImage:
+                      "linear-gradient(to bottom, rgba(245,196,81,0.56) 0%, rgba(245,196,81,0.56) 88%, #C8322B 88%, #C8322B 100%)",
+                    backgroundRepeat: "no-repeat",
+                    backgroundSize: `${(hlScaleX * 100).toFixed(1)}% 100%`,
+                    boxDecorationBreak: "clone",
+                    WebkitBoxDecorationBreak: "clone",
                   }}
                 >
-                  {/* Animated marker highlight tightly bound to the exact text span */}
-                  <span
-                    style={{
-                      position: "absolute",
-                      inset: 0,
-                      backgroundColor: theme.highlight,
-                      borderBottom: `4px solid ${theme.accent}`,
-                      borderRadius: 4,
-                      transformOrigin: "left center",
-                      transform: `scaleX(${hlScaleX})`,
-                      zIndex: 0,
-                    }}
-                  />
-                  <span style={{ position: "relative", zIndex: 1 }}>
-                    {highlightText}
-                  </span>
+                  {highlightText}
                 </span>{" "}
                 {targetSuffix}
               </p>

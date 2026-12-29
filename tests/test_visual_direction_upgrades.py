@@ -223,3 +223,83 @@ def test_visual_gate_five_new_hard_checks(tmp_path: Path) -> None:
     }
     assert any("template_layout_repetition" in x for x in check_template_repetition(spec))
     assert any("source_geo_mismatch" in x for x in check_entity_consistency(sb, spec, vo))
+
+
+def test_run_visual_gate_wired_and_scoped_to_storyboard(tmp_path: Path) -> None:
+    from citeline.commentary.visual_gate import run_visual_gate
+
+    ep = tmp_path / "ep"
+    (ep / "cards").mkdir(parents=True)
+    # Used card: clean 1920x1080 dark editorial card with high-contrast text block
+    used = Image.new("RGB", (1920, 1080), (22, 24, 44))
+    from PIL import ImageDraw
+    ImageDraw.Draw(used).rectangle([160, 120, 1760, 820], fill=(246, 247, 249))
+    used.save(ep / "cards" / "web_ok.png")
+    (ep / "cards" / "web_ok.hl.json").write_text(
+        json.dumps({"schema_version": 2, "title": "教育部通知", "rects": [{"x": 200, "y": 400, "w": 500, "h": 42}]}),
+        encoding="utf-8",
+    )
+    # Unused stale waste card in same directory — must NOT inflate denominator when storyboard is supplied
+    Image.new("RGB", (100, 100), (0, 0, 0)).save(ep / "cards" / "waste_old.png")
+
+    sb = {
+        "shots": [
+            {
+                "from_s": 1,
+                "to_s": 1,
+                "asset": "cards/web_ok.png",
+                "highlight_trigger": "通知",
+                "highlight_start_sec": 0.1,
+            }
+        ]
+    }
+    vo = {"sentences": [{"tts_group": "S001", "a": 0.0, "b": 10.0, "text": "关于发布这个通知的内容。"}]}
+    spec = {
+        "cards": [
+            {"id": "web_ok", "type": "webpage_evidence", "out": "cards/web_ok.png"},
+            {"id": "l1", "remotion_composition": "ProgressiveLedger"},
+            {"id": "l2", "remotion_composition": "ProgressiveLedger"},
+        ]
+    }
+    rep = run_visual_gate(
+        cards_dir=ep / "cards",
+        storyboard=sb,
+        episode_dir=ep,
+        cards_spec=spec,
+        vo_manifest=vo,
+    )
+    assert rep["scoped_to_storyboard"] is True
+    assert rep["total_cards"] == 1
+    assert any("visual_spoiler_early" in x for x in rep["gate_issues"])
+    assert any("template_layout_repetition" in x for x in rep["gate_issues"])
+    assert rep["fail_count"] >= 2
+
+
+def test_sync_motion_props_handles_timeline_nodes_and_pron_dict_fixes_xing() -> None:
+    from citeline.commentary.audio import to_pronunciation
+
+    vo = {
+        "sentences": [
+            {"tts_group": "S001", "a": 100.0, "b": 110.0, "text": "2002年启动五天学制。"},
+            {"tts_group": "S002", "a": 110.0, "b": 120.0, "text": "2008年启动课纲回调。"},
+        ]
+    }
+    entry = {
+        "id": "tl",
+        "type": "motion_clip",
+        "props": {
+            "nodes": [
+                {"year": "2002", "enterFrame": 10, "trigger_keyword": "2002"},
+                {"year": "2008", "enterFrame": 20, "trigger_keyword": "2008"},
+            ]
+        },
+    }
+    synced = sync_motion_props_with_vo(entry, vo, 1, 2, fps=30)
+    assert synced["nodes"][0]["enterFrame"] == 6  # clamped min 6 at 0.0s
+    assert synced["nodes"][1]["enterFrame"] == 300  # 10.0s * 30fps
+    assert synced["nodes"][1]["blurFrame"] is None
+
+    from citeline.commentary.audio import load_merged_pronunciation_dict, to_pronunciation
+    pron_dict = load_merged_pronunciation_dict()
+    assert "形，" in to_pronunciation("行，小学初中卡在没人带娃。", pron_dict)
+    assert "银航" in to_pronunciation("人民银行和行长。", pron_dict)

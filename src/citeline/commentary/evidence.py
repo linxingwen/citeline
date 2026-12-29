@@ -421,20 +421,27 @@ def build_fullbleed_evidence_extract_js() -> str:
         return { ok: false, reason: 'quote_not_found', titleText: rawTitle, pageTitle };
       }
 
+      // Clean raw webpage footnote markers like <sup>[1]</sup> so body excerpts read crisply
+      const stripSupText = (node) => {
+        const clone = node.cloneNode(true);
+        clone.querySelectorAll('sup').forEach((s) => s.remove());
+        return (clone.innerText || '').trim().replace(/\[\d{1,3}\]/g, '');
+      };
+
       const targetEl = found.el;
       const matchedQuote = found.matchedQuote;
       const pRoot = scopeRoot || document;
       const candidateNodes = Array.from(pRoot.querySelectorAll('p, blockquote, li')).filter(
-        (n) => !isInsideNoise(n) && (n.innerText || '').trim().length > 6
+        (n) => !isInsideNoise(n) && stripSupText(n).length > 6
       );
       let keepNodes = [];
       const tIdx = candidateNodes.findIndex((n) => n === targetEl || (n.innerText || '').includes(matchedQuote));
       if (tIdx >= 0) {
-        if (tIdx > 0) keepNodes.push({ text: (candidateNodes[tIdx - 1].innerText || '').trim(), isTarget: false });
-        keepNodes.push({ text: (candidateNodes[tIdx].innerText || '').trim(), isTarget: true });
-        if (tIdx + 1 < candidateNodes.length) keepNodes.push({ text: (candidateNodes[tIdx + 1].innerText || '').trim(), isTarget: false });
+        if (tIdx > 0) keepNodes.push({ text: stripSupText(candidateNodes[tIdx - 1]), isTarget: false });
+        keepNodes.push({ text: stripSupText(candidateNodes[tIdx]), isTarget: true });
+        if (tIdx + 1 < candidateNodes.length) keepNodes.push({ text: stripSupText(candidateNodes[tIdx + 1]), isTarget: false });
       } else {
-        keepNodes = [{ text: (targetEl.innerText || '').trim(), isTarget: true }];
+        keepNodes = [{ text: stripSupText(targetEl), isTarget: true }];
       }
 
       // Clamp overly long surrounding paragraphs so target clause always stays spacious and >= 34px readable.
@@ -460,7 +467,7 @@ def build_fullbleed_evidence_extract_js() -> str:
 
       const kickerEl = document.createElement('div');
       kickerEl.style.cssText = 'font-size:19px;font-weight:700;color:#475569;letter-spacing:0.06em;margin-bottom:10px;';
-      kickerEl.textContent = kicker || '一手信源原件 · 正文实拍';
+      kickerEl.textContent = kicker || '一手信源原件 · 正文摘录';
       header.appendChild(kickerEl);
 
       const titleEl = document.createElement('div');
@@ -568,7 +575,7 @@ def capture_webpage_context_card(
     timeout_ms: int = 25000,
     font_path: Path = DEFAULT_FONT_PATH,
     title_hint: str = "",
-    kicker: str = "一手信源原件 · 网页实拍",
+    kicker: str = "一手信源原件 · 正文摘录",
     proxy: str | None = None,
     fallback_to_redline: bool = True,
     fullbleed: bool = True,
@@ -630,7 +637,8 @@ def capture_webpage_context_card(
                     rects = list(res.get("rects") or [])
                     if emit_highlight_meta and dynamic_highlight:
                         hl_meta = {
-                            "version": 1,
+                            "version": 2,
+                            "schema_version": 2,
                             "stage_size": [stage_size[0], stage_size[1]],
                             "matched_quote": str(res.get("matchedQuote") or ""),
                             "title": title_found,

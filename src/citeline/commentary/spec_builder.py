@@ -249,6 +249,28 @@ def sync_motion_props_with_vo(
         if boxes[-1].get("trigger_keyword"):
             boxes[-1]["blurFrame"] = None
 
+    # TimelineProgression nodes
+    nodes = props.get("nodes")
+    if isinstance(nodes, list) and nodes:
+        n_enters: list[int] = []
+        for n in nodes:
+            kw = n.get("trigger_keyword")
+            if isinstance(kw, str) and kw.strip():
+                t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
+                if t_kw is not None:
+                    n["enterFrame"] = max(6, min(dur_frames - 24, int(round((t_kw - shot_a) * fps))))
+            n_enters.append(int(n.get("enterFrame", 0)))
+        # Ensure strictly ascending enterFrames for Remotion interpolate()
+        for i in range(1, len(n_enters)):
+            if n_enters[i] <= n_enters[i - 1]:
+                n_enters[i] = n_enters[i - 1] + 10
+                nodes[i]["enterFrame"] = n_enters[i]
+        for i in range(len(nodes) - 1):
+            if nodes[i].get("trigger_keyword"):
+                nodes[i]["blurFrame"] = max(n_enters[i] + 18, n_enters[i + 1] - 4)
+        if nodes[-1].get("trigger_keyword"):
+            nodes[-1]["blurFrame"] = None
+
     return props
 
 
@@ -625,7 +647,15 @@ def build_cards_from_spec(
             continue
 
         if ctype == "webpage_evidence":
-            should_skip = target_path.is_file() and (not force) and (only_id != cid)
+            hl_path = target_path.with_suffix(".hl.json")
+            hl_ok = False
+            if hl_path.is_file():
+                try:
+                    hl_meta = json.loads(hl_path.read_text(encoding="utf-8"))
+                    hl_ok = int(hl_meta.get("schema_version") or 1) >= 2
+                except Exception:
+                    hl_ok = False
+            should_skip = target_path.is_file() and hl_ok and (not force) and (only_id != cid)
             if should_skip:
                 skipped.append(cid)
                 continue
@@ -635,7 +665,7 @@ def build_cards_from_spec(
                 quotes = [quotes]
             footer = str(entry.get("source_footer") or entry.get("source") or "").strip()
             title_hint = str(entry.get("title_hint") or "").strip()
-            kicker = str(entry.get("kicker") or "一手信源原件 · 网页实拍").strip()
+            kicker = str(entry.get("kicker") or "一手信源原件 · 正文摘录").strip()
             proxy = str(entry.get("proxy") or "").strip() or None
             target_path.parent.mkdir(parents=True, exist_ok=True)
             ok = capture_webpage_context_card(
@@ -735,11 +765,29 @@ def build_cards_from_spec(
         cards_dir = out_root / "cards"
         charts_dir = out_root / "charts"
         report_path = out_root / "visual_gate_report.json"
+        sb_obj: Optional[dict[str, Any]] = None
+        vo_obj: Optional[dict[str, Any]] = None
+        sb_p = out_root / "storyboard.json"
+        if sb_p.is_file():
+            try:
+                sb_obj = json.loads(sb_p.read_text(encoding="utf-8"))
+            except Exception:
+                sb_obj = None
+        vo_p = out_root / str((sb_obj or {}).get("manifest") or cards_spec.get("manifest") or "audio/vo_manifest.json")
+        if vo_p.is_file():
+            try:
+                vo_obj = json.loads(vo_p.read_text(encoding="utf-8"))
+            except Exception:
+                vo_obj = None
         if cards_dir.is_dir() or charts_dir.is_dir():
             gate_report = run_visual_gate(
                 cards_dir=cards_dir,
                 charts_dir=charts_dir,
                 report_path=report_path,
+                storyboard=sb_obj,
+                episode_dir=out_root if sb_obj is not None else None,
+                cards_spec=cards_spec,
+                vo_manifest=vo_obj,
             )
 
     for w in warnings:

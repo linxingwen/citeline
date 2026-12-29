@@ -97,7 +97,7 @@ description: >
 - **视觉宪法（SSOT）**：全部分镜规划、原件实拍、信息图设计、声画同步与反模板疲劳细则唯一收口至 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——先定内容类型（公文法条 / 新闻实拍 / Big Number / 结构拆解 / 因果机制 / 历史演进），再选呈现手法；**严禁让写死模板绑架表达**。
 - **双人头像与全屏原则**：沈清 × 小夏圆框头像仅在开场破题、双人交锋、小夏反问与结语收束等对话短镜保留；公文、新闻原件、数据图表与机制图默认 **`stage_mode: fullbleed` 全屏隐去头像**（底部预留 `168px` 给字幕与章节进度条）。
 - **锚点驱动分镜**：定稿中用独占行注释 `<!-- CHAPTER: ... -->` 与 `<!-- CARD: card_id [focus=true|false] -->` 标切点（须在 `commentary approve` 签锁前写入）；在 `cards_spec.yaml` 定义图卡后跑 `citeline commentary build-assets --episode-dir <dir>`。
-- **词级动态划线与反模板疲劳**：原件实拍输出无高亮干净底图 PNG + `.hl.json` 坐标，`renderer.py` 按 `vo_manifest.json` 词级时间戳实时扫出荧光黄+朱红下划线（严禁提前 > 1.5s 静态剧透）；**同集内任意固定 Remotion 骨架（如 `ProgressiveLedger`、`FlowDiagram`）限用 1 次**，机制/多维对比优先按当期论证定制专属 `html_svg`；默认配色遵循暖档案纸（`#F4F1EA`）/ 沉稳深炭（`#14161B`）+ 编辑朱红（`#C8322B`），剔除深紫网格、圆角描边与胶囊进度条。
+- **词级动态划线与反模板疲劳**：原件实拍输出无高亮干净底图 PNG + `.hl.json`（`schema_version: 2`）坐标，`renderer.py` 按 `vo_manifest.json` 词级时间戳实时扫出荧光黄+朱红下划线（严禁提前 > 1.5s 静态剧透）；**同集内任意固定 Remotion 骨架（如 `ProgressiveLedger`、`FlowDiagram`）限用 1 次**，机制/多维对比优先按当期论证定制专属 `html_svg`；默认配色统一为**午夜靛紫 `#16182C` + `48px` `#1E213B` 网格 + 冷白原件 `#F6F7F9`**（零顶部杂色横条、零光斑光晕、零圆角 SaaS 卡片/胶囊进度条/`01-03` 装饰序号），严格遵守四段垂直安全区（来源小字 `y=858px`）。
 - **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md) 与 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——执行 **「预演 `1080p30` → 终版 `1080p60`」**、去冗余原则（画面不是字幕）、纯干声友好；`DocScrollHighlight`、`ProgressiveLedger`、`FlowDiagram`（可选备选）均须严格受词级时间戳驱动且无残文、无悬空箭头。
 
 ### 5.2 去播客化节奏与真图索引红绿灯
