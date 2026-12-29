@@ -174,7 +174,12 @@ def mount_evidence_card(
 
     draw.text((pad_x + 132, 20), kicker, font=f_kicker, fill=(84, 74, 118))
     if title_hint:
-        draw.text((pad_x, 56), title_hint, font=f_title, fill=(20, 22, 34))
+        # Collapse newlines and truncate to fit cleanly on a single line above the panel
+        clean_title = " ".join(str(title_hint).split())
+        max_tw = stage_w - pad_x * 2
+        while len(clean_title) > 1 and draw.textlength(clean_title, font=f_title) > max_tw:
+            clean_title = clean_title[:-2] + "…"
+        draw.text((pad_x, 56), clean_title, font=f_title, fill=(20, 22, 34))
         panel_top = 116
     else:
         panel_top = 66
@@ -395,7 +400,7 @@ def capture_webpage_context_card(
                 source_footer,
                 stage_size=stage_size,
                 kicker=kicker,
-                title_hint=title_hint or title_found[:40],
+                title_hint=title_hint or title_found[:96],
                 font_path=font_path,
             )
         out_path.parent.mkdir(parents=True, exist_ok=True)
