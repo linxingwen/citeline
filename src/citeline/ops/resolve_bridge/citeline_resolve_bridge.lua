@@ -440,7 +440,19 @@ end
 local function handle_command(res, req)
     local cmd = req.command or ''
     local args = req.args or {}
+    if cmd == 'stop_bridge' then
+        return { ok = true, stopping = true }
+    end
+    if not res or not res.GetProjectManager then
+        res = get_resolve()
+    end
+    if not res or not res.GetProjectManager then
+        return { ok = false, error = 'Resolve handle is stale or unavailable. Please re-run Utility -> citeline_resolve_bridge.' }
+    end
     local pm = res:GetProjectManager()
+    if not pm then
+        return { ok = false, error = 'GetProjectManager() returned nil.' }
+    end
 
     if cmd == 'ping' or cmd == 'status' then
         local st = get_state_summary(res)
@@ -642,6 +654,12 @@ local function main()
     print('[citeline-resolve-bridge] Ready to accept MCP commands from Citeline.')
 
     local running = true
+    local cached_project = nil
+    local cached_timeline = nil
+    local init_st = get_state_summary(res)
+    cached_project = init_st.project
+    cached_timeline = init_st.timeline
+
     while running do
         if file_exists(stop_flag) then
             os.remove(stop_flag)
@@ -649,12 +667,11 @@ local function main()
             break
         end
 
-        local st = get_state_summary(res)
         write_atomic(hb_path, JSON.encode({
             ts = os.time(),
             bridge_version = '1.0',
-            project = st.project,
-            timeline = st.timeline,
+            project = cached_project,
+            timeline = cached_timeline,
         }))
 
         local files = list_json_files(req_dir)
@@ -671,6 +688,12 @@ local function main()
                     local ok_call, res_or_err = pcall(handle_command, res, req)
                     if ok_call then
                         resp = res_or_err
+                        if resp and resp.project ~= nil then
+                            cached_project = resp.project
+                        end
+                        if resp and resp.timeline ~= nil then
+                            cached_timeline = resp.timeline
+                        end
                     else
                         resp = { ok = false, error = tostring(res_or_err) }
                     end
