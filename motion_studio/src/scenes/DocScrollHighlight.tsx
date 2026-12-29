@@ -48,25 +48,26 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
       ? Math.max(12, Math.min(effDuration - 16, highlightStartFrame))
       : Math.min(162, effDuration * 0.48);
   const hlEnd = Math.min(effDuration, hlStart + 18);
-  const scrollStart = Math.max(10, Math.min(45, hlStart - 56));
-  const scrollEnd = Math.max(scrollStart + 20, hlStart - 16);
+  // Lock scroll + subtle push-in to the SAME window so document settles cleanly BEFORE highlight sweep (zero secondary twitch)
+  const scrollStart = Math.max(12, Math.min(45, hlStart - 64));
+  const scrollEnd = Math.max(scrollStart + 36, hlStart - 14);
 
-  // Smooth document scroll from header down to target clause
+  // Smooth document scroll from header down to centered target clause
   const scrollY = interpolate(frame, [scrollStart, scrollEnd], [0, scrollEndY], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
   });
 
-  // Gentle focus zoom once positioned on target clause
-  const zoom = interpolate(frame, [Math.max(10, hlStart - 24), hlEnd], [1, 1.075], {
+  // Gentle synchronized focus zoom sharing exact same curve & endpoint as scrollY
+  const zoom = interpolate(frame, [scrollStart, scrollEnd], [1, 1.035], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
   });
 
-  // Softly dim surrounding non-target paragraphs
-  const dimOpacity = interpolate(frame, [Math.max(10, hlStart - 18), hlStart + 10], [0, 0.52], {
+  // Softly dim surrounding non-target paragraphs as document settles
+  const dimOpacity = interpolate(frame, [Math.max(10, scrollEnd - 22), scrollEnd], [0, 0.50], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
@@ -120,7 +121,7 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
           style={{
             width: 1360,
             transformOrigin: "50% 42%",
-            transform: `scale(${zoom}) translateY(${scrollY}px)`,
+            transform: `translateY(${scrollY}px) scale(${zoom})`,
             willChange: "transform",
           }}
         >

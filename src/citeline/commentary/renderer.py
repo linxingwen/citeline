@@ -121,26 +121,26 @@ def _build_round_avatar_sprite(
     sprite = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
 
     if active:
-        glow_r = int(r * 1.8)
-        sprite.alpha_composite(_make_radial_glow(glow_r, (232, 224, 255), 155), (cx - glow_r, cy - glow_r))
+        # Clean studio shadow only — zero mystical radial glow halo
+        pass
 
     sh_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     ImageDraw.Draw(sh_layer).ellipse(
-        [cx - r, cy - r + 5, cx + r, cy + r + 7], fill=(22, 16, 36, 95 if active else 65)
+        [cx - r, cy - r + 5, cx + r, cy + r + 8], fill=(8, 10, 22, 110 if active else 75)
     )
     sprite.alpha_composite(sh_layer.filter(ImageFilter.GaussianBlur(10)))
 
     d = r * 2
-    disc = Image.new("RGBA", (d, d), (247, 244, 252, 255) if active else (108, 100, 128, 255))
+    disc = Image.new("RGBA", (d, d), (244, 245, 250, 255) if active else (106, 104, 130, 255))
     im = Image.open(avatar_path).convert("RGBA")
     scale = (d * h_ratio) / im.height
     nw, nh = int(im.width * scale), int(im.height * scale)
     im_r = im.resize((nw, nh), Image.Resampling.LANCZOS)
 
     if active:
-        rgb = ImageEnhance.Contrast(ImageEnhance.Brightness(im_r.convert("RGB")).enhance(1.05)).enhance(1.03)
+        rgb = ImageEnhance.Contrast(ImageEnhance.Brightness(im_r.convert("RGB")).enhance(1.04)).enhance(1.02)
     else:
-        rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.52)
+        rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.54)
     im_proc = rgb.convert("RGBA")
     alpha_ch = im_r.getchannel("A")
     im_proc.putalpha(alpha_ch)
@@ -151,20 +151,43 @@ def _build_round_avatar_sprite(
     paste_x = (d // 2) - head_cx + int(round(d * float(x_offset_ratio)))
     disc.alpha_composite(im_proc, (paste_x, int(d * top_pad_ratio)))
 
-    mask = Image.new("L", (d, d), 0)
-    ImageDraw.Draw(mask).ellipse([0, 0, d - 1, d - 1], fill=255)
+    # 4x supersampled antialiased circular mask eliminates stair-step jaggies
+    ss = 4
+    mask_hi = Image.new("L", (d * ss, d * ss), 0)
+    ImageDraw.Draw(mask_hi).ellipse([0, 0, d * ss - 1, d * ss - 1], fill=255)
+    mask = mask_hi.resize((d, d), Image.Resampling.LANCZOS)
     clipped = Image.new("RGBA", (d, d), (0, 0, 0, 0))
     clipped.paste(disc, (0, 0), mask)
     sprite.alpha_composite(clipped, (cx - r, cy - r))
 
-    ring = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(ring)
+    # 4x supersampled antialiased ring border (clean, crisp, zero fuzzy halos)
+    ring_pad = 12
+    rd_box = (r + ring_pad) * 2
+    ring_hi = Image.new("RGBA", (rd_box * ss, rd_box * ss), (0, 0, 0, 0))
+    rhd = ImageDraw.Draw(ring_hi)
+    rc = (r + ring_pad) * ss
     if active:
-        rd.ellipse([cx - r - 2, cy - r - 2, cx + r + 2, cy + r + 2], outline=(255, 255, 255, 245), width=4 if compact else 5)
-        rd.ellipse([cx - r - 5, cy - r - 5, cx + r + 5, cy + r + 5], outline=(*pal["accent_light"], 210), width=2 if compact else 3)
+        outer_r = (r + 3) * ss
+        rhd.ellipse(
+            [rc - outer_r, rc - outer_r, rc + outer_r, rc + outer_r],
+            outline=(*pal["accent_light"], 215),
+            width=max(2, int(round((1.5 if compact else 2.0) * ss))),
+        )
+        inner_r = (r + 1) * ss
+        rhd.ellipse(
+            [rc - inner_r, rc - inner_r, rc + inner_r, rc + inner_r],
+            outline=(238, 240, 248, 245),
+            width=max(4, int(round((3.0 if compact else 3.5) * ss))),
+        )
     else:
-        rd.ellipse([cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1], outline=(165, 156, 188, 130), width=2 if compact else 3)
-    sprite.alpha_composite(ring)
+        in_r = (r + 1) * ss
+        rhd.ellipse(
+            [rc - in_r, rc - in_r, rc + in_r, rc + in_r],
+            outline=(118, 120, 158, 165),
+            width=max(3, int(round((2.0 if compact else 2.5) * ss))),
+        )
+    ring_aa = ring_hi.resize((rd_box, rd_box), Image.Resampling.LANCZOS)
+    sprite.alpha_composite(ring_aa, (cx - r - ring_pad, cy - r - ring_pad))
 
     draw = ImageDraw.Draw(sprite)
     font_name = load_cjk_font(18 if compact else 24, True)

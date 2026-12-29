@@ -76,9 +76,10 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
   const isWarm = themeId === "editorial_warm";
-  const bg = isWarm
-    ? "#F6F7F9"
-    : "radial-gradient(ellipse 1100px 680px at 50% 34%, rgba(72, 66, 130, 0.40) 0%, rgba(22, 24, 44, 0) 72%), linear-gradient(180deg, #20223E 0%, #16182C 58%, #101222 100%)";
+  const bg = isWarm ? "#F6F7F9" : "#16182C";
+  const bgGrid = isWarm
+    ? "none"
+    : "linear-gradient(to right, #1E213B 1px, transparent 1px), linear-gradient(to bottom, #1E213B 1px, transparent 1px)";
   const ink = isWarm ? "#111827" : "#F1F5F9";
   const inkMuted = isWarm ? "#5C6B7F" : "#A6A8C6";
   const kickerColor = isWarm ? "#475569" : "#B6A0F0";
@@ -90,7 +91,9 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
   return (
     <AbsoluteFill
       style={{
-        background: bg,
+        backgroundColor: bg,
+        backgroundImage: bgGrid,
+        backgroundSize: "48px 48px",
         color: ink,
         fontFamily: FONT_STACK,
         padding: "0 152px 200px 152px",

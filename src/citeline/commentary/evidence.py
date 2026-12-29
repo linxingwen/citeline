@@ -450,7 +450,7 @@ def build_fullbleed_evidence_extract_js() -> str:
 
       const stage = document.createElement('div');
       stage.id = '__citeline_fullbleed_stage';
-      stage.style.cssText = 'position:fixed;inset:0;width:1920px;height:1080px;background:radial-gradient(ellipse 1100px 680px at 50% 34%, rgba(72,66,130,0.40) 0%, rgba(22,24,44,0) 72%), linear-gradient(180deg,#20223E 0%,#16182C 58%,#101222 100%);color:#F1F5F9;z-index:2147483647;box-sizing:border-box;overflow:hidden;font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;';
+      stage.style.cssText = 'position:fixed;inset:0;width:1920px;height:1080px;background-color:#16182C;background-image:linear-gradient(to right,#1E213B 1px,transparent 1px),linear-gradient(to bottom,#1E213B 1px,transparent 1px);background-size:48px 48px;color:#F1F5F9;z-index:2147483647;box-sizing:border-box;overflow:hidden;font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;';
 
       const paper = document.createElement('div');
       paper.style.cssText = 'position:absolute;left:152px;right:152px;top:44px;height:794px;background:#F6F7F9;color:#151C26;border-top:3px solid #2A2D4A;box-shadow:0 28px 68px rgba(7,8,22,0.56),0 6px 18px rgba(7,8,22,0.34);padding:44px 86px 40px 86px;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;';
