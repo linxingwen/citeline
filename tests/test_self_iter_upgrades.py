@@ -211,3 +211,51 @@ def test_scan_high_risk_pronunciations_and_review_reel(tmp_path: Path) -> None:
     assert res["duration_sec"] > 2.5
     reel_meta = json.loads(Path(res["reel_json"]).read_text(encoding="utf-8"))
     assert len(reel_meta["entries"]) == 2
+
+
+def test_remotion_scenes_are_generic_and_support_decimals() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    flow_tsx = (repo_root / "motion_studio" / "src" / "scenes" / "FlowDiagram.tsx").read_text(encoding="utf-8")
+    assert "征管后移" not in flow_tsx
+    assert "收入判定" not in flow_tsx
+    assert "edgeLabels" in flow_tsx
+    assert "isBottom" in flow_tsx
+
+    ledger_tsx = (repo_root / "motion_studio" / "src" / "scenes" / "ProgressiveLedger.tsx").read_text(encoding="utf-8")
+    assert "decimals?: number" in ledger_tsx
+    assert "toFixed(decimals)" in ledger_tsx
+
+
+def test_qwen3_safe_batch_size_avoids_8gb_thrashing() -> None:
+    from citeline.audio.qwen3_tts_cli import compute_safe_batch_size
+
+    assert compute_safe_batch_size(4, 512, vram_gib=8.0) == 1
+    assert compute_safe_batch_size(4, 340, vram_gib=8.0) == 2
+    assert compute_safe_batch_size(4, 200, vram_gib=8.0) == 4
+    assert compute_safe_batch_size(4, 512, vram_gib=24.0) == 4
+
+
+def test_review_reel_ranks_real_asr_mismatches_and_skips_homophones(tmp_path: Path) -> None:
+    sr = 24000
+    items = [
+        {"id": "S001", "speaker_cn": "小夏", "display": "纯同音误报句"},
+        {"id": "S002", "speaker_cn": "沈清", "display": "低错配率句子"},
+        {"id": "S003", "speaker_cn": "沈清", "display": "高错配率句子"},
+    ]
+    wav_map = {it["id"]: {"wave": np.full(sr, 0.05, dtype=np.float32), "sr": sr} for it in items}
+    res = build_pronunciation_review_reel(
+        tmp_path,
+        items,
+        wav_map,
+        sr,
+        asr_anomalies=[
+            {"key": "S001", "asr": {"mismatch_ratio": 0.0}},
+            {"key": "S002", "asr": {"mismatch_ratio": 0.03}},
+            {"key": "S003", "asr": {"mismatch_ratio": 0.14}},
+        ],
+    )
+    ids = [e["chunk_id"] for e in res["entries"]]
+    assert ids == ["S003", "S002"]
+
+
+

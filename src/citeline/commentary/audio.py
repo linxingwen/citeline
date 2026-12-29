@@ -1086,8 +1086,16 @@ def build_pronunciation_review_reel(
             if t and t not in terms_by_key[k]:
                 terms_by_key[k].append(t)
 
-    # Priority: 1. ASR anomalies -> 2. RMS/dropout/CPS anomalies -> 3. high-risk polyphone/foreign terms
-    for row in (asr_anomalies or []):
+    # Priority: 1. Real ASR mismatches (mismatch_ratio > 0, highest first)
+    #           2. RMS/dropout/CPS anomalies
+    #           3. High-risk polyphone/foreign terms
+    # Pure homophone matches (mismatch_ratio == 0) are excluded so they don't crowd out real defects.
+    real_asr = [
+        row for row in (asr_anomalies or [])
+        if float(((row.get("asr") or {}).get("mismatch_ratio")) or 0.0) > 0.0 or not row.get("asr")
+    ]
+    real_asr.sort(key=lambda r: float(((r.get("asr") or {}).get("mismatch_ratio")) or 0.0), reverse=True)
+    for row in real_asr:
         _add(str(row.get("key") or ""), "asr_anomaly")
     for row in (audio_audit_items or []):
         _add(str(row.get("key") or ""), "rms_or_cps_anomaly")

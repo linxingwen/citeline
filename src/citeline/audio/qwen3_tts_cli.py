@@ -53,6 +53,23 @@ def parse_vo_lines(vo_lines_path: Path) -> list[tuple[str, str]]:
     return entries
 
 
+def compute_safe_batch_size(
+    requested_batch_size: int,
+    cap_tokens: int,
+    *,
+    vram_gib: float = 0.0,
+) -> int:
+    """Clamp batch size on <= 10 GiB GPUs to avoid silent Windows WDDM VRAM thrashing."""
+    bs = max(1, int(requested_batch_size))
+    if vram_gib <= 0.0 or vram_gib > 10.5:
+        return bs
+    if cap_tokens >= 420:
+        return min(bs, 1)
+    if cap_tokens >= 280:
+        return min(bs, 2)
+    return bs
+
+
 def compute_max_new_tokens(text: str, *, min_tokens: int = 128, max_tokens: int = 512) -> int:
     """Compute a safe EOS cap proportional to spoken character count.
 
@@ -254,6 +271,17 @@ def _synth_utterances(
                 x_vector_only_mode=False,
             )[0]
             eff_prompt = _blend_prompt_item(base_prompt, blend_item, float(args.blend_weight))
+            del blend_item, base_prompt
+            gc.collect()
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+        vram_gib = 0.0
+        if use_cuda:
+            try:
+                vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            except Exception:
+                vram_gib = 0.0
 
         sampling = {
             "non_streaming_mode": True,
@@ -268,11 +296,20 @@ def _synth_utterances(
         texts = [spk for _, spk in entries]
         raw_wavs: list[Any] = []
         sr = 24000
-        step = max(1, int(args.batch_size))
+        req_step = max(1, int(args.batch_size))
 
-        for start in range(0, len(texts), step):
-            bt = texts[start : start + step]
+        pos = 0
+        while pos < len(texts):
+            peek_bt = texts[pos : pos + req_step]
+            peek_cap = max(compute_max_new_tokens(t) for t in peek_bt)
+            step = compute_safe_batch_size(req_step, peek_cap, vram_gib=vram_gib)
+            bt = texts[pos : pos + step]
             cap_tokens = max(compute_max_new_tokens(t) for t in bt)
+            print(
+                f"[qwen3_tts_cli] chunk {pos + 1}-{pos + len(bt)}/{len(texts)} (bs={step}, cap={cap_tokens})",
+                file=sys.stderr,
+                flush=True,
+            )
             torch.manual_seed(int(args.seed))
             if use_cuda:
                 torch.cuda.manual_seed_all(int(args.seed))
@@ -301,6 +338,9 @@ def _synth_utterances(
                         **sampling,
                     )
                     raw_wavs.append(w[0])
+            if use_cuda:
+                torch.cuda.empty_cache()
+            pos += len(bt)
     finally:
         del model
         gc.collect()

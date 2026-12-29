@@ -23,6 +23,7 @@ export interface FlowBox {
   color: string;
   enterFrame: number;
   blurFrame: number | null;
+  isBottom?: boolean;
 }
 
 const BOXES: FlowBox[] = [
@@ -84,14 +85,16 @@ export interface FlowDiagramProps {
   themeId?: ThemeId;
   sourceNote?: string;
   boxes?: FlowBox[];
+  edgeLabels?: [string, string];
   durationInFrames?: number;
   fps?: number;
 }
 
 export const FlowDiagram: React.FC<FlowDiagramProps> = ({
   themeId = DEFAULT_THEME_ID,
-  sourceNote = "机制流向｜消费税后移与收入归属",
+  sourceNote = "机制流向",
   boxes = BOXES,
+  edgeLabels = ["", ""],
 }) => {
   const frame = useCurrentFrame();
   const { fps, durationInFrames } = useVideoConfig();
@@ -189,36 +192,40 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
       </svg>
 
       {/* Edge labels */}
-      <div
-        style={{
-          position: "absolute",
-          left: 590,
-          width: 120,
-          top: 430,
-          textAlign: "center",
-          fontSize: 21,
-          fontWeight: 700,
-          color: "#6DA8D6",
-          opacity: a1Op * Math.min(1, Math.max(0, (a1Prog - 0.35) / 0.5)),
-        }}
-      >
-        征管后移
-      </div>
-      <div
-        style={{
-          position: "absolute",
-          left: 1210,
-          width: 120,
-          top: 430,
-          textAlign: "center",
-          fontSize: 21,
-          fontWeight: 700,
-          color: "#D9665E",
-          opacity: a2Op * Math.min(1, Math.max(0, (a2Prog - 0.35) / 0.5)),
-        }}
-      >
-        收入判定
-      </div>
+      {edgeLabels[0] ? (
+        <div
+          style={{
+            position: "absolute",
+            left: 590,
+            width: 120,
+            top: 430,
+            textAlign: "center",
+            fontSize: 21,
+            fontWeight: 700,
+            color: "#6DA8D6",
+            opacity: a1Op * Math.min(1, Math.max(0, (a1Prog - 0.35) / 0.5)),
+          }}
+        >
+          {edgeLabels[0]}
+        </div>
+      ) : null}
+      {edgeLabels[1] ? (
+        <div
+          style={{
+            position: "absolute",
+            left: 1210,
+            width: 120,
+            top: 430,
+            textAlign: "center",
+            fontSize: 21,
+            fontWeight: 700,
+            color: "#D9665E",
+            opacity: a2Op * Math.min(1, Math.max(0, (a2Prog - 0.35) / 0.5)),
+          }}
+        >
+          {edgeLabels[1]}
+        </div>
+      ) : null}
 
       {/* Nodes: EVERY property smoothly interpolated (zero hard switches) */}
       {(boxes.length ? boxes : BOXES).map((b) => {
@@ -232,7 +239,7 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
         });
         const yOff = (1 - enterSpring) * 20;
         const scale = 0.985 + 0.015 * actW;
-        const isBottom = b.id === "impact";
+        const isBottom = Boolean(b.isBottom) || b.id === "impact" || b.cy > 650;
 
         return (
           <div

@@ -20,6 +20,7 @@ export interface LedgerRow {
   color: string;
   enterFrame: number;
   blurFrame: number | null;
+  decimals?: number;
 }
 
 const ROWS: LedgerRow[] = [
@@ -113,7 +114,15 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
             easing: EDITORIAL_EASE,
           });
 
-          const shownVal = Math.round(row.value * barProg);
+          const decimals = typeof row.decimals === "number" && row.decimals > 0 ? row.decimals : 0;
+          const rawVal = row.value * barProg;
+          const shownText =
+            decimals > 0
+              ? Number(rawVal.toFixed(decimals)).toLocaleString("en-US", {
+                  minimumFractionDigits: decimals,
+                  maximumFractionDigits: decimals,
+                })
+              : Math.round(rawVal).toLocaleString("en-US");
 
           return (
             <div
@@ -154,7 +163,7 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
                       fontVariantNumeric: "tabular-nums",
                     }}
                   >
-                    {shownVal.toLocaleString("en-US")}
+                    {shownText}
                   </span>
                   <span style={{ fontSize: 24, fontWeight: 600, color: theme.inkMuted }}>{row.unit}</span>
                 </div>

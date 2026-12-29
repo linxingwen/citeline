@@ -813,12 +813,17 @@ def render_commentary_episode(
                     prev_stage_bg = last_clean_stage.copy() if last_clean_stage is not None else None
                     stage_change_f = f_idx
                     kind = "studio_to_fullbleed" if cur_is_fullbleed else "fullbleed_to_studio"
+                    from_name = (
+                        Path(active_clip_path).name
+                        if (last_stage_fullbleed and active_clip_path)
+                        else (Path(last_asset).name if last_asset else "")
+                    )
                     transition_ledger.append(
                         {
                             "t": round(t, 3),
                             "frame": f_idx,
                             "kind": kind,
-                            "from_asset": Path(last_asset).name if last_asset else (Path(active_clip_path).name if active_clip_path else ""),
+                            "from_asset": from_name,
                             "to_asset": Path(cur_clip).name if cur_is_fullbleed else (Path(cur_asset).name if cur_asset else ""),
                             "from_focus": bool(last_focus),
                             "to_focus": bool(cur_focus),
