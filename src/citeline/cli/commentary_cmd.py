@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 
@@ -232,22 +233,88 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["fail_count"] == 0 else 1
 
+        if args.commentary_action == "export-otio":
+            from citeline.commentary.otio_bridge import export_commentary_otio
+
+            if args.episode_dir is None or not args.episode_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "export-otio 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            res = export_commentary_otio(
+                episode_dir=args.episode_dir,
+                out_dir=args.out_dir,
+                storyboard_path=args.storyboard,
+                manifest_path=args.manifest,
+                audio_path=args.audio,
+                bgm_path=getattr(args, "bgm", None),
+                fps=getattr(args, "fps", None),
+                per_sentence_audio=bool(getattr(args, "per_sentence_audio", False)),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.commentary_action == "import-otio":
+            from citeline.commentary.otio_bridge import import_otio_overrides
+
+            otio_in = getattr(args, "otio", None) or getattr(args, "input", None)
+            if otio_in is None or not Path(otio_in).is_file():
+                print(json.dumps({"ok": False, "error": "import-otio 需要提供有效的 --otio 或 --input 文件"}, ensure_ascii=False))
+                return 2
+            out_ov = args.out or getattr(args, "overrides", None)
+            if out_ov is None and args.episode_dir is not None:
+                out_ov = args.episode_dir / "overrides.json"
+            base_ov = getattr(args, "overrides", None)
+            if base_ov is None and out_ov is not None and Path(out_ov).is_file():
+                base_ov = Path(out_ov)
+            elif base_ov is not None and not Path(base_ov).is_file():
+                base_ov = None
+            overrides = import_otio_overrides(
+                otio_path=Path(otio_in),
+                out_overrides_path=out_ov,
+                episode_dir=args.episode_dir,
+                storyboard_path=args.storyboard,
+                manifest_path=args.manifest,
+                base_overrides_path=base_ov,
+            )
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "overrides_path": str(out_ov) if out_ov else None,
+                        "shot_count": len(overrides.get("shots") or {}),
+                        "highlight_count": len(overrides.get("highlights") or {}),
+                        "extra_clip_count": len(overrides.get("extra_clips") or []),
+                        "overrides": overrides,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
         if args.commentary_action == "render":
             if args.episode_dir is None or not args.episode_dir.is_dir():
                 print(json.dumps({"ok": False, "error": "render 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
                 return 2
+            render_kwargs: dict[str, object] = {
+                "episode_dir": args.episode_dir,
+                "storyboard_path": args.storyboard,
+                "manifest_path": args.manifest,
+                "audio_path": args.audio,
+                "out_video": args.out,
+                "profile_path": args.profile,
+                "start_sec": args.start_sec,
+                "duration_sec": args.duration_sec,
+                "skip_approval_check": args.skip_approval_check,
+            }
+            ov_path = getattr(args, "overrides", None)
+            if ov_path is not None:
+                sig_params = inspect.signature(render_commentary_episode).parameters
+                if "overrides_path" in sig_params:
+                    render_kwargs["overrides_path"] = ov_path
+                elif "overrides" in sig_params:
+                    render_kwargs["overrides"] = ov_path
             try:
-                out_p = render_commentary_episode(
-                    episode_dir=args.episode_dir,
-                    storyboard_path=args.storyboard,
-                    manifest_path=args.manifest,
-                    audio_path=args.audio,
-                    out_video=args.out,
-                    profile_path=args.profile,
-                    start_sec=args.start_sec,
-                    duration_sec=args.duration_sec,
-                    skip_approval_check=args.skip_approval_check,
-                )
+                out_p = render_commentary_episode(**render_kwargs)  # type: ignore[arg-type]
             except ApprovalGateError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
                 return 3
