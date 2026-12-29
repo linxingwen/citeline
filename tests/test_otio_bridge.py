@@ -421,6 +421,21 @@ def test_real_ep03_readonly_export_and_import(tmp_path: Path) -> None:
     assert ch_im.mode == "RGBA"
     assert ch_im.getpixel((960, 540))[3] == 0
 
+    # Confirm V6_PROGRESS exists and points to non-empty .mov
+    assert "V6_PROGRESS" in tracks_by_name
+    v6_url = tracks_by_name["V6_PROGRESS"]["children"][0]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+    assert Path(v6_url).is_file() and Path(v6_url).stat().st_size > 0
+
+    # Confirm A1_VO is converted to 48kHz Stereo PCM16 WAV for Resolve 18.6 channel mapping
+    import wave as _wave
+
+    a1 = tracks_by_name["A1_VO"]
+    assert a1["metadata"].get("Resolve_OTIO", {}).get("Audio Type") == "Stereo"
+    a1_url = a1["children"][0]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+    with _wave.open(a1_url, "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getframerate() == 48000
+
     # Confirm V4_AVATARS (when local profiles exist) is RGBA and sums to total_frames
     if "V4_AVATARS" in tracks_by_name:
         v4 = tracks_by_name["V4_AVATARS"]

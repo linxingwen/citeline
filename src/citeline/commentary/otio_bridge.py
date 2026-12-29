@@ -746,14 +746,12 @@ def generate_chrome_overlay_png(
     bar_y, bar_h = 1012, 68
     dr.rectangle([0, bar_y, width, height], fill=(*pal["chapter_bg"], 255))
     chap_fonts = {21: load_cjk_font(21, True)}
-    active_end_x = 0
     for i, sp in enumerate(chapter_spans):
         sx, ex = chapter_slots[i]
         slot_w = max(1, ex - sx)
         is_act = sp["cid"] == active_cid
         if is_act:
             dr.rectangle([sx, bar_y + 4, ex, height], fill=(*pal["chapter_active"], 255))
-            active_end_x = ex
         if i > 0:
             dr.rectangle([sx - 1, bar_y + 10, sx + 1, height - 10], fill=(*pal["divider"], 255))
         fit_lbl, f_lbl, tw, th = _fit_chapter_label(dr, sp["label"], slot_w, chap_fonts)
@@ -765,12 +763,114 @@ def generate_chrome_overlay_png(
             font=f_lbl,
             fill=(255, 255, 255, 255) if is_act else (163, 170, 181, 255),
         )
+    # Clean divider line only; smooth continuous progress lives on V6_PROGRESS.
     dr.rectangle([0, bar_y, width, bar_y + 4], fill=(*pal["divider"], 255))
-    if active_end_x > 0:
-        dr.rectangle([0, bar_y, active_end_x, bar_y + 4], fill=(*pal["accent_light"], 255))
 
     canvas.save(out_path, format="PNG")
     return out_path
+
+
+def generate_progress_bar_mov(
+    out_path: Path,
+    *,
+    duration_sec: float,
+    fps: int = DEFAULT_FPS,
+    bar_rgb: tuple[int, int, int] = (182, 160, 240),
+    bar_y: int = 1012,
+    bar_h: int = 4,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path | None:
+    """Render a transparent 30fps `qtrle` RGBA `.mov` with a smooth 0%->100% progress bar."""
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or duration_sec <= 0.0:
+        return None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    bar_png = out_path.with_suffix(".bar_tmp.png")
+    bar_im = Image.new("RGBA", (width, bar_h), (*bar_rgb, 255))
+    bar_im.save(bar_png, format="PNG")
+    dur = max(0.1, float(duration_sec))
+    fc = (
+        f"[0:v][1:v]overlay=x='-W+(W*t/{dur:.6f})':y={int(bar_y)}:shortest=1:format=auto,"
+        "format=argb"
+    )
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=black@0.0:s={width}x{height}:r={int(fps)}:d={dur:.6f},format=argb",
+        "-loop",
+        "1",
+        "-i",
+        str(bar_png),
+        "-filter_complex",
+        fc,
+        "-c:v",
+        "qtrle",
+        "-pix_fmt",
+        "argb",
+        "-r",
+        str(int(fps)),
+        "-t",
+        f"{dur:.6f}",
+        str(out_path),
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+            return None
+        return out_path
+    except Exception:
+        return None
+    finally:
+        try:
+            bar_png.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def prepare_resolve_stereo_wav(src_wav: Path, out_wav: Path, *, sample_rate: int = 48000) -> Path:
+    """Convert mono/24kHz/unknown-layout WAV into Resolve-friendly 48kHz Stereo PCM16 WAV."""
+    import shutil
+    import subprocess
+
+    if not src_wav or not src_wav.is_file():
+        return src_wav
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return src_wav
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_wav),
+        "-ar",
+        str(int(sample_rate)),
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+        str(out_wav),
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+        if proc.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 0:
+            return out_wav
+    except Exception:
+        pass
+    return src_wav
 
 
 def export_commentary_otio(
@@ -786,6 +886,7 @@ def export_commentary_otio(
     otio_name: str | None = None,
     srt_name: str | None = None,
     include_stage_layers: bool = True,
+    include_progress_bar: bool = True,
     profile_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Export an editable multi-track `.otio` timeline + external UTF-8 `.srt` for DaVinci Resolve 18.6.6."""
@@ -1143,8 +1244,42 @@ def export_commentary_otio(
                 _make_track("V5_CHROME", "Video", v5_children, metadata={"citeline": {"role": "chrome"}})
             )
 
-    # A1: Voiceover (vo_full.wav or optional per-sentence clips if WAVs exist)
+        # V6_PROGRESS: smooth 30fps transparent RGBA progress bar (0% -> 100%)
+        if include_progress_bar and full_duration > 0.0:
+            prog_mov = generate_progress_bar_mov(
+                assets_dir / "progress_bar_smooth.mov",
+                duration_sec=total_frames / float(eff_fps),
+                fps=eff_fps,
+                bar_rgb=full_pal["accent_light"],
+            )
+            if prog_mov is not None:
+                tracks.append(
+                    _make_track(
+                        "V6_PROGRESS",
+                        "Video",
+                        [
+                            _make_clip(
+                                name="progress_bar_smooth",
+                                target_url=path_to_otio_target_url(prog_mov),
+                                source_start_frame=0,
+                                source_duration_frames=total_frames,
+                                available_frames=total_frames,
+                                fps=eff_fps,
+                                citeline_meta={"role": "progress_bar"},
+                            )
+                        ],
+                        metadata={"citeline": {"role": "progress_bar"}},
+                    )
+                )
+
+    # A1: Voiceover (converted to 48kHz Stereo PCM16 WAV for DaVinci Resolve channel mapping)
     a_path = _resolve_audio_path(ep_dir, sb, audio_path)
+    if a_path is not None and a_path.is_file():
+        a_path = prepare_resolve_stereo_wav(
+            a_path,
+            assets_dir / f"{a_path.stem}_48k_stereo.wav",
+            sample_rate=48000,
+        )
     a1_children: list[dict[str, Any]] = []
     if per_sentence_audio:
         sent_clips_built = 0
@@ -1196,7 +1331,17 @@ def export_commentary_otio(
                 citeline_meta={"role": "vo_full"},
             )
         )
-    tracks.append(_make_track("A1_VO", "Audio", a1_children, metadata={"citeline": {"role": "vo"}}))
+    tracks.append(
+        _make_track(
+            "A1_VO",
+            "Audio",
+            a1_children,
+            metadata={
+                "citeline": {"role": "vo"},
+                "Resolve_OTIO": {"Audio Type": "Stereo"},
+            },
+        )
+    )
 
     # A2: Optional BGM track
     bgm_p = _resolve_bgm_path(ep_dir, sb, bgm_path)
