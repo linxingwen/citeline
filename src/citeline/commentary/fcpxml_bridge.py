@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from citeline.commentary.otio_bridge import (
     DEFAULT_FPS,
@@ -291,6 +291,56 @@ def _generate_highlight_hold_png(
     return out_path
 
 
+def generate_broadcast_subtitle_png(
+    raw_text: str,
+    out_path: Path,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    font_cache: dict[int, Any] | None = None,
+) -> Path | None:
+    """Render one broadcast subtitle PNG pixel-identical to `renderer.py::_draw_sub`."""
+    from citeline.commentary.cards import load_cjk_font
+    from citeline.commentary.renderer import _draw_tracked, _measure_tracked
+    from citeline.commentary.subtitles import format_broadcast_subtitle
+
+    text = format_broadcast_subtitle(raw_text)
+    if not text:
+        return None
+    cache = font_cache if font_cache is not None else {}
+    tracking = 1.4
+    max_w = width - 150
+    base_canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    tmp = ImageDraw.Draw(base_canvas)
+    px = 44
+    if px not in cache:
+        cache[px] = load_cjk_font(px, True)
+    lw = _measure_tracked(tmp, text, cache[px], tracking)
+    while lw > max_w and px > 30:
+        px -= 2
+        if px not in cache:
+            cache[px] = load_cjk_font(px, True)
+        lw = _measure_tracked(tmp, text, cache[px], tracking)
+    fnt = cache[px]
+    bb = tmp.textbbox((0, 0), text, font=fnt)
+    lh = bb[3] - bb[1]
+    tx, ty = (width - lw) / 2.0, 924 - lh / 2.0
+
+    sh_l = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    _draw_tracked(ImageDraw.Draw(sh_l), tx, ty + 3, text, fnt, (15, 12, 24, 195), tracking)
+    layer = sh_l.filter(ImageFilter.GaussianBlur(4))
+    dr = ImageDraw.Draw(layer)
+    for dx in range(-3, 4):
+        for dy in range(-3, 4):
+            if dx * dx + dy * dy <= 9:
+                _draw_tracked(dr, tx + dx, ty + dy, text, fnt, (28, 25, 36, 245), tracking)
+    _draw_tracked(dr, tx, ty, text, fnt, (255, 255, 255, 255), tracking)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    layer.save(out_path, format="PNG")
+    return out_path
+
+
 def _is_cached_fresh(out_path: Path, src_path: Path | None = None) -> bool:
     if not out_path.is_file() or out_path.stat().st_size == 0:
         return False
@@ -312,6 +362,7 @@ def export_commentary_fcpxml(
     profile_path: Path | str | None = None,
     include_stage_layers: bool = True,
     include_progress_bar: bool = True,
+    include_broadcast_subtitles: bool = True,
     fcpxml_name: str | None = None,
     srt_name: str | None = None,
     reuse_cached_media: bool = True,
@@ -774,6 +825,65 @@ def export_commentary_fcpxml(
                 )
                 has_progress_bar = True
 
+        # V7_SUBTITLES (lane=6): pixel-identical transparent RGBA broadcast subtitles
+        broadcast_sub_count = 0
+        if include_broadcast_subtitles and sentences:
+            import hashlib
+
+            subs_dir = assets_dir / "subs"
+            subs_dir.mkdir(parents=True, exist_ok=True)
+            sub_font_cache: dict[int, Any] = {}
+            ordered_sents = sorted(sentences, key=lambda s: float(s.get("a", 0.0)))
+            sub_spans: list[tuple[int, int, str]] = []
+            for s in ordered_sents:
+                raw_txt = str(s.get("text") or "").strip()
+                if not raw_txt:
+                    continue
+                sf = max(0, min(total_frames - 1, int(round(float(s.get("a", 0.0)) * eff_fps))))
+                ef = max(sf + 1, min(total_frames, int(round(float(s.get("b", 0.0)) * eff_fps))))
+                sub_spans.append((sf, ef, raw_txt))
+            # Bridge micro-gaps (< 0.18s) to match renderer.py & export_srt
+            gap_thr_f = int(round(0.18 * eff_fps))
+            bridged: list[tuple[int, int, str]] = []
+            for idx_s, (sf, ef, raw_txt) in enumerate(sub_spans):
+                if bridged and sf < bridged[-1][1]:
+                    sf = bridged[-1][1]
+                if sf >= ef:
+                    continue
+                if idx_s + 1 < len(sub_spans):
+                    next_sf = sub_spans[idx_s + 1][0]
+                    if 0 < (next_sf - ef) <= gap_thr_f:
+                        ef = next_sf
+                bridged.append((sf, ef, raw_txt))
+
+            for idx_b, (sf, ef, raw_txt) in enumerate(bridged, start=1):
+                h_key = hashlib.sha1(raw_txt.encode("utf-8")).hexdigest()[:10]
+                sub_png_p = subs_dir / f"sub_{idx_b:04d}_{h_key}.png"
+                if reuse_cached_media and _is_cached_fresh(sub_png_p):
+                    sub_png: Path | None = sub_png_p
+                else:
+                    sub_png = generate_broadcast_subtitle_png(raw_txt, sub_png_p, font_cache=sub_font_cache)
+                if sub_png is None:
+                    continue
+                s_rid = register_asset(sub_png, has_video=True, duration_frames=total_frames)
+                ET.SubElement(
+                    spine_clip,
+                    "video",
+                    {
+                        "ref": s_rid,
+                        "lane": "6",
+                        "offset": _ft(sf, eff_fps),
+                        "name": f"sub_{idx_b:04d}",
+                        "start": "0s",
+                        "duration": _ft(max(1, ef - sf), eff_fps),
+                    },
+                )
+                broadcast_sub_count += 1
+        else:
+            broadcast_sub_count = 0
+    else:
+        broadcast_sub_count = 0
+
     # A1_VO (48kHz Stereo PCM16 WAV, smart-cached)
     a_src = _resolve_audio_path(ep_dir, sb, audio_path)
     a_use = a_src
@@ -822,6 +932,7 @@ def export_commentary_fcpxml(
         "avatar_clip_count": avatar_clip_count,
         "chrome_clip_count": chrome_clip_count,
         "has_progress_bar": has_progress_bar,
+        "broadcast_sub_count": broadcast_sub_count,
         "subtitle_count": subtitle_count,
         "presets_used": shot_presets_used,
     }
@@ -829,5 +940,6 @@ def export_commentary_fcpxml(
 
 __all__ = [
     "export_commentary_fcpxml",
+    "generate_broadcast_subtitle_png",
     "generate_highlight_sweep_mov",
 ]

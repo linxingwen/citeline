@@ -183,8 +183,19 @@ def test_export_fcpxml_structure_and_keyframes(tmp_path: Path) -> None:
     assert len(transforms) >= 2
     assert len(blends) >= 2
 
-    # Verify highlight sweep lane="2" and audio lane="-1"
+    # Verify highlight sweep lane="2", broadcast subtitles lane="6", and audio lane="-1"
     lane2 = [el for el in root.iter() if el.attrib.get("lane") == "2"]
+    lane6 = [el for el in root.iter() if el.attrib.get("lane") == "6"]
     lane_a = [el for el in root.iter() if el.attrib.get("lane") == "-1"]
     assert len(lane2) >= 1
+    assert len(lane6) == 2
+    assert res["broadcast_sub_count"] == 2
     assert len(lane_a) == 1
+    # Check subtitle PNG is transparent RGBA with visible pixels near y=924
+    sub_pngs = sorted((tmp_path / "out" / "otio_assets" / "subs").glob("*.png"))
+    assert len(sub_pngs) == 2
+    sim = Image.open(sub_pngs[0])
+    assert sim.mode == "RGBA"
+    assert sim.getpixel((960, 540))[3] == 0
+    band_alphas = [sim.getpixel((x, 924))[3] for x in range(600, 1320, 4)]
+    assert max(band_alphas) > 200
