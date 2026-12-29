@@ -1,25 +1,26 @@
 # 《引线观察》双层舞台与 Remotion 动效规范（SSOT）
 
 > **适用范围**：《引线观察》（深度评述）视觉与动效层。
-> **与现有流程关系**：本文件是 [commentary-deep-research/SKILL.md](file:///c:/Users/jinx/Desktop/proj/citeline/.agents/skills/commentary-deep-research/SKILL.md) 第 5 节的动效细则单一真相源（SSOT）。
-> **算力与成本**：所有动效均由独立 Remotion 工坊 `motion_studio/` 本地确定性渲染，**零额外 LLM 额度消耗**。
+> **与现有流程关系**：本文件是 [commentary-deep-research/SKILL.md](file:///c:/Users/jinx/Desktop/proj/citeline/.agents/skills/commentary-deep-research/SKILL.md) 第 5 节的动效细则单一真相源（SSOT）。色彩与构图宪法统一收口至 [commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)；DaVinci Resolve 18.6 轨道契约、热更新与引擎安全区见 [resolve_collaboration_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/resolve_collaboration_spec.md) 及 [resolve_motion_presets.yaml](file:///c:/Users/jinx/Desktop/proj/citeline/config/resolve_motion_presets.yaml)。
+> **动效双轨分工（Remotion vs Resolve FCPXML 1.9）**：
+> - **Remotion (`motion_studio/`)**：负责复杂动态图形——长公文平滑滚动高亮（`doc_scroll_highlight`）、逐步拆账（`progressive_ledger`）、时间轴/流向链（`timeline_progression` / `flow_diagram`）、剖面引线（`cutout_annotated`）及单期专属动画，本地确定性渲染为 MP4 后作为 `motion_clip` 挂入 Resolve `V2` 轨（**零额外 LLM 额度消耗**）。
+> - **Resolve FCPXML 1.9 (`fcpxml_bridge.py` + `config/resolve_motion_presets.yaml`)**：负责 7+1 多轨时间线编排、静帧原件上的轻量透明 `qtrle` 扫光微片段（`V3_HIGHLIGHTS`，约 15 帧 ~180KB `.mov` + 静帧 hold PNG）、30fps 进度条 `.mov`（`V6`）及视频片段上的预设入场动效（静帧严禁挂 `time="0s"` 关键帧，见 [resolve_collaboration_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/resolve_collaboration_spec.md) 第五节）。
 
 ---
 
-## 1. 品牌视觉系统（骨架固定，色板可拓展）
+## 1. 品牌视觉系统（色彩宪法统一收口至 `commentary_visual_direction.md`）
 
-- **默认主力主题（当前锁定）**：**`brand_purple`（沉稳紫灰演播室）**
-  - 画布底：`#2D2938` ＋ `48px` 极淡紫灰网格（`rgba(210, 200, 232, 0.055)`）
-  - 卡片面：`#383346` ｜ 辅助底：`#312C3E`
-  - 主强调色：`#B08AE8`（柔紫）｜ 辅助语义色：蓝 `#7EB3DB` / 青绿 `#68BBA2` / 琥珀 `#E0AE4E`
-  - 公文/论文防眩光纸面：`#E9E4DC`（避免纯白刺眼）｜ 墨黑文字：`#1D2129` ｜ 荧光笔：`rgba(238, 194, 72, 0.50)`
-  - 与现有《引线观察》4 档紫灰演播室及小夏/沈清头像资产天然融合，品牌不断层。
-- **可拓展变奏口子**（未来按议题启用，骨架/字体/圆角/缓动曲线保持不变）：
-  - 已内置备选：`editorial_slate`（沉稳石板灰 `#21242D` + 朱砂红 `#D45B54`）、`editorial_warm`（暖纸浅底 `#F5F1E8`）。
-  - 唯一配置入口：`motion_studio/src/tokens.ts`。
+- **默认主力色板（SSOT 唯一口径）**：统一对齐 [commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md) 第五节——**午夜靛紫（Midnight Indigo）+ 干净冷白原件**：
+  - 画布主底：午夜靛紫 `#16182C`（演播室/数据图渐变 `#20223E → #16182C → #101222`）＋ `48px` `#1E213B` 极细网格（`rgba(182, 174, 232, 0.045)`），**严禁中央径向光斑 `radial-gradient`、严禁头像径向发光光晕与顶部杂色通栏装饰条**；
+  - 主文字 / 说明字：柔白 `#F1F5F9` / 冷灰紫 `#A6A8C6`；
+  - 底部章节进度条：`#0F1121` 底 + `#222444` 激活项 + `#B6A0F0` 柔和银紫进度细线；
+  - 一手公文/新闻原件纸面：干净冷白 **`#F6F7F9`**（完全去黄去棕、不刺眼）｜ 纸面正文 `#111827` ｜ 语义强调色：冰蓝 `#7DD3FC` / 暖金 `#F2C14E` / 警示红 `#F0645A` / 柔和银紫 `#B6A0F0`。
+  - *历史基线说明*：早期 `motion_studio/` 原型中的旧紫灰 `#2D2938`、暖纸 `#E9E4DC` 与双层径向聚光方案已**废弃**，新期制作与重构统一以上述午夜靛紫 `#16182C` + 冷白原件 `#F6F7F9` 为准。
+- **可拓展变奏口子**（未来按议题显式启用，骨架/字体/缓动曲线保持不变）：
+  - 备选主题：`editorial_slate`（沉稳石板灰 `#21242D` + 朱砂红 `#D45B54`）、`editorial_warm`（暖纸浅底 `#F5F1E8`）；唯一配置入口：`motion_studio/src/tokens.ts`。
 - **对比度与色盲安全底线（WCAG 2.1 + 双重编码）**：
-  - **主文字对比度 ≥ `7.0:1`（WCAG AAA / `visual_gate` 广电金标）**：实测 `brand_purple` 纸面墨黑 `#1D2129` on `#E9E4DC` 为 `12.75:1`，浅字 `#F4F2F8` on `#2D2938` / `#383346` 分别为 `12.72:1` / `10.93:1`。
-  - **图形元素与大号标题 ≥ `3.0:1`（WCAG 2.1 SC 1.4.11）**：实测主强调紫 `#B08AE8` on `#383346` 为 `4.42:1`（仅用于大标题、柱条、描边与徽标，不用于密集小号正文）；辅助语义色蓝 `#7EB3DB` / 青绿 `#68BBA2` / 琥珀 `#E0AE4E` 在暗卡片上为 `5.33–6.95:1`，但在浅纸面 `#E9E4DC` 上均低于 `2.2:1`，在纸面场景下只能作柔和底色/荧光高亮并叠加深墨字。
+  - **主文字对比度 ≥ `7.0:1`（WCAG AAA / `visual_gate` 广电金标）**：冷白纸面正文 `#111827` on `#F6F7F9` 与暗场主字 `#F1F5F9` on `#16182C` 均远超 `12:1`。
+  - **图形元素与大号标题 ≥ `3.0:1`（WCAG 2.1 SC 1.4.11）**：主强调色 `#B6A0F0` 及辅助语义色 `#7DD3FC` / `#F2C14E` / `#F0645A` 仅用于大标题、柱条、描边与高亮底色，不在浅纸面上直接作小号正文色。
   - **色盲安全与非纯色依赖（WCAG 1.4.1 / Okabe-Ito 原则）**：禁止仅靠红绿或其他单一色相区分多组数据；所有多系列对比必须采用**双重编码**（色相 + 直接文字标签 / 形状 / 线型 / 明度阶梯），确保红绿色盲观众与黑白预览下信息零丢失。
 
 ---
@@ -43,23 +44,24 @@
 1. **原件证据优先（Document as Character）**：
    - 凡口播引用公文、统计公报、新闻报道或民间原话，**直接展示保留真实网页报头/版式上下文的原件截图（`webpage_evidence`）**，通过压暗周边 + 红框/荧光高亮锁定当前句；只有“截图说不清”的抽象机制/多期走势/结构拆解，才按内容现场制作 **单期自由 `html_svg` 信息图**、精确数据柱图或 Remotion 动态组件。
 2. **纯干声友好与一致性原则（Coherence Principle）**：
-   - 《引线观察》默认纯干声无 BGM。视觉动作采用**编辑部 / 信息板语言**（滚动、划线、节点生长、切换），**禁用高频纪录片式慢推图表（Ken Burns）**，避免观众产生“缺 BGM”的违和感。
+   - 《引线观察》默认纯干声无 BGM。视觉动作采用**编辑部 / 信息板语言**（滚动、划线、节点生长、切换），**默认禁用高频纪录片式慢推图表（Ken Burns）**，避免观众产生“缺 BGM”的违和感。
+   - **唯一克制例外（`documentary_push_in`）**：`config/resolve_motion_presets.yaml` 中的 `documentary_push_in`（`1.00 → 1.035` 微幅慢推）**仅限极少数超长（`≥14s`，对应 `long_hold_threshold_sec: 14.0`）静态档案/报纸头版画面**克制使用，且严格受反重复规则（`avoid_consecutive_same_push: true`，严禁相邻镜头连续使用）及 Resolve 18.6.6 静帧关键帧安全区约束（注：由于 Resolve 18.6.6 静帧 PNG 严禁挂 FCPXML 关键帧，`fcpxml_bridge.py` 对 `is_still=True` 会跳过关键帧输出；静态档案如需慢推，须渲染为视频片段 `<asset-clip>` 或在 Resolve Inspector 中人工打点）。
    - **剥离诱人细节（Seductive Details）**：严禁堆砌与论证无关的装饰插图、粒子背景或纯炫技转场，让观众工作记忆 100% 聚焦在论据与数字上。
-2. **去冗余原则（Redundancy Principle / 画面不是字幕）**：
+3. **去冗余原则（Redundancy Principle / 画面不是字幕）**：
    - 口播负责：逻辑推进、因果解释、转折与语气轻重。
    - 画面负责：硬数字、锚点短词、一手原件、比例与流向关系。
    - **硬规则**：禁止把口播长句/总结句原样贴成屏幕大标题或副标题（避免“读屏 vs 听讲”双通道过载）；每个节点只留 `标签（≤8字） + 硬数字/短状态（≤10字）`。
-3. **信号引导、空间邻近与时间同步（Signaling / Spatial & Temporal Contiguity）**：
+4. **信号引导、空间邻近与时间同步（Signaling / Spatial & Temporal Contiguity）**：
    - **单一视觉重心与 3 秒扫读层级（Signaling）**：每帧只允许 **1 个主视觉焦点**，层级严格遵循 **① 主数字/冲突结论 → ② 对比图形或荧光笔高亮 → ③ 底部信源**；非焦点元素通过连续插值退至 `0.36–0.42` 透明度，用明度落差代替粗重边框引导视线。
    - **直接标注（Spatial Contiguity）**：数据标签、单位与关键注记必须直接贴在柱条/折线/节点旁，**严禁把图例甩在角落让观众来回扫眼对照**。
    - **声画同帧共振（Temporal Contiguity）**：关键图形高亮/切换遵循“视觉先行 `0.3–0.5s` + 指示性口播”，与口播论点同步出现，杜绝“动画演完才解释”或“说完才切图”的短时记忆断层。
-4. **高数据墨水比与零图表垃圾（Tufte Data-Ink Ratio & Anti-Chartjunk）**：
+5. **高数据墨水比与零图表垃圾（Tufte Data-Ink Ratio & Anti-Chartjunk）**：
    - **每一像素墨水皆为数据服务**：削减粗重网格线（*grid-grief*）、无统计意义的 3D 效果、套娃装饰框与重复坐标刻度；能用留白和对齐表达分组，就不用实线围框。
    - **留白即认知呼吸区**：`visual_gate` 同时监控版心占比（`occupancy_pct`）与前景墨水密度（`ink_density_pct` / `whitespace_pct`），防止“满屏黑压压文字或高频底纹”造成视觉震颤（optical vibration）。
    - **小多图优于“意大利面图”（Small Multiples）**：面对 ≥3 维或多地区/多时段对比，优先使用**同比例尺并列小图**替代多条折线缠绕的单一复杂图，观众只需学习一次坐标系即可横向扫读差异。
-5. **双人 / 单人皆兼容**：
+6. **双人 / 单人皆兼容**：
    - 保留双人（沈清 × 小夏）演播室结构；遇到偏学理推演的选题也允许单人全篇讲透。
-6. **反营销号与反廉价感**：
+7. **反营销号与反廉价感**：
    - 保持平铺直叙、克制严谨；禁用霓虹光效、夸张标题党和情绪悬念。
 
 ---
@@ -68,7 +70,7 @@
 
 | 舞台模式 | 适用场景 | 布局规范 | 头像处理 |
 | :--- | :--- | :--- | :--- |
-| **`studio`（演播室对话态）** | 开场、人物对话衔接、章间转折、收束 | 紫灰 `48px` 网格 + 居中 `1260×708` 标准卡 | 左右双圆框常驻，名牌极简（`小夏` / `沈清`） |
+| **`studio`（演播室对话态）** | 开场、人物对话衔接、章间转折、收束 | 午夜靛紫 `#16182C` `48px` 网格 + 居中 `1260×708` 标准卡 | 左右双圆框常驻，名牌极简（`小夏` / `沈清`） |
 | **`fullbleed`（全屏动效舞台）** | 引用公文/论文原件、逐步拆账、时间轴、流向链 | **100% 满屏舞台**（零多余外框） | 大头像平滑淡出，当前说话人退为左下角极简微徽标（高度 `44px`）；单人期可隐藏 |
 
 - 全模式 **左上角放极简章标**，**右上角 100% 留白避让 B 站水印**；底部保留细线进度条。
@@ -88,8 +90,8 @@
 | `layered_svg_scene` | 多层架构拆解、传导机制（源自 `svg_layering` / 三列机制卡） | 卡片内直放文案与顶部语义色条，**严禁箭头提前悬空**（箭头须在前一卡落位后再 `stroke-dashoffset` 向右绘制）；底部总结轴须与卡片 `activeStep` 联动点亮 |
 | `subtractive_bar_chart` | 减法对照条形图（取代旧 Pillow 静态横柱图） | 全宽半透底轨 + `0/25/50/75/100` 纵向虚线参考刻度 + 随动数值紧跟条形右端 + 高亮渐变扫光 |
 
-### 全局舞台与转场硬标准（经网页端多模态复检 8.2/10 固化）
-1. **唯一持久舞台 `<StageBackground/>`**：所有全屏动效镜头必须共用 `motion_studio/src/components/StageBackground.tsx`（双层深紫灰径向聚光 + 径向渐隐 `48px` 网格 + **3.2% SVG `feTurbulence` 分形噪点**消除 8-bit 环形色带）；严禁单镜头私画死网格背景。
+### 全局舞台与转场硬标准
+1. **唯一持久舞台 `<StageBackground/>`**：所有全屏动效镜头必须共用 `motion_studio/src/components/StageBackground.tsx`——背景严格对齐 [commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md) 的纯净午夜靛紫 `#16182C` + `48px` `#1E213B` 极细网格（可叠加极轻 `3.2%` SVG `feTurbulence` 分形噪点消除 8-bit 色带，**严禁中央径向聚光光斑与头像发光光晕**）；严禁单镜头私画不一致背景。
 2. **常驻微徽标与防撞进度条**：左下角独立胶囊 `<SpeakerBadge/>` 全片常驻不闪烁；信源条统一置右下角且禁止残留内部工程占位词；总进度条统一放最顶边 `top: 0`（`3px` 细渐变线），**避开 B 站底部原生控制栏**。
 3. **`Exit → Gap → Enter` 零叠字转场**：所有全屏镜头切换统一包裹 `<StageShot/>`（`Exit 8f 上移淡出 → Gap 2f 呼吸间隔 → Enter 14f 阻尼弹簧`），**严禁同坐标文案直接交叉叠化或干硬切**。
 4. **移动端可读性下限**：非聚焦节点透明度不低于 `0.45–0.52`；副标题与刻度数字色值不暗于 `#A49EB8`；正文卡片高亮停留 ≥ `2.5–3.5s`（与口播对齐）。
@@ -101,7 +103,7 @@
 ## 6. 出片复用与验收清单
 
 - [ ] 审稿阶段是否先用 `30fps` 预演，定稿后再切 `60fps` 渲染？
-- [ ] 默认色系是否统一为 `brand_purple`（除非当期显式声明启用变奏主题）？
+- [ ] 默认色系是否统一对齐午夜靛紫 `#16182C` + 冷白原件 `#F6F7F9`（无光斑光晕、无顶部杂色横条，除非当期显式声明启用变奏主题）？
 - [ ] 画面是否遵守去冗余原则（未把口播长句抄上屏）？
 - [ ] 滚动文档是否居中准确、荧光笔是否精准贴合文字、信源底栏是否零压字？
 - [ ] 所有节点亮暗切换是否平滑连续（无硬跳）？
@@ -116,11 +118,11 @@
 
 **规范锁定的是“品牌下限”，不是“模板牢笼”。**
 
-- **固定不变的（~25% 骨架）**：`brand_purple` 默认基色（可显式切换变奏主题）、中文字体栈、安全边距、右上角留白、`EDITORIAL_EASE` 缓动曲线、去冗余纪律与连续插值防硬跳。
+- **固定不变的（~25% 骨架）**：午夜靛紫 `#16182C` + 冷白原件 `#F6F7F9` 默认基色（可显式切换变奏主题）、中文字体栈、安全边距、右上角留白、`EDITORIAL_EASE` 缓动曲线、去冗余纪律与连续插值防硬跳。
 - **每期允许自由定制的（~75% 演出）**：
   1. **参数级变奏**：同一种积木可自由切换布局方向（横/竖时间轴、左-右或上-下流向链）、节点数量（2–6 个）、主色调语义强调、纸张/暗板形态。
   2. **允许单期专属组件（One-Off Scene）**：遇到特殊题材（例如：多方博弈矩阵、地图/区域对比、财务瀑布图、双公文并排找茬），**鼓励在 `motion_studio/src/episodes/<ep>/` 下临时编写本期专属 React/SVG 动画**，无需为了复用强行塞进 4 个通用积木。
-  3. **主题变奏**：虽默认 `brand_purple`，但重磅调查/司法问责类可显式切换 `editorial_slate`，消费/民生对比类可新增低饱和新变奏。
+  3. **主题变奏**：虽默认午夜靛紫 `#16182C`，但重磅调查/司法问责类可显式切换 `editorial_slate`，消费/民生对比类可新增低饱和新变奏。
 
 ---
 
