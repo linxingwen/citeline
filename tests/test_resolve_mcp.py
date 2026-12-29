@@ -58,6 +58,8 @@ def test_mcp_stdio_handshake_and_tools_list() -> None:
         "resolve_import_citeline_episode",
         "resolve_get_timeline_info",
         "resolve_export_current_otio",
+        "resolve_add_markers",
+        "resolve_render_mp4",
         "resolve_save_project",
         "resolve_stop_bridge",
     }.issubset(tool_names)
@@ -204,3 +206,52 @@ def test_install_lua_bridge_to_temp_dir(tmp_path: Path) -> None:
     content = installed.read_text(encoding="utf-8")
     assert "ImportTimelineFromFile" in content
     assert "CITELINE_RESOLVE_BRIDGE_DIR" in content
+    assert "AddMarker" in content
+    assert "AddRenderJob" in content
+
+
+def test_add_markers_and_render_mp4_mock_ipc(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    seen: list[dict] = []
+    stop_evt = threading.Event()
+
+    def _responder() -> None:
+        req_dir = bridge_dir / "requests"
+        resp_dir = bridge_dir / "responses"
+        while not stop_evt.is_set():
+            if req_dir.exists():
+                for req_file in sorted(req_dir.glob("*.json")):
+                    req = json.loads(req_file.read_text(encoding="utf-8"))
+                    seen.append(req)
+                    if req["command"] == "add_markers":
+                        resp = {"ok": True, "added": len(req["args"]["markers"]), "requested": len(req["args"]["markers"])}
+                    elif req["command"] == "render_mp4":
+                        resp = {"ok": True, "job_id": "job-1", "started": True, "target_dir": req["args"]["target_dir"]}
+                    else:
+                        resp = {"ok": False, "error": "unexpected"}
+                    (resp_dir / f"{req['id']}.json").write_text(json.dumps(resp), encoding="utf-8")
+                    req_file.unlink(missing_ok=True)
+            time.sleep(0.05)
+
+    t = threading.Thread(target=_responder, daemon=True)
+    t.start()
+    try:
+        m_res = resolve_mcp.handle_tool_call(
+            "resolve_add_markers",
+            {"markers": [{"sec": 12.5, "color": "Yellow", "name": "Check cut", "note": "Verify sync"}]},
+            bridge_dir=bridge_dir,
+            timeout_sec=3.0,
+        )
+        r_res = resolve_mcp.handle_tool_call(
+            "resolve_render_mp4",
+            {"target_dir": str(tmp_path / "out"), "custom_name": "ep03_final"},
+            bridge_dir=bridge_dir,
+            timeout_sec=3.0,
+        )
+    finally:
+        stop_evt.set()
+        t.join(timeout=1.0)
+
+    assert m_res["ok"] is True and m_res["added"] == 1
+    assert r_res["ok"] is True and r_res["job_id"] == "job-1" and r_res["started"] is True
+    assert [c["command"] for c in seen] == ["add_markers", "render_mp4"]

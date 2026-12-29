@@ -270,6 +270,44 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "resolve_add_markers",
+        "description": "Add one or more review markers to the currently active Resolve timeline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "markers": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "frame": {"type": "integer"},
+                            "sec": {"type": "number"},
+                            "color": {"type": "string", "default": "Blue"},
+                            "name": {"type": "string"},
+                            "note": {"type": "string"},
+                            "duration": {"type": "integer", "default": 1},
+                        },
+                    },
+                },
+                "fps": {"type": "number", "default": 30},
+            },
+            "required": ["markers"],
+        },
+    },
+    {
+        "name": "resolve_render_mp4",
+        "description": "Queue (and optionally start) an H.264 MP4 render of the currently active Resolve timeline.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target_dir": {"type": "string", "description": "Output directory for the rendered MP4."},
+                "custom_name": {"type": "string", "description": "Optional output filename without extension."},
+                "start_rendering": {"type": "boolean", "default": True},
+            },
+            "required": ["target_dir"],
+        },
+    },
+    {
         "name": "resolve_save_project",
         "description": "Save the currently active DaVinci Resolve project.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -416,6 +454,36 @@ def handle_tool_call(
             )
             return {"ok": True, "export": exp_res, "overrides": ov_res}
         return exp_res
+
+    if name == "resolve_add_markers":
+        markers = args.get("markers") or []
+        if not isinstance(markers, list) or not markers:
+            return {"ok": False, "error": "markers must be a non-empty list"}
+        return send_bridge_request(
+            "add_markers",
+            {"markers": markers, "fps": float(args.get("fps", 30.0))},
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
+
+    if name == "resolve_render_mp4":
+        target_dir_raw = str(args.get("target_dir", "")).strip()
+        if not target_dir_raw:
+            return {"ok": False, "error": "target_dir is required"}
+        target_dir = str(Path(target_dir_raw).resolve())
+        Path(target_dir).mkdir(parents=True, exist_ok=True)
+        req_args = {
+            "target_dir": target_dir,
+            "start_rendering": bool(args.get("start_rendering", True)),
+        }
+        if args.get("custom_name"):
+            req_args["custom_name"] = str(args["custom_name"])
+        return send_bridge_request(
+            "render_mp4",
+            req_args,
+            bridge_dir=bridge_dir,
+            timeout_sec=timeout_sec,
+        )
 
     if name == "resolve_save_project":
         return send_bridge_request("save_project", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)

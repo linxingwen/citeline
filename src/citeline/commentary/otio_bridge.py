@@ -551,6 +551,228 @@ def compute_snapped_shot_spans(
     return spans, total_frames
 
 
+def _load_commentary_profile(profile_path: Path | str | None = None) -> dict[str, Any]:
+    """Load `profiles/yinxian_guancha.yaml` if present; return `{}` otherwise."""
+    import yaml  # local optional import; PyYAML is a core dep
+
+    candidates: list[Path] = []
+    if profile_path is not None:
+        candidates.append(Path(profile_path))
+    else:
+        candidates.append(Path("profiles") / "yinxian_guancha.yaml")
+        candidates.append(Path(__file__).resolve().parents[3] / "profiles" / "yinxian_guancha.yaml")
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = yaml.safe_load(cand.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
+    return {}
+
+
+def _build_full_palette(sb: dict[str, Any], prof: dict[str, Any]) -> dict[str, tuple[int, int, int]]:
+    from citeline.commentary.renderer import DEFAULT_PALETTE as _RENDERER_PAL
+
+    merged: dict[str, Any] = {}
+    if isinstance(prof.get("palette"), dict):
+        merged.update(prof["palette"])
+    if isinstance(sb.get("palette"), dict):
+        merged.update(sb["palette"])
+    out: dict[str, tuple[int, int, int]] = dict(_RENDERER_PAL)
+    for k, v in merged.items():
+        if k in out and isinstance(v, str):
+            out[k] = _hex_to_rgb(v, out[k])
+    return out
+
+
+def _compute_chapter_spans(
+    sb: dict[str, Any],
+    sentences: list[dict[str, Any]],
+    full_duration: float,
+) -> list[dict[str, Any]]:
+    chapters_cfg = sb.get("chapters") or [{"id": 1, "label": "正文", "turns": [1]}]
+    turn_to_cid: dict[int, int] = {}
+    for ch in chapters_cfg:
+        for t_i in ch.get("turns", []):
+            turn_to_cid[int(t_i)] = int(ch["id"])
+
+    bounds: dict[int, list[float]] = {}
+    for s in sentences:
+        turn_raw = s.get("turn_idx", 1)
+        cid = turn_to_cid.get(int(turn_raw), int(chapters_cfg[0]["id"]))
+        s_a = float(s.get("a", 0.0))
+        s_b = float(s.get("b", 0.0))
+        if cid not in bounds:
+            bounds[cid] = [s_a, s_b]
+        else:
+            bounds[cid][0] = min(bounds[cid][0], s_a)
+            bounds[cid][1] = max(bounds[cid][1], s_b)
+
+    spans: list[dict[str, Any]] = []
+    cursor = 0.0
+    for i, ch in enumerate(chapters_cfg):
+        cid = int(ch["id"])
+        st = 0.0 if i == 0 else cursor
+        en = (
+            full_duration
+            if i == len(chapters_cfg) - 1
+            else (
+                bounds[cid][1]
+                if cid in bounds
+                else st + full_duration / max(1, len(chapters_cfg))
+            )
+        )
+        if i < len(chapters_cfg) - 1:
+            next_cid = int(chapters_cfg[i + 1]["id"])
+            if next_cid in bounds:
+                en = max(en, bounds[next_cid][0])
+        en = min(full_duration, max(st + 1.0, en))
+        spans.append({"cid": cid, "label": str(ch.get("label") or f"章节 {cid}"), "start": st, "end": en})
+        cursor = en
+    return spans
+
+
+def generate_studio_framed_card_png(
+    src_path: Path,
+    out_path: Path,
+    *,
+    focus: bool = False,
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Place a static card into the exact `renderer.py` studio frame on a transparent RGBA canvas."""
+    from citeline.commentary.renderer import _make_shadow, _round_card_image
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    if focus:
+        x, y, cw, ch = 180, 56, 1560, 796
+    else:
+        x, y, cw, ch = 330, 96, 1260, 708
+    canvas.alpha_composite(_make_shadow(x, y, cw, ch))
+    src_im = Image.open(src_path).convert("RGBA")
+    card_im = _round_card_image(src_im, cw, ch, radius=12)
+    canvas.alpha_composite(card_im, (x, y))
+    canvas.save(out_path, format="PNG")
+    return out_path
+
+
+def generate_avatars_overlay_png(
+    out_path: Path,
+    *,
+    left_cfg: dict[str, Any],
+    right_cfg: dict[str, Any],
+    left_avatar: Path,
+    right_avatar: Path,
+    active_spk: str,
+    focus: bool,
+    pal: dict[str, tuple[int, int, int]],
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Render both host avatars + name pills onto a transparent 1920x1080 RGBA overlay PNG."""
+    from citeline.commentary.renderer import _build_round_avatar_sprite
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    l_act = active_spk == left_cfg["id"]
+    r_act = active_spk == right_cfg["id"]
+    if focus:
+        lsp, lax, lay = _build_round_avatar_sprite(
+            left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act,
+            h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"],
+            pal=pal, compact=True, x_offset_ratio=left_cfg["x_offset_ratio"],
+        )
+        rsp, rax, ray = _build_round_avatar_sprite(
+            right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act,
+            h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"],
+            pal=pal, compact=True, x_offset_ratio=right_cfg["x_offset_ratio"],
+        )
+        canvas.alpha_composite(lsp, (90 - lax, 732 - lay))
+        canvas.alpha_composite(rsp, (1830 - rax, 732 - ray))
+    else:
+        lsp, lax, lay = _build_round_avatar_sprite(
+            left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act,
+            h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"],
+            pal=pal, compact=False, x_offset_ratio=left_cfg["x_offset_ratio"],
+        )
+        rsp, rax, ray = _build_round_avatar_sprite(
+            right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act,
+            h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"],
+            pal=pal, compact=False, x_offset_ratio=right_cfg["x_offset_ratio"],
+        )
+        canvas.alpha_composite(lsp, (165 - lax, 450 - lay))
+        canvas.alpha_composite(rsp, (1755 - rax, 450 - ray))
+    canvas.save(out_path, format="PNG")
+    return out_path
+
+
+def generate_chrome_overlay_png(
+    out_path: Path,
+    *,
+    show_name: str,
+    subtitle: str,
+    episode_tag: str,
+    chapter_spans: list[dict[str, Any]],
+    active_cid: int,
+    chapter_slots: list[tuple[int, int]],
+    pal: dict[str, tuple[int, int, int]],
+    width: int = 1920,
+    height: int = 1080,
+) -> Path:
+    """Render top brand header + bottom chapter bar onto a transparent 1920x1080 RGBA overlay PNG."""
+    from citeline.commentary.renderer import _fit_chapter_label
+    from citeline.commentary.cards import load_cjk_font
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(canvas)
+
+    # Top-left show header (keep top-right 100% clear for Bilibili watermark)
+    f_show = load_cjk_font(28, True)
+    f_sub = load_cjk_font(19, False)
+    x0, y0 = 52, 16
+    for dx in (-2, 0, 2):
+        for dy in (-2, 0, 2):
+            if dx or dy:
+                dr.text((x0 + dx, y0 + dy), show_name, font=f_show, fill=(*pal["chapter_active"], 190))
+    dr.text((x0, y0), show_name, font=f_show, fill=(255, 253, 248, 255))
+    sw = int(dr.textlength(show_name, font=f_show))
+    left_meta = f"{subtitle}  ｜  {episode_tag}" if episode_tag else subtitle
+    dr.text((x0 + sw + 16, 23), left_meta, font=f_sub, fill=(235, 229, 248, 210))
+
+    # Bottom chapter bar (y=1012..1080)
+    bar_y, bar_h = 1012, 68
+    dr.rectangle([0, bar_y, width, height], fill=(*pal["chapter_bg"], 255))
+    chap_fonts = {21: load_cjk_font(21, True)}
+    active_end_x = 0
+    for i, sp in enumerate(chapter_spans):
+        sx, ex = chapter_slots[i]
+        slot_w = max(1, ex - sx)
+        is_act = sp["cid"] == active_cid
+        if is_act:
+            dr.rectangle([sx, bar_y + 4, ex, height], fill=(*pal["chapter_active"], 255))
+            active_end_x = ex
+        if i > 0:
+            dr.rectangle([sx - 1, bar_y + 10, sx + 1, height - 10], fill=(*pal["divider"], 255))
+        fit_lbl, f_lbl, tw, th = _fit_chapter_label(dr, sp["label"], slot_w, chap_fonts)
+        raw_tx = sx + (slot_w - tw) / 2.0
+        tx = max(sx + 6.0, min(ex - 6.0 - tw, raw_tx)) if tw + 12.0 <= slot_w else sx + 4.0
+        dr.text(
+            (tx, bar_y + (bar_h - th) // 2 - 2),
+            fit_lbl,
+            font=f_lbl,
+            fill=(255, 255, 255, 255) if is_act else (163, 170, 181, 255),
+        )
+    dr.rectangle([0, bar_y, width, bar_y + 4], fill=(*pal["divider"], 255))
+    if active_end_x > 0:
+        dr.rectangle([0, bar_y, active_end_x, bar_y + 4], fill=(*pal["accent_light"], 255))
+
+    canvas.save(out_path, format="PNG")
+    return out_path
+
+
 def export_commentary_otio(
     *,
     episode_dir: Path,
@@ -563,6 +785,8 @@ def export_commentary_otio(
     per_sentence_audio: bool = False,
     otio_name: str | None = None,
     srt_name: str | None = None,
+    include_stage_layers: bool = True,
+    profile_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Export an editable multi-track `.otio` timeline + external UTF-8 `.srt` for DaVinci Resolve 18.6.6."""
     ep_dir = Path(episode_dir)
@@ -649,11 +873,25 @@ def export_commentary_otio(
         is_still = (not is_motion) and (media_path.suffix.lower() in _STILL_EXTENSIONS)
         avail_f = max(dur_f, total_frames, eff_fps * MIN_STILL_AVAIL_SECONDS) if is_still else dur_f
         stage_mode = str(sh.get("stage_mode") or ("fullbleed" if is_motion else "studio")).strip().lower()
+        is_focus = bool(sh.get("focus", False))
+
+        # Pre-frame static studio cards onto transparent 1920x1080 RGBA so V1_BG shows around them
+        # and V4_AVATARS never collide with the card inside DaVinci Resolve.
+        v2_media_path = media_path
+        if include_stage_layers and is_still and stage_mode == "studio" and media_path.is_file() and media_path != bg_png:
+            try:
+                v2_media_path = generate_studio_framed_card_png(
+                    media_path,
+                    assets_dir / f"{clip_name}_studio.png",
+                    focus=is_focus,
+                )
+            except Exception:
+                v2_media_path = media_path
 
         v2_children.append(
             _make_clip(
                 name=clip_name,
-                target_url=path_to_otio_target_url(media_path),
+                target_url=path_to_otio_target_url(v2_media_path),
                 source_start_frame=0,
                 source_duration_frames=dur_f,
                 available_frames=avail_f,
@@ -665,7 +903,7 @@ def export_commentary_otio(
                     "from_s": int(sh.get("from_s", 1)),
                     "to_s": int(sh.get("to_s", sh.get("from_s", 1))),
                     "stage_mode": stage_mode,
-                    "focus": bool(sh.get("focus", False)),
+                    "focus": is_focus,
                     "is_motion": is_motion,
                     "orig_start_sec": round(sp["start_sec"], 3),
                     "orig_duration_sec": round(sp["duration_sec"], 3),
@@ -731,6 +969,179 @@ def export_commentary_otio(
                 metadata={"citeline": {"role": "highlights"}},
             )
         )
+
+    # V4_AVATARS + V5_CHROME: WYSIWYG transparent stage overlays
+    avatar_clip_count = 0
+    chrome_clip_count = 0
+    if include_stage_layers:
+        prof = _load_commentary_profile(profile_path)
+        full_pal = _build_full_palette(sb, prof)
+
+        # V4_AVATARS (only when both host avatar files exist on disk)
+        prof_hosts = prof.get("hosts") or {}
+        p_left = prof_hosts.get("left") or {}
+        p_right = prof_hosts.get("right") or {}
+        hosts_cfg = sb.get("hosts") or {}
+        left_cfg = {
+            "id": p_left.get("id", "xiaoxia"),
+            "name": p_left.get("name", "小夏"),
+            "avatar": p_left.get("avatar_path", "profiles/host_avatar.png"),
+            "h_ratio": float(p_left.get("h_ratio", 1.44)),
+            "top_pad": float(p_left.get("top_pad", 0.04)),
+            "x_offset_ratio": float(p_left.get("x_offset_ratio", 0.0)),
+            **(hosts_cfg.get("left") or {}),
+        }
+        right_cfg = {
+            "id": p_right.get("id", "shenqing"),
+            "name": p_right.get("name", "沈清"),
+            "avatar": p_right.get("avatar_path", "profiles/avatars/shenqing_v2.png"),
+            "h_ratio": float(p_right.get("h_ratio", 1.46)),
+            "top_pad": float(p_right.get("top_pad", 0.04)),
+            "x_offset_ratio": float(p_right.get("x_offset_ratio", 0.0)),
+            **(hosts_cfg.get("right") or {}),
+        }
+
+        def _find_avatar(p_str: str) -> Path | None:
+            cand = Path(str(p_str))
+            if cand.is_file():
+                return cand
+            for base in (ep_dir, Path.cwd(), Path(__file__).resolve().parents[3]):
+                c2 = base / cand
+                if c2.is_file():
+                    return c2
+            return None
+
+        left_av = _find_avatar(left_cfg["avatar"])
+        right_av = _find_avatar(right_cfg["avatar"])
+        if left_av is not None and right_av is not None and spans:
+            avatar_png_cache: dict[tuple[str, bool], Path] = {}
+            raw_v4_segments: list[tuple[int, int, str | None, bool]] = []
+            for sp in spans:
+                sh = sp["shot"]
+                raw_motion = str(sh.get("motion_clip") or "").strip()
+                raw_asset = str(sh.get("asset") or "").strip()
+                is_mot = bool(raw_motion and (_resolve_episode_path(raw_motion, ep_dir).is_file() or not raw_asset))
+                sm = str(sh.get("stage_mode") or ("fullbleed" if is_mot else "studio")).strip().lower()
+                if sm != "studio":
+                    raw_v4_segments.append((sp["start_frame"], sp["end_frame"], None, False))
+                    continue
+                is_foc = bool(sh.get("focus", False))
+                sf_shot, ef_shot = sp["start_frame"], sp["end_frame"]
+                # Split studio shot by speaker turns from manifest sentences
+                sub_cuts: list[tuple[int, int, str]] = []
+                for sent in sentences:
+                    sa_f = int(round(float(sent.get("a", 0.0)) * eff_fps))
+                    sb_f = int(round(float(sent.get("b", 0.0)) * eff_fps))
+                    ov_a = max(sf_shot, sa_f)
+                    ov_b = min(ef_shot, sb_f)
+                    if ov_b <= ov_a:
+                        continue
+                    spk = str(sent.get("speaker") or left_cfg["id"])
+                    if spk not in (left_cfg["id"], right_cfg["id"]):
+                        spk = left_cfg["id"]
+                    sub_cuts.append((ov_a, ov_b, spk))
+                if not sub_cuts:
+                    raw_v4_segments.append((sf_shot, ef_shot, left_cfg["id"], is_foc))
+                else:
+                    # Fill entire studio shot cleanly with no micro-gaps
+                    cur_pos = sf_shot
+                    for idx_c, (ca, cb, spk) in enumerate(sub_cuts):
+                        seg_start = cur_pos
+                        seg_end = ef_shot if idx_c == len(sub_cuts) - 1 else cb
+                        if seg_end <= seg_start:
+                            continue
+                        raw_v4_segments.append((seg_start, seg_end, spk, is_foc))
+                        cur_pos = seg_end
+
+            # Merge adjacent identical states
+            merged_v4: list[tuple[int, int, str | None, bool]] = []
+            for seg_a, seg_b, spk, is_foc in raw_v4_segments:
+                if seg_b <= seg_a:
+                    continue
+                if merged_v4 and merged_v4[-1][2] == spk and merged_v4[-1][3] == is_foc and merged_v4[-1][1] == seg_a:
+                    prev_a, _, _, _ = merged_v4[-1]
+                    merged_v4[-1] = (prev_a, seg_b, spk, is_foc)
+                else:
+                    merged_v4.append((seg_a, seg_b, spk, is_foc))
+
+            v4_children: list[dict[str, Any]] = []
+            for seg_a, seg_b, spk, is_foc in merged_v4:
+                seg_dur = seg_b - seg_a
+                if spk is None:
+                    v4_children.append(_make_gap(seg_dur, eff_fps, name="fullbleed_gap"))
+                    continue
+                key = (spk, is_foc)
+                if key not in avatar_png_cache:
+                    mode_tag = "foc" if is_foc else "std"
+                    avatar_png_cache[key] = generate_avatars_overlay_png(
+                        assets_dir / f"avatars_{spk}_{mode_tag}.png",
+                        left_cfg=left_cfg,
+                        right_cfg=right_cfg,
+                        left_avatar=left_av,
+                        right_avatar=right_av,
+                        active_spk=spk,
+                        focus=is_foc,
+                        pal=full_pal,
+                    )
+                av_png = avatar_png_cache[key]
+                v4_children.append(
+                    _make_clip(
+                        name=f"avatars_{spk}_{'foc' if is_foc else 'std'}",
+                        target_url=path_to_otio_target_url(av_png),
+                        source_start_frame=0,
+                        source_duration_frames=seg_dur,
+                        available_frames=max(seg_dur, total_frames, eff_fps * MIN_STILL_AVAIL_SECONDS),
+                        fps=eff_fps,
+                        citeline_meta={"role": "avatars", "speaker": spk, "focus": is_foc},
+                    )
+                )
+                avatar_clip_count += 1
+            if v4_children:
+                tracks.append(
+                    _make_track("V4_AVATARS", "Video", v4_children, metadata={"citeline": {"role": "avatars"}})
+                )
+
+        # V5_CHROME (top header + bottom chapter bar, 1 reusable RGBA PNG per chapter)
+        from citeline.commentary.renderer import _compute_chapter_slots
+
+        chap_spans = _compute_chapter_spans(sb, sentences, full_duration)
+        if chap_spans:
+            chap_slots = _compute_chapter_slots(chap_spans, full_duration, bar_w=1920, min_slot_w=140)
+            v5_children: list[dict[str, Any]] = []
+            c_cursor_f = 0
+            for idx_ch, csp in enumerate(chap_spans):
+                if idx_ch == len(chap_spans) - 1:
+                    end_cf = total_frames
+                else:
+                    rem = len(chap_spans) - idx_ch - 1
+                    end_cf = max(c_cursor_f + 1, min(total_frames - rem, int(round(float(csp["end"]) * eff_fps))))
+                cdur_f = max(1, end_cf - c_cursor_f)
+                ch_png = generate_chrome_overlay_png(
+                    assets_dir / f"chrome_ch{int(csp['cid']):02d}.png",
+                    show_name=str(sb.get("show_name") or "引线观察"),
+                    subtitle=str(sb.get("header_subtitle") or "CITELINE · 深度观察"),
+                    episode_tag=str(sb.get("episode_tag") or ""),
+                    chapter_spans=chap_spans,
+                    active_cid=int(csp["cid"]),
+                    chapter_slots=chap_slots,
+                    pal=full_pal,
+                )
+                v5_children.append(
+                    _make_clip(
+                        name=f"chrome_ch{int(csp['cid']):02d}",
+                        target_url=path_to_otio_target_url(ch_png),
+                        source_start_frame=0,
+                        source_duration_frames=cdur_f,
+                        available_frames=max(cdur_f, total_frames, eff_fps * MIN_STILL_AVAIL_SECONDS),
+                        fps=eff_fps,
+                        citeline_meta={"role": "chrome", "chapter_id": int(csp["cid"])},
+                    )
+                )
+                c_cursor_f += cdur_f
+                chrome_clip_count += 1
+            tracks.append(
+                _make_track("V5_CHROME", "Video", v5_children, metadata={"citeline": {"role": "chrome"}})
+            )
 
     # A1: Voiceover (vo_full.wav or optional per-sentence clips if WAVs exist)
     a_path = _resolve_audio_path(ep_dir, sb, audio_path)
@@ -856,6 +1267,8 @@ def export_commentary_otio(
         "tracks": [t["name"] for t in tracks],
         "shot_count": len(spans),
         "highlight_count": highlight_count,
+        "avatar_clip_count": avatar_clip_count,
+        "chrome_clip_count": chrome_clip_count,
         "subtitle_count": subtitle_count,
     }
 

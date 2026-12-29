@@ -616,6 +616,80 @@ local function handle_command(res, req)
         }
     end
 
+    if cmd == 'add_markers' then
+        local proj = pm:GetCurrentProject()
+        if not proj then
+            return { ok = false, error = 'No current project open in Resolve' }
+        end
+        local tl = proj:GetCurrentTimeline()
+        if not tl then
+            return { ok = false, error = 'No current timeline active' }
+        end
+        local fps = tonumber(args.fps) or 30
+        local list = args.markers or {}
+        local added = 0
+        for i = 1, #list do
+            local m = list[i]
+            local frame_id = tonumber(m.frame)
+            if not frame_id and m.sec ~= nil then
+                frame_id = math.floor(tonumber(m.sec) * fps + 0.5)
+            end
+            if frame_id ~= nil then
+                local color = tostring(m.color or 'Blue')
+                local mname = tostring(m.name or 'Marker')
+                local note = tostring(m.note or '')
+                local dur = tonumber(m.duration) or 1
+                local ok_m = tl:AddMarker(frame_id, color, mname, note, dur)
+                if ok_m then added = added + 1 end
+            end
+        end
+        return {
+            ok = true,
+            timeline = tl:GetName(),
+            added = added,
+            requested = #list,
+        }
+    end
+
+    if cmd == 'render_mp4' then
+        local proj = pm:GetCurrentProject()
+        if not proj then
+            return { ok = false, error = 'No current project open in Resolve' }
+        end
+        local tl = proj:GetCurrentTimeline()
+        if not tl then
+            return { ok = false, error = 'No current timeline active' }
+        end
+        local target_dir = tostring(args.target_dir or '')
+        if target_dir == '' then
+            return { ok = false, error = 'target_dir is required' }
+        end
+        local custom_name = tostring(args.custom_name or tl:GetName() or 'output')
+        proj:SetCurrentRenderFormatAndCodec('mp4', 'H264')
+        local settings = {
+            TargetDir = target_dir,
+            CustomName = custom_name,
+            SelectAllFrames = true,
+        }
+        proj:SetRenderSettings(settings)
+        local job_id = proj:AddRenderJob()
+        if not job_id or job_id == '' then
+            return { ok = false, error = 'AddRenderJob() failed' }
+        end
+        local started = false
+        if args.start_rendering ~= false then
+            started = (proj:StartRendering(job_id) == true)
+        end
+        return {
+            ok = true,
+            job_id = tostring(job_id),
+            started = started,
+            timeline = tl:GetName(),
+            target_dir = target_dir,
+            custom_name = custom_name,
+        }
+    end
+
     if cmd == 'save_project' then
         local ok_save = pm:SaveProject()
         local st = get_state_summary(res)

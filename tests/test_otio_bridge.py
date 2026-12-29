@@ -171,7 +171,9 @@ def test_export_otio_schema_multitrack_and_still_ranges(tmp_path: Path) -> None:
     res = export_commentary_otio(episode_dir=ep, out_dir=out_dir)
 
     assert res["ok"] is True
-    assert res["tracks"] == ["V1_BG", "V2_SHOTS", "V3_HIGHLIGHTS", "A1_VO", "A2_BGM"]
+    assert res["tracks"][:3] == ["V1_BG", "V2_SHOTS", "V3_HIGHLIGHTS"]
+    assert "V5_CHROME" in res["tracks"]
+    assert res["tracks"][-2:] == ["A1_VO", "A2_BGM"]
     assert res["shot_count"] == 4
     assert res["highlight_count"] == 1
     assert res["subtitle_count"] == 4
@@ -398,15 +400,37 @@ def test_real_ep03_readonly_export_and_import(tmp_path: Path) -> None:
     assert res["total_frames"] > 25000
     assert "V1_BG" in res["tracks"]
     assert "V2_SHOTS" in res["tracks"]
+    assert "V5_CHROME" in res["tracks"]
     assert "A1_VO" in res["tracks"]
+    assert res["chrome_clip_count"] >= 1
     assert Path(res["srt_path"]).is_file()
     srt_text = Path(res["srt_path"]).read_text(encoding="utf-8")
     assert "引线观察" in srt_text
 
     # Confirm V2 total frames == total_frames with zero gaps
     otio_doc = json.loads(Path(res["otio_path"]).read_text(encoding="utf-8"))
-    v2 = next(t for t in otio_doc["tracks"]["children"] if t["name"] == "V2_SHOTS")
+    tracks_by_name = {t["name"]: t for t in otio_doc["tracks"]["children"]}
+    v2 = tracks_by_name["V2_SHOTS"]
     assert sum(c["source_range"]["duration"]["value"] for c in v2["children"]) == res["total_frames"]
+
+    # Confirm V5_CHROME covers full timeline and has transparent center
+    v5 = tracks_by_name["V5_CHROME"]
+    assert sum(c["source_range"]["duration"]["value"] for c in v5["children"]) == res["total_frames"]
+    ch_url = v5["children"][0]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+    ch_im = Image.open(ch_url)
+    assert ch_im.mode == "RGBA"
+    assert ch_im.getpixel((960, 540))[3] == 0
+
+    # Confirm V4_AVATARS (when local profiles exist) is RGBA and sums to total_frames
+    if "V4_AVATARS" in tracks_by_name:
+        v4 = tracks_by_name["V4_AVATARS"]
+        assert sum(c["source_range"]["duration"]["value"] for c in v4["children"]) == res["total_frames"]
+        v4_clips = [c for c in v4["children"] if c["OTIO_SCHEMA"] == "Clip.2"]
+        assert len(v4_clips) >= 1
+        av_url = v4_clips[0]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+        av_im = Image.open(av_url)
+        assert av_im.mode == "RGBA"
+        assert av_im.getpixel((960, 540))[3] == 0
 
     # Round-trip import strictly into tmp_path (never writing to ep03)
     ov_path = tmp_path / "ep03_overrides.json"
