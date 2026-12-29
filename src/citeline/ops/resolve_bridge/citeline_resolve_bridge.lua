@@ -312,10 +312,9 @@ local function join_path(a, b)
 end
 
 local function mkdir_p(path)
-    if is_windows() then
-        os.execute('if not exist "' .. path .. '" mkdir "' .. path .. '"')
-    else
-        os.execute('mkdir -p "' .. path .. '"')
+    if bmd and bmd.createdir then
+        bmd.createdir(path)
+        return
     end
 end
 
@@ -361,21 +360,23 @@ end
 
 local function list_json_files(dir_path)
     local files = {}
-    local cmd
-    if is_windows() then
-        cmd = 'cmd /c dir /b /a-d "' .. dir_path .. '\\*.json" 2>nul'
-    else
-        cmd = 'ls -1 "' .. dir_path .. '" 2>/dev/null'
+    if not (bmd and bmd.readdir) then
+        return files
     end
-    local p = io.popen(cmd)
-    if not p then return files end
-    for line in p:lines() do
-        local trimmed = line:gsub('^%s+', ''):gsub('%s+$', '')
-        if trimmed ~= '' and trimmed:sub(-5) == '.json' then
-            files[#files + 1] = trimmed
+    local pattern = join_path(dir_path, '*.json')
+    local entries = bmd.readdir(pattern)
+    if type(entries) ~= 'table' then
+        return files
+    end
+    for i = 1, #entries do
+        local entry = entries[i]
+        if type(entry) == 'table' and not entry.IsDir then
+            local name = tostring(entry.Name or '')
+            if name ~= '' and name:sub(-5) == '.json' then
+                files[#files + 1] = name
+            end
         end
     end
-    p:close()
     table.sort(files)
     return files
 end
