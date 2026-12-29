@@ -136,11 +136,11 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
               color: theme.paperInk,
             }}
           >
-            {/* Top red masthead rule */}
+            {/* Subtle single-color top hairline (no loud multi-color banner) */}
             <div
               style={{
-                height: 6,
-                backgroundColor: theme.accent,
+                height: 3,
+                backgroundColor: "#2A2D4A",
                 margin: "-58px -88px 42px",
                 borderTopLeftRadius: 10,
                 borderTopRightRadius: 10,

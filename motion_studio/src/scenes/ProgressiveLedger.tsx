@@ -27,7 +27,7 @@ const ROWS: LedgerRow[] = [
     value: 87051,
     unit: "亿元",
     ratio: 1.0,
-    color: "#3A6B9C",
+    color: "#7DD3FC",
     enterFrame: 18,
     blurFrame: 92,
   },
@@ -37,7 +37,7 @@ const ROWS: LedgerRow[] = [
     value: 45533,
     unit: "亿元",
     ratio: 0.523,
-    color: "#C8322B",
+    color: "#F0645A",
     enterFrame: 90,
     blurFrame: 162,
   },
@@ -47,7 +47,7 @@ const ROWS: LedgerRow[] = [
     value: 1200,
     unit: "亿元",
     ratio: 0.026,
-    color: "#2F6F5E",
+    color: "#F2C14E",
     enterFrame: 160,
     blurFrame: null,
   },
@@ -64,11 +64,10 @@ export interface ProgressiveLedgerProps {
 }
 
 /**
- * Economist / Financial Times inspired editorial data ledger.
- * Zero grid clutter, zero rounded SaaS cards, zero glowing shadows, zero pill bars.
+ * Midnight Indigo editorial data ledger (zero top color banner, zero SaaS cards, zero glow).
  */
 export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
-  themeId = "editorial_warm",
+  themeId = "brand_purple",
   headline = "",
   kicker = "DATA BRIEF · 关键账本",
   sourceNote = "",
@@ -76,54 +75,44 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
 }) => {
   const frame = useCurrentFrame();
   const { durationInFrames } = useVideoConfig();
-  const isDark = themeId === "editorial_slate";
-  const bg = isDark ? "#14161B" : "#F4F1EA";
-  const ink = isDark ? "#ECEAE4" : "#181A1F";
-  const inkMuted = isDark ? "#9CA0A8" : "#5F5A51";
-  const rule = isDark ? "rgba(236, 234, 228, 0.16)" : "#D1C9BA";
-  const track = isDark ? "rgba(236, 234, 228, 0.09)" : "#E3DDD0";
-  const accentRed = "#C8322B";
+  const isWarm = themeId === "editorial_warm";
+  const bg = isWarm
+    ? "#F6F7F9"
+    : "radial-gradient(ellipse 1100px 680px at 50% 34%, rgba(72, 66, 130, 0.40) 0%, rgba(22, 24, 44, 0) 72%), linear-gradient(180deg, #20223E 0%, #16182C 58%, #101222 100%)";
+  const ink = isWarm ? "#111827" : "#F1F5F9";
+  const inkMuted = isWarm ? "#5C6B7F" : "#A6A8C6";
+  const kickerColor = isWarm ? "#475569" : "#B6A0F0";
+  const rule = isWarm ? "#D8DFE8" : "rgba(182, 174, 232, 0.18)";
+  const track = isWarm ? "#E5E9F0" : "rgba(182, 174, 232, 0.12)";
 
   const restoreStart = Math.max(60, durationInFrames - 60);
 
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: bg,
+        background: bg,
         color: ink,
         fontFamily: FONT_STACK,
-        padding: "0 120px 168px 120px",
+        padding: "0 152px 200px 152px",
         boxSizing: "border-box",
       }}
     >
-      {/* Signature Economist-style crimson top rule */}
+      {/* Clean masthead — zero top colored bar */}
       <div
         style={{
-          position: "absolute",
-          top: 0,
-          left: 0,
-          right: 0,
-          height: 6,
-          backgroundColor: accentRed,
-        }}
-      />
-
-      {/* Compact editorial masthead */}
-      <div
-        style={{
-          paddingTop: 54,
-          paddingBottom: 22,
-          borderBottom: `2px solid ${ink}`,
+          paddingTop: 56,
+          paddingBottom: 20,
+          borderBottom: `2px solid ${rule}`,
           display: "flex",
           flexDirection: "column",
-          gap: 8,
+          gap: 10,
         }}
       >
         <span
           style={{
             fontSize: 20,
             fontWeight: 700,
-            color: accentRed,
+            color: kickerColor,
             letterSpacing: "0.08em",
           }}
         >
@@ -177,7 +166,7 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
                 })
               : Math.round(rawVal).toLocaleString("en-US");
 
-          const barColor = actW > 0.25 ? row.color : isDark ? "#7E8591" : "#8A8478";
+          const barColor = actW > 0.25 ? row.color : isWarm ? "#94A3B8" : "#5F6388";
 
           return (
             <div
@@ -185,7 +174,7 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
               style={{
                 opacity,
                 transform: `translateY(${enterY}px)`,
-                padding: "30px 0 28px 0",
+                padding: "28px 0 26px 0",
                 borderBottom: `1px solid ${rule}`,
               }}
             >
@@ -194,12 +183,12 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
                   display: "flex",
                   alignItems: "baseline",
                   justifyContent: "space-between",
-                  marginBottom: 16,
+                  marginBottom: 14,
                 }}
               >
                 <span
                   style={{
-                    fontSize: 34,
+                    fontSize: 33,
                     fontWeight: 700,
                     color: ink,
                     letterSpacing: "0.01em",
@@ -210,7 +199,7 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
                 <div style={{ display: "flex", alignItems: "baseline", gap: 10 }}>
                   <span
                     style={{
-                      fontSize: 74,
+                      fontSize: 68,
                       fontWeight: 800,
                       lineHeight: 1.0,
                       color: row.color,
@@ -219,13 +208,12 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
                   >
                     {shownText}
                   </span>
-                  <span style={{ fontSize: 26, fontWeight: 600, color: inkMuted }}>
+                  <span style={{ fontSize: 25, fontWeight: 600, color: inkMuted }}>
                     {row.unit}
                   </span>
                 </div>
               </div>
 
-              {/* Sharp Tufte horizontal bar (zero rounded pills, zero glow) */}
               <div
                 style={{
                   width: "100%",
@@ -246,15 +234,16 @@ export const ProgressiveLedger: React.FC<ProgressiveLedgerProps> = ({
         })}
       </div>
 
-      {/* Footer source line seated safely above bottom subtitle bar */}
+      {/* Footer source line seated strictly above subtitle safe zone (y=858px) */}
       {sourceNote ? (
         <div
           style={{
             position: "absolute",
-            left: 120,
-            right: 120,
-            bottom: 196,
-            fontSize: 20,
+            left: 152,
+            right: 152,
+            top: 858,
+            height: 26,
+            fontSize: 18,
             color: inkMuted,
           }}
         >

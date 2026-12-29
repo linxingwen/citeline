@@ -29,12 +29,12 @@ from .subtitles import format_broadcast_subtitle
 W, H, FPS = 1920, 1080, 30
 
 DEFAULT_PALETTE = {
-    "paper_bg": (127, 116, 153),
-    "paper_grid": (109, 98, 135),
-    "accent_light": (196, 181, 253),
-    "chapter_bg": (20, 22, 26),
-    "chapter_active": (57, 60, 112),
-    "divider": (43, 48, 58),
+    "paper_bg": (22, 24, 44),       # #16182C Midnight Indigo
+    "paper_grid": (30, 33, 59),     # #1E213B subtle grid
+    "accent_light": (182, 160, 240),# #B6A0F0 soft indigo progress line
+    "chapter_bg": (15, 17, 33),     # #0F1121 deep indigo chapter bar
+    "chapter_active": (34, 36, 68), # #222444 active chapter block
+    "divider": (42, 45, 74),        # #2A2D4A clean hairline divider
 }
 
 

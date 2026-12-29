@@ -444,55 +444,54 @@ def build_fullbleed_evidence_extract_js() -> str:
         return { ...item, text: t.length > 160 ? t.slice(0, 158) + '…' : t };
       });
 
-      // Remove original page clutter inside our full-bleed viewport overlay.
+      // Remove original page clutter inside our Midnight Indigo dark-desk + crisp cold-white paper viewport.
       const old = document.getElementById('__citeline_fullbleed_stage');
       if (old) old.remove();
 
       const stage = document.createElement('div');
       stage.id = '__citeline_fullbleed_stage';
-      stage.style.cssText = 'position:fixed;inset:0;width:1920px;height:1080px;background:#F4F1EA;color:#181A1F;z-index:2147483647;box-sizing:border-box;padding:0 118px 168px 118px;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;';
+      stage.style.cssText = 'position:fixed;inset:0;width:1920px;height:1080px;background:radial-gradient(ellipse 1100px 680px at 50% 34%, rgba(72,66,130,0.40) 0%, rgba(22,24,44,0) 72%), linear-gradient(180deg,#20223E 0%,#16182C 58%,#101222 100%);color:#F1F5F9;z-index:2147483647;box-sizing:border-box;overflow:hidden;font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;';
 
-      const topRule = document.createElement('div');
-      topRule.style.cssText = 'position:absolute;top:0;left:0;right:0;height:6px;background:#C8322B;';
-      stage.appendChild(topRule);
+      const paper = document.createElement('div');
+      paper.style.cssText = 'position:absolute;left:152px;right:152px;top:44px;height:794px;background:#F6F7F9;color:#151C26;border-top:3px solid #2A2D4A;box-shadow:0 28px 68px rgba(7,8,22,0.56),0 6px 18px rgba(7,8,22,0.34);padding:44px 86px 40px 86px;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;';
 
       const header = document.createElement('div');
-      header.style.cssText = 'padding-top:44px;padding-bottom:20px;border-bottom:2px solid #D5CEC0;flex-shrink:0;';
+      header.style.cssText = 'padding-bottom:16px;border-bottom:2px solid #D8DFE8;flex-shrink:0;';
 
       const kickerEl = document.createElement('div');
-      kickerEl.style.cssText = 'font-size:21px;font-weight:700;color:#C8322B;letter-spacing:0.06em;margin-bottom:10px;';
+      kickerEl.style.cssText = 'font-size:19px;font-weight:700;color:#475569;letter-spacing:0.06em;margin-bottom:10px;';
       kickerEl.textContent = kicker || '一手信源原件 · 正文实拍';
       header.appendChild(kickerEl);
 
       const titleEl = document.createElement('div');
-      titleEl.style.cssText = 'font-size:36px;font-weight:800;color:#181A1F;line-height:1.28;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      titleEl.style.cssText = 'font-size:35px;font-weight:800;color:#0F172A;line-height:1.26;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
       titleEl.textContent = rawTitle || sourceFooter || pageTitle;
       header.appendChild(titleEl);
 
       const urlEl = document.createElement('div');
-      urlEl.style.cssText = 'font-size:16px;color:#6E685D;margin-top:8px;font-family:Consolas,"Courier New",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      urlEl.style.cssText = 'font-size:15px;color:#5C6B7F;margin-top:8px;font-family:Consolas,"Courier New",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
       urlEl.textContent = window.location.href;
       header.appendChild(urlEl);
 
-      stage.appendChild(header);
+      paper.appendChild(header);
 
       const body = document.createElement('div');
-      body.style.cssText = 'flex:1;display:flex;flex-direction:column;justify-content:center;gap:26px;padding:18px 0 8px 0;overflow:hidden;';
+      body.style.cssText = 'flex:1;display:flex;flex-direction:column;justify-content:center;gap:24px;padding:14px 0 6px 0;overflow:hidden;';
 
       const targetLen = (keepNodes.find((n) => n.isTarget)?.text || '').length;
-      const bodyFontPx = targetLen > 240 ? 32 : (targetLen > 140 ? 36 : 42);
-      const ctxFontPx = Math.max(24, Math.round(bodyFontPx * 0.72));
+      const bodyFontPx = targetLen > 240 ? 30 : (targetLen > 140 ? 34 : 38);
+      const ctxFontPx = Math.max(22, Math.round(bodyFontPx * 0.72));
 
       for (const item of keepNodes) {
         const p = document.createElement('p');
         if (item.isTarget) {
-          p.style.cssText = `font-size:${bodyFontPx}px;line-height:1.68;color:#181A1F;margin:0;opacity:1;font-weight:500;letter-spacing:0.01em;`;
+          p.style.cssText = `font-size:${bodyFontPx}px;line-height:1.66;color:#111827;margin:0;opacity:1;font-weight:500;letter-spacing:0.01em;`;
           const idx = item.text.indexOf(matchedQuote);
           if (idx >= 0) {
             p.appendChild(document.createTextNode(item.text.slice(0, idx)));
             const span = document.createElement('span');
             span.id = '__citeline_hl_target';
-            span.style.cssText = 'background:transparent;color:#181A1F;font-weight:700;';
+            span.style.cssText = 'background:transparent;color:#111827;font-weight:700;';
             span.textContent = matchedQuote;
             p.appendChild(span);
             p.appendChild(document.createTextNode(item.text.slice(idx + matchedQuote.length)));
@@ -500,15 +499,16 @@ def build_fullbleed_evidence_extract_js() -> str:
             p.textContent = item.text;
           }
         } else {
-          p.style.cssText = `font-size:${ctxFontPx}px;line-height:1.58;color:#5B554A;margin:0;opacity:0.46;font-weight:400;`;
+          p.style.cssText = `font-size:${ctxFontPx}px;line-height:1.58;color:#4A5568;margin:0;opacity:0.46;font-weight:400;`;
           p.textContent = item.text;
         }
         body.appendChild(p);
       }
-      stage.appendChild(body);
+      paper.appendChild(body);
+      stage.appendChild(paper);
 
       const foot = document.createElement('div');
-      foot.style.cssText = 'position:absolute;left:118px;right:118px;bottom:196px;font-size:19px;color:#5B554A;border-top:1px solid #D5CEC0;padding-top:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      foot.style.cssText = 'position:absolute;left:152px;right:152px;top:858px;height:26px;font-size:18px;color:#A6A8C6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
       foot.textContent = sourceFooter || '';
       stage.appendChild(foot);
 

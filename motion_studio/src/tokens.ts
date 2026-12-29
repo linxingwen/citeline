@@ -31,28 +31,28 @@ export interface ThemeTokens {
 export type ThemeId = string;
 
 export const THEMES: Record<string, ThemeTokens> = {
-  // Brand continuity: calm muted purple-gray studio family (matching existing 《引线观察》)
+  // Brand continuity: Midnight Indigo studio family (refined brand purple DNA, zero washed-out gray)
   brand_purple: {
     id: "brand_purple",
-    label: "沉稳紫灰演播室（延续原画风）",
-    bg: "#2D2938",
-    gridLine: "rgba(210, 200, 232, 0.055)",
-    surface: "#383346",
-    surfaceMuted: "#312C3E",
-    border: "rgba(215, 206, 235, 0.16)",
-    ink: "#F1EEF6",
-    inkSecondary: "#CEC8DA",
-    inkMuted: "#9A93AB",
-    accent: "#B08AE8",
-    accentSoft: "rgba(176, 138, 232, 0.20)",
-    highlight: "rgba(238, 194, 72, 0.50)",
-    secondaryAccent: "#7BB3D4",
-    paperSurface: "#E9E4DC",
-    paperInk: "#1D2129",
-    paperSecondary: "#404754",
-    paperMuted: "#6A7280",
-    paperBorder: "#CFC8BA",
-    shadow: "0 22px 54px rgba(14, 11, 22, 0.48), 0 4px 14px rgba(14, 11, 22, 0.30)",
+    label: "午夜靛紫演播室（频道默认）",
+    bg: "#16182C",
+    gridLine: "rgba(182, 174, 232, 0.045)",
+    surface: "#20223E",
+    surfaceMuted: "#1A1C35",
+    border: "rgba(182, 160, 240, 0.22)",
+    ink: "#F1F5F9",
+    inkSecondary: "#D2D4E8",
+    inkMuted: "#9396B8",
+    accent: "#B6A0F0",
+    accentSoft: "rgba(182, 160, 240, 0.18)",
+    highlight: "rgba(245, 196, 81, 0.52)",
+    secondaryAccent: "#7DD3FC",
+    paperSurface: "#F6F7F9",
+    paperInk: "#111827",
+    paperSecondary: "#4A5568",
+    paperMuted: "#5C6B7F",
+    paperBorder: "#D8DFE8",
+    shadow: "0 28px 68px rgba(7, 8, 22, 0.56), 0 6px 18px rgba(7, 8, 22, 0.34)",
   },
   // Calm dark slate-charcoal default: easy on the eyes for 15-min Bilibili deep dives
   editorial_slate: {
