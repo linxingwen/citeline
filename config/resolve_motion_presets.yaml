@@ -1,0 +1,108 @@
+# Extensible Editorial Motion & Highlight Preset Registry for DaVinci Resolve (FCPXML 1.9)
+# Both human editors and AI directors can add or customize presets here without modifying engine code.
+schema_version: 1
+
+motion_presets:
+  editorial_cut:
+    description: Clean authoritative hard cut with zero motion (best for dense tables, legal text, or rapid cuts).
+    recommended_for:
+      - data_table
+      - legal_clause
+      - rapid_cut
+    opacity_in_sec: 0.0
+    rise_y_pct: 0.0
+    rise_dur_sec: 0.0
+    scale_from: 1.0
+    scale_to: 1.0
+    scale_dur_sec: 0.0
+    push_scale_end: 1.0
+
+  studio_rise_fade:
+    description: Subtle 0.23s fade-in paired with a 16px upward settle inside the dual-host studio frame.
+    recommended_for:
+      - studio_card
+      - chapter_opener
+      - dialogue_evidence
+    opacity_in_sec: 0.23
+    rise_y_pct: -1.48
+    rise_dur_sec: 0.23
+    scale_from: 1.0
+    scale_to: 1.0
+    scale_dur_sec: 0.0
+    push_scale_end: 1.0
+
+  fullbleed_crossfade:
+    description: Crisp 0.23s opacity crossfade for transitioning cleanly between studio and fullbleed evidence.
+    recommended_for:
+      - fullbleed_evidence
+      - infographic
+      - motion_clip
+    opacity_in_sec: 0.23
+    rise_y_pct: 0.0
+    rise_dur_sec: 0.0
+    scale_from: 1.0
+    scale_to: 1.0
+    scale_dur_sec: 0.0
+    push_scale_end: 1.0
+
+  focus_zoom_in:
+    description: Authoritative 0.33s zoom settle (0.94 -> 1.00) with 0.23s opacity fade-in for key revelations.
+    recommended_for:
+      - focus_evidence
+      - key_metric
+      - reveal
+    opacity_in_sec: 0.23
+    rise_y_pct: 0.0
+    rise_dur_sec: 0.0
+    scale_from: 0.94
+    scale_to: 1.0
+    scale_dur_sec: 0.33
+    push_scale_end: 1.0
+
+  documentary_push_in:
+    description: Restrained broadcast Ken Burns slow push (1.00 -> 1.035) across the clip with 0.23s fade-in.
+    recommended_for:
+      - long_hold_evidence
+      - archival_document
+      - newspaper_frontpage
+    opacity_in_sec: 0.23
+    rise_y_pct: 0.0
+    rise_dur_sec: 0.0
+    scale_from: 1.0
+    scale_to: 1.0
+    scale_dur_sec: 0.0
+    push_scale_end: 1.035
+
+highlight_presets:
+  highlighter_sweep_fast:
+    description: Editorial 0.48s sequential left-to-right yellow highlighter sweep matching Vox/WSJ pacing.
+    style: highlighter
+    color_hex: "#F6E05E"
+    alpha: 0.38
+    sweep_dur_sec: 0.48
+    underline_height_px: 0
+
+  highlighter_sweep_measured:
+    description: Slightly slower 0.72s sequential sweep for dense multi-line statutory or academic quotes.
+    style: highlighter
+    color_hex: "#F6E05E"
+    alpha: 0.36
+    sweep_dur_sec: 0.72
+    underline_height_px: 0
+
+  underline_sweep:
+    description: Crisp 0.48s editorial bottom-edge indigo underline sweep for clean minimal emphasis.
+    style: underline
+    color_hex: "#B6A0F0"
+    alpha: 0.92
+    sweep_dur_sec: 0.48
+    underline_height_px: 5
+
+avatar_presets:
+  avatar_fade_soft:
+    description: Smooth 0.20s opacity fade-in when a host avatar state changes in studio mode.
+    opacity_in_sec: 0.20
+
+selection_rules:
+  avoid_consecutive_same_push: true
+  long_hold_threshold_sec: 14.0

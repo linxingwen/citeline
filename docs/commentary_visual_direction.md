@@ -1,6 +1,7 @@
 # 《引线观察》视听编导与编辑向画面设计规范
 
 > **定位（SSOT）**：本规范为《引线观察》全部单期分镜、原件实拍、信息图设计、Remotion 动效与声画同步的**唯一视觉宪法**。先确定内容属于哪类信息，再选择对应视觉呈现手法；**严禁让写死的程序模板绑架视频表达**。
+> **下游工程与剪辑协作指针（SSOT）**：DaVinci Resolve 18.6 文件协作、7+1 轨道契约、引擎安全区与人机热更新规范见 [resolve_collaboration_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/resolve_collaboration_spec.md)；可扩展动效与高亮预设注册表见 [resolve_motion_presets.yaml](file:///c:/Users/jinx/Desktop/proj/citeline/config/resolve_motion_presets.yaml)。
 
 ---
 

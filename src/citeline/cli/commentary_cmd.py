@@ -233,6 +233,26 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0 if report["fail_count"] == 0 else 1
 
+        if args.commentary_action == "export-fcpxml":
+            from citeline.commentary.fcpxml_bridge import export_commentary_fcpxml
+
+            if args.episode_dir is None or not args.episode_dir.is_dir():
+                print(json.dumps({"ok": False, "error": "export-fcpxml 需要提供有效的 --episode-dir 目录"}, ensure_ascii=False))
+                return 2
+            res = export_commentary_fcpxml(
+                episode_dir=args.episode_dir,
+                out_dir=args.out_dir,
+                storyboard_path=args.storyboard,
+                manifest_path=args.manifest,
+                audio_path=args.audio,
+                fps=getattr(args, "fps", None),
+                presets_path=getattr(args, "presets", None),
+                overrides_path=getattr(args, "overrides", None),
+                fcpxml_name=getattr(args, "fcpxml_name", None),
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+
         if args.commentary_action == "export-otio":
             from citeline.commentary.otio_bridge import export_commentary_otio
 

@@ -271,11 +271,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_comm = sub.add_parser(
         "commentary",
-        help="Long-form commentary (《引线观察》) tools: approve, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render, export-otio, import-otio",
+        help="Long-form commentary (《引线观察》) tools: approve, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render, export-otio, export-fcpxml, import-otio",
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets", "export-otio", "import-otio"),
+        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets", "export-otio", "export-fcpxml", "import-otio"),
         help="Commentary pipeline action",
     )
     p_comm.add_argument("--handoff-stage", choices=("script", "video"), default="script", help="Handoff sheet stage (for handoff)")
@@ -333,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--bgm", type=Path, default=None, help="Optional BGM audio path for A2 track (for export-otio)")
     p_comm.add_argument("--fps", type=int, default=None, help="Timeline FPS override (default: 30, for export-otio)")
     p_comm.add_argument("--per-sentence-audio", action="store_true", help="Emit per-sentence A1 clips when individual WAVs exist (for export-otio)")
+    p_comm.add_argument("--presets", type=Path, default=None, help="Optional custom resolve_motion_presets.yaml path (for export-fcpxml)")
+    p_comm.add_argument("--fcpxml-name", default=None, help="Optional output .fcpxml filename (for export-fcpxml)")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
