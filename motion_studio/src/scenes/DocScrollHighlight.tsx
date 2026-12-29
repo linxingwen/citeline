@@ -17,6 +17,8 @@ export interface DocScrollHighlightProps {
   targetPrefix?: string;
   highlightText?: string;
   targetSuffix?: string;
+  afterParagraphs?: Array<{ heading?: string; body: string }>;
+  highlightStartFrame?: number;
   scrollEndY?: number;
 }
 
@@ -32,6 +34,8 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
   targetPrefix = "目前，小汽车等5个品目消费税税源集中在生产地，后移征收环节，税源将向消费地转移，地区间税源分布会发生较大变化。",
   highlightText = "改革初期，暂不调整消费税收入归属，仍为中央收入；",
   targetSuffix = "待稳定运行一段时间、各地区形成稳定的消费税收入数据后，结合央地财力、地区间税源分布等实际情况，再研究将5个品目消费税收入下划地方的具体安排，适当增加地方自主财力。",
+  afterParagraphs = [],
+  highlightStartFrame,
   scrollEndY = -640,
 }) => {
   const frame = useCurrentFrame();
@@ -39,29 +43,37 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
   const theme = THEMES[themeId] ?? THEMES[DEFAULT_THEME_ID];
 
   const effDuration = Math.max(1, durationInFrames - 1);
+  const hlStart =
+    typeof highlightStartFrame === "number" && Number.isFinite(highlightStartFrame)
+      ? Math.max(12, Math.min(effDuration - 16, highlightStartFrame))
+      : Math.min(162, effDuration * 0.48);
+  const hlEnd = Math.min(effDuration, hlStart + 18);
+  const scrollStart = Math.max(10, Math.min(45, hlStart - 56));
+  const scrollEnd = Math.max(scrollStart + 20, hlStart - 16);
+
   // Smooth document scroll from header down to target clause
-  const scrollY = interpolate(frame, [Math.min(45, effDuration * 0.15), Math.min(148, effDuration * 0.45)], [0, scrollEndY], {
+  const scrollY = interpolate(frame, [scrollStart, scrollEnd], [0, scrollEndY], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
   });
 
   // Gentle focus zoom once positioned on target clause
-  const zoom = interpolate(frame, [Math.min(135, effDuration * 0.40), Math.min(220, effDuration * 0.68)], [1, 1.075], {
+  const zoom = interpolate(frame, [Math.max(10, hlStart - 24), hlEnd], [1, 1.075], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
   });
 
   // Softly dim surrounding non-target paragraphs
-  const dimOpacity = interpolate(frame, [Math.min(145, effDuration * 0.42), Math.min(185, effDuration * 0.56)], [0, 0.52], {
+  const dimOpacity = interpolate(frame, [Math.max(10, hlStart - 18), hlStart + 10], [0, 0.52], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
   });
 
   // Left-to-right highlighter sweep directly bound to the real DOM text span
-  const hlScaleX = interpolate(frame, [Math.min(162, effDuration * 0.48), Math.min(224, effDuration * 0.68)], [0, 1], {
+  const hlScaleX = interpolate(frame, [hlStart, hlEnd], [0, 1], {
     extrapolateLeft: "clamp",
     extrapolateRight: "clamp",
     easing: EDITORIAL_EASE,
@@ -223,14 +235,20 @@ export const DocScrollHighlight: React.FC<DocScrollHighlightProps> = ({
               </p>
             </div>
 
-            <div style={{ ...nonFocusStyle, marginTop: 48 }}>
-              <p style={{ fontSize: 28, fontWeight: 700, margin: "0 0 12px" }}>
-                四、除小汽车等5个品目外，对其他应税品目后移征收环节有什么考虑？
-              </p>
-              <p style={{ fontSize: 26, lineHeight: 1.75, color: theme.paperSecondary, margin: 0 }}>
-                后续将在总结试点经验、评估征管能力和市场影响的基础上，审慎研究其他品目征收环节后移方案，成熟一个、推进一个。
-              </p>
-            </div>
+            {afterParagraphs && afterParagraphs.length > 0 ? (
+              <div style={{ ...nonFocusStyle, marginTop: 48 }}>
+                {afterParagraphs.map((p, i) => (
+                  <React.Fragment key={i}>
+                    {p.heading ? (
+                      <p style={{ fontSize: 28, fontWeight: 700, margin: "0 0 12px" }}>{p.heading}</p>
+                    ) : null}
+                    <p style={{ fontSize: 26, lineHeight: 1.75, color: theme.paperSecondary, margin: "0 0 24px" }}>
+                      {p.body}
+                    </p>
+                  </React.Fragment>
+                ))}
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

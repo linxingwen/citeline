@@ -557,3 +557,141 @@ def run_visual_gate(
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
+
+
+_GEO_KEYWORDS: tuple[str, ...] = (
+    "北京", "上海", "天津", "重庆", "广东", "广州", "深圳", "佛山", "浙江", "杭州",
+    "江苏", "南京", "四川", "成都", "山东", "河南", "河北", "湖北", "武汉", "湖南",
+    "长沙", "安徽", "福建", "厦门", "陕西", "西安", "辽宁", "吉林", "黑龙江", "哈尔滨",
+    "云南", "贵州", "广西", "江西", "山西", "甘肃", "青海", "新疆", "西藏", "海南",
+    "日本", "韩国", "美国", "德国", "英国", "法国",
+)
+
+
+def check_dirty_evidence_titles(cards_dir: Path) -> list[str]:
+    """Fail if any evidence card `.hl.json` metadata holds an anti-bot or error page title."""
+    from citeline.commentary.evidence import is_dirty_page_title
+
+    issues: list[str] = []
+    cd = Path(cards_dir)
+    if not cd.is_dir():
+        return issues
+    for meta_p in sorted(cd.glob("*.hl.json")):
+        try:
+            data = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            issues.append(f"dirty_hl_meta_unreadable={meta_p.name} ({exc})")
+            continue
+        title = str(data.get("title") or "")
+        if is_dirty_page_title(title):
+            issues.append(f"dirty_evidence_title={meta_p.name}: '{title}'")
+    return issues
+
+
+def check_highlight_readability(cards_dir: Path, *, min_height_px: int = 32) -> list[str]:
+    """Fail if any evidence highlight rectangle is too small to read comfortably on mobile."""
+    issues: list[str] = []
+    cd = Path(cards_dir)
+    if not cd.is_dir():
+        return issues
+    for meta_p in sorted(cd.glob("*.hl.json")):
+        try:
+            data = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        rects = data.get("rects") or []
+        if not rects:
+            continue
+        min_h = min(int(r.get("h", 0)) for r in rects)
+        if min_h < min_height_px:
+            issues.append(f"highlight_text_too_small={meta_p.name}: min_h={min_h}px < {min_height_px}px")
+    return issues
+
+
+def check_visual_sync_spoilers(
+    storyboard: dict[str, Any],
+    vo_manifest: dict[str, Any] | None,
+    *,
+    max_lead_sec: float = 1.5,
+) -> list[str]:
+    """Fail if a dynamic highlight triggers > max_lead_sec before its spoken keyword."""
+    if not vo_manifest:
+        return []
+    from citeline.commentary.spec_builder import resolve_keyword_time_sec
+
+    issues: list[str] = []
+    for idx, sh in enumerate(storyboard.get("shots") or []):
+        hl_sec = sh.get("highlight_start_sec")
+        kw = sh.get("highlight_trigger")
+        if hl_sec is None or not kw:
+            continue
+        fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
+        t_kw = resolve_keyword_time_sec(vo_manifest, fs, ts, str(kw))
+        if t_kw is None:
+            continue
+        lead = t_kw - float(hl_sec)
+        if lead > max_lead_sec:
+            issues.append(
+                f"visual_spoiler_early=shot[{idx}]({fs}..{ts}) kw='{kw}' "
+                f"hl={float(hl_sec):.2f}s vs spoken={t_kw:.2f}s (lead={lead:.2f}s > {max_lead_sec:.1f}s)"
+            )
+    return issues
+
+
+def check_template_repetition(cards_spec: dict[str, Any], *, max_per_composition: int = 1) -> list[str]:
+    """Fail if the same fixed Remotion composition skeleton is reused >= 2 times in one episode."""
+    counts: dict[str, list[str]] = {}
+    for entry in cards_spec.get("cards") or []:
+        if not isinstance(entry, dict):
+            continue
+        comp = str(entry.get("remotion_composition") or "").strip()
+        if not comp:
+            continue
+        counts.setdefault(comp, []).append(str(entry.get("id") or "?"))
+    issues: list[str] = []
+    for comp, ids in counts.items():
+        if len(ids) > max_per_composition:
+            issues.append(
+                f"template_layout_repetition={comp} used {len(ids)} times ({ids}) > max {max_per_composition}"
+            )
+    return issues
+
+
+def check_entity_consistency(
+    storyboard: dict[str, Any],
+    cards_spec: dict[str, Any],
+    vo_manifest: dict[str, Any] | None,
+) -> list[str]:
+    """Warn/fail when a webpage evidence card cites a specific province/city absent from the spoken shot."""
+    if not vo_manifest:
+        return []
+    card_by_out: dict[str, dict[str, Any]] = {}
+    for c in cards_spec.get("cards") or []:
+        if isinstance(c, dict) and str(c.get("type") or "").lower() == "webpage_evidence":
+            out_rel = str(c.get("out") or f"cards/{c.get('id')}.png").replace("\\", "/")
+            card_by_out[out_rel] = c
+
+    sents = vo_manifest.get("sentences") or []
+    issues: list[str] = []
+    for idx, sh in enumerate(storyboard.get("shots") or []):
+        asset_rel = str(sh.get("asset") or "").replace("\\", "/")
+        card = card_by_out.get(asset_rel)
+        if not card:
+            continue
+        meta_txt = f"{card.get('source_footer') or ''} {card.get('title_hint') or ''}"
+        card_geos = {g for g in _GEO_KEYWORDS if g in meta_txt}
+        if not card_geos:
+            continue
+        fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
+        spoken = " ".join(
+            str(s.get("text") or "")
+            for s in sents
+            if (m := re.match(r"S(\d+)", str(s.get("tts_group") or ""))) and fs <= int(m.group(1)) <= ts
+        )
+        spoken_geos = {g for g in _GEO_KEYWORDS if g in spoken}
+        if spoken_geos and card_geos.isdisjoint(spoken_geos):
+            issues.append(
+                f"source_geo_mismatch=shot[{idx}]({fs}..{ts}) asset={asset_rel} "
+                f"card_geos={sorted(card_geos)} vs spoken_geos={sorted(spoken_geos)}"
+            )
+    return issues

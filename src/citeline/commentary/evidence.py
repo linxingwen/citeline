@@ -8,6 +8,8 @@ and safe margins compliant with ``visual_gate.py``.
 """
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import Sequence
 
@@ -15,6 +17,27 @@ from PIL import Image, ImageDraw, ImageFont
 
 DEFAULT_FONT_PATH = Path("C:/Windows/Fonts/msyh.ttc")
 DEFAULT_STAGE_SIZE = (1920, 1080)
+
+DIRTY_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"安全验证"),
+    re.compile(r"访问受限"),
+    re.compile(r"人机验证"),
+    re.compile(r"页面不存在"),
+    re.compile(r"\b403\b"),
+    re.compile(r"\b404\b"),
+    re.compile(r"Access\s*Denied", re.IGNORECASE),
+    re.compile(r"Just\s+a\s+moment", re.IGNORECASE),
+    re.compile(r"Forbidden", re.IGNORECASE),
+    re.compile(r"Captcha", re.IGNORECASE),
+)
+
+
+def is_dirty_page_title(title: str) -> bool:
+    """Return True if a webpage title looks like an anti-bot, error, or gate page."""
+    txt = " ".join(str(title or "").split())
+    if not txt:
+        return False
+    return any(pat.search(txt) for pat in DIRTY_TITLE_PATTERNS)
 
 
 def build_evidence_extract_js() -> str:
@@ -338,6 +361,203 @@ def build_webpage_context_highlight_js() -> str:
     """
 
 
+def build_fullbleed_evidence_extract_js() -> str:
+    """Return JS that strips page noise, renders a clean full-bleed 1920x1080 warm-paper sheet, and measures highlight rects."""
+    return r"""
+    ({ quotes, sourceFooter, kicker }) => {
+      const NOISE_SEL = 'aside, nav, footer, header, iframe, video, audio, form, script, style, .ad, .ads, .sidebar, .right, .hot, .recommend, .copyright, .footer, .share, .download, .qrcode, .player, [class*="sidebar"], [class*="footer"], [class*="ad-"], [class*="advert"], [class*="banner"], [class*="recommend"], [class*="video"], [class*="player"], [id*="player"], [id*="sidebar"], [id*="footer"], [class*="qrcode"], [class*="share"]';
+      const CONTENT_SELS = ['article', 'main', '.rm_txt_con', '.TRS_Editor', '#detail', '.content', '.article-content', '.news_txt', '#p-detail', '#detailContent', '.main-aticle', '.news_part_limit', '.news_txt'];
+
+      const h1 = document.querySelector('h1')
+        || document.querySelector('.arti_title, #title, .content_title, .xl_tit')
+        || document.querySelector('.title');
+      const rawTitle = (h1 ? h1.innerText : document.title || '').trim();
+      const pageTitle = document.title || '';
+
+      const isInsideNoise = (el) => {
+        try { return !!(el && el.closest && el.closest(NOISE_SEL)); } catch (_) { return false; }
+      };
+
+      const findQuoteIn = (root, allowHeading) => {
+        const sel = allowHeading ? 'p, li, td, th, blockquote, div, h1, h2' : 'p, li, td, th, blockquote, div';
+        const els = Array.from(root.querySelectorAll(sel));
+        for (const q of (quotes || [])) {
+          const needle = String(q || '').trim();
+          if (!needle) continue;
+          for (const el of els) {
+            if (isInsideNoise(el)) continue;
+            if (el.children.length > 6) continue;
+            const txt = (el.innerText || '').trim();
+            if (txt.includes(needle) && txt.length < 1800) {
+              return { el, matchedQuote: needle };
+            }
+          }
+        }
+        return null;
+      };
+
+      let found = null;
+      let scopeRoot = null;
+      // Prefer real body paragraphs over H1 titles so news cards scroll straight into the cited clause.
+      for (const sel of CONTENT_SELS) {
+        const container = document.querySelector(sel);
+        if (!container) continue;
+        const hit = findQuoteIn(container, false);
+        if (hit) {
+          found = hit;
+          scopeRoot = container;
+          break;
+        }
+      }
+      if (!found) {
+        found = findQuoteIn(document, false);
+        scopeRoot = found ? found.el.parentElement : null;
+      }
+      if (!found) {
+        found = findQuoteIn(document, true);
+        scopeRoot = found ? found.el.parentElement : null;
+      }
+      if (!found) {
+        return { ok: false, reason: 'quote_not_found', titleText: rawTitle, pageTitle };
+      }
+
+      const targetEl = found.el;
+      const matchedQuote = found.matchedQuote;
+      const pRoot = scopeRoot || document;
+      const candidateNodes = Array.from(pRoot.querySelectorAll('p, blockquote, li')).filter(
+        (n) => !isInsideNoise(n) && (n.innerText || '').trim().length > 6
+      );
+      let keepNodes = [];
+      const tIdx = candidateNodes.findIndex((n) => n === targetEl || (n.innerText || '').includes(matchedQuote));
+      if (tIdx >= 0) {
+        if (tIdx > 0) keepNodes.push({ text: (candidateNodes[tIdx - 1].innerText || '').trim(), isTarget: false });
+        keepNodes.push({ text: (candidateNodes[tIdx].innerText || '').trim(), isTarget: true });
+        if (tIdx + 1 < candidateNodes.length) keepNodes.push({ text: (candidateNodes[tIdx + 1].innerText || '').trim(), isTarget: false });
+      } else {
+        keepNodes = [{ text: (targetEl.innerText || '').trim(), isTarget: true }];
+      }
+
+      // Clamp overly long surrounding paragraphs so target clause always stays spacious and >= 34px readable.
+      keepNodes = keepNodes.map((item) => {
+        if (item.isTarget) return item;
+        const t = item.text;
+        return { ...item, text: t.length > 160 ? t.slice(0, 158) + '…' : t };
+      });
+
+      // Remove original page clutter inside our full-bleed viewport overlay.
+      const old = document.getElementById('__citeline_fullbleed_stage');
+      if (old) old.remove();
+
+      const stage = document.createElement('div');
+      stage.id = '__citeline_fullbleed_stage';
+      stage.style.cssText = 'position:fixed;inset:0;width:1920px;height:1080px;background:#F4F1EA;color:#181A1F;z-index:2147483647;box-sizing:border-box;padding:0 118px 168px 118px;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;';
+
+      const topRule = document.createElement('div');
+      topRule.style.cssText = 'position:absolute;top:0;left:0;right:0;height:6px;background:#C8322B;';
+      stage.appendChild(topRule);
+
+      const header = document.createElement('div');
+      header.style.cssText = 'padding-top:44px;padding-bottom:20px;border-bottom:2px solid #D5CEC0;flex-shrink:0;';
+
+      const kickerEl = document.createElement('div');
+      kickerEl.style.cssText = 'font-size:21px;font-weight:700;color:#C8322B;letter-spacing:0.06em;margin-bottom:10px;';
+      kickerEl.textContent = kicker || '一手信源原件 · 正文实拍';
+      header.appendChild(kickerEl);
+
+      const titleEl = document.createElement('div');
+      titleEl.style.cssText = 'font-size:36px;font-weight:800;color:#181A1F;line-height:1.28;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      titleEl.textContent = rawTitle || sourceFooter || pageTitle;
+      header.appendChild(titleEl);
+
+      const urlEl = document.createElement('div');
+      urlEl.style.cssText = 'font-size:16px;color:#6E685D;margin-top:8px;font-family:Consolas,"Courier New",monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      urlEl.textContent = window.location.href;
+      header.appendChild(urlEl);
+
+      stage.appendChild(header);
+
+      const body = document.createElement('div');
+      body.style.cssText = 'flex:1;display:flex;flex-direction:column;justify-content:center;gap:26px;padding:18px 0 8px 0;overflow:hidden;';
+
+      const targetLen = (keepNodes.find((n) => n.isTarget)?.text || '').length;
+      const bodyFontPx = targetLen > 240 ? 32 : (targetLen > 140 ? 36 : 42);
+      const ctxFontPx = Math.max(24, Math.round(bodyFontPx * 0.72));
+
+      for (const item of keepNodes) {
+        const p = document.createElement('p');
+        if (item.isTarget) {
+          p.style.cssText = `font-size:${bodyFontPx}px;line-height:1.68;color:#181A1F;margin:0;opacity:1;font-weight:500;letter-spacing:0.01em;`;
+          const idx = item.text.indexOf(matchedQuote);
+          if (idx >= 0) {
+            p.appendChild(document.createTextNode(item.text.slice(0, idx)));
+            const span = document.createElement('span');
+            span.id = '__citeline_hl_target';
+            span.style.cssText = 'background:transparent;color:#181A1F;font-weight:700;';
+            span.textContent = matchedQuote;
+            p.appendChild(span);
+            p.appendChild(document.createTextNode(item.text.slice(idx + matchedQuote.length)));
+          } else {
+            p.textContent = item.text;
+          }
+        } else {
+          p.style.cssText = `font-size:${ctxFontPx}px;line-height:1.58;color:#5B554A;margin:0;opacity:0.46;font-weight:400;`;
+          p.textContent = item.text;
+        }
+        body.appendChild(p);
+      }
+      stage.appendChild(body);
+
+      const foot = document.createElement('div');
+      foot.style.cssText = 'position:absolute;left:118px;right:118px;bottom:196px;font-size:19px;color:#5B554A;border-top:1px solid #D5CEC0;padding-top:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      foot.textContent = sourceFooter || '';
+      stage.appendChild(foot);
+
+      document.body.appendChild(stage);
+
+      const hlSpan = document.getElementById('__citeline_hl_target');
+      let rects = [];
+      if (hlSpan) {
+        const range = document.createRange();
+        range.selectNodeContents(hlSpan);
+        const rawRects = Array.from(range.getClientRects());
+        // Merge adjacent fragments on the same visual line
+        const merged = [];
+        for (const r of rawRects) {
+          if (r.width < 2 || r.height < 6) continue;
+          const obj = {
+            x: Math.round(r.left),
+            y: Math.round(r.top),
+            w: Math.round(r.width),
+            h: Math.round(r.height),
+          };
+          const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+          if (prev && Math.abs(prev.y - obj.y) < 12) {
+            const x1 = Math.max(prev.x + prev.w, obj.x + obj.w);
+            const y1 = Math.max(prev.y + prev.h, obj.y + obj.h);
+            prev.x = Math.min(prev.x, obj.x);
+            prev.y = Math.min(prev.y, obj.y);
+            prev.w = x1 - prev.x;
+            prev.h = y1 - prev.y;
+          } else {
+            merged.push(obj);
+          }
+        }
+        rects = merged;
+      }
+
+      return {
+        ok: true,
+        matchedQuote,
+        titleText: rawTitle,
+        pageTitle,
+        url: window.location.href,
+        rects,
+        minRectHeight: rects.length ? Math.min(...rects.map((r) => r.h)) : 0,
+      };
+    }
+    """
+
+
 def capture_webpage_context_card(
     url: str,
     quote_substrings: Sequence[str],
@@ -351,10 +571,16 @@ def capture_webpage_context_card(
     kicker: str = "一手信源原件 · 网页实拍",
     proxy: str | None = None,
     fallback_to_redline: bool = True,
+    fullbleed: bool = True,
+    dynamic_highlight: bool = True,
+    emit_highlight_meta: bool = True,
 ) -> bool:
-    """Capture an authentic webpage viewport screenshot preserving masthead & context with spotlight highlight.
+    """Capture an authentic webpage evidence card.
 
-    Falls back to ``capture_official_redline_card`` if the page refuses context highlight.
+    By default (``fullbleed=True, dynamic_highlight=True``), renders a clean
+    1920x1080 warm-paper full-bleed sheet with zero nav/ad/video clutter and
+    writes sibling ``.hl.json`` highlight line rects for word-synced sweep in
+    ``renderer.py``. Rejects anti-bot/error titles via ``DIRTY_TITLE_PATTERNS``.
     """
     from playwright.sync_api import sync_playwright
 
@@ -366,11 +592,13 @@ def capture_webpage_context_card(
 
     title_found = ""
     ok_ctx = False
+    hl_meta: dict | None = None
+    vp_w, vp_h = (stage_size[0], stage_size[1]) if fullbleed else (1280, 760)
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(**launch_kw)
             context = browser.new_context(
-                viewport={"width": 1280, "height": 760},
+                viewport={"width": vp_w, "height": vp_h},
                 device_scale_factor=2,
                 locale="zh-CN",
             )
@@ -378,34 +606,78 @@ def capture_webpage_context_card(
             wait_ms = 250 if url.lower().startswith("file://") else 1800
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             page.wait_for_timeout(wait_ms)
-            if quote_substrings:
+            raw_doc_title = str(page.title() or "")
+            if is_dirty_page_title(raw_doc_title):
+                browser.close()
+                raise ValueError(f"dirty_page_title: {raw_doc_title}")
+
+            if fullbleed and quote_substrings:
+                res = page.evaluate(
+                    build_fullbleed_evidence_extract_js(),
+                    {
+                        "quotes": list(quote_substrings),
+                        "sourceFooter": source_footer,
+                        "kicker": kicker,
+                    },
+                )
+                title_found = str(res.get("titleText") or res.get("pageTitle") or raw_doc_title)
+                if is_dirty_page_title(title_found):
+                    browser.close()
+                    raise ValueError(f"dirty_page_title: {title_found}")
+                ok_ctx = bool(res.get("ok"))
+                if ok_ctx:
+                    page.wait_for_timeout(120)
+                    rects = list(res.get("rects") or [])
+                    if emit_highlight_meta and dynamic_highlight:
+                        hl_meta = {
+                            "version": 1,
+                            "stage_size": [stage_size[0], stage_size[1]],
+                            "matched_quote": str(res.get("matchedQuote") or ""),
+                            "title": title_found,
+                            "source_footer": source_footer,
+                            "url": str(res.get("url") or url),
+                            "rects": rects,
+                            "min_rect_height": int(res.get("minRectHeight") or 0),
+                        }
+            elif quote_substrings:
                 res = page.evaluate(build_webpage_context_highlight_js(), list(quote_substrings))
                 title_found = str(res.get("titleText") or "")
                 ok_ctx = bool(res.get("ok"))
                 if ok_ctx:
                     page.wait_for_timeout(200)
             else:
-                title_found = str(page.title() or "")
+                title_found = raw_doc_title
                 ok_ctx = True
             if ok_ctx:
                 page.screenshot(path=str(raw_shot), full_page=False)
             browser.close()
+    except ValueError:
+        raw_shot.unlink(missing_ok=True)
+        raise
     except Exception:
         ok_ctx = False
 
     if ok_ctx and raw_shot.is_file():
-        with Image.open(raw_shot) as shot_im:
-            mounted = mount_evidence_card(
-                shot_im,
-                source_footer,
-                stage_size=stage_size,
-                kicker=kicker,
-                title_hint=title_hint or title_found[:96],
-                font_path=font_path,
-            )
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(raw_shot) as shot_im:
+            if fullbleed:
+                mounted = shot_im.convert("RGB")
+                if mounted.size != stage_size:
+                    mounted = mounted.resize(stage_size, Image.Resampling.LANCZOS)
+            else:
+                mounted = mount_evidence_card(
+                    shot_im,
+                    source_footer,
+                    stage_size=stage_size,
+                    kicker=kicker,
+                    title_hint=title_hint or title_found[:96],
+                    font_path=font_path,
+                )
         mounted.save(out_path)
         raw_shot.unlink(missing_ok=True)
+        if hl_meta is not None:
+            hl_path = out_path.with_suffix(".hl.json")
+            hl_path.write_text(json.dumps(hl_meta, ensure_ascii=False, indent=2), encoding="utf-8")
         return True
 
     raw_shot.unlink(missing_ok=True)

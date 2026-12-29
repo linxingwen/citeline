@@ -94,10 +94,11 @@ description: >
 ## 5. 视觉分镜、真图版权红绿灯与量化门禁
 
 ### 5.1 演播室基线与声明式图卡
-- **视觉基线**：4 档沉稳紫灰 48px 网格（`#7f7499` / `#6d6287`）；角标放左上角、**右上角 100% 留白避让 B 站水印**；底部真实时间轴进度条；左小夏 / 右沈清圆框常驻（严肃 Q 版头像），名牌极简只写 `小夏` / `沈清`。
+- **视觉宪法（SSOT）**：全部分镜规划、原件实拍、信息图设计、声画同步与反模板疲劳细则唯一收口至 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——先定内容类型（公文法条 / 新闻实拍 / Big Number / 结构拆解 / 因果机制 / 历史演进），再选呈现手法；**严禁让写死模板绑架表达**。
+- **双人头像与全屏原则**：沈清 × 小夏圆框头像仅在开场破题、双人交锋、小夏反问与结语收束等对话短镜保留；公文、新闻原件、数据图表与机制图默认 **`stage_mode: fullbleed` 全屏隐去头像**（底部预留 `168px` 给字幕与章节进度条）。
 - **锚点驱动分镜**：定稿中用独占行注释 `<!-- CHAPTER: ... -->` 与 `<!-- CARD: card_id [focus=true|false] -->` 标切点（须在 `commentary approve` 签锁前写入）；在 `cards_spec.yaml` 定义图卡后跑 `citeline commentary build-assets --episode-dir <dir>`。
-- **双规格画布与克制动效**：常规卡 `1920×1080` 贴合居中 `1260×708`；密集数据/机制图 Focus Mode 平滑放大至 `1560×796`（**原生 1:1 像素绘制，严禁拉扁**），头像缩至左下/右下角；保留 Focus 缩放、柱图生长、轻上浮切卡、发言态切换 4 种克制动效。
-- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md)——默认锁定 `brand_purple` 沉稳紫灰演播室色系（预留多主题拓展）；执行 **「预演 `1080p30` → 终版 `1080p60`」**（`renderer.py` 已原生支持可选 `fps: 60` 与全屏 `motion_clip` 槽位）、去冗余原则（画面不是字幕）、纯干声友好（禁用慢推图表）；优先使用 `doc_scroll_highlight`、`progressive_ledger`、`timeline_progression`、`flow_diagram` 四大连续插值积木（受版本管理的独立工坊位于 `motion_studio/`，零额外 LLM 额度）。
+- **词级动态划线与反模板疲劳**：原件实拍输出无高亮干净底图 PNG + `.hl.json` 坐标，`renderer.py` 按 `vo_manifest.json` 词级时间戳实时扫出荧光黄+朱红下划线（严禁提前 > 1.5s 静态剧透）；**同集内任意固定 Remotion 骨架（如 `ProgressiveLedger`、`FlowDiagram`）限用 1 次**，机制/多维对比优先按当期论证定制专属 `html_svg`；默认配色遵循暖档案纸（`#F4F1EA`）/ 沉稳深炭（`#14161B`）+ 编辑朱红（`#C8322B`），剔除深紫网格、圆角描边与胶囊进度条。
+- **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md) 与 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——执行 **「预演 `1080p30` → 终版 `1080p60`」**、去冗余原则（画面不是字幕）、纯干声友好；`DocScrollHighlight`、`ProgressiveLedger`、`FlowDiagram`（可选备选）均须严格受词级时间戳驱动且无残文、无悬空箭头。
 
 ### 5.2 去播客化节奏与真图索引红绿灯
 - **去播客化节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡）。**彻底弃用 `two_col_contrast`（`VS` 模板卡）作为常规卡**——凡口播引用公文、统计公报、新闻报道或民间原话，**必须直接展示保留真实网页报头/版式上下文的原件截图（`webpage_evidence`）**，通过压暗周边 + 红框/荧光高亮锁定当前句；只有“截图说不清”的机制/走势/结构才按内容现场设计 **单期自由 `html_svg` 信息图**、精确数据柱图或 Remotion 动态组件。

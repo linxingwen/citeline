@@ -108,32 +108,39 @@ export const FlowDiagram: React.FC<FlowDiagramProps> = ({
     easing: EDITORIAL_EASE,
   });
 
-  // Smooth SVG path stroke-dashoffset lengths
-  const a1Prog = interpolate(frame, [52, 78], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    easing: EDITORIAL_EASE,
-  });
-  const a2Prog = interpolate(frame, [112, 138], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    easing: EDITORIAL_EASE,
-  });
-  const a3Prog = interpolate(frame, [172, 198], [0, 1], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-    easing: EDITORIAL_EASE,
-  });
-
-  const a1Op = computeFocusOpacity(frame, 52, 138, restoreStart, 0.45, 18);
-  const a2Op = computeFocusOpacity(frame, 112, 198, restoreStart, 0.45, 18);
-  const a3Op = computeFocusOpacity(frame, 172, null, restoreStart, 0.45, 18);
-
   const effBoxes = boxes.length ? boxes : BOXES;
   const b0 = effBoxes[0];
   const b1 = effBoxes[1];
   const b2 = effBoxes[2];
   const b3 = effBoxes[3];
+
+  // Derive every arrow strictly from its source & target node enterFrame so arrows NEVER float in empty space.
+  const a1Start = b0 && b1 ? Math.max(b0.enterFrame + 12, b1.enterFrame - 16) : 52;
+  const a1End = b0 && b1 ? Math.max(a1Start + 1, b1.enterFrame) : 78;
+  const a2Start = b1 && b2 ? Math.max(b1.enterFrame + 12, b2.enterFrame - 16) : 112;
+  const a2End = b1 && b2 ? Math.max(a2Start + 1, b2.enterFrame) : 138;
+  const a3Start = b2 && b3 ? Math.max(b2.enterFrame + 12, b3.enterFrame - 16) : 172;
+  const a3End = b2 && b3 ? Math.max(a3Start + 1, b3.enterFrame) : 198;
+
+  const a1Prog = interpolate(frame, [a1Start, a1End], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+    easing: EDITORIAL_EASE,
+  });
+  const a2Prog = interpolate(frame, [a2Start, a2End], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+    easing: EDITORIAL_EASE,
+  });
+  const a3Prog = interpolate(frame, [a3Start, a3End], [0, 1], {
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+    easing: EDITORIAL_EASE,
+  });
+
+  const a1Op = b0 && b1 && frame >= a1Start ? computeFocusOpacity(frame, a1Start, b2 ? b2.enterFrame : null, restoreStart, 0.45, 14) : 0;
+  const a2Op = b1 && b2 && frame >= a2Start ? computeFocusOpacity(frame, a2Start, b3 ? b3.enterFrame : null, restoreStart, 0.45, 14) : 0;
+  const a3Op = b2 && b3 && frame >= a3Start ? computeFocusOpacity(frame, a3Start, null, restoreStart, 0.45, 14) : 0;
   const x1Start = b0 ? b0.cx + b0.w / 2 + 11 : 526;
   const x1End = b1 ? b1.cx - b1.w / 2 - 11 : 774;
   const y1 = b0 ? b0.cy : 470;

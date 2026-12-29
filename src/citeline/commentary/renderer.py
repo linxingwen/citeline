@@ -406,6 +406,52 @@ class _MotionClipReader:
                 pass
 
 
+def _apply_dynamic_highlight_sweep(
+    canvas_rgba: Image.Image,
+    rects: list[dict[str, Any]],
+    t_sec: float,
+    start_sec: float,
+    *,
+    sweep_dur: float = 0.48,
+    fill_rgba: tuple[int, int, int, int] = (244, 211, 94, 108),
+    underline_rgba: tuple[int, int, int, int] = (200, 50, 43, 238),
+    underline_h: int = 4,
+) -> Image.Image:
+    """Apply a word-synced left-to-right highlighter sweep across ``rects`` without baking spoilers into PNGs."""
+    if not rects or t_sec < start_sec:
+        return canvas_rgba
+    raw_p = min(1.0, max(0.0, (t_sec - start_sec) / max(0.05, sweep_dur)))
+    # Cubic ease-out for calm editorial marker feel
+    prog = 1.0 - (1.0 - raw_p) ** 3
+
+    widths = [max(1.0, float(r.get("w", 0.0))) for r in rects]
+    total_w = sum(widths)
+    if total_w <= 1.0:
+        return canvas_rgba
+    budget = total_w * prog
+
+    overlay = Image.new("RGBA", canvas_rgba.size, (0, 0, 0, 0))
+    dr = ImageDraw.Draw(overlay)
+    drawn = 0.0
+    for r, rw in zip(rects, widths):
+        rem = budget - drawn
+        if rem <= 0:
+            break
+        cur_w = min(rw, rem)
+        x0 = int(round(float(r.get("x", 0)))) - 3
+        y0 = int(round(float(r.get("y", 0)))) - 2
+        x1 = int(round(float(r.get("x", 0)) + cur_w)) + 3
+        y1 = int(round(float(r.get("y", 0)) + float(r.get("h", 0)))) + 2
+        if x1 > x0 and y1 > y0:
+            dr.rectangle([x0, y0, x1, y1], fill=fill_rgba)
+            dr.rectangle([x0, y1 - underline_h, x1, y1], fill=underline_rgba)
+        drawn += rw
+
+    out = canvas_rgba.copy()
+    out.alpha_composite(overlay)
+    return out
+
+
 def render_commentary_episode(
     *,
     episode_dir: Path,
@@ -491,6 +537,21 @@ def render_commentary_episode(
             s["is_fullbleed"] = False
 
         s["stage_mode"] = str(matched.get("stage_mode") or ("fullbleed" if s["motion_clip_path"] else "studio")).strip().lower()
+        s["is_static_fullbleed"] = (not s["is_fullbleed"]) and (s["stage_mode"] == "fullbleed") and bool(s["asset_path"])
+        s["highlight_start_sec"] = (
+            float(matched["highlight_start_sec"])
+            if matched.get("highlight_start_sec") is not None
+            else None
+        )
+        raw_hl_meta = str(matched.get("highlight_meta") or "").strip()
+        if raw_hl_meta:
+            hm_p = Path(raw_hl_meta)
+            s["highlight_meta_path"] = str(hm_p if hm_p.is_absolute() else (episode_dir / hm_p))
+        elif s["asset_path"]:
+            cand_hm = Path(s["asset_path"]).with_suffix(".hl.json")
+            s["highlight_meta_path"] = str(cand_hm) if cand_hm.is_file() else ""
+        else:
+            s["highlight_meta_path"] = ""
         s["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
         s["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
         s["focus_mode"] = bool(matched.get("focus", default_focus))
@@ -596,10 +657,32 @@ def render_commentary_episode(
     }
 
     card_cache: dict[tuple[str, bool], Image.Image] = {}
+    fullbleed_static_cache: dict[str, Image.Image] = {}
+    hl_rects_cache: dict[str, list[dict[str, Any]]] = {}
     motion_cache: dict[tuple[str, bool], list[Image.Image]] = {}
     sub_fonts: dict[int, ImageFont.FreeTypeFont] = {}
     chap_fonts: dict[int, ImageFont.FreeTypeFont] = {21: load_cjk_font(21, True)}
     chapter_slots = _compute_chapter_slots(spans, full_duration, bar_w=W, min_slot_w=140)
+
+    def _get_fullbleed_static(path_str: str) -> Image.Image:
+        if path_str not in fullbleed_static_cache:
+            im = Image.open(path_str).convert("RGB")
+            if im.size != (W, H):
+                im = im.resize((W, H), Image.Resampling.LANCZOS)
+            fullbleed_static_cache[path_str] = im.convert("RGBA")
+        return fullbleed_static_cache[path_str]
+
+    def _get_hl_rects(meta_path_str: str) -> list[dict[str, Any]]:
+        if not meta_path_str:
+            return []
+        if meta_path_str not in hl_rects_cache:
+            try:
+                p = Path(meta_path_str)
+                data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+                hl_rects_cache[meta_path_str] = list(data.get("rects") or [])
+            except Exception:
+                hl_rects_cache[meta_path_str] = []
+        return hl_rects_cache[meta_path_str]
 
     def _get_motion_frames(path_str: str, focus: bool) -> list[Image.Image]:
         """Decode a short (3-5s) HyperFrames MP4 data card into rounded RGBA frames once per render."""
@@ -770,7 +853,7 @@ def render_commentary_episode(
     last_asset = sentences[sent_idx]["asset_path"]
     last_spk = sentences[sent_idx]["speaker"]
     last_focus = sentences[sent_idx]["focus_mode"]
-    last_stage_fullbleed = bool(sentences[sent_idx].get("is_fullbleed"))
+    last_stage_fullbleed = bool(sentences[sent_idx].get("is_fullbleed") or sentences[sent_idx].get("is_static_fullbleed"))
     prev_asset: str | None = None
     prev_focus, prev_spk = last_focus, last_spk
     asset_change_f = spk_change_f = stage_change_f = -999
@@ -778,6 +861,8 @@ def render_commentary_episode(
     builders = animated_builders or {}
     transition_ledger: list[dict[str, Any]] = []
     motion_clip_eof_holds: list[dict[str, Any]] = []
+    dynamic_highlights_applied: list[dict[str, Any]] = []
+    hl_seen_keys: set[str] = set()
 
     def _record_eof_hold(reader: _MotionClipReader | None, clip_p: str | None) -> None:
         if reader is not None and clip_p and reader.eof_hold_frames > 0:
@@ -813,16 +898,23 @@ def render_commentary_episode(
                 cur_asset, cur_spk, cur_focus = cur["asset_path"], cur["speaker"], cur["focus_mode"]
                 cur_clip = cur.get("motion_clip_path") or ""
                 cur_is_fullbleed = bool(cur.get("is_fullbleed"))
+                cur_is_static_fb = bool(cur.get("is_static_fullbleed"))
+                cur_any_fb = cur_is_fullbleed or cur_is_static_fb
 
                 # Track stage transitions (studio <-> fullbleed) for smooth crossfade & clean reset
-                if cur_is_fullbleed != last_stage_fullbleed:
+                if cur_any_fb != last_stage_fullbleed:
                     prev_stage_bg = last_clean_stage.copy() if last_clean_stage is not None else None
                     stage_change_f = f_idx
-                    kind = "studio_to_fullbleed" if cur_is_fullbleed else "fullbleed_to_studio"
+                    kind = "studio_to_fullbleed" if cur_any_fb else "fullbleed_to_studio"
                     from_name = (
                         Path(active_clip_path).name
                         if (last_stage_fullbleed and active_clip_path)
                         else (Path(last_asset).name if last_asset else "")
+                    )
+                    to_name = (
+                        Path(cur_clip).name
+                        if cur_is_fullbleed
+                        else (Path(cur_asset).name if cur_asset else "")
                     )
                     transition_ledger.append(
                         {
@@ -830,24 +922,85 @@ def render_commentary_episode(
                             "frame": f_idx,
                             "kind": kind,
                             "from_asset": from_name,
-                            "to_asset": Path(cur_clip).name if cur_is_fullbleed else (Path(cur_asset).name if cur_asset else ""),
+                            "to_asset": to_name,
                             "from_focus": bool(last_focus),
                             "to_focus": bool(cur_focus),
                             "from_stage": "fullbleed" if last_stage_fullbleed else "studio",
-                            "to_stage": "fullbleed" if cur_is_fullbleed else "studio",
+                            "to_stage": "fullbleed" if cur_any_fb else "studio",
                         }
                     )
-                    if not cur_is_fullbleed:
+                    if not cur_any_fb:
                         # Reset card transition state when returning from fullbleed so stale card never flashes
                         prev_asset = None
                         last_asset = cur_asset
                         last_focus = cur_focus
                         prev_focus = cur_focus
                         asset_change_f = -999
-                    last_stage_fullbleed = cur_is_fullbleed
+                    last_stage_fullbleed = cur_any_fb
 
                 se_stage = f_idx - stage_change_f
                 in_stage_fade = (prev_stage_bg is not None) and (0 <= se_stage < card_frames)
+
+                # Fullscreen static editorial evidence / html_svg (zero avatar nesting + optional dynamic highlight sweep)
+                if cur_is_static_fb:
+                    if active_clip_reader is not None:
+                        _record_eof_hold(active_clip_reader, active_clip_path)
+                        active_clip_reader.close()
+                        active_clip_reader = None
+                        active_clip_path = None
+                    if cur_asset != last_asset:
+                        prev_stage_bg = last_clean_stage.copy() if last_clean_stage is not None else None
+                        stage_change_f = f_idx
+                        se_stage = 0
+                        in_stage_fade = prev_stage_bg is not None
+                        last_asset = cur_asset
+                    hl_start = cur.get("highlight_start_sec")
+                    hl_rects = _get_hl_rects(cur.get("highlight_meta_path", "")) if hl_start is not None else []
+                    in_hl_sweep = bool(hl_rects) and (hl_start is not None) and (float(hl_start) <= t <= float(hl_start) + 0.55)
+                    hl_done = bool(hl_rects) and (hl_start is not None) and (t > float(hl_start) + 0.55)
+                    if hl_rects and hl_start is not None and t >= float(hl_start):
+                        hl_key = f"{cur_asset}@{hl_start}"
+                        if hl_key not in hl_seen_keys:
+                            hl_seen_keys.add(hl_key)
+                            dynamic_highlights_applied.append(
+                                {"asset": Path(cur_asset).name, "highlight_start_sec": round(float(hl_start), 3), "rects": len(hl_rects)}
+                            )
+                    if not in_stage_fade and not in_hl_sweep:
+                        key = ("static_fb", cur_asset, hl_done, sub_text, cid, int(t * 2.0))
+                        if key == last_key:
+                            proc.stdin.write(last_bytes)
+                            continue
+                        stage_canvas = _get_fullbleed_static(cur_asset)
+                        if hl_done and hl_start is not None:
+                            stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start))
+                        last_clean_stage = stage_canvas
+                        canvas = stage_canvas.copy()
+                        if cur.get("overlay_subtitles", True):
+                            _draw_sub(canvas, sub_text)
+                        if cur.get("overlay_chapters", True):
+                            _draw_chapters(canvas, cid, t)
+                        last_bytes = canvas.convert("RGB").tobytes()
+                        last_key = key
+                        proc.stdin.write(last_bytes)
+                        continue
+                    last_key = None
+                    last_spk = cur_spk
+                    prev_spk = cur_spk
+                    stage_canvas = _get_fullbleed_static(cur_asset)
+                    if hl_rects and hl_start is not None and t >= float(hl_start):
+                        stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start))
+                    if in_stage_fade and prev_stage_bg is not None:
+                        tp_s = _ease_out((se_stage + 1) / card_frames)
+                        stage_canvas = Image.blend(prev_stage_bg, stage_canvas, tp_s)
+                    last_clean_stage = stage_canvas
+                    canvas = stage_canvas.copy()
+                    if cur.get("overlay_subtitles", True):
+                        _draw_sub(canvas, sub_text)
+                    if cur.get("overlay_chapters", True):
+                        _draw_chapters(canvas, cid, t)
+                    last_bytes = canvas.convert("RGB").tobytes()
+                    proc.stdin.write(last_bytes)
+                    continue
 
                 # Fullscreen external motion MP4 clip slot (fullbleed Remotion scene)
                 if cur_is_fullbleed:
@@ -1027,6 +1180,7 @@ def render_commentary_episode(
                     "transition_audit": trans_audit,
                     "transition_ledger": transition_ledger,
                     "motion_clip_eof_holds": motion_clip_eof_holds,
+                    "dynamic_highlights_applied": dynamic_highlights_applied,
                 },
                 ensure_ascii=False,
                 indent=2,

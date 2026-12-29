@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,11 +103,162 @@ def _card_asset_relpath(spec_entry: dict[str, Any]) -> str:
     return str(spec_entry.get("out") or f"cards/{cid}.png").replace("\\", "/")
 
 
+def _norm_match_text(s: str) -> str:
+    return re.sub(r"[\s，。！？；：、“”‘’（）()\[\]【】,.;:!?\"'`·—\-]+", "", str(s or ""))
+
+
+def resolve_keyword_time_sec(
+    vo_manifest: Optional[dict[str, Any]],
+    from_s: int,
+    to_s: int,
+    keyword: str,
+) -> Optional[float]:
+    """Resolve the exact spoken timestamp (in seconds) of ``keyword`` within ``[from_s, to_s]``.
+
+    Prefers word-level forced-aligner timestamps when present on sentences; falls
+    back cleanly to proportional character interpolation inside the matched sentence.
+    """
+    if not vo_manifest or not keyword:
+        return None
+    target_raw = str(keyword).strip()
+    target_norm = _norm_match_text(target_raw)
+    if not target_norm:
+        return None
+
+    sents = vo_manifest.get("sentences") or []
+    in_range: list[dict[str, Any]] = []
+    for s in sents:
+        m = re.match(r"S(\d+)", str(s.get("tts_group") or ""))
+        if not m:
+            continue
+        sn = int(m.group(1))
+        if from_s <= sn <= to_s:
+            in_range.append(s)
+
+    if not in_range:
+        return None
+
+    for s in in_range:
+        text = str(s.get("text") or "")
+        text_norm = _norm_match_text(text)
+        pos_norm = text_norm.find(target_norm)
+        if pos_norm < 0:
+            # Try a shorter leading prefix (4 chars) for robust ASR/punctuation alignment
+            if len(target_norm) >= 4:
+                pos_norm = text_norm.find(target_norm[:4])
+            if pos_norm < 0:
+                continue
+
+        a = float(s.get("a", 0.0))
+        b = float(s.get("b", a))
+        words = s.get("words") or []
+        if words:
+            cursor = 0
+            for w in words:
+                wt = _norm_match_text(str(w.get("word") or w.get("text") or ""))
+                if not wt:
+                    continue
+                if cursor + len(wt) > pos_norm:
+                    ws = w.get("start", w.get("a"))
+                    if ws is not None:
+                        return round(float(ws), 3)
+                    break
+                cursor += len(wt)
+
+        frac = pos_norm / max(1, len(text_norm))
+        return round(a + (b - a) * frac, 3)
+    return None
+
+
+def _shot_time_bounds(
+    vo_manifest: Optional[dict[str, Any]],
+    from_s: int,
+    to_s: int,
+) -> Optional[tuple[float, float]]:
+    if not vo_manifest:
+        return None
+    vals: list[tuple[float, float]] = []
+    for s in vo_manifest.get("sentences") or []:
+        m = re.match(r"S(\d+)", str(s.get("tts_group") or ""))
+        if m and from_s <= int(m.group(1)) <= to_s:
+            vals.append((float(s.get("a", 0.0)), float(s.get("b", 0.0))))
+    if not vals:
+        return None
+    return min(v[0] for v in vals), max(v[1] for v in vals)
+
+
+def sync_motion_props_with_vo(
+    card_entry: dict[str, Any],
+    vo_manifest: Optional[dict[str, Any]],
+    from_s: int,
+    to_s: int,
+    *,
+    fps: int = 30,
+) -> dict[str, Any]:
+    """Return a copy of ``card_entry['props']`` with ``trigger_keyword`` fields resolved to exact frames."""
+    props_raw = card_entry.get("props")
+    if not isinstance(props_raw, dict):
+        return {}
+    props = json.loads(json.dumps(props_raw, ensure_ascii=False))
+    bounds = _shot_time_bounds(vo_manifest, from_s, to_s)
+    if bounds is None:
+        return props
+    shot_a, shot_b = bounds
+    dur_frames = max(15, int(round((shot_b - shot_a) * fps)))
+    props["durationInFrames"] = dur_frames
+    props["fps"] = int(fps)
+
+    # DocScrollHighlight trigger
+    hl_kw = props.get("highlight_trigger") or card_entry.get("highlight_trigger")
+    if isinstance(hl_kw, str) and hl_kw.strip():
+        t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, hl_kw)
+        if t_kw is not None:
+            props["highlightStartFrame"] = max(12, min(dur_frames - 18, int(round((t_kw - shot_a) * fps))))
+
+    # ProgressiveLedger rows
+    rows = props.get("rows")
+    if isinstance(rows, list) and rows:
+        enters: list[int] = []
+        for r in rows:
+            kw = r.get("trigger_keyword")
+            if isinstance(kw, str) and kw.strip():
+                t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
+                if t_kw is not None:
+                    r["enterFrame"] = max(6, min(dur_frames - 24, int(round((t_kw - shot_a) * fps))))
+            enters.append(int(r.get("enterFrame", 0)))
+        for i in range(len(rows) - 1):
+            if rows[i].get("trigger_keyword"):
+                rows[i]["blurFrame"] = max(enters[i] + 18, enters[i + 1] - 4)
+        if rows[-1].get("trigger_keyword"):
+            rows[-1]["blurFrame"] = None
+
+    # FlowDiagram boxes
+    boxes = props.get("boxes")
+    if isinstance(boxes, list) and boxes:
+        b_enters: list[int] = []
+        for b in boxes:
+            kw = b.get("trigger_keyword")
+            if isinstance(kw, str) and kw.strip():
+                t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
+                if t_kw is not None:
+                    b["enterFrame"] = max(6, min(dur_frames - 24, int(round((t_kw - shot_a) * fps))))
+            b_enters.append(int(b.get("enterFrame", 0)))
+        for i in range(len(boxes) - 1):
+            if boxes[i].get("trigger_keyword"):
+                boxes[i]["blurFrame"] = max(b_enters[i] + 18, b_enters[i + 1] - 4)
+        if boxes[-1].get("trigger_keyword"):
+            boxes[-1]["blurFrame"] = None
+
+    return props
+
+
 def _build_shot_entry(
     from_s: int,
     to_s: int,
     card_entry: dict[str, Any],
     focus: bool,
+    *,
+    vo_manifest: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     ctype = str(card_entry.get("type") or "").strip().lower()
     rel_path = _card_asset_relpath(card_entry)
@@ -139,6 +291,24 @@ def _build_shot_entry(
         shot["diagram_badge"] = str(card_entry.get("diagram_badge") or "示意图").strip()
     elif ctype == "html_svg":
         shot["render_engine"] = "html_svg_2x"
+        shot["stage_mode"] = str(card_entry.get("stage_mode") or "fullbleed").strip().lower()
+    elif ctype == "webpage_evidence":
+        shot["stage_mode"] = str(card_entry.get("stage_mode") or "fullbleed").strip().lower()
+    elif card_entry.get("stage_mode"):
+        shot["stage_mode"] = str(card_entry.get("stage_mode")).strip().lower()
+
+    hl_trigger = card_entry.get("highlight_trigger")
+    if hl_trigger:
+        kws = [hl_trigger] if isinstance(hl_trigger, str) else list(hl_trigger)
+        shot["highlight_trigger"] = kws[0]
+        if vo_manifest is not None:
+            for kw in kws:
+                t_hl = resolve_keyword_time_sec(vo_manifest, from_s, to_s, str(kw))
+                if t_hl is not None:
+                    shot["highlight_start_sec"] = t_hl
+                    shot["highlight_meta"] = str(Path(rel_path).with_suffix(".hl.json")).replace("\\", "/")
+                    break
+
     extra_clip = str(card_entry.get("motion_clip") or "").strip()
     if extra_clip:
         shot["motion_clip"] = extra_clip.replace("\\", "/")
@@ -166,6 +336,7 @@ def compile_storyboard_from_script(
     *,
     out_storyboard: Optional[Path] = None,
     episode_meta: Optional[dict[str, Any]] = None,
+    vo_manifest: Optional[dict[str, Any]] = None,
     max_tts_len: int = 72,
     extra_replacements: Optional[dict[str, str]] = None,
 ) -> tuple[dict[str, Any], list[str]]:
@@ -202,6 +373,17 @@ def compile_storyboard_from_script(
     cur_focus = False
     cur_from = 0
 
+    # Auto-load sibling vo_manifest.json when available so word-level triggers resolve automatically
+    eff_manifest = vo_manifest
+    if eff_manifest is None:
+        manifest_rel = str((episode_meta or {}).get("manifest") or cards_spec.get("manifest") or "audio/vo_manifest.json")
+        cand_m = Path(script_md).parent / manifest_rel
+        if cand_m.is_file():
+            try:
+                eff_manifest = json.loads(cand_m.read_text(encoding="utf-8"))
+            except Exception:
+                eff_manifest = None
+
     for idx, ch in enumerate(chunks, start=1):
         cid = str(ch.get("card_id") or "").strip()
         if cid not in card_map:
@@ -227,12 +409,12 @@ def compile_storyboard_from_script(
             cur_focus = eff_focus
             cur_from = idx
         elif cid != cur_card or eff_focus != cur_focus:
-            shots.append(_build_shot_entry(cur_from, idx - 1, card_map[cur_card], cur_focus))
+            shots.append(_build_shot_entry(cur_from, idx - 1, card_map[cur_card], cur_focus, vo_manifest=eff_manifest))
             cur_card = cid
             cur_focus = eff_focus
             cur_from = idx
 
-    shots.append(_build_shot_entry(cur_from, len(chunks), card_map[cur_card], cur_focus))
+    shots.append(_build_shot_entry(cur_from, len(chunks), card_map[cur_card], cur_focus, vo_manifest=eff_manifest))
 
     warnings: list[str] = []
     for defined_id in card_map:
