@@ -153,6 +153,7 @@ def make_tts_cache_key(
     subtalker_temperature: float = 0.40,
     ref_text: Optional[str] = None,
     blend_ref_text: Optional[str] = None,
+    seed: int = 42,
 ) -> str:
     """Compute per-utterance SHA-1 cache key.
 
@@ -172,9 +173,9 @@ def make_tts_cache_key(
             else ""
         )
         payload = (
-            f"qwen3_tts_v1|{voice_tag}|{ref_hash}|{blend_tag}|{blend_ref_hash}|"
+            f"qwen3_tts_v2|{voice_tag}|{ref_hash}|{blend_tag}|{blend_ref_hash}|"
             f"{float(blend_weight):.3f}|{float(temperature):.2f}|{float(subtalker_temperature):.2f}|"
-            f"{spoken_text.strip()}"
+            f"{float(speed):.3f}|{int(seed)}|{spoken_text.strip()}"
         ).encode("utf-8")
     else:
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""

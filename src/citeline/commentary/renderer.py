@@ -483,6 +483,7 @@ def render_commentary_episode(
     audio_path: Path | None = None,
     out_video: Path | None = None,
     profile_path: Path | None = None,
+    overrides_path: Path | None = None,
     start_sec: float = 0.0,
     duration_sec: float | None = None,
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
@@ -490,12 +491,30 @@ def render_commentary_episode(
     fps: int | None = None,
 ) -> Path:
     """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
+    from .overrides import (
+        apply_shot_overrides,
+        has_active_overrides,
+        load_overrides,
+        resolve_highlight_override,
+        resolve_sentence_snum,
+    )
+
     if not skip_approval_check and duration_sec is None and resolve_episode_script_path(episode_dir) is not None:
         require_approval(episode_dir, stage="script")
     prof = load_commentary_profile(profile_path)
     sb_path = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
-    eff_fps = _resolve_fps(fps, sb, prof)
+    overrides = load_overrides(overrides_path)
+    overrides_applied = has_active_overrides(overrides)
+    fps_arg = fps
+    if fps_arg is None and overrides_path is not None and Path(overrides_path).is_file():
+        try:
+            raw_ovr_obj = json.loads(Path(overrides_path).read_text(encoding="utf-8"))
+            if isinstance(raw_ovr_obj, dict) and "fps" in raw_ovr_obj:
+                fps_arg = int(overrides["fps"])
+        except Exception:
+            pass
+    eff_fps = _resolve_fps(fps_arg, sb, prof)
 
     m_path = manifest_path or (episode_dir / sb.get("manifest", "audio/vo_manifest.json"))
     if not m_path.is_file():
@@ -524,25 +543,72 @@ def render_commentary_episode(
         for k, default_rgb in DEFAULT_PALETTE.items()
     }
 
-    # Resolve shot bindings (supports standard studio/focus cards and fullscreen `motion_clip` MP4 slots)
-    shots = sb["shots"]
+    # Resolve shot bindings (non-destructive overlay from overrides.json)
+    shots = apply_shot_overrides(sb["shots"], overrides)
+    extra_clips_v2: list[dict[str, Any]] = [
+        c for c in (overrides.get("extra_clips") or []) if str(c.get("track", "V2")).upper() == "V2"
+    ]
+
+    # Precompute base sentence->shot mapping & base time bounds for timing overrides
+    shot_base_bounds: dict[str, list[float]] = {}
+    base_match_by_idx: list[dict[str, Any]] = []
     for s in sentences:
-        m = re.match(r"S(\d+)", s.get("tts_group", ""))
-        snum = int(m.group(1)) if m else 1
+        snum = resolve_sentence_snum(s)
         matched = shots[0]
         for sh in shots:
             if int(sh["from_s"]) <= snum <= int(sh["to_s"]):
                 matched = sh
                 break
+        base_match_by_idx.append(matched)
+        sk = str(matched.get("_shot_key") or "")
+        sa, sb_t = float(s["a"]), float(s["b"])
+        if sk not in shot_base_bounds:
+            shot_base_bounds[sk] = [sa, sb_t]
+        else:
+            shot_base_bounds[sk][0] = min(shot_base_bounds[sk][0], sa)
+            shot_base_bounds[sk][1] = max(shot_base_bounds[sk][1], sb_t)
+
+    timed_override_shots: list[tuple[float, float, int, dict[str, Any]]] = []
+    for idx_ord, sh in enumerate(shots):
+        has_time_ovr = any(k in sh for k in ("_ovr_start_sec", "_ovr_duration_sec", "_ovr_delta_start_sec"))
+        if not has_time_ovr:
+            continue
+        sk = str(sh.get("_shot_key") or "")
+        b_start, b_end = shot_base_bounds.get(sk, [0.0, 0.0])
+        delta = float(sh.get("_ovr_delta_start_sec", 0.0))
+        eff_start = float(sh["_ovr_start_sec"]) if "_ovr_start_sec" in sh else max(0.0, b_start + delta)
+        if "_ovr_duration_sec" in sh:
+            eff_end = eff_start + float(sh["_ovr_duration_sec"])
+        else:
+            eff_end = max(eff_start + 0.1, b_end + delta)
+        sort_order = int(sh.get("_order", idx_ord))
+        timed_override_shots.append((eff_start, eff_end, sort_order, sh))
+    timed_override_shots.sort(key=lambda x: (x[2], x[0]))
+
+    def _apply_shot_fields_to_sent(sent_obj: dict[str, Any], matched: dict[str, Any]) -> None:
+        if not matched.get("_enabled", True):
+            sent_obj["asset_path"] = ""
+            sent_obj["motion_clip_path"] = ""
+            sent_obj["is_fullbleed"] = False
+            sent_obj["is_static_fullbleed"] = False
+            sent_obj["stage_mode"] = "studio"
+            sent_obj["focus_mode"] = False
+            sent_obj["highlight_start_sec"] = None
+            sent_obj["highlight_sweep_dur_sec"] = 0.48
+            sent_obj["highlight_meta_path"] = ""
+            sent_obj["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
+            sent_obj["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
+            return
+
         raw_asset = str(matched.get("asset") or "").strip()
         if raw_asset:
             asset_p = Path(raw_asset)
             if not asset_p.is_absolute():
                 asset_p = episode_dir / asset_p
-            s["asset_path"] = str(asset_p)
+            sent_obj["asset_path"] = str(asset_p)
             default_focus = asset_p.name.startswith("chart")
         else:
-            s["asset_path"] = ""
+            sent_obj["asset_path"] = ""
             default_focus = False
 
         raw_clip = str(matched.get("motion_clip") or "").strip()
@@ -551,33 +617,76 @@ def render_commentary_episode(
             if not clip_p.is_absolute():
                 clip_p = episode_dir / clip_p
             clip_exists = clip_p.is_file()
-            if not clip_exists and not s["asset_path"]:
+            if not clip_exists and not sent_obj["asset_path"]:
                 raise FileNotFoundError(f"motion_clip not found: {clip_p}")
-            s["motion_clip_path"] = str(clip_p)
-            s["is_fullbleed"] = clip_exists
+            sent_obj["motion_clip_path"] = str(clip_p)
+            sent_obj["is_fullbleed"] = clip_exists
         else:
-            s["motion_clip_path"] = ""
-            s["is_fullbleed"] = False
+            sent_obj["motion_clip_path"] = ""
+            sent_obj["is_fullbleed"] = False
 
-        s["stage_mode"] = str(matched.get("stage_mode") or ("fullbleed" if s["motion_clip_path"] else "studio")).strip().lower()
-        s["is_static_fullbleed"] = (not s["is_fullbleed"]) and (s["stage_mode"] == "fullbleed") and bool(s["asset_path"])
-        s["highlight_start_sec"] = (
+        sent_obj["stage_mode"] = str(
+            matched.get("stage_mode") or ("fullbleed" if sent_obj["motion_clip_path"] else "studio")
+        ).strip().lower()
+        sent_obj["is_static_fullbleed"] = (
+            (not sent_obj["is_fullbleed"]) and (sent_obj["stage_mode"] == "fullbleed") and bool(sent_obj["asset_path"])
+        )
+        base_hl_start = (
             float(matched["highlight_start_sec"])
             if matched.get("highlight_start_sec") is not None
             else None
         )
+        eff_hl_start, eff_hl_sweep = resolve_highlight_override(
+            overrides,
+            shot_key=str(matched.get("_shot_key") or ""),
+            card_id=str(matched.get("_card_id") or ""),
+            base_start_sec=base_hl_start,
+        )
+        sent_obj["highlight_start_sec"] = eff_hl_start
+        sent_obj["highlight_sweep_dur_sec"] = eff_hl_sweep
         raw_hl_meta = str(matched.get("highlight_meta") or "").strip()
         if raw_hl_meta:
             hm_p = Path(raw_hl_meta)
-            s["highlight_meta_path"] = str(hm_p if hm_p.is_absolute() else (episode_dir / hm_p))
-        elif s["asset_path"]:
-            cand_hm = Path(s["asset_path"]).with_suffix(".hl.json")
-            s["highlight_meta_path"] = str(cand_hm) if cand_hm.is_file() else ""
+            sent_obj["highlight_meta_path"] = str(hm_p if hm_p.is_absolute() else (episode_dir / hm_p))
+        elif sent_obj["asset_path"]:
+            cand_hm = Path(sent_obj["asset_path"]).with_suffix(".hl.json")
+            sent_obj["highlight_meta_path"] = str(cand_hm) if cand_hm.is_file() else ""
         else:
-            s["highlight_meta_path"] = ""
-        s["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
-        s["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
-        s["focus_mode"] = bool(matched.get("focus", default_focus))
+            sent_obj["highlight_meta_path"] = ""
+        sent_obj["overlay_subtitles"] = bool(matched.get("overlay_subtitles", True))
+        sent_obj["overlay_chapters"] = bool(matched.get("overlay_chapters", True))
+        sent_obj["focus_mode"] = bool(matched.get("focus", default_focus))
+
+    for s_idx, s in enumerate(sentences):
+        matched = base_match_by_idx[s_idx]
+        t_mid = 0.5 * (float(s["a"]) + float(s["b"]))
+        if timed_override_shots:
+            for eff_st, eff_en, _ord, osh in timed_override_shots:
+                if eff_st <= t_mid < eff_en:
+                    matched = osh
+        _apply_shot_fields_to_sent(s, matched)
+
+        # Overlay any V2 extra_clips (e.g. Resolve-inserted B-roll) matching sentence midpoint
+        if extra_clips_v2:
+            for ec in extra_clips_v2:
+                ec_st = float(ec["start_sec"])
+                ec_en = ec_st + float(ec["duration_sec"])
+                if ec_st <= t_mid < ec_en:
+                    ec_p = Path(ec["asset_path"])
+                    if not ec_p.is_absolute():
+                        ec_p = episode_dir / ec_p
+                    if ec_p.suffix.lower() == ".mp4" and ec_p.is_file():
+                        s["motion_clip_path"] = str(ec_p)
+                        s["is_fullbleed"] = True
+                        s["is_static_fullbleed"] = False
+                    else:
+                        s["asset_path"] = str(ec_p)
+                        s["motion_clip_path"] = ""
+                        s["is_fullbleed"] = False
+                        s["stage_mode"] = str(ec.get("stage_mode") or "fullbleed").lower()
+                        s["is_static_fullbleed"] = s["stage_mode"] == "fullbleed"
+                    s["highlight_start_sec"] = None
+                    break
 
     # Chapter spans
     chapters_cfg = sb.get("chapters") or [{"id": 1, "label": "正文", "turns": [1]}]
@@ -849,7 +958,12 @@ def render_commentary_episode(
         eff_audio_path = a_path
         tmp_norm_audio = None
 
-    end_sec = min(full_duration, start_sec + duration_sec) if duration_sec else full_duration
+    start_sec = max(0.0, float(start_sec))
+    end_sec = (
+        min(full_duration, start_sec + max(0.1, float(duration_sec)))
+        if duration_sec is not None
+        else full_duration
+    )
     clip_dur = max(0.5, end_sec - start_sec)
     start_f = int(round(start_sec * eff_fps))
     total_frames = int(round(clip_dur * eff_fps))
@@ -978,9 +1092,10 @@ def render_commentary_episode(
                         in_stage_fade = prev_stage_bg is not None
                         last_asset = cur_asset
                     hl_start = cur.get("highlight_start_sec")
+                    hl_sweep_dur = float(cur.get("highlight_sweep_dur_sec", 0.48))
                     hl_rects = _get_hl_rects(cur.get("highlight_meta_path", "")) if hl_start is not None else []
-                    in_hl_sweep = bool(hl_rects) and (hl_start is not None) and (float(hl_start) <= t <= float(hl_start) + 0.55)
-                    hl_done = bool(hl_rects) and (hl_start is not None) and (t > float(hl_start) + 0.55)
+                    in_hl_sweep = bool(hl_rects) and (hl_start is not None) and (float(hl_start) <= t <= float(hl_start) + hl_sweep_dur + 0.07)
+                    hl_done = bool(hl_rects) and (hl_start is not None) and (t > float(hl_start) + hl_sweep_dur + 0.07)
                     if hl_rects and hl_start is not None and t >= float(hl_start):
                         hl_key = f"{cur_asset}@{hl_start}"
                         if hl_key not in hl_seen_keys:
@@ -995,7 +1110,7 @@ def render_commentary_episode(
                             continue
                         stage_canvas = _get_fullbleed_static(cur_asset)
                         if hl_done and hl_start is not None:
-                            stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start))
+                            stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start), sweep_dur=hl_sweep_dur)
                         last_clean_stage = stage_canvas
                         canvas = stage_canvas.copy()
                         if cur.get("overlay_subtitles", True):
@@ -1011,7 +1126,7 @@ def render_commentary_episode(
                     prev_spk = cur_spk
                     stage_canvas = _get_fullbleed_static(cur_asset)
                     if hl_rects and hl_start is not None and t >= float(hl_start):
-                        stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start))
+                        stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start), sweep_dur=hl_sweep_dur)
                     if in_stage_fade and prev_stage_bg is not None:
                         tp_s = _ease_out((se_stage + 1) / card_frames)
                         stage_canvas = Image.blend(prev_stage_bg, stage_canvas, tp_s)
@@ -1206,6 +1321,12 @@ def render_commentary_episode(
                 {
                     "video": str(target_out),
                     "fps": eff_fps,
+                    "overrides_applied": overrides_applied,
+                    "partial_render": (
+                        {"start_sec": round(start_sec, 3), "duration_sec": round(clip_dur, 3)}
+                        if duration_sec is not None or start_sec > 0.0
+                        else None
+                    ),
                     "loudness_audit": loud,
                     "video_health": vid_health,
                     "transition_audit": trans_audit,
