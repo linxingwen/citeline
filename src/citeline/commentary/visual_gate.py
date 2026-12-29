@@ -316,6 +316,164 @@ def audit_rendered_video(video_path: Path) -> dict[str, Any]:
     return meta
 
 
+def _probe_video_meta(clip_path: Path) -> dict[str, Any]:
+    """Return width, height, duration_sec for a video clip via ffprobe."""
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width,height,r_frame_rate:format=duration",
+            "-of",
+            "json",
+            str(clip_path),
+        ],
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=20,
+    )
+    info = json.loads(raw)
+    v_streams = [s for s in (info.get("streams") or []) if s.get("codec_type") == "video"]
+    dur = float((info.get("format") or {}).get("duration") or 0.0)
+    w = int(v_streams[0].get("width") or 0) if v_streams else 0
+    h = int(v_streams[0].get("height") or 0) if v_streams else 0
+    return {"width": w, "height": h, "duration_sec": round(dur, 3), "has_video": bool(v_streams)}
+
+
+def audit_storyboard_transitions(
+    storyboard: dict[str, Any],
+    episode_dir: Path,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pre-render deterministic audit for shot continuity, assets, and motion_clip framing/duration.
+
+    Checks:
+    1. Every shot has valid `from_s <= to_s` with zero gaps or overlaps.
+    2. Referenced `asset` and `motion_clip` files exist on disk.
+    3. Every `motion_clip` MP4 passes ffprobe, matches 1920x1080 on fullbleed stage,
+       and warns if its duration is >1.5s shorter than the bound shot audio (EOF hold risk).
+    4. Embeds `audit_storyboard_rhythm` score when manifest timing is available.
+    """
+    ep = Path(episode_dir)
+    shots = list(storyboard.get("shots") or [])
+    fails: list[str] = []
+    warnings: list[str] = []
+    clip_checks: list[dict[str, Any]] = []
+
+    if not shots:
+        fails.append("empty_shots")
+
+    # Map tts_group S-number -> (start_sec, end_sec) if manifest provided
+    group_bounds: dict[int, list[float]] = {}
+    sentences = list((manifest or {}).get("sentences") or [])
+    for s in sentences:
+        m = re.match(r"S(\d+)", str(s.get("tts_group") or ""))
+        if not m:
+            continue
+        sn = int(m.group(1))
+        a = float(s.get("a", 0.0))
+        b = float(s.get("b", a))
+        if sn not in group_bounds:
+            group_bounds[sn] = [a, b]
+        else:
+            group_bounds[sn][0] = min(group_bounds[sn][0], a)
+            group_bounds[sn][1] = max(group_bounds[sn][1], b)
+
+    sorted_shots = sorted(shots, key=lambda sh: (int(sh.get("from_s", 0)), int(sh.get("to_s", 0))))
+    prev_to: int | None = None
+    for idx, sh in enumerate(sorted_shots):
+        fs = int(sh.get("from_s", 0))
+        ts = int(sh.get("to_s", 0))
+        if fs <= 0 or ts < fs:
+            fails.append(f"shot[{idx}] invalid_range={fs}..{ts}")
+        if prev_to is not None:
+            if fs > prev_to + 1:
+                fails.append(f"shot[{idx}] gap={prev_to}..{fs}")
+            elif fs <= prev_to:
+                fails.append(f"shot[{idx}] overlap={prev_to}..{fs}")
+        prev_to = ts
+
+        raw_asset = str(sh.get("asset") or "").strip()
+        raw_clip = str(sh.get("motion_clip") or "").strip()
+        if not raw_asset and not raw_clip:
+            fails.append(f"shot[{idx}] ({fs}..{ts}) missing_both_asset_and_motion_clip")
+        if raw_asset:
+            ap = Path(raw_asset) if Path(raw_asset).is_absolute() else (ep / raw_asset)
+            if not ap.is_file():
+                fails.append(f"shot[{idx}] ({fs}..{ts}) missing_asset={raw_asset}")
+        if raw_clip:
+            cp = Path(raw_clip) if Path(raw_clip).is_absolute() else (ep / raw_clip)
+            if not cp.is_file():
+                fails.append(f"shot[{idx}] ({fs}..{ts}) missing_motion_clip={raw_clip}")
+            else:
+                stage_mode = str(sh.get("stage_mode") or "fullbleed").strip().lower()
+                try:
+                    cmeta = _probe_video_meta(cp)
+                except Exception as exc:
+                    fails.append(f"shot[{idx}] ({fs}..{ts}) ffprobe_failed={raw_clip} ({exc})")
+                    continue
+                if not cmeta["has_video"]:
+                    fails.append(f"shot[{idx}] ({fs}..{ts}) motion_clip_no_video={raw_clip}")
+                elif stage_mode == "fullbleed" and (cmeta["width"], cmeta["height"]) != (1920, 1080):
+                    fails.append(
+                        f"shot[{idx}] ({fs}..{ts}) fullbleed_bad_resolution={cmeta['width']}x{cmeta['height']} ({raw_clip})"
+                    )
+                shot_dur = None
+                hold_sec = 0.0
+                if group_bounds:
+                    in_range = [group_bounds[k] for k in range(fs, ts + 1) if k in group_bounds]
+                    if in_range:
+                        sa = min(b[0] for b in in_range)
+                        sb = max(b[1] for b in in_range)
+                        shot_dur = round(max(0.0, sb - sa), 3)
+                        hold_sec = round(max(0.0, shot_dur - cmeta["duration_sec"]), 3)
+                        if hold_sec > 1.5:
+                            warnings.append(
+                                f"shot[{idx}] ({fs}..{ts}) motion_clip_short={raw_clip} "
+                                f"(clip={cmeta['duration_sec']:.2f}s vs shot={shot_dur:.2f}s, will_hold={hold_sec:.2f}s)"
+                            )
+                clip_checks.append(
+                    {
+                        "shot": f"S{fs:03d}-S{ts:03d}",
+                        "motion_clip": raw_clip,
+                        "resolution": f"{cmeta['width']}x{cmeta['height']}",
+                        "clip_duration_sec": cmeta["duration_sec"],
+                        "shot_duration_sec": shot_dur,
+                        "eof_hold_sec": hold_sec,
+                    }
+                )
+
+    rhythm_items: list[dict[str, Any]] = []
+    if group_bounds:
+        chapters_cfg = storyboard.get("chapters") or []
+        for idx, sh in enumerate(sorted_shots):
+            fs, ts = int(sh.get("from_s", 0)), int(sh.get("to_s", 0))
+            in_range = [group_bounds[k] for k in range(fs, ts + 1) if k in group_bounds]
+            if not in_range:
+                continue
+            rhythm_items.append(
+                {
+                    "asset": str(sh.get("asset") or ""),
+                    "motion_clip": str(sh.get("motion_clip") or ""),
+                    "a": min(b[0] for b in in_range),
+                    "b": max(b[1] for b in in_range),
+                    "chapter_id": sh.get("chapter_id", 0),
+                }
+            )
+
+    return {
+        "passed": len(fails) == 0,
+        "shot_count": len(sorted_shots),
+        "fail_count": len(fails),
+        "warning_count": len(warnings),
+        "fails": fails,
+        "warnings": warnings,
+        "motion_clip_checks": clip_checks,
+        "rhythm_audit": audit_storyboard_rhythm(rhythm_items),
+    }
+
+
 def run_visual_gate(
     cards_dir: Path | None = None,
     charts_dir: Path | None = None,

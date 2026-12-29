@@ -55,6 +55,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                     align_backend=args.align_backend,
                     external_audio_path=args.external_audio,
                     skip_approval_check=args.skip_approval_check,
+                    enable_asr_audit=not getattr(args, "no_asr_audit", False),
                 )
             except ApprovalGateError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))

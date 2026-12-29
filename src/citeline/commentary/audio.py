@@ -976,6 +976,176 @@ def _load_external_audio_mono(external_audio_path: Path, out_wav: Path, *, targe
     return sr, normed
 
 
+_RARE_UNIT_OR_FOREIGN_RE = re.compile(
+    r"(?<![A-Za-z])(?:GW|TWh|GWh|MWh|bps|PISA|hagwon|juku|OECD|GDP|CPI|PPI|WTO|IMF|Suneung)(?![A-Za-z])"
+)
+_COMMON_POLYPHONE_TERMS: tuple[str, ...] = (
+    "银行", "世行", "央行", "行长", "调拨", "供给侧", "重创", "两重", "少子化",
+    "罚没", "稽查", "泊位", "着陆", "藏匿", "押解", "返还", "转炉", "吃空饷",
+    "角色", "模范", "处理", "处分", "差别", "参差", "弹劾", "债券", "折旧",
+    "复辟", "强制", "勉强", "倔强", "重新", "重叠", "重复", "承担", "承受",
+    "数额", "数学", "数落", "假期", "放假", "暑假", "寒假", "请假", "年假",
+    "休假", "调休", "差额", "差异", "落差", "出差", "转嫁", "转让", "转移",
+    "转化", "长远", "长期", "增长", "长大", "家长", "校长", "班长",
+    "中小学", "初中", "高中", "当中", "集中", "县中",
+    "教导", "教育", "教师", "教书", "提供", "供需", "供给",
+    "给予", "给付", "应享", "应该", "回应", "相应", "对应",
+    "省市", "节省", "反省", "重排", "重构", "权重",
+)
+
+
+def scan_high_risk_pronunciations(
+    items: list[dict[str, Any]],
+    pron_dict_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Pre-TTS / post-TTS scanner flagging chunks containing polyphones, watchwords, or foreign terms."""
+    watch_terms: set[str] = set(_COMMON_POLYPHONE_TERMS)
+    for dict_p in (DEFAULT_GLOBAL_PRON_DICT, pron_dict_path):
+        if dict_p is None or not Path(dict_p).is_file():
+            continue
+        try:
+            raw = yaml.safe_load(Path(dict_p).read_text(encoding="utf-8")) or {}
+            if isinstance(raw, dict):
+                for section in ("replacements", "pinyin_overrides"):
+                    sec = raw.get(section)
+                    if isinstance(sec, dict):
+                        watch_terms.update(str(k) for k in sec.keys() if k)
+                ww = raw.get("watchwords")
+                if isinstance(ww, list):
+                    watch_terms.update(str(x) for x in ww if x)
+                elif isinstance(ww, dict):
+                    watch_terms.update(str(k) for k in ww.keys() if k)
+        except Exception:
+            pass
+
+    # Focus on genuinely ambiguous/high-risk terms (exclude ultra-common safe words unless flagged by dict)
+    low_noise_skip = {"教育", "教师", "提供", "应该", "回应", "相应", "对应", "增长", "长期", "长远", "家长", "小学", "初中", "高中", "中小学", "假期", "放假", "暑假", "寒假", "请假", "年假", "休假", "处理", "集中", "当中", "县中", "省市"}
+    active_terms = sorted((t for t in watch_terms if t and t not in low_noise_skip), key=len, reverse=True)
+
+    flagged: list[dict[str, Any]] = []
+    for it in items:
+        disp = str(it.get("display") or it.get("text") or "")
+        if not disp:
+            continue
+        matched: list[str] = []
+        for term in active_terms:
+            if term in disp and term not in matched:
+                matched.append(term)
+        for m in _RARE_UNIT_OR_FOREIGN_RE.finditer(disp):
+            tok = m.group(0)
+            if tok not in matched:
+                matched.append(tok)
+        if matched:
+            flagged.append(
+                {
+                    "key": str(it.get("id") or ""),
+                    "speaker": str(it.get("speaker") or ""),
+                    "speaker_cn": str(it.get("speaker_cn") or ""),
+                    "text": disp[:64],
+                    "full_sentence": disp,
+                    "matched_terms": matched[:8],
+                    "reason": "high_risk_term",
+                }
+            )
+    return flagged
+
+
+def build_pronunciation_review_reel(
+    out_dir: Path,
+    items: list[dict[str, Any]],
+    wav_map: dict[str, dict[str, Any]],
+    sr: int,
+    *,
+    high_risk_items: list[dict[str, Any]] | None = None,
+    asr_anomalies: list[dict[str, Any]] | None = None,
+    audio_audit_items: list[dict[str, Any]] | None = None,
+    item_bounds: dict[str, tuple[float, float]] | None = None,
+    max_reel_sec: float = 75.0,
+    gap_sec: float = 0.45,
+) -> dict[str, Any]:
+    """Concatenate unique risky/flagged utterance WAVs into one short review reel for rapid ear QA."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bounds = item_bounds or {}
+    item_by_id = {str(it.get("id") or ""): it for it in items}
+
+    ordered_keys: list[str] = []
+    reasons_by_key: dict[str, list[str]] = {}
+    terms_by_key: dict[str, list[str]] = {}
+
+    def _add(k: str, reason: str, terms: list[str] | None = None) -> None:
+        if not k or k not in wav_map:
+            return
+        if k not in reasons_by_key:
+            ordered_keys.append(k)
+            reasons_by_key[k] = []
+            terms_by_key[k] = []
+        if reason not in reasons_by_key[k]:
+            reasons_by_key[k].append(reason)
+        for t in (terms or []):
+            if t and t not in terms_by_key[k]:
+                terms_by_key[k].append(t)
+
+    # Priority: 1. ASR anomalies -> 2. RMS/dropout/CPS anomalies -> 3. high-risk polyphone/foreign terms
+    for row in (asr_anomalies or []):
+        _add(str(row.get("key") or ""), "asr_anomaly")
+    for row in (audio_audit_items or []):
+        _add(str(row.get("key") or ""), "rms_or_cps_anomaly")
+    for row in (high_risk_items or []):
+        _add(str(row.get("key") or ""), "high_risk_term", list(row.get("matched_terms") or []))
+
+    reel_waves: list[np.ndarray] = []
+    entries: list[dict[str, Any]] = []
+    gap_wave = np.zeros(int(sr * gap_sec), dtype=np.float32)
+    cur_t = 0.0
+    for k in ordered_keys:
+        seg = np.asarray(wav_map[k]["wave"], dtype=np.float32)
+        seg_dur = len(seg) / float(sr)
+        if entries and (cur_t + seg_dur) > max_reel_sec:
+            break
+        if reel_waves:
+            reel_waves.append(gap_wave)
+            cur_t += gap_sec
+        reel_a = round(cur_t, 3)
+        reel_b = round(cur_t + seg_dur, 3)
+        reel_waves.append(seg)
+        cur_t += seg_dur
+        it = item_by_id.get(k, {})
+        ep_a, ep_b = bounds.get(k, (None, None))
+        entries.append(
+            {
+                "chunk_id": k,
+                "speaker_cn": str(it.get("speaker_cn") or ""),
+                "reel_a": reel_a,
+                "reel_b": reel_b,
+                "ep_a": ep_a,
+                "ep_b": ep_b,
+                "reasons": reasons_by_key[k],
+                "matched_terms": terms_by_key[k],
+                "text": str(it.get("display") or it.get("text") or ""),
+            }
+        )
+
+    reel_wav = out_dir / "pronunciation_review_reel.wav"
+    reel_json = out_dir / "pronunciation_review_reel.json"
+    if reel_waves:
+        write_wav_mono(reel_wav, sr, np.concatenate(reel_waves))
+        duration_sec = round(cur_t, 3)
+    else:
+        duration_sec = 0.0
+        reel_wav = None  # type: ignore[assignment]
+
+    payload = {
+        "reel_wav": str(reel_wav) if reel_wav is not None else None,
+        "duration_sec": duration_sec,
+        "selected_count": len(entries),
+        "total_candidates": len(ordered_keys),
+        "entries": entries,
+    }
+    reel_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {**payload, "reel_json": str(reel_json)}
+
+
 def produce_commentary_audio(
     script_md: Path,
     out_dir: Path,
@@ -1258,6 +1428,43 @@ def produce_commentary_audio(
     if preview_sec > 0:
         write_wav_mono(preview_path, sr, full_audio[: int(sr * preview_sec)])
 
+    high_risk_items = scan_high_risk_pronunciations(items, pron_dict_path=pron_dict_path)
+    review_reel_info: dict[str, Any] | None = None
+    if external_audio_path is None:
+        item_bounds_map: dict[str, tuple[float, float]] = {}
+        for ms in manifest_sentences:
+            gk = str(ms.get("tts_group") or "")
+            ma, mb = float(ms.get("a", 0.0)), float(ms.get("b", 0.0))
+            if gk not in item_bounds_map:
+                item_bounds_map[gk] = (ma, mb)
+            else:
+                item_bounds_map[gk] = (min(item_bounds_map[gk][0], ma), max(item_bounds_map[gk][1], mb))
+        try:
+            review_reel_info = build_pronunciation_review_reel(
+                out_dir,
+                items,
+                wav_map,
+                sr,
+                high_risk_items=high_risk_items,
+                asr_anomalies=asr_anomalies,
+                audio_audit_items=audio_audit_items,
+                item_bounds=item_bounds_map,
+            )
+            audit_path = out_dir / "audio_audit.json"
+            existing_audit = (
+                json.loads(audit_path.read_text(encoding="utf-8"))
+                if audit_path.is_file()
+                else {"flagged_count": 0, "items": []}
+            )
+            existing_audit["high_risk_count"] = len(high_risk_items)
+            existing_audit["high_risk_items"] = high_risk_items
+            existing_audit["review_reel_wav"] = review_reel_info.get("reel_wav")
+            existing_audit["review_reel_json"] = review_reel_info.get("reel_json")
+            existing_audit["review_reel_duration_sec"] = review_reel_info.get("duration_sec")
+            audit_path.write_text(json.dumps(existing_audit, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            review_reel_info = None
+
     manifest: dict[str, Any] = {
         "topic": topic or script_md.stem,
         "sample_rate": sr,
@@ -1342,4 +1549,7 @@ def produce_commentary_audio(
         "tts_chunks": len(items),
         "subtitle_clauses": sub_stats["new_count"],
         "whisper_align_stats": manifest.get("whisper_align_stats"),
+        "high_risk_count": len(high_risk_items),
+        "review_reel_wav": review_reel_info.get("reel_wav") if review_reel_info else None,
+        "review_reel_json": review_reel_info.get("reel_json") if review_reel_info else None,
     }
