@@ -182,7 +182,7 @@ def audit_storyboard_rhythm(
         name = Path(r["asset"]).name.lower() if r["asset"] else ""
         if r["is_motion"]:
             motion_cnt += 1
-        if any(k in name for k in ("chart", "vcard", "ev_", "evidence", "shot", "photo", "cutout", "diagram", "visual", "map_")):
+        if r["is_motion"] or any(k in name for k in ("chart", "vcard", "ev_", "evidence", "shot", "photo", "cutout", "diagram", "visual", "map_", "web_", "doc_", "info_", "ledger_", "flow_", "timeline_")):
             chart_or_ev += 1
         else:
             title_or_text += 1
@@ -433,6 +433,17 @@ def audit_storyboard_transitions(
                                 f"shot[{idx}] ({fs}..{ts}) motion_clip_short={raw_clip} "
                                 f"(clip={cmeta['duration_sec']:.2f}s vs shot={shot_dur:.2f}s, will_hold={hold_sec:.2f}s)"
                             )
+                        if cmeta["duration_sec"] > shot_dur + 2.0:
+                            if shot_dur < cmeta["duration_sec"] * 0.55:
+                                fails.append(
+                                    f"shot[{idx}] ({fs}..{ts}) motion_clip_truncated={raw_clip} "
+                                    f"(clip={cmeta['duration_sec']:.2f}s vs shot={shot_dur:.2f}s)"
+                                )
+                            else:
+                                warnings.append(
+                                    f"shot[{idx}] ({fs}..{ts}) motion_clip_truncated={raw_clip} "
+                                    f"(clip={cmeta['duration_sec']:.2f}s vs shot={shot_dur:.2f}s)"
+                                )
                 clip_checks.append(
                     {
                         "shot": f"S{fs:03d}-S{ts:03d}",
@@ -443,6 +454,21 @@ def audit_storyboard_transitions(
                         "eof_hold_sec": hold_sec,
                     }
                 )
+
+        # Check co-host short-turn misbinding (heavy motion/focus card stuck on a <8s xiaoxia transition)
+        if sentences and (raw_clip or bool(sh.get("focus", False))):
+            bound_sents = [
+                s for s in sentences
+                if (m_s := re.match(r"S(\d+)", str(s.get("tts_group") or ""))) and fs <= int(m_s.group(1)) <= ts
+            ]
+            if bound_sents:
+                spks = {str(s.get("speaker") or "").lower() for s in bound_sents}
+                sdur = max(float(s.get("b", 0.0)) for s in bound_sents) - min(float(s.get("a", 0.0)) for s in bound_sents)
+                if spks == {"xiaoxia"} and sdur < 8.0:
+                    fails.append(
+                        f"shot[{idx}] ({fs}..{ts}) cohost_short_turn_misbinding "
+                        f"(dur={sdur:.2f}s on xiaoxia only)"
+                    )
 
     rhythm_items: list[dict[str, Any]] = []
     if group_bounds:

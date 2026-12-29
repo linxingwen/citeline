@@ -259,3 +259,161 @@ def capture_official_redline_card(
     mounted.save(out_path)
     raw_shot.unlink(missing_ok=True)
     return True
+
+
+def build_webpage_context_highlight_js() -> str:
+    """Return JS that preserves the real webpage layout/masthead while highlighting the cited quote."""
+    return r"""
+    (quotes) => {
+      // Dismiss common floating popups/banners without removing real page masthead or navigation
+      const POPUP_SEL = '[class*="cookie"], [id*="cookie"], [class*="modal"], [class*="popup"], [class*="mask"], [class*="qrcode-float"], [class*="fixed-bottom"]';
+      try {
+        document.querySelectorAll(POPUP_SEL).forEach((el) => {
+          const st = window.getComputedStyle(el);
+          if (st.position === 'fixed' || st.position === 'sticky') {
+            el.style.display = 'none';
+          }
+        });
+      } catch (_) {}
+
+      const BLOCK_TAGS = new Set(['P', 'LI', 'TD', 'TH', 'DIV', 'H1', 'H2', 'H3', 'BLOCKQUOTE']);
+      const allEls = Array.from(document.querySelectorAll('p, li, td, th, div, h1, h2, h3, blockquote'));
+      let found = null;
+      for (const q of (quotes || [])) {
+        if (!q || !String(q).trim()) continue;
+        const needle = String(q).trim();
+        for (const el of allEls) {
+          if (!BLOCK_TAGS.has(el.tagName)) continue;
+          if (el.children.length > 6) continue;
+          const txt = (el.innerText || '').trim();
+          if (txt.includes(needle) && txt.length < 1800) {
+            found = { el, matchedQuote: needle };
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (!found) {
+        return { ok: false, reason: 'quote_not_found', titleText: (document.querySelector('h1')?.innerText || document.title || '').trim() };
+      }
+
+      const { el, matchedQuote } = found;
+      const esc = matchedQuote.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      try {
+        el.innerHTML = el.innerHTML.replace(
+          new RegExp(esc),
+          `<mark id="__citeline_hl" style="background: rgba(254, 240, 138, 0.90); color: #111827; border-bottom: 4px solid #dc2626; padding: 1px 4px; border-radius: 3px; font-weight: 700; box-shadow: 0 2px 10px rgba(220,38,38,0.18);">${matchedQuote}</mark>`
+        );
+      } catch (_) {}
+
+      // Softly dim sibling paragraphs in the same container to focus viewer attention without hiding context
+      const parent = el.parentElement;
+      if (parent && parent.children.length > 1) {
+        Array.from(parent.children).forEach((sib) => {
+          if (sib === el) {
+            sib.style.opacity = '1';
+            sib.style.position = 'relative';
+            sib.style.zIndex = '2';
+          } else if (sib.tagName === 'P' || sib.tagName === 'LI') {
+            sib.style.opacity = '0.48';
+            sib.style.transition = 'none';
+          }
+        });
+      }
+
+      const hl = document.getElementById('__citeline_hl') || el;
+      try {
+        hl.scrollIntoView({ behavior: 'instant', block: 'center' });
+      } catch (_) {
+        el.scrollIntoView();
+      }
+      const titleText = (document.querySelector('h1, .title, .arti_title, #title')?.innerText || document.title || '').trim();
+      return { ok: true, matchedQuote, titleText, url: window.location.href };
+    }
+    """
+
+
+def capture_webpage_context_card(
+    url: str,
+    quote_substrings: Sequence[str],
+    source_footer: str,
+    out_path: Path,
+    *,
+    stage_size: tuple[int, int] = DEFAULT_STAGE_SIZE,
+    timeout_ms: int = 25000,
+    font_path: Path = DEFAULT_FONT_PATH,
+    title_hint: str = "",
+    kicker: str = "一手信源原件 · 网页实拍",
+    proxy: str | None = None,
+    fallback_to_redline: bool = True,
+) -> bool:
+    """Capture an authentic webpage viewport screenshot preserving masthead & context with spotlight highlight.
+
+    Falls back to ``capture_official_redline_card`` if the page refuses context highlight.
+    """
+    from playwright.sync_api import sync_playwright
+
+    raw_shot = out_path.with_suffix(".ctx.raw.png")
+    launch_args = ["--no-proxy-server"] if not proxy else []
+    launch_kw: dict = {"channel": "msedge", "headless": True, "args": launch_args}
+    if proxy:
+        launch_kw["proxy"] = {"server": proxy}
+
+    title_found = ""
+    ok_ctx = False
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(**launch_kw)
+            context = browser.new_context(
+                viewport={"width": 1280, "height": 760},
+                device_scale_factor=2,
+                locale="zh-CN",
+            )
+            page = context.new_page()
+            wait_ms = 250 if url.lower().startswith("file://") else 1800
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            page.wait_for_timeout(wait_ms)
+            if quote_substrings:
+                res = page.evaluate(build_webpage_context_highlight_js(), list(quote_substrings))
+                title_found = str(res.get("titleText") or "")
+                ok_ctx = bool(res.get("ok"))
+                if ok_ctx:
+                    page.wait_for_timeout(200)
+            else:
+                title_found = str(page.title() or "")
+                ok_ctx = True
+            if ok_ctx:
+                page.screenshot(path=str(raw_shot), full_page=False)
+            browser.close()
+    except Exception:
+        ok_ctx = False
+
+    if ok_ctx and raw_shot.is_file():
+        with Image.open(raw_shot) as shot_im:
+            mounted = mount_evidence_card(
+                shot_im,
+                source_footer,
+                stage_size=stage_size,
+                kicker=kicker,
+                title_hint=title_hint or title_found[:40],
+                font_path=font_path,
+            )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        mounted.save(out_path)
+        raw_shot.unlink(missing_ok=True)
+        return True
+
+    raw_shot.unlink(missing_ok=True)
+    if fallback_to_redline and quote_substrings:
+        return capture_official_redline_card(
+            url,
+            quote_substrings,
+            source_footer,
+            out_path,
+            stage_size=stage_size,
+            timeout_ms=timeout_ms,
+            font_path=font_path,
+            title_hint=title_hint,
+        )
+    return False
+

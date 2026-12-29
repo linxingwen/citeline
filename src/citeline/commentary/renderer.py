@@ -112,6 +112,7 @@ def _build_round_avatar_sprite(
     top_pad_ratio: float,
     pal: dict[str, tuple[int, int, int]],
     compact: bool = False,
+    x_offset_ratio: float = 0.0,
 ) -> tuple[Image.Image, int, int]:
     pad = int(r * 1.95) if active else (r + 30)
     sw = pad * 2
@@ -147,7 +148,7 @@ def _build_round_avatar_sprite(
     head_band = alpha_ch.crop((0, 0, nw, max(1, int(nh * 0.55))))
     h_bbox = head_band.getbbox()
     head_cx = (h_bbox[0] + h_bbox[2]) // 2 if h_bbox else nw // 2
-    paste_x = (d // 2) - head_cx
+    paste_x = (d // 2) - head_cx + int(round(d * float(x_offset_ratio)))
     disc.alpha_composite(im_proc, (paste_x, int(d * top_pad_ratio)))
 
     mask = Image.new("L", (d, d), 0)
@@ -536,6 +537,7 @@ def render_commentary_episode(
         "avatar": p_left.get("avatar_path", "profiles/host_avatar.png"),
         "h_ratio": float(p_left.get("h_ratio", 1.44)),
         "top_pad": float(p_left.get("top_pad", 0.04)),
+        "x_offset_ratio": float(p_left.get("x_offset_ratio", 0.0)),
         **(hosts_cfg.get("left") or {}),
     }
     right_cfg = {
@@ -544,6 +546,7 @@ def render_commentary_episode(
         "avatar": p_right.get("avatar_path", "profiles/avatars/shenqing_v2.png"),
         "h_ratio": float(p_right.get("h_ratio", 1.46)),
         "top_pad": float(p_right.get("top_pad", 0.04)),
+        "x_offset_ratio": float(p_right.get("x_offset_ratio", 0.0)),
         **(hosts_cfg.get("right") or {}),
     }
 
@@ -574,13 +577,13 @@ def render_commentary_episode(
         l_act = active_spk == left_cfg["id"]
         r_act = active_spk == right_cfg["id"]
         if focus:
-            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True)
-            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True)
+            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True, x_offset_ratio=left_cfg["x_offset_ratio"])
+            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True, x_offset_ratio=right_cfg["x_offset_ratio"])
             b.alpha_composite(lsp, (90 - lax, 732 - lay))
             b.alpha_composite(rsp, (1830 - rax, 732 - ray))
         else:
-            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False)
-            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False)
+            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False, x_offset_ratio=left_cfg["x_offset_ratio"])
+            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False, x_offset_ratio=right_cfg["x_offset_ratio"])
             b.alpha_composite(lsp, (165 - lax, 450 - lay))
             b.alpha_composite(rsp, (1755 - rax, 450 - ray))
         return b

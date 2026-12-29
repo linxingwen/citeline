@@ -227,6 +227,8 @@ def build_tts_cli_command(
                     f"{float(cfg.blend_weight):.3f}",
                 ]
             )
+        if abs(float(cfg.speed) - 1.0) > 0.01:
+            cmd.extend(["--speed", f"{float(cfg.speed):.3f}"])
         if cfg.cache_root:
             cmd.extend(["--cache-root", str(cfg.cache_root)])
         return cmd

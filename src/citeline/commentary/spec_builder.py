@@ -23,7 +23,7 @@ from citeline.commentary.cards import (
     render_horizontal_bar_chart,
     render_two_col_contrast,
 )
-from citeline.commentary.evidence import capture_official_redline_card
+from citeline.commentary.evidence import capture_official_redline_card, capture_webpage_context_card
 from citeline.commentary.visual_gate import run_visual_gate
 
 
@@ -39,6 +39,50 @@ def load_cards_spec(spec_path: Path) -> dict[str, Any]:
     return data
 
 
+def render_html_svg_to_png(
+    html_content: str,
+    out_png: Path,
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    device_scale_factor: int = 2,
+) -> Path:
+    """Render an arbitrary self-contained HTML/SVG infographic to a crisp PNG via Playwright."""
+    from playwright.sync_api import sync_playwright
+
+    out_path = Path(out_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".html", encoding="utf-8", delete=False) as tf:
+        tf.write(html_content)
+        html_path = Path(tf.name)
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                channel="msedge",
+                headless=True,
+                args=["--no-proxy-server"],
+            )
+            context = browser.new_context(
+                viewport={"width": width, "height": height},
+                device_scale_factor=device_scale_factor,
+                locale="zh-CN",
+            )
+            page = context.new_page()
+            page.goto(html_path.resolve().as_uri(), wait_until="load", timeout=15000)
+            page.wait_for_timeout(150)
+            page.screenshot(path=str(out_path), full_page=False)
+            browser.close()
+    finally:
+        html_path.unlink(missing_ok=True)
+    # Downscale 2x capture cleanly back to exact target (width, height) expected by visual_gate/renderer
+    from PIL import Image
+
+    with Image.open(out_path) as im:
+        if im.size != (width, height):
+            im.resize((width, height), Image.Resampling.LANCZOS).save(out_path)
+    return out_path
+
+
 def _card_asset_relpath(spec_entry: dict[str, Any]) -> str:
     ctype = str(spec_entry.get("type") or "").strip().lower()
     cid = str(spec_entry.get("id") or "").strip()
@@ -48,8 +92,10 @@ def _card_asset_relpath(spec_entry: dict[str, Any]) -> str:
     if ctype == "layered_svg_scene":
         src = str(spec_entry.get("src") or spec_entry.get("motion_clip") or f"motion/{cid}.mp4").strip()
         return src.replace("\\", "/")
+    if ctype in ("webpage_evidence",):
+        return str(spec_entry.get("out") or f"cards/{cid}.png").replace("\\", "/")
     if ctype in ("custom_png", "cutout_annotated", "html_svg"):
-        src = str(spec_entry.get("src") or f"visuals/{cid}.png").strip()
+        src = str(spec_entry.get("src") or spec_entry.get("out") or f"cards/{cid}.png").strip()
         return src.replace("\\", "/")
     if ctype == "bar_chart":
         return str(spec_entry.get("out") or f"charts/{cid}.png").replace("\\", "/")
@@ -87,6 +133,7 @@ def _build_shot_entry(
         "to_s": to_s,
         "asset": rel_path,
         "focus": focus,
+        "card_type": ctype,
     }
     if ctype == "cutout_annotated":
         shot["illustrative"] = True
@@ -344,6 +391,25 @@ def build_cards_from_spec(
         target_path = out_root / rel_path
 
         if ctype in ("custom_png", "motion_clip", "cutout_annotated", "layered_svg_scene", "html_svg"):
+            if ctype == "html_svg":
+                raw_html = str(entry.get("html") or "")
+                html_file = str(entry.get("html_file") or "").strip()
+                if html_file and not raw_html:
+                    hf = Path(html_file) if Path(html_file).is_absolute() else (src_root / html_file)
+                    if not hf.is_file():
+                        raise FileNotFoundError(f"html_svg html_file missing (card_id='{cid}'): {hf}")
+                    raw_html = hf.read_text(encoding="utf-8")
+                if raw_html:
+                    should_skip = target_path.is_file() and (not force) and (only_id != cid)
+                    if should_skip:
+                        skipped.append(cid)
+                        continue
+                    is_foc = bool(entry.get("focus", False))
+                    rw, rh = (1560, 796) if is_foc else (1920, 1080)
+                    render_html_svg_to_png(raw_html, target_path, width=rw, height=rh)
+                    generated.append(cid)
+                    continue
+
             remotion_comp = str(entry.get("remotion_composition") or "").strip()
             if remotion_comp and ctype in ("motion_clip", "layered_svg_scene", "cutout_annotated"):
                 should_skip = target_path.is_file() and (not force) and (only_id != cid)
@@ -375,6 +441,35 @@ def build_cards_from_spec(
                 if not badge:
                     warnings.append(f"[WARN] {ctype} 卡片 '{cid}' 缺少 diagram_badge（建议标明“示意图”）")
             custom_checked.append(str(cand))
+            continue
+
+        if ctype == "webpage_evidence":
+            should_skip = target_path.is_file() and (not force) and (only_id != cid)
+            if should_skip:
+                skipped.append(cid)
+                continue
+            url = str(entry.get("url") or "").strip()
+            quotes = entry.get("quotes") or entry.get("highlight_quote") or []
+            if isinstance(quotes, str):
+                quotes = [quotes]
+            footer = str(entry.get("source_footer") or entry.get("source") or "").strip()
+            title_hint = str(entry.get("title_hint") or "").strip()
+            kicker = str(entry.get("kicker") or "一手信源原件 · 网页实拍").strip()
+            proxy = str(entry.get("proxy") or "").strip() or None
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            ok = capture_webpage_context_card(
+                url,
+                quotes,
+                footer,
+                target_path,
+                title_hint=title_hint,
+                kicker=kicker,
+                proxy=proxy,
+                fallback_to_redline=bool(entry.get("fallback_to_redline", True)),
+            )
+            if not ok:
+                raise RuntimeError(f"webpage_evidence 抓拍失败（card_id='{cid}'）: {url}")
+            generated.append(cid)
             continue
 
         if ctype == "official_redline":

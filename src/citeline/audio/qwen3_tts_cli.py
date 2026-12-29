@@ -164,6 +164,17 @@ def _resolve_model_path(model_id: str) -> str:
     return model_id
 
 
+def build_effective_af(base_af: str, *, speed: float = 1.0, use_studio_eq: bool = True) -> str:
+    """Combine optional studio EQ chain with pitch-preserving FFmpeg ``atempo`` speed adjustment."""
+    eff_speed = max(0.5, min(2.0, float(speed)))
+    parts: list[str] = []
+    if abs(eff_speed - 1.0) > 0.01:
+        parts.append(f"atempo={eff_speed:.3f}")
+    if use_studio_eq and base_af:
+        parts.append(base_af)
+    return ",".join(parts)
+
+
 def _apply_studio_af(wav_path: Path, af: str, sr: int = 24000) -> None:
     tmp = wav_path.with_suffix(".af_tmp.wav")
     r = subprocess.run(
@@ -364,10 +375,15 @@ def _synth_utterances(
                 tail_pad_ms=float(args.tail_pad_ms),
                 fade_ms=float(args.fade_ms),
             )
-            if args.studio_eq and arr.size > 0:
+            eff_af = build_effective_af(
+                args.studio_af or DEFAULT_FEMALE_STUDIO_AF,
+                speed=float(args.speed),
+                use_studio_eq=bool(args.studio_eq),
+            )
+            if eff_af and arr.size > 0:
                 seg_wav = tmp_root / f"seg_{idx:04d}.wav"
                 sf.write(str(seg_wav), arr, sr, subtype="PCM_16")
-                _apply_studio_af(seg_wav, args.studio_af or DEFAULT_FEMALE_STUDIO_AF, sr=sr)
+                _apply_studio_af(seg_wav, eff_af, sr=sr)
                 arr, _ = sf.read(str(seg_wav), dtype="float32")
                 if arr.ndim > 1:
                     arr = arr.mean(axis=1)
@@ -410,6 +426,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--blend-ref-text", default="", help="Transcript for --blend-ref-wav")
     parser.add_argument("--blend-weight", type=float, default=0.0, help="Blend weight toward --blend-ref-wav (0..1)")
     parser.add_argument("--pause-ms", type=int, default=300)
+    parser.add_argument("--speed", type=float, default=1.0, help="Pitch-preserving FFmpeg atempo speed multiplier (0.5..2.0)")
     parser.add_argument("--temperature", type=float, default=0.45)
     parser.add_argument("--subtalker-temperature", type=float, default=0.40)
     parser.add_argument("--top-p", type=float, default=0.85)
