@@ -206,8 +206,10 @@ def test_export_otio_schema_multitrack_and_still_ranges(tmp_path: Path) -> None:
         assert isinstance(sr["duration"]["value"], int)
         assert isinstance(ar["duration"]["value"], int)
         assert ar["duration"]["value"] >= sr["duration"]["value"]
-        assert ref["target_url"].startswith("file:///")
-        assert " " not in ref["target_url"]
+        # DaVinci Resolve 18.6.6 on Windows rejects file:///C:/... URIs and requires plain forward-slash paths.
+        assert not ref["target_url"].startswith("file://")
+        assert "\\" not in ref["target_url"]
+        assert Path(ref["target_url"]).is_file()
         total_dur += sr["duration"]["value"]
     assert total_dur == res["total_frames"]
 

@@ -74,6 +74,25 @@ def path_to_file_uri(path: Path | str) -> str:
         return "file://" + quote(abs_posix, safe="/:-._~")
 
 
+def path_to_otio_target_url(path: Path | str) -> str:
+    """Return a DaVinci Resolve 18.6-compatible ``target_url`` string.
+
+    Verified live against DaVinci Resolve 18.6.6 on Windows:
+    ``ImportTimelineFromFile`` rejects ``file:///C:/...`` URIs and returns ``nil``,
+    while plain forward-slash filesystem paths (``C:/Users/...``) import cleanly.
+    """
+    raw = str(path).strip()
+    if raw.lower().startswith("file://"):
+        raw = file_uri_to_path(raw)
+    if re.match(r"^[A-Za-z]:[\\/]", raw):
+        return raw.replace("\\", "/")
+    p = Path(raw)
+    try:
+        return str(p.resolve()).replace("\\", "/")
+    except (OSError, ValueError):
+        return str(p.absolute()).replace("\\", "/")
+
+
 def file_uri_to_path(uri: str) -> str:
     """Decode an RFC-3986 ``file:///`` URI back into a normalized local path string."""
     raw = (uri or "").strip()
@@ -586,7 +605,7 @@ def export_commentary_otio(
         [
             _make_clip(
                 name="bg_midnight_indigo",
-                target_url=path_to_file_uri(bg_png),
+                target_url=path_to_otio_target_url(bg_png),
                 source_start_frame=0,
                 source_duration_frames=total_frames,
                 available_frames=total_frames,
@@ -634,7 +653,7 @@ def export_commentary_otio(
         v2_children.append(
             _make_clip(
                 name=clip_name,
-                target_url=path_to_file_uri(media_path),
+                target_url=path_to_otio_target_url(media_path),
                 source_start_frame=0,
                 source_duration_frames=dur_f,
                 available_frames=avail_f,
@@ -681,7 +700,7 @@ def export_commentary_otio(
                 v3_children.append(
                     _make_clip(
                         name=f"{clip_name}_hl",
-                        target_url=path_to_file_uri(hl_png),
+                        target_url=path_to_otio_target_url(hl_png),
                         source_start_frame=0,
                         source_duration_frames=hl_dur_f,
                         available_frames=max(hl_dur_f, total_frames, eff_fps * MIN_STILL_AVAIL_SECONDS),
@@ -734,7 +753,7 @@ def export_commentary_otio(
             a1_children.append(
                 _make_clip(
                     name=str(s.get("id") or s.get("tts_group") or wav_p.stem),
-                    target_url=path_to_file_uri(wav_p),
+                    target_url=path_to_otio_target_url(wav_p),
                     source_start_frame=0,
                     source_duration_frames=ef - sf,
                     available_frames=ef - sf,
@@ -758,7 +777,7 @@ def export_commentary_otio(
         a1_children.append(
             _make_clip(
                 name=a_path.stem if a_path else "vo_full",
-                target_url=path_to_file_uri(a_path),
+                target_url=path_to_otio_target_url(a_path),
                 source_start_frame=0,
                 source_duration_frames=total_frames,
                 available_frames=total_frames,
@@ -778,7 +797,7 @@ def export_commentary_otio(
                 [
                     _make_clip(
                         name=bgm_p.stem,
-                        target_url=path_to_file_uri(bgm_p),
+                        target_url=path_to_otio_target_url(bgm_p),
                         source_start_frame=0,
                         source_duration_frames=total_frames,
                         available_frames=total_frames,
@@ -1262,4 +1281,5 @@ __all__ = [
     "generate_highlight_overlay_png",
     "import_otio_overrides",
     "path_to_file_uri",
+    "path_to_otio_target_url",
 ]
