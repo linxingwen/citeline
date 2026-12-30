@@ -8,6 +8,8 @@ Features:
 - Optional fullscreen external motion MP4 clip slot (`motion_clip` / `stage_mode: "fullbleed"`) for Remotion scenes
 - Configurable `fps` (default 30 for preview/review, supports 60 for final master) with fps-scaled transitions
 - Restrained broadcast motion: 0.33s Focus Mode glide, 0.23s slide-up fade, 0.20s speaker light transition
+- Subtle Ken Burns (default on): fullbleed *static* cards slowly push in 1.000 -> 1.035 (smoothstep) AFTER the dynamic
+  highlight is composited, so highlight boxes and body pixels stay locked; subtitles / chapter bar / studio avatars never scale
 - 100% strict single-line broadcast subtitles + <0.18s micro-gap anti-flicker bridge
 - h264_nvenc encoding (auto fallback libx264) with ffmpeg stderr redirected to log file
 """
@@ -27,6 +29,9 @@ from .cards import load_cjk_font
 from .subtitles import format_broadcast_subtitle
 
 W, H, FPS = 1920, 1080, 30
+
+# Restrained editorial push-in for fullbleed static cards (peak zoom reached at the end of each card run)
+KEN_BURNS_MAX_ZOOM = 1.035
 
 DEFAULT_PALETTE = {
     "paper_bg": (22, 24, 44),       # #16182C Midnight Indigo
@@ -475,6 +480,29 @@ def _apply_dynamic_highlight_sweep(
     return out
 
 
+def _smoothstep(p: float) -> float:
+    p = max(0.0, min(1.0, float(p)))
+    return p * p * (3.0 - 2.0 * p)
+
+
+def _ken_burns_zoom(progress: float, max_zoom: float = KEN_BURNS_MAX_ZOOM) -> float:
+    """Smoothstep zoom factor in ``[1.0, max_zoom]`` for a 0..1 shot progress."""
+    return 1.0 + (float(max_zoom) - 1.0) * _smoothstep(progress)
+
+
+def _apply_ken_burns_zoom(img: Image.Image, zoom: float) -> Image.Image:
+    """Center-crop ``img`` by ``1/zoom`` and resample back to full size (sub-pixel smooth, size preserved).
+
+    Must be called on the FINAL composited stage (card + dynamic highlight) so every overlaid pixel scales together.
+    """
+    if zoom <= 1.0 + 1e-6:
+        return img
+    w, h = img.size
+    cw, ch = w / zoom, h / zoom
+    x0, y0 = (w - cw) / 2.0, (h - ch) / 2.0
+    return img.resize((w, h), Image.Resampling.BICUBIC, box=(x0, y0, x0 + cw, y0 + ch))
+
+
 def render_commentary_episode(
     *,
     episode_dir: Path,
@@ -489,8 +517,16 @@ def render_commentary_episode(
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
     skip_approval_check: bool = False,
     fps: int | None = None,
+    enable_subtle_ken_burns: bool = True,
+    ken_burns_max_zoom: float = KEN_BURNS_MAX_ZOOM,
 ) -> Path:
-    """Render any commentary episode from declarative storyboard.json + vo_manifest + audio."""
+    """Render any commentary episode from declarative storyboard.json + vo_manifest + audio.
+
+    ``enable_subtle_ken_burns`` (default True) adds a restrained 1.000 -> ``ken_burns_max_zoom`` smoothstep push-in to
+    fullbleed static cards only (never studio avatars, motion MP4 clips, subtitles or the chapter/progress bar).
+    """
+    if float(ken_burns_max_zoom) < 1.0:
+        raise ValueError(f"ken_burns_max_zoom must be >= 1.0, got {ken_burns_max_zoom}")
     from .overrides import (
         apply_shot_overrides,
         has_active_overrides,
@@ -688,6 +724,23 @@ def render_commentary_episode(
                     s["highlight_start_sec"] = None
                     break
 
+    # Ken Burns runs: contiguous sentences sharing one fullbleed static asset form a single push-in run
+    kb_runs: list[dict[str, Any]] = []
+    kb_run_idx: list[int | None] = [None] * len(sentences)
+    if enable_subtle_ken_burns:
+        open_run: int | None = None
+        for i_s, s_obj in enumerate(sentences):
+            a_p = str(s_obj.get("asset_path") or "")
+            if s_obj.get("is_static_fullbleed") and a_p and not a_p.lower().endswith(".mp4"):
+                if open_run is not None and kb_runs[open_run]["asset"] == a_p:
+                    kb_runs[open_run]["b"] = float(s_obj["b"])
+                else:
+                    kb_runs.append({"asset": a_p, "a": float(s_obj["a"]), "b": float(s_obj["b"]), "rendered": False})
+                    open_run = len(kb_runs) - 1
+                kb_run_idx[i_s] = open_run
+            else:
+                open_run = None
+
     # Chapter spans
     chapters_cfg = sb.get("chapters") or [{"id": 1, "label": "正文", "turns": [1]}]
     turn_to_cid: dict[int, int] = {}
@@ -803,6 +856,29 @@ def render_commentary_episode(
                 im = im.resize((W, H), Image.Resampling.LANCZOS)
             fullbleed_static_cache[path_str] = im.convert("RGBA")
         return fullbleed_static_cache[path_str]
+
+    hl_done_cache: dict[tuple[str, float, float], Image.Image] = {}
+
+    def _get_hl_done_canvas(asset: str, rects: list[dict[str, Any]], hl_start_f: float, sweep_dur: float, t_now: float) -> Image.Image:
+        """Fully-swept highlight composite is time-invariant: build once per (asset, start) instead of every frame."""
+        k = (asset, round(hl_start_f, 4), round(sweep_dur, 4))
+        if k not in hl_done_cache:
+            if len(hl_done_cache) >= 4:
+                hl_done_cache.clear()
+            hl_done_cache[k] = _apply_dynamic_highlight_sweep(
+                _get_fullbleed_static(asset), rects, t_now, hl_start_f, sweep_dur=sweep_dur
+            )
+        return hl_done_cache[k]
+
+    def _kb_zoom_for(sidx: int, t_now: float) -> float:
+        """Zoom for the static run covering sentence ``sidx`` (1.0 when Ken Burns is off / not a static run)."""
+        ri = kb_run_idx[sidx]
+        if ri is None:
+            return 1.0
+        run = kb_runs[ri]
+        run["rendered"] = True
+        span = max(1e-6, float(run["b"]) - float(run["a"]))
+        return _ken_burns_zoom((t_now - float(run["a"])) / span, ken_burns_max_zoom)
 
     def _get_hl_rects(meta_path_str: str) -> list[dict[str, Any]]:
         if not meta_path_str:
@@ -1104,13 +1180,17 @@ def render_commentary_episode(
                                 {"asset": Path(cur_asset).name, "highlight_start_sec": round(float(hl_start), 3), "rects": len(hl_rects)}
                             )
                     if not in_stage_fade and not in_hl_sweep:
-                        key = ("static_fb", cur_asset, hl_done, sub_text, cid, int(t * 2.0))
+                        kb_on = kb_run_idx[sent_idx] is not None
+                        # Ken Burns changes pixels every frame, so only the static (no-zoom) path may reuse cached bytes
+                        key = ("static_fb", cur_asset, hl_done, sub_text, cid, rel_f if kb_on else int(t * 2.0))
                         if key == last_key:
                             proc.stdin.write(last_bytes)
                             continue
                         stage_canvas = _get_fullbleed_static(cur_asset)
                         if hl_done and hl_start is not None:
-                            stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start), sweep_dur=hl_sweep_dur)
+                            stage_canvas = _get_hl_done_canvas(cur_asset, hl_rects, float(hl_start), hl_sweep_dur, t)
+                        # Ken Burns strictly AFTER highlight compositing: highlight boxes + body text scale as one image
+                        stage_canvas = _apply_ken_burns_zoom(stage_canvas, _kb_zoom_for(sent_idx, t))
                         last_clean_stage = stage_canvas
                         canvas = stage_canvas.copy()
                         if cur.get("overlay_subtitles", True):
@@ -1127,6 +1207,8 @@ def render_commentary_episode(
                     stage_canvas = _get_fullbleed_static(cur_asset)
                     if hl_rects and hl_start is not None and t >= float(hl_start):
                         stage_canvas = _apply_dynamic_highlight_sweep(stage_canvas, hl_rects, t, float(hl_start), sweep_dur=hl_sweep_dur)
+                    # Ken Burns after highlight sweep, before crossfade blend (outgoing bg is already a zoomed frame)
+                    stage_canvas = _apply_ken_burns_zoom(stage_canvas, _kb_zoom_for(sent_idx, t))
                     if in_stage_fade and prev_stage_bg is not None:
                         tp_s = _ease_out((se_stage + 1) / card_frames)
                         stage_canvas = Image.blend(prev_stage_bg, stage_canvas, tp_s)
@@ -1334,6 +1416,14 @@ def render_commentary_episode(
                     "transition_ledger": transition_ledger,
                     "motion_clip_eof_holds": motion_clip_eof_holds,
                     "dynamic_highlights_applied": dynamic_highlights_applied,
+                    "subtle_ken_burns_enabled": bool(enable_subtle_ken_burns),
+                    "ken_burns_clip_count": sum(1 for r_kb in kb_runs if r_kb["rendered"]),
+                    "ken_burns_max_zoom": float(ken_burns_max_zoom) if enable_subtle_ken_burns else None,
+                    "ken_burns_clips": [
+                        {"asset": Path(r_kb["asset"]).name, "start_sec": round(r_kb["a"], 3), "end_sec": round(r_kb["b"], 3)}
+                        for r_kb in kb_runs
+                        if r_kb["rendered"]
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,

@@ -187,6 +187,84 @@ def _shot_time_bounds(
     return min(v[0] for v in vals), max(v[1] for v in vals)
 
 
+# Remotion compositions whose per-item timing props are expressed in SECONDS (``enterSec`` / ``blurSec``);
+# every other keyword-synced composition (ProgressiveLedger / TimelineProgression / FlowDiagram) uses FRAMES.
+_SEC_TIMED_COMPOSITIONS = {"subtractivebarchart", "layeredsvgscene", "cutoutannotated"}
+_FRAME_TIMED_COMPOSITIONS = {"progressiveledger", "timelineprogression", "flowdiagram", "docscrollhighlight"}
+_SEC_TIMED_CARD_TYPES = {"layered_svg_scene", "cutout_annotated"}
+
+
+def _items_use_seconds(card_entry: dict[str, Any], items: list[Any]) -> bool:
+    """Decide whether ``rows`` / ``nodes`` carry ``enterSec`` (seconds) or ``enterFrame`` (frames).
+
+    ``nodes`` means MechanismNode (seconds) for LayeredSvgScene but TimelineNode (frames) for TimelineProgression, and
+    ``rows`` means seconds for SubtractiveBarChart but frames for ProgressiveLedger, so the composition name wins;
+    without one we fall back to which timing key the items already use.
+    """
+    comp = str(card_entry.get("remotion_composition") or "").strip().lower()
+    if comp in _SEC_TIMED_COMPOSITIONS:
+        return True
+    if comp in _FRAME_TIMED_COMPOSITIONS:
+        return False
+    if str(card_entry.get("type") or "").strip().lower() in _SEC_TIMED_CARD_TYPES:
+        return True
+    dict_items = [it for it in items if isinstance(it, dict)]
+    has_sec = any("enterSec" in it for it in dict_items)
+    has_frame = any("enterFrame" in it for it in dict_items)
+    return has_sec and not has_frame
+
+
+def _sync_items_seconds(
+    items: list[Any],
+    vo_manifest: Optional[dict[str, Any]],
+    from_s: int,
+    to_s: int,
+    *,
+    shot_a: float,
+    dur_sec: float,
+    eff_fps: int,
+    fps_scale: float,
+) -> Optional[float]:
+    """Resolve ``trigger_keyword`` -> ``enterSec`` / ``blurSec`` (seconds relative to shot start) in place.
+
+    Returns the last resolved ``enterSec`` (or ``None`` when no keyword resolved) so callers can anchor ``restoreAllAtSec``.
+    """
+    min_enter = max(1, int(round(6 * fps_scale))) / eff_fps
+    tail_pad = max(1, int(round(24 * fps_scale))) / eff_fps
+    hold_min = max(1, int(round(18 * fps_scale))) / eff_fps
+    blur_gap = max(1, int(round(4 * fps_scale))) / eff_fps
+    min_step = max(1, int(round(10 * fps_scale))) / eff_fps
+
+    any_resolved = False
+    enters: list[float] = []
+    for it in items:
+        if not isinstance(it, dict):
+            enters.append(0.0)
+            continue
+        kw = it.get("trigger_keyword")
+        if isinstance(kw, str) and kw.strip():
+            t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
+            if t_kw is not None:
+                it["enterSec"] = round(max(min_enter, min(dur_sec - tail_pad, t_kw - shot_a)), 3)
+                any_resolved = True
+        enters.append(float(it.get("enterSec", 0.0)))
+    if not any_resolved:
+        return None
+    for i in range(1, len(enters)):
+        if enters[i] <= enters[i - 1]:
+            enters[i] = enters[i - 1] + min_step
+            if isinstance(items[i], dict):
+                items[i]["enterSec"] = round(enters[i], 3)
+    for i in range(len(items) - 1):
+        it = items[i]
+        if isinstance(it, dict) and it.get("trigger_keyword"):
+            it["blurSec"] = round(max(enters[i] + hold_min, enters[i + 1] - blur_gap), 3)
+    last = items[-1]
+    if isinstance(last, dict) and last.get("trigger_keyword"):
+        last["blurSec"] = None
+    return enters[-1]
+
+
 def sync_motion_props_with_vo(
     card_entry: dict[str, Any],
     vo_manifest: Optional[dict[str, Any]],
@@ -237,9 +315,34 @@ def sync_motion_props_with_vo(
                 hl_min_frame, min(dur_frames - hl_tail_pad, int(round((t_kw - shot_a) * eff_fps)))
             )
 
-    # ProgressiveLedger rows
+    # Seconds-timed compositions (SubtractiveBarChart rows / LayeredSvgScene nodes / CutoutAnnotated annotations)
+    sec_last_enter: Optional[float] = None
+    for sec_key in ("rows", "nodes", "annotations"):
+        sec_items = props.get(sec_key)
+        if not (isinstance(sec_items, list) and sec_items):
+            continue
+        if sec_key == "annotations" or _items_use_seconds(card_entry, sec_items):
+            last_e = _sync_items_seconds(
+                sec_items,
+                vo_manifest,
+                from_s,
+                to_s,
+                shot_a=shot_a,
+                dur_sec=dur_frames / eff_fps,
+                eff_fps=eff_fps,
+                fps_scale=fps_scale,
+            )
+            if last_e is not None:
+                sec_last_enter = last_e
+    # Keep the "restore all" beat after the final keyword-driven node unless the author pinned it explicitly
+    if sec_last_enter is not None and "restoreAllAtSec" not in props:
+        comp_l = str(card_entry.get("remotion_composition") or "").strip().lower()
+        if comp_l in ("layeredsvgscene", "cutoutannotated"):
+            props["restoreAllAtSec"] = round(min(dur_frames / eff_fps - 0.3, sec_last_enter + 1.6), 3)
+
+    # ProgressiveLedger rows (frame-timed)
     rows = props.get("rows")
-    if isinstance(rows, list) and rows:
+    if isinstance(rows, list) and rows and not _items_use_seconds(card_entry, rows):
         enters: list[int] = []
         for r in rows:
             kw = r.get("trigger_keyword")
@@ -275,9 +378,9 @@ def sync_motion_props_with_vo(
         if boxes[-1].get("trigger_keyword"):
             boxes[-1]["blurFrame"] = None
 
-    # TimelineProgression nodes
+    # TimelineProgression nodes (frame-timed)
     nodes = props.get("nodes")
-    if isinstance(nodes, list) and nodes:
+    if isinstance(nodes, list) and nodes and not _items_use_seconds(card_entry, nodes):
         n_enters: list[int] = []
         for n in nodes:
             kw = n.get("trigger_keyword")
@@ -587,6 +690,44 @@ def render_remotion_clip(
     return out_path
 
 
+def _load_motion_sync_context(
+    out_root: Path,
+    cards_spec: dict[str, Any],
+    storyboard: Optional[dict[str, Any]],
+    vo_manifest: Optional[dict[str, Any]],
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Return ``(storyboard, vo_manifest)``; auto-load siblings from ``out_root`` when not passed explicitly."""
+    sb_obj = storyboard
+    if sb_obj is None:
+        sb_p = out_root / "storyboard.json"
+        if sb_p.is_file():
+            try:
+                sb_obj = json.loads(sb_p.read_text(encoding="utf-8"))
+            except Exception:
+                sb_obj = None
+    vo_obj = vo_manifest
+    if vo_obj is None and sb_obj is not None:
+        vo_p = out_root / str(sb_obj.get("manifest") or cards_spec.get("manifest") or "audio/vo_manifest.json")
+        if vo_p.is_file():
+            try:
+                vo_obj = json.loads(vo_p.read_text(encoding="utf-8"))
+            except Exception:
+                vo_obj = None
+    return sb_obj, vo_obj
+
+
+def _find_shot_range(storyboard: Optional[dict[str, Any]], rel_path: str) -> Optional[tuple[int, int]]:
+    """First ``(from_s, to_s)`` whose ``motion_clip`` / ``asset`` equals the card's output ``rel_path``."""
+    if not storyboard:
+        return None
+    want = rel_path.replace("\\", "/")
+    for sh in storyboard.get("shots") or []:
+        got = str(sh.get("motion_clip") or sh.get("asset") or "").replace("\\", "/")
+        if got == want and sh.get("from_s") is not None and sh.get("to_s") is not None:
+            return int(sh["from_s"]), int(sh["to_s"])
+    return None
+
+
 def build_cards_from_spec(
     cards_spec: dict[str, Any],
     *,
@@ -596,15 +737,22 @@ def build_cards_from_spec(
     only_id: Optional[str] = None,
     run_gate: bool = True,
     motion_studio_dir: Optional[Path] = None,
+    storyboard: Optional[dict[str, Any]] = None,
+    vo_manifest: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Render declarative commentary cards into ``out_dir`` and validate ``custom_png`` escape hatches.
 
     By default, existing ``official_redline`` PNGs are skipped to avoid redundant
     live webpage captures unless ``force=True`` or ``only_id=<card_id>``.
+
+    Remotion cards whose ``props`` contain ``trigger_keyword`` items are synced to the real voice-over timeline via
+    :func:`sync_motion_props_with_vo` whenever a storyboard shot + ``vo_manifest`` are available (explicit arguments, or
+    ``out_dir/storyboard.json`` auto-loaded); otherwise props are passed through verbatim.
     """
     out_root = Path(out_dir)
     src_root = Path(source_root) if source_root is not None else out_root
     card_map = _resolve_card_map(cards_spec)
+    sync_sb, sync_vo = _load_motion_sync_context(out_root, cards_spec, storyboard, vo_manifest)
 
     if only_id and only_id not in card_map:
         raise ValueError(f"--only 指定的 card_id 不存在: '{only_id}'")
@@ -650,10 +798,26 @@ def build_cards_from_spec(
                 props = entry.get("props")
                 if props is not None and not isinstance(props, dict):
                     raise ValueError(f"Card '{cid}' props must be a mapping/dict, got {type(props).__name__}")
-                eff_card_fps = entry.get("fps") if entry.get("fps") is not None else cards_spec.get("fps")
-                if eff_card_fps is not None:
+                # fps precedence (single rule): props.fps > card.fps > cards_spec.fps > 30 (sync default)
+                raw_fps = None
+                if isinstance(props, dict) and props.get("fps") is not None:
+                    raw_fps = props.get("fps")
+                elif entry.get("fps") is not None:
+                    raw_fps = entry.get("fps")
+                elif cards_spec.get("fps") is not None:
+                    raw_fps = cards_spec.get("fps")
+                if raw_fps is not None:
                     props = dict(props) if isinstance(props, dict) else {}
-                    props.setdefault("fps", int(eff_card_fps))
+                    props["fps"] = int(raw_fps)
+                shot_rng = _find_shot_range(sync_sb, rel_path)
+                if sync_vo is not None and shot_rng is not None and isinstance(props, dict) and props:
+                    props = sync_motion_props_with_vo(
+                        {**entry, "props": props},
+                        sync_vo,
+                        shot_rng[0],
+                        shot_rng[1],
+                        fps=int(raw_fps) if raw_fps is not None else None,
+                    )
                 render_remotion_clip(
                     remotion_comp,
                     target_path,
