@@ -16,6 +16,7 @@
   1. 本清单中全部条目均为**待真实发片数据或明确痛点触发**的未来演进项，默认**不主动开工**。
   2. 日常出片阶段遵循**引擎冻结纪律**：遇边界问题先记入 `data/bugs_todo.md`（本地运行态文件，不入库），留待集中维护窗口统一收敛。
   3. 每次仅从“真正暴露痛点”的 1–2 项切入，且必须先对照节目宪法的“防漂移 5 问”与对应自动审计门禁。
+  4. **区分“节目心智锚点”与“偷懒式机械套娃”（向《睡前消息》《参考信息》靠拢）**：**品牌配色与演播室骨架、统一封面版式辨识度、核心分析范式与标志性追问（如“钱从哪来、成本谁扛、激励怎么锁死系统”）属于节目的核心心智锚点，应刻意保持稳定统一**——观众正是靠这些“可预期的重复”建立频道信任。未来所有防同质化优化，**只针对无脑复读 AI 口癖、照搬整期卡片模板或标题复读，绝不为了求变而破坏频道锚点**。
 - **优先级定义**：
   - `P1`：直接影响真实观感、听感、出片稳定性或近期发片闭环，建议优先在暴露痛点后排期。
   - `P2`：显著提升差异化表达、数据飞轮效率或工程可维护性，待样本或维护窗口触发。
@@ -29,8 +30,8 @@
 
 | 编号 | 建议项 | 优先级 | 触发条件 | 涉及真实模块路径 | 验收标准 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| `D1-01` | **文案与口播句式 / 对话节拍跨期记忆冷却**（开场引入语、沈清衔接口癖、小夏反问方式） | P2 | 连续 2–3 期成片人工审稿体感出现固定开场白或“口头禅复读” | `src/citeline/memory/ingest.py`、`src/citeline/memory/recall.py`、`src/citeline/commentary/script_eval.py`、`docs/commentary_spoken_guide.md` | 入库时抽取前 2 轮开场句式、沈清高频衔接词、小夏反问句型写入 `channel_memory.db`；`render_callback_brief` 输出近 3 期高频口癖冷却表；`script_eval` 对连续撞车给出告警（不硬阻断自然人话） |
-| `D1-02` | **封面构图与标题句式跨期轮换**（防连发“为什么……反而……”句式与单一版式） | P1 | 发片 ≥ 3 期后，B 站首页并排展示出现明显“同框同句式”疲劳或 CTR 走平 | `src/citeline/memory/ingest.py`、`src/citeline/memory/recall.py`、`src/citeline/commentary/cover.py`、`src/citeline/produce/cover.py`、`src/citeline/commentary/publish_pack.py`、`docs/commentary_packaging_guide.md` | 对标题句式模板（疑问/反差/算账/直陈）与封面构图类型建立标签记录；`callback_brief.md` 自动提示近 2 期已用句式与构图；连续 2 期同模板触发 `publish_pack` 提醒 |
+| `D1-01` | **文案与口播 AI 口癖冷却**（**保留标志性分析追问锚点**，如“钱从哪来 / 成本谁扛”；仅冷却无脑重复的过渡垫话与固定开场白） | P2 | 连续 2–3 期成片人工审稿体感出现明显 AI 垫话或“口头禅复读” | `src/citeline/memory/ingest.py`、`src/citeline/memory/recall.py`、`src/citeline/commentary/script_eval.py`、`docs/commentary_spoken_guide.md` | 入库时抽取前 2 轮开场句式与高频过渡垫话写入 `channel_memory.db`；`render_callback_brief` 输出近 3 期口癖冷却表；严禁把核心政治经济学/财政分析追问当作“重复”误报 |
+| `D1-02` | **标题句式与封面主视觉轮换**（**保持频道统一封面版式锚点**，对齐《睡前消息》/《参考信息》高辨识度；仅换主视觉题材与标题句式，防连发“为什么……反而……”） | P1 | 发片 ≥ 3 期后，B 站首页并排展示出现明显“标题句式雷同”或 CTR 走平 | `src/citeline/memory/ingest.py`、`src/citeline/memory/recall.py`、`src/citeline/commentary/cover.py`、`src/citeline/produce/cover.py`、`src/citeline/commentary/publish_pack.py`、`docs/commentary_packaging_guide.md` | 保留统一哑光编辑框与品牌排版签名；仅对标题句式模板（疑问/反差/算账/直陈）建立轮换提醒，连续 2 期同句式触发 `publish_pack` 软提醒 |
 | `D1-03` | **《引线简报》信源与板块配比冷却**（防连期偏重宏观通稿或单一信源） | P2 | 复盘近 5 期《引线简报》出现单一通讯社占比过高或民生/微观算账板块缺席 | `src/citeline/memory/ingest.py`（`ingest_brief_episode`）、`src/citeline/memory/recall.py`、`src/citeline/produce/script_eval.py`、`docs/yinxian_brief_charter.md` | `ingest_brief_episode` 统计各信源层级占比与板块分布；选品 `shortlist` 阶段自动提示连续偏科告警（如近 3 期纯单边通稿均值 > 2 条或单一主源占比过高） |
 | `D1-04` | **统一 `handoff.py` 兜底画像与 `extract_visual_profile` 计数逻辑 + 编排层自动解包** | P2 | 下一次修改 `cards_spec.yaml` 字段或跨期视觉审计出现计数口径不一致时 | `src/citeline/commentary/handoff.py`（`_build_visual_profile_from_cards_spec`）、`src/citeline/memory/ingest.py`（`extract_visual_profile`）、`src/citeline/cli/commentary_cmd.py`、`src/citeline/cli/memory_cmd.py` | 抽取单一共享 helper 供 `handoff.py` 与 `ingest.py` 共同调用，消除双份字段/计数逻辑漂移；编排层在入库/交接环节自动解包并补全单测覆盖口径一致性 |
 
