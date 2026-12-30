@@ -10,6 +10,7 @@ Zero case-specific hardcoding:
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -23,6 +24,20 @@ import yaml
 
 from .approval_gate import require_approval
 from .subtitles import rebuild_single_line_manifest, split_semantic_clauses
+
+# Audio QA severity thresholds (aligned with commentary 02_video_review.md B-column gate)
+DEAD_AIR_BLOCKING_SEC = 0.55
+PROSODY_SPLIT_BLOCKING_GAP_SEC = 0.20
+
+# Self-heal: automatic seed re-synthesis budget per TTS chunk (bounded, never loops forever)
+DEFAULT_MAX_RESYNTH_RETRIES = 2
+RESYNTH_SEED_STRIDE = 1009
+
+# Restrained editorial micro-SFX bounds (zero body BGM)
+MICRO_SFX_MIN_DB = -24.0
+MICRO_SFX_MAX_DB = -20.0
+MICRO_SFX_DEFAULT_DB = -22.0
+MICRO_SFX_KINDS: tuple[str, ...] = ("page_turn", "highlight", "data_pop", "chapter_thump")
 
 YEAR_DIGITS = str.maketrans("0123456789", "零一二三四五六七八九")
 
@@ -61,7 +76,9 @@ DEFAULT_PROFILE: dict[str, Any] = {
         "whisper_model_size": "base",
         "whisper_onset_lead_sec": 0.12,
         "peak_ceiling_db": -1.0,
-        "micro_sfx_enabled": False,
+        "micro_sfx_enabled": True,
+        "bgm_enabled": False,
+        "max_resynth_retries": 2,
         "micro_sfx_gain_db": -22.0,
         "micro_sfx_events": {
             "page_turn": True,
@@ -726,6 +743,63 @@ def _compute_item_cache_key(it: dict[str, Any], host_cfg: dict[str, Any]) -> str
     )
 
 
+def _resynth_seed(base_seed: int, attempt: int) -> int:
+    """Deterministic seed for the ``attempt``-th re-synthesis (attempt 0 = original seed)."""
+    if int(attempt) <= 0:
+        return int(base_seed)
+    return int(base_seed) + RESYNTH_SEED_STRIDE * int(attempt)
+
+
+def _resynth_score(
+    rec: dict[str, Any],
+    pron: str,
+    *,
+    min_cps: float = 2.1,
+    max_cps: float = 8.5,
+    dead_air_sec: float = DEAD_AIR_BLOCKING_SEC,
+    target_cps: float = 4.6,
+) -> tuple[int, float, int, float]:
+    """Severity key of a synthesized candidate (lower is better, compared lexicographically).
+
+    ``(blocking_dead_air, blocking_gap_sec, cps_anomaly, cps_distance_to_target)``: a clean take
+    always beats a hard break; among hard breaks the shorter gap wins; only then does speech rate matter.
+    """
+    gap = float(rec.get("max_dead_air_sec") or 0.0)
+    wave_arr = rec.get("wave")
+    dur = rec.get("dur")
+    if dur is None and wave_arr is not None and rec.get("sr"):
+        dur = len(wave_arr) / float(rec["sr"])
+    dur = float(dur or 0.0)
+    cps = rec.get("cps")
+    if cps is None:
+        cps = count_spoken_chars(pron) / max(dur, 0.05)
+    cps = float(cps)
+    blocking = gap >= dead_air_sec
+    cps_bad = check_chunk_speech_rate(pron, dur, min_cps=min_cps, max_cps=max_cps)[0] if dur > 0 else False
+    return (int(blocking), round(gap, 3) if blocking else 0.0, int(cps_bad), round(abs(cps - target_cps), 3))
+
+
+def _new_selfheal_record(base_seed: int, max_retries: int) -> dict[str, Any]:
+    return {
+        "auto_retried": False,
+        "retry_count": 0,
+        "max_resynth_retries": int(max_retries),
+        "selected_attempt": 0,
+        "selected_seed": int(base_seed),
+        "exhausted": False,
+        "attempts": [],
+    }
+
+
+def _vary_pron_for_retry(it: dict[str, Any], attempt: int, *, seed_is_effective: bool) -> dict[str, Any]:
+    """Return a retry copy of ``it``; engines that ignore ``--seed`` get gently varied trailing punctuation."""
+    r_it = dict(it)
+    if not seed_is_effective:
+        pron_clean = str(it["pron"]).rstrip("。！？，")
+        r_it["pron"] = pron_clean + ("。" if attempt % 2 == 1 else "！")
+    return r_it
+
+
 def _synth_speaker_batch(
     speaker: str,
     speaker_items: list[dict[str, Any]],
@@ -743,10 +817,23 @@ def _synth_speaker_batch(
     max_cps_guard: float = 8.5,
     batch_tag: str = "",
     allow_retry: bool = True,
-    max_retries: int = 2,
-    dead_air_retry_sec: float = 0.7,
+    max_retries: int = DEFAULT_MAX_RESYNTH_RETRIES,
+    dead_air_retry_sec: float = DEAD_AIR_BLOCKING_SEC,
+    max_resynth_retries: int | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Synthesize one speaker's chunks with a bounded seed-swapping self-heal loop.
+
+    Chunks whose take shows a hard dead-air break (``>= dead_air_retry_sec``, default 0.55s) or an
+    abnormal speech rate are re-synthesized with a different deterministic seed at most
+    ``max_resynth_retries`` times (alias ``max_retries``). Every candidate is ranked by severity and the
+    best take is kept; a retry only replaces the incumbent when it is strictly better.
+    """
     from citeline.produce.audio_audit import detect_audio_dropout
+
+    if max_resynth_retries is not None:
+        max_retries = int(max_resynth_retries)
+    max_retries = max(0, int(max_retries))
+    base_seed = int(host_cfg.get("seed", 42))
 
     suffix = f"_{batch_tag}" if batch_tag else ""
     host_engine = str(host_cfg.get("tts_engine") or "").strip().lower()
@@ -792,7 +879,22 @@ def _synth_speaker_batch(
             "path": str(seg_path) if seg_path is not None else None,
             "cache_hit": cache_hit,
             "cache_key": cache_key,
+            "seed": base_seed,
+            "attempt": 0,
         }
+        sh_rec = _new_selfheal_record(base_seed, max_retries)
+        sh_rec["attempts"].append(
+            {
+                "attempt": 0,
+                "seed": base_seed,
+                "phase": "synth",
+                "max_dead_air_sec": round(max_dead_air, 3),
+                "cps": cps,
+                "blocking": bool(is_dead_air_bad),
+                "selected": True,
+            }
+        )
+        out_map[it["id"]]["selfheal"] = sh_rec
         if is_cps_bad or is_dead_air_bad:
             full_reason = (
                 f"dead_air={max_dead_air:.2f}s>={dead_air_retry_sec:.2f}s"
@@ -814,6 +916,10 @@ def _synth_speaker_batch(
                 "pron": it["pron"],
                 "retried": False,
                 "retry_attempts": 0,
+                "retry_count": 0,
+                "auto_retried": False,
+                "selected_attempt": 0,
+                "selected_seed": base_seed,
             }
             anomalies.append(anom)
             anom_by_id[it["id"]] = anom
@@ -980,28 +1086,37 @@ def _synth_speaker_batch(
                 tag_suffix="",
             )
 
-    # Bounded auto-retry (at most max_retries=2 rounds) in isolated cache dirs.
-    # Dead-air triggers pick the candidate with the smallest max_dead_air_sec;
-    # CPS triggers pick the candidate closest to ~4.6 cps.
+    # Bounded seed-swapping self-heal (at most ``max_retries`` rounds) in isolated cache dirs.
+    # Candidates are ranked by severity (see ``_resynth_score``); a retry is only adopted when strictly
+    # better than the incumbent, so the loop can never make a chunk worse and always terminates.
     if allow_retry and max_retries > 0 and pending_retries:
-        target_cps = 4.6
+        seed_is_effective = host_engine == "qwen3_tts"
+
+        def _score_of(rec: dict[str, Any], pron: str) -> tuple[int, float, int, float]:
+            return _resynth_score(
+                rec,
+                pron,
+                min_cps=min_cps_guard,
+                max_cps=max_cps_guard,
+                dead_air_sec=dead_air_retry_sec,
+            )
+
         for attempt in range(1, max_retries + 1):
             if not pending_retries:
                 break
-            retry_batch: list[dict[str, Any]] = []
-            for base_it in pending_retries:
-                r_it = dict(base_it)
-                pron_clean = base_it["pron"].rstrip("。！？，")
-                # Gently vary trailing punctuation across attempts to bust cache & nudge prosody
-                r_it["pron"] = pron_clean + ("。" if attempt == 1 else "！")
-                retry_batch.append(r_it)
-
+            seed = _resynth_seed(base_seed, attempt)
+            retry_cfg = dict(host_cfg)
+            retry_cfg["seed"] = seed
+            retry_batch = [
+                _vary_pron_for_retry(base_it, attempt, seed_is_effective=seed_is_effective)
+                for base_it in pending_retries
+            ]
             retry_cache = cache_dir / f"_retry_{attempt}"
             retry_cache.mkdir(parents=True, exist_ok=True)
             retry_map, _ = _synth_speaker_batch(
                 speaker,
                 retry_batch,
-                host_cfg=host_cfg,
+                host_cfg=retry_cfg,
                 audio_dir=audio_dir,
                 cache_dir=retry_cache,
                 omnivoice_python=omnivoice_python,
@@ -1023,41 +1138,58 @@ def _synth_speaker_batch(
                 cid = base_it["id"]
                 anom = anom_by_id[cid]
                 if cid not in retry_map:
+                    next_pending.append(base_it)
                     continue
                 orig = out_map[cid]
                 cand = retry_map[cid]
+                sh = orig["selfheal"]
+                orig_score = _score_of(orig, base_it["pron"])
+                cand_score = _score_of(cand, base_it["pron"])
+                adopted = cand_score < orig_score
+
+                sh["auto_retried"] = True
+                sh["retry_count"] = attempt
+                sh["attempts"].append(
+                    {
+                        "attempt": attempt,
+                        "seed": seed,
+                        "phase": "synth",
+                        "max_dead_air_sec": round(float(cand.get("max_dead_air_sec", 0.0)), 3),
+                        "cps": cand.get("cps"),
+                        "blocking": bool(cand_score[0]),
+                        "selected": adopted,
+                    }
+                )
                 anom["retried"] = True
+                anom["auto_retried"] = True
                 anom["retry_attempts"] = attempt
+                anom["retry_count"] = attempt
                 anom["retry_cps"] = cand["cps"]
                 anom["retry_max_dead_air_sec"] = round(float(cand.get("max_dead_air_sec", 0.0)), 3)
+                anom["adopted_retry"] = bool(anom.get("adopted_retry", False) or adopted)
+                if adopted:
+                    for prev_att in sh["attempts"][:-1]:
+                        prev_att["selected"] = False
+                    sh["selected_attempt"] = attempt
+                    sh["selected_seed"] = seed
+                    cand["selfheal"] = sh
+                    cand["seed"] = seed
+                    cand["attempt"] = attempt
+                    out_map[cid] = cand
+                    anom["selected_attempt"] = attempt
+                    anom["selected_seed"] = seed
 
-                if anom.get("trigger") == "dead_air":
-                    orig_gap = float(orig.get("max_dead_air_sec", 0.0))
-                    cand_gap = float(cand.get("max_dead_air_sec", 0.0))
-                    if cand_gap < orig_gap:
-                        out_map[cid] = cand
-                        anom["adopted_retry"] = True
-                    else:
-                        anom.setdefault("adopted_retry", False)
-                else:
-                    if abs(cand["cps"] - target_cps) < abs(orig["cps"] - target_cps):
-                        out_map[cid] = cand
-                        anom["adopted_retry"] = True
-                    else:
-                        anom.setdefault("adopted_retry", False)
-
-                # Check if best-so-far is now clean; if not, allow another retry up to max_retries
-                best = out_map[cid]
-                best_cps_bad = check_chunk_speech_rate(
-                    item_by_id[cid]["pron"],
-                    float(best["dur"]),
-                    min_cps=min_cps_guard,
-                    max_cps=max_cps_guard,
-                )[0]
-                best_gap_bad = float(best.get("max_dead_air_sec", 0.0)) >= dead_air_retry_sec
-                if best_cps_bad or best_gap_bad:
+                best_score = _score_of(out_map[cid], base_it["pron"])
+                anom["final_max_dead_air_sec"] = round(float(out_map[cid].get("max_dead_air_sec", 0.0)), 3)
+                if best_score[0] or best_score[2]:
                     next_pending.append(base_it)
             pending_retries = next_pending
+
+        for base_it in pending_retries:
+            cid = base_it["id"]
+            if cid in out_map and cid in anom_by_id and anom_by_id[cid].get("retry_count", 0) >= max_retries:
+                out_map[cid]["selfheal"]["exhausted"] = True
+                anom_by_id[cid]["exhausted"] = True
 
     return out_map, anomalies
 
@@ -1203,17 +1335,6 @@ def build_pronunciation_review_reel(
     )
 
 
-# Audio QA severity thresholds (aligned with commentary 02_video_review.md B-column gate)
-DEAD_AIR_BLOCKING_SEC = 0.55
-PROSODY_SPLIT_BLOCKING_GAP_SEC = 0.20
-
-# Restrained editorial micro-SFX bounds (zero body BGM)
-MICRO_SFX_MIN_DB = -24.0
-MICRO_SFX_MAX_DB = -20.0
-MICRO_SFX_DEFAULT_DB = -22.0
-MICRO_SFX_KINDS: tuple[str, ...] = ("page_turn", "highlight", "data_pop", "chapter_thump")
-
-
 def classify_dead_air_issue(dropout: dict[str, Any] | None) -> dict[str, Any]:
     """Classify an RMS dropout finding into blocking hard-break vs minor pause hint.
 
@@ -1338,11 +1459,11 @@ def apply_editorial_micro_sfx(
     sr: int,
     events: list[dict[str, Any]] | None,
     *,
-    enabled: bool = False,
+    enabled: bool = True,
     gain_db: float = MICRO_SFX_DEFAULT_DB,
     enabled_kinds: dict[str, bool] | None = None,
 ) -> tuple[np.ndarray, int]:
-    """Mix optional restrained micro-SFX cues onto a voiceover track (zero body BGM).
+    """Mix restrained micro-SFX cues (default ON, explicit ``enabled=False`` disables) onto a voiceover track (zero body BGM).
 
     Each event dict expects ``{"time_sec": float, "kind": str}``. Returns ``(mixed_audio, applied_count)``.
     When ``enabled=False``, returns the input array unchanged with ``applied_count=0``.
@@ -1385,6 +1506,339 @@ def apply_editorial_micro_sfx(
     return np.clip(mixed, -1.0, 1.0).astype(np.float32), applied
 
 
+_DATA_CARD_HINT_RE = re.compile(r"(chart|data|bar|stat|num|table|图表|数据|统计|账)", re.IGNORECASE)
+
+
+def derive_micro_sfx_events(
+    items: list[dict[str, Any]],
+    item_starts: list[float],
+    *,
+    lead_sec: float = 0.12,
+    min_gap_sec: float = 1.5,
+) -> list[dict[str, Any]]:
+    """Derive deterministic, restrained micro-SFX cue points from chapter / card anchors.
+
+    - chapter label change -> ``chapter_thump`` (takes priority when a card also switches)
+    - card switch -> ``highlight`` (focus card), ``data_pop`` (data/chart-like id) or ``page_turn``
+    Cues sit ``lead_sec`` before the first word of the anchored sentence and are spaced >= ``min_gap_sec``.
+    """
+    events: list[dict[str, Any]] = []
+    prev_chapter = ""
+    prev_card = ""
+    last_t = -1e9
+    for it, start in zip(items, item_starts):
+        chapter = str(it.get("chapter_label") or "")
+        card = str(it.get("card_id") or "")
+        kind = ""
+        anchor = ""
+        ref = ""
+        if chapter and chapter != prev_chapter:
+            kind, anchor, ref = "chapter_thump", "chapter", chapter
+        elif card and card != prev_card:
+            anchor, ref = "card", card
+            if it.get("card_focus") is True:
+                kind = "highlight"
+            elif _DATA_CARD_HINT_RE.search(card):
+                kind = "data_pop"
+            else:
+                kind = "page_turn"
+        prev_chapter = chapter or prev_chapter
+        prev_card = card or prev_card
+        if not kind:
+            continue
+        t_cue = max(0.0, float(start) - lead_sec)
+        if t_cue - last_t < min_gap_sec:
+            continue
+        events.append({"time_sec": round(t_cue, 3), "kind": kind, "anchor": anchor, "ref": ref})
+        last_t = t_cue
+    return events
+
+
+def _prosody_group_scores(align_stats: dict[str, Any] | None) -> dict[str, float]:
+    """Sum of blocking prosody-split gaps per ``tts_group`` (only groups that must be re-synthesized)."""
+    scores: dict[str, float] = {}
+    for sp in (align_stats or {}).get("prosody_splits") or []:
+        if not isinstance(sp, dict):
+            continue
+        if classify_prosody_split(sp)["must_resynth"]:
+            gid = str(sp.get("tts_group") or "")
+            if gid:
+                scores[gid] = scores.get(gid, 0.0) + float(sp.get("gap_sec") or 0.0)
+    return scores
+
+
+def _build_selfheal_summary(
+    items: list[dict[str, Any]],
+    wav_map: dict[str, dict[str, Any]],
+    max_resynth_retries: int,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for it in items:
+        sh = (wav_map.get(it["id"]) or {}).get("selfheal")
+        if not isinstance(sh, dict) or int(sh.get("retry_count") or 0) <= 0:
+            continue
+        rows.append(
+            {
+                "id": it["id"],
+                "speaker": it.get("speaker"),
+                "auto_retried": bool(sh.get("auto_retried")),
+                "retry_count": int(sh.get("retry_count") or 0),
+                "selected_attempt": int(sh.get("selected_attempt") or 0),
+                "selected_seed": sh.get("selected_seed"),
+                "exhausted": bool(sh.get("exhausted")),
+                "attempts": copy.deepcopy(sh.get("attempts") or []),
+            }
+        )
+    return {
+        "enabled": int(max_resynth_retries) > 0,
+        "max_resynth_retries": int(max_resynth_retries),
+        "auto_retried": bool(rows),
+        "retry_count": sum(r["retry_count"] for r in rows),
+        "retried_item_count": len(rows),
+        "exhausted_count": sum(1 for r in rows if r["exhausted"]),
+        "items": rows,
+    }
+
+
+def _assemble_tts_track(
+    *,
+    items: list[dict[str, Any]],
+    wav_map: dict[str, dict[str, Any]],
+    out_dir: Path,
+    vo_full_path: Path,
+    aud_cfg: dict[str, Any],
+    max_clause_len: int,
+    enable_asr_audit: bool,
+    asr_auditor: Any,
+    asr_model_size: str,
+    sfx_enabled: bool,
+    sfx_gain_db: float,
+    sfx_kinds_cfg: dict[str, bool] | None,
+    explicit_sfx_events: list[dict[str, Any]] | None,
+    max_resynth_retries: int,
+) -> dict[str, Any]:
+    """Stitch the per-chunk takes in ``wav_map`` into ``vo_full.wav`` and (re)write ``audio_audit.json``.
+
+    Idempotent: can be re-run after a take in ``wav_map`` has been swapped by the self-heal loop.
+    """
+    from citeline.produce.audio_audit import detect_audio_dropout
+
+    sr = next(iter(wav_map.values()))["sr"]
+    stitched: list[np.ndarray] = []
+    intro_pad = float(aud_cfg["intro_pad_sec"])
+    cursor = 0.0
+    if intro_pad > 0:
+        stitched.append(np.zeros(int(sr * intro_pad), dtype=np.float32))
+        cursor += intro_pad
+
+    audio_audit_items: list[dict[str, Any]] = []
+    asr_anomalies: list[dict[str, Any]] = []
+    manifest_sentences: list[dict[str, Any]] = []
+    item_starts: list[float] = []
+    for idx, it in enumerate(items):
+        seg = wav_map[it["id"]]["wave"]
+        dur = len(seg) / sr
+        a = round(cursor, 3)
+        b = round(cursor + dur, 3)
+        item_starts.append(a)
+        stitched.append(seg)
+        cursor += dur
+
+        try:
+            pcm_bytes = _float_wave_to_pcm16(seg)
+            drop = detect_audio_dropout((1, 2, sr, pcm_bytes), it["pron"])
+        except Exception:
+            drop = {"flagged": False, "reason": ""}
+        n_chars = count_spoken_chars(it["pron"])
+        cps = round(n_chars / max(0.05, dur), 2)
+        cps_bad = n_chars >= 10 and (
+            cps < float(aud_cfg.get("min_cps_guard", 2.1))
+            or cps > float(aud_cfg.get("max_cps_guard", 8.5))
+        )
+        asr_res: dict[str, Any] | None = None
+        if enable_asr_audit or asr_auditor is not None:
+            try:
+                wav_path = wav_map[it["id"]].get("path")
+                if wav_path is None:
+                    tmp_wav = out_dir / "_asr_tmp.wav"
+                    write_wav_mono(tmp_wav, sr, seg)
+                    cand_wav = tmp_wav
+                else:
+                    cand_wav = Path(wav_path)
+                if asr_auditor is not None:
+                    asr_res = asr_auditor(cand_wav, it["pron"])
+                else:
+                    from citeline.produce.audio_audit import audit_utterance_asr_pinyin
+
+                    asr_res = audit_utterance_asr_pinyin(cand_wav, it["pron"], model_size=asr_model_size)
+                if asr_res and asr_res.get("flagged"):
+                    asr_anomalies.append(
+                        {
+                            "key": it["id"],
+                            "speaker": it["speaker"],
+                            "speaker_cn": it["speaker_cn"],
+                            "text": it["display"][:60],
+                            "full_sentence": it["display"],
+                            "a": a,
+                            "b": b,
+                            "asr": asr_res,
+                        }
+                    )
+            except Exception:
+                asr_res = None
+        if drop.get("flagged") or cps_bad:
+            drop_cls = classify_dead_air_issue(drop)
+            sh = wav_map[it["id"]].get("selfheal") or {}
+            entry_item: dict[str, Any] = {
+                "key": it["id"],
+                "speaker": it["speaker"],
+                "speaker_cn": it["speaker_cn"],
+                "text": it["display"][:60],
+                "full_sentence": it["display"],
+                "cps": cps,
+                "dropout": drop,
+                "severity": drop_cls["severity"] if drop_cls["severity"] == "BLOCKING" else ("WARN" if cps_bad else drop_cls["severity"]),
+                "must_resynth": bool(drop_cls["must_resynth"]),
+                "auto_retried": bool(sh.get("auto_retried")),
+                "retry_count": int(sh.get("retry_count") or 0),
+                "selected_attempt": int(sh.get("selected_attempt") or 0),
+                "selected_seed": sh.get("selected_seed"),
+                "a": a,
+                "b": b,
+            }
+            if asr_res is not None:
+                entry_item["asr"] = asr_res
+            audio_audit_items.append(entry_item)
+
+        if it.get("pause_after_sec_override") is not None:
+            pause = max(0.0, float(it["pause_after_sec_override"]))
+        else:
+            pause = (
+                float(aud_cfg["pause_sentence_sec"])
+                if it["display"][-1] in "。！？”’"
+                else float(aud_cfg["pause_intra_sentence_sec"])
+            )
+            if idx + 1 < len(items):
+                nxt = items[idx + 1]
+                if nxt["turn_idx"] != it["turn_idx"]:
+                    pause = float(aud_cfg["pause_speaker_switch_sec"])
+                elif nxt["para_idx"] != it["para_idx"]:
+                    pause = float(aud_cfg["pause_paragraph_sec"])
+            else:
+                pause = 0.60
+        stitched.append(np.zeros(int(sr * pause), dtype=np.float32))
+        cursor += pause
+
+        clauses = split_semantic_clauses(it["display"], max_len=max_clause_len)
+        weights = [max(1.0, len(c) + 0.6 * c.count("，")) for c in clauses]
+        w_sum = sum(weights)
+        c_cur = a
+        for c_idx, (cl_txt, w) in enumerate(zip(clauses, weights)):
+            c_dur = dur * (w / w_sum)
+            c_end = b if c_idx == len(clauses) - 1 else round(c_cur + c_dur, 3)
+            manifest_sentences.append(
+                {
+                    "id": f"{it['id']}_{c_idx + 1}",
+                    "tts_group": it["id"],
+                    "turn_idx": it["turn_idx"],
+                    "speaker": it["speaker"],
+                    "speaker_cn": it["speaker_cn"],
+                    "text": cl_txt,
+                    "full_sentence": it["display"],
+                    "citations": it["citations"],
+                    "a": round(c_cur, 3),
+                    "b": round(c_end, 3),
+                }
+            )
+            c_cur = c_end
+
+    full_audio = np.concatenate(stitched)
+    sfx_info: dict[str, Any] = {
+        "enabled": bool(sfx_enabled),
+        "source": "disabled",
+        "applied_count": 0,
+        "event_count": 0,
+        "event_kinds": {},
+    }
+    if sfx_enabled:
+        if explicit_sfx_events is not None:
+            sfx_events = list(explicit_sfx_events)
+            sfx_info["source"] = "explicit"
+        else:
+            sfx_events = derive_micro_sfx_events(items, item_starts)
+            sfx_info["source"] = "auto_anchors"
+        kinds: dict[str, int] = {}
+        for ev in sfx_events:
+            k = str((ev or {}).get("kind") or "") if isinstance(ev, dict) else ""
+            if k:
+                kinds[k] = kinds.get(k, 0) + 1
+        sfx_info["event_count"] = len(sfx_events)
+        sfx_info["event_kinds"] = kinds
+        if sfx_events:
+            full_audio, sfx_info["applied_count"] = apply_editorial_micro_sfx(
+                full_audio,
+                sr,
+                sfx_events,
+                enabled=True,
+                gain_db=sfx_gain_db,
+                enabled_kinds=sfx_kinds_cfg,
+            )
+    write_wav_mono(vo_full_path, sr, full_audio)
+    # Apply 2-pass linear EBU R128 loudness normalization so vo_full.wav and final MP4 match -16 LUFS
+    try:
+        from citeline.produce.audio_sfx import normalize_wav_loudness
+
+        norm_out = normalize_wav_loudness(
+            vo_full_path,
+            vo_full_path,
+            target_lufs=-16.0,
+            true_peak=-1.5,
+            lra=7.0,
+        )
+        if norm_out.is_file():
+            sr, full_audio = read_wav_mono(vo_full_path)
+    except Exception:
+        pass
+    try:
+        audit_path = out_dir / "audio_audit.json"
+        blocking_dead_air_cnt = sum(
+            1 for x in audio_audit_items if bool(x.get("must_resynth")) or float((x.get("dropout") or {}).get("max_dead_air_sec") or 0.0) >= DEAD_AIR_BLOCKING_SEC
+        )
+        summary = _build_selfheal_summary(items, wav_map, max_resynth_retries)
+        audit_path.write_text(
+            json.dumps(
+                {
+                    "flagged_count": len(audio_audit_items),
+                    "blocking_count": blocking_dead_air_cnt,
+                    "blocking_dead_air_count": blocking_dead_air_cnt,
+                    "blocking_prosody_count": 0,
+                    "asr_flagged_count": len(asr_anomalies),
+                    "auto_retried": summary["auto_retried"],
+                    "retry_count": summary["retry_count"],
+                    "max_resynth_retries": summary["max_resynth_retries"],
+                    "selfheal_items": summary["items"],
+                    "items": audio_audit_items,
+                    "asr_anomalies": asr_anomalies,
+                    "prosody_splits": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    return {
+        "sr": sr,
+        "full_audio": full_audio,
+        "manifest_sentences": manifest_sentences,
+        "audio_audit_items": audio_audit_items,
+        "asr_anomalies": asr_anomalies,
+        "sfx_info": sfx_info,
+    }
+
+
 def produce_commentary_audio(
     script_md: Path,
     out_dir: Path,
@@ -1404,9 +1858,19 @@ def produce_commentary_audio(
     asr_auditor: Any = None,
     asr_model_size: str = "base",
     micro_sfx_events: list[dict[str, Any]] | None = None,
+    micro_sfx_enabled: bool | None = None,
+    max_resynth_retries: int | None = None,
 ) -> dict[str, Any]:
     """Run end-to-end dual-host commentary TTS (or human-audio relay), RMS normalization,
     stitching, forced/Whisper alignment, and strict single-line subtitle manifest rebuild.
+
+    Self-heal: chunks with a hard dead-air break (>= 0.55s) or a blocking intra-word prosody split
+    (gap >= 0.20s) are automatically re-synthesized with a different seed (at most
+    ``max_resynth_retries`` per chunk, default 2); the least severe take is kept and the outcome is
+    recorded as ``auto_retried`` / ``retry_count`` in ``audio_audit.json`` and ``vo_manifest.json``.
+
+    Micro-SFX: restrained editorial cues at chapter/card anchors are ON by default (-24..-20 dB,
+    zero BGM); pass ``micro_sfx_enabled=False`` (or profile ``micro_sfx_enabled: false``) to disable.
     """
     from .overrides import apply_sentence_overrides, has_active_overrides, load_overrides
 
@@ -1416,6 +1880,31 @@ def produce_commentary_audio(
     right_cfg = profile["hosts"]["right"]
     aud_cfg = profile["audio"]
     sub_cfg = profile["subtitles"]
+    max_resynth = max(
+        0,
+        int(
+            max_resynth_retries
+            if max_resynth_retries is not None
+            else aud_cfg.get("max_resynth_retries", DEFAULT_MAX_RESYNTH_RETRIES)
+        ),
+    )
+    sfx_enabled = (
+        bool(micro_sfx_enabled)
+        if micro_sfx_enabled is not None
+        else bool(aud_cfg.get("micro_sfx_enabled", True))
+    )
+    sfx_gain_db = _clamp_micro_sfx_gain_db(float(aud_cfg.get("micro_sfx_gain_db", MICRO_SFX_DEFAULT_DB)))
+    sfx_kinds_cfg = aud_cfg.get("micro_sfx_events") if isinstance(aud_cfg.get("micro_sfx_events"), dict) else None
+    lead_sec = float(aud_cfg["whisper_onset_lead_sec"])
+    sfx_info: dict[str, Any] = {
+        "enabled": False,
+        "source": "external_audio",
+        "applied_count": 0,
+        "event_count": 0,
+        "event_kinds": {},
+    }
+    prealigned: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+    wav_map: dict[str, dict[str, Any]] = {}
 
     overrides = load_overrides(overrides_path)
     overrides_applied = has_active_overrides(overrides)
@@ -1497,7 +1986,6 @@ def produce_commentary_audio(
         for it in items:
             by_spk[it["speaker"]].append(it)
 
-        wav_map: dict[str, dict[str, Any]] = {}
         for spk, spk_items in by_spk.items():
             if not spk_items:
                 continue
@@ -1515,187 +2003,201 @@ def produce_commentary_audio(
                 edge_fade_ms=float(aud_cfg.get("edge_fade_ms", 12.0)),
                 min_cps_guard=float(aud_cfg.get("min_cps_guard", 2.1)),
                 max_cps_guard=float(aud_cfg.get("max_cps_guard", 8.5)),
+                allow_retry=max_resynth > 0,
+                max_retries=max_resynth,
+                dead_air_retry_sec=DEAD_AIR_BLOCKING_SEC,
             )
             wav_map.update(spk_map)
             qa_anomalies.extend(spk_anoms)
 
-        sr = next(iter(wav_map.values()))["sr"]
-        stitched: list[np.ndarray] = []
-        intro_pad = float(aud_cfg["intro_pad_sec"])
-        cursor = 0.0
-        if intro_pad > 0:
-            stitched.append(np.zeros(int(sr * intro_pad), dtype=np.float32))
-            cursor += intro_pad
+        item_by_id = {it["id"]: it for it in items}
 
-        from citeline.produce.audio_audit import detect_audio_dropout
+        def _assemble() -> dict[str, Any]:
+            return _assemble_tts_track(
+                items=items,
+                wav_map=wav_map,
+                out_dir=out_dir,
+                vo_full_path=vo_full_path,
+                aud_cfg=aud_cfg,
+                max_clause_len=max_clause_len,
+                enable_asr_audit=enable_asr_audit,
+                asr_auditor=asr_auditor,
+                asr_model_size=asr_model_size,
+                sfx_enabled=sfx_enabled,
+                sfx_gain_db=sfx_gain_db,
+                sfx_kinds_cfg=sfx_kinds_cfg,
+                explicit_sfx_events=micro_sfx_events,
+                max_resynth_retries=max_resynth,
+            )
 
-        audio_audit_items: list[dict[str, Any]] = []
-        asr_anomalies: list[dict[str, Any]] = []
-        for idx, it in enumerate(items):
-            seg = wav_map[it["id"]]["wave"]
-            dur = len(seg) / sr
-            a = round(cursor, 3)
-            b = round(cursor + dur, 3)
-            stitched.append(seg)
-            cursor += dur
-
+        def _align_sentences(sents: list[dict[str, Any]], dur_sec: float, sr_val: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            tmp_manifest = {
+                "topic": topic or script_md.stem,
+                "sample_rate": sr_val,
+                "duration_sec": round(dur_sec, 3),
+                "sentences": copy.deepcopy(sents),
+            }
             try:
-                pcm_bytes = _float_wave_to_pcm16(seg)
-                drop = detect_audio_dropout((1, 2, sr, pcm_bytes), it["pron"])
-            except Exception:
-                drop = {"flagged": False, "reason": ""}
-            n_chars = count_spoken_chars(it["pron"])
-            cps = round(n_chars / max(0.05, dur), 2)
-            cps_bad = n_chars >= 10 and (
-                cps < float(aud_cfg.get("min_cps_guard", 2.1))
-                or cps > float(aud_cfg.get("max_cps_guard", 8.5))
-            )
-            asr_res: dict[str, Any] | None = None
-            if enable_asr_audit or asr_auditor is not None:
-                try:
-                    wav_path = wav_map[it["id"]].get("path")
-                    if wav_path is None:
-                        tmp_wav = out_dir / "_asr_tmp.wav"
-                        write_wav_mono(tmp_wav, sr, seg)
-                        cand_wav = tmp_wav
-                    else:
-                        cand_wav = Path(wav_path)
-                    if asr_auditor is not None:
-                        asr_res = asr_auditor(cand_wav, it["pron"])
-                    else:
-                        from citeline.produce.audio_audit import audit_utterance_asr_pinyin
+                from citeline.produce.subtitle_align import align_manifest_subtitles
 
-                        asr_res = audit_utterance_asr_pinyin(cand_wav, it["pron"], model_size=asr_model_size)
-                    if asr_res and asr_res.get("flagged"):
-                        asr_anomalies.append(
-                            {
-                                "key": it["id"],
-                                "speaker": it["speaker"],
-                                "speaker_cn": it["speaker_cn"],
-                                "text": it["display"][:60],
-                                "full_sentence": it["display"],
-                                "a": a,
-                                "b": b,
-                                "asr": asr_res,
-                            }
-                        )
-                except Exception:
-                    asr_res = None
-            if drop.get("flagged") or cps_bad:
-                drop_cls = classify_dead_air_issue(drop)
-                entry_item: dict[str, Any] = {
-                    "key": it["id"],
-                    "speaker": it["speaker"],
-                    "speaker_cn": it["speaker_cn"],
-                    "text": it["display"][:60],
-                    "full_sentence": it["display"],
-                    "cps": cps,
-                    "dropout": drop,
-                    "severity": drop_cls["severity"] if drop_cls["severity"] == "BLOCKING" else ("WARN" if cps_bad else drop_cls["severity"]),
-                    "must_resynth": bool(drop_cls["must_resynth"]),
-                    "a": a,
-                    "b": b,
-                }
-                if asr_res is not None:
-                    entry_item["asr"] = asr_res
-                audio_audit_items.append(entry_item)
-
-            if it.get("pause_after_sec_override") is not None:
-                pause = max(0.0, float(it["pause_after_sec_override"]))
-            else:
-                pause = (
-                    float(aud_cfg["pause_sentence_sec"])
-                    if it["display"][-1] in "。！？”’"
-                    else float(aud_cfg["pause_intra_sentence_sec"])
+                eff_backend = align_backend or str(aud_cfg.get("align_backend") or "auto")
+                aligned_m, stats = align_manifest_subtitles(
+                    tmp_manifest,
+                    vo_full_path,
+                    backend=eff_backend,
+                    model_size=str(aud_cfg["whisper_model_size"]),
+                    device="auto",
+                    lead_sec=lead_sec,
                 )
-                if idx + 1 < len(items):
-                    nxt = items[idx + 1]
-                    if nxt["turn_idx"] != it["turn_idx"]:
-                        pause = float(aud_cfg["pause_speaker_switch_sec"])
-                    elif nxt["para_idx"] != it["para_idx"]:
-                        pause = float(aud_cfg["pause_paragraph_sec"])
-                else:
-                    pause = 0.60
-            stitched.append(np.zeros(int(sr * pause), dtype=np.float32))
-            cursor += pause
+                return list(aligned_m["sentences"]), stats
+            except Exception as exc:
+                return copy.deepcopy(sents), {"aligned": False, "reason": str(exc)}
 
-            clauses = split_semantic_clauses(it["display"], max_len=max_clause_len)
-            weights = [max(1.0, len(c) + 0.6 * c.count("，")) for c in clauses]
-            w_sum = sum(weights)
-            c_cur = a
-            for c_idx, (cl_txt, w) in enumerate(zip(clauses, weights)):
-                c_dur = dur * (w / w_sum)
-                c_end = b if c_idx == len(clauses) - 1 else round(c_cur + c_dur, 3)
-                manifest_sentences.append(
-                    {
-                        "id": f"{it['id']}_{c_idx + 1}",
-                        "tts_group": it["id"],
-                        "turn_idx": it["turn_idx"],
-                        "speaker": it["speaker"],
-                        "speaker_cn": it["speaker_cn"],
-                        "text": cl_txt,
-                        "full_sentence": it["display"],
-                        "citations": it["citations"],
-                        "a": round(c_cur, 3),
-                        "b": round(c_end, 3),
-                    }
+        track = _assemble()
+
+        # Phase 2 self-heal: blocking intra-word prosody splits (gap >= 0.20s) are only visible after
+        # forced alignment. Re-synthesize the offending chunk with a new seed, re-stitch, re-align and
+        # keep the take only if its blocking split gap strictly shrank (otherwise revert).
+        if run_whisper and max_resynth > 0:
+            al_sents, al_stats = _align_sentences(
+                track["manifest_sentences"], len(track["full_audio"]) / track["sr"], track["sr"]
+            )
+            scores = _prosody_group_scores(al_stats)
+            heal_failed = False
+            for _round in range(max_resynth):
+                if not al_stats.get("aligned") or not scores:
+                    break
+                groups: dict[tuple[str, int], list[str]] = {}
+                for gid in scores:
+                    if gid not in wav_map or gid not in item_by_id:
+                        continue
+                    sh = wav_map[gid].setdefault(
+                        "selfheal", _new_selfheal_record(int(host_cfgs[item_by_id[gid]["speaker"]].get("seed", 42)), max_resynth)
+                    )
+                    if int(sh.get("retry_count") or 0) >= max_resynth:
+                        sh["exhausted"] = True
+                        continue
+                    spk = item_by_id[gid]["speaker"]
+                    attempt = int(sh.get("retry_count") or 0) + 1
+                    seed = _resynth_seed(int(host_cfgs[spk].get("seed", 42)), attempt)
+                    groups.setdefault((spk, seed), []).append(gid)
+                if not groups:
+                    break
+
+                prev_recs: dict[str, dict[str, Any]] = {}
+                swapped: dict[str, tuple[int, int, dict[str, Any]]] = {}
+                for (spk, seed), gids in groups.items():
+                    retry_cfg = dict(host_cfgs[spk])
+                    retry_cfg["seed"] = seed
+                    sub_cache = cache_dir / f"_prosody_retry_s{seed}"
+                    sub_cache.mkdir(parents=True, exist_ok=True)
+                    seed_effective = str(retry_cfg.get("tts_engine") or "").strip().lower() == "qwen3_tts"
+                    attempts_by_gid = {g: int(wav_map[g]["selfheal"]["retry_count"]) + 1 for g in gids}
+                    cand_map, _ = _synth_speaker_batch(
+                        spk,
+                        [
+                            _vary_pron_for_retry(item_by_id[g], attempts_by_gid[g], seed_is_effective=seed_effective)
+                            for g in gids
+                        ],
+                        host_cfg=retry_cfg,
+                        audio_dir=out_dir,
+                        cache_dir=sub_cache,
+                        omnivoice_python=py_exe,
+                        omnivoice_tts=tts_script,
+                        peak_ceiling_db=float(aud_cfg["peak_ceiling_db"]),
+                        trim_silence_db=float(aud_cfg.get("trim_silence_db", -40.0)),
+                        trim_pad_ms=float(aud_cfg.get("trim_pad_ms", 22.0)),
+                        edge_fade_ms=float(aud_cfg.get("edge_fade_ms", 12.0)),
+                        min_cps_guard=float(aud_cfg.get("min_cps_guard", 2.1)),
+                        max_cps_guard=float(aud_cfg.get("max_cps_guard", 8.5)),
+                        batch_tag=f"prosody_retry_s{seed}",
+                        allow_retry=False,
+                        max_retries=0,
+                        dead_air_retry_sec=DEAD_AIR_BLOCKING_SEC,
+                    )
+                    for gid in gids:
+                        sh = wav_map[gid]["selfheal"]
+                        attempt = attempts_by_gid[gid]
+                        cand = cand_map.get(gid)
+                        entry: dict[str, Any] = {
+                            "attempt": attempt,
+                            "seed": seed,
+                            "phase": "prosody",
+                            "prosody_gap_before": round(scores.get(gid, 0.0), 3),
+                            "selected": False,
+                        }
+                        sh["auto_retried"] = True
+                        sh["retry_count"] = attempt
+                        sh["attempts"].append(entry)
+                        if cand is None:
+                            entry["rejected_reason"] = "synth_failed"
+                            continue
+                        pron = item_by_id[gid]["pron"]
+                        cur_key = _resynth_score(wav_map[gid], pron, dead_air_sec=DEAD_AIR_BLOCKING_SEC)
+                        cand_key = _resynth_score(cand, pron, dead_air_sec=DEAD_AIR_BLOCKING_SEC)
+                        entry["max_dead_air_sec"] = round(float(cand.get("max_dead_air_sec") or 0.0), 3)
+                        if cand_key[:2] > cur_key[:2]:
+                            entry["rejected_reason"] = "dead_air_worse"
+                            continue
+                        prev_recs[gid] = wav_map[gid]
+                        cand["selfheal"] = sh
+                        cand["seed"] = seed
+                        cand["attempt"] = attempt
+                        wav_map[gid] = cand
+                        swapped[gid] = (seed, attempt, entry)
+
+                if not swapped:
+                    continue
+
+                track = _assemble()
+                al_sents, al_stats = _align_sentences(
+                    track["manifest_sentences"], len(track["full_audio"]) / track["sr"], track["sr"]
                 )
-                c_cur = c_end
+                if not al_stats.get("aligned"):
+                    for gid, (_seed, _att, entry) in swapped.items():
+                        wav_map[gid] = prev_recs[gid]
+                        entry["rejected_reason"] = "alignment_failed"
+                    track = _assemble()
+                    heal_failed = True
+                    break
+                new_scores = _prosody_group_scores(al_stats)
+                reverted = False
+                for gid, (seed, attempt, entry) in swapped.items():
+                    before = scores.get(gid, 0.0)
+                    after = new_scores.get(gid, 0.0)
+                    entry["prosody_gap_after"] = round(after, 3)
+                    if after < before - 1e-9:
+                        sh = wav_map[gid]["selfheal"]
+                        for a_ in sh["attempts"]:
+                            a_["selected"] = False
+                        entry["selected"] = True
+                        sh["selected_attempt"] = attempt
+                        sh["selected_seed"] = seed
+                    else:
+                        wav_map[gid] = prev_recs[gid]
+                        entry["rejected_reason"] = "prosody_not_better"
+                        reverted = True
+                if reverted:
+                    track = _assemble()
+                    al_sents, al_stats = _align_sentences(
+                        track["manifest_sentences"], len(track["full_audio"]) / track["sr"], track["sr"]
+                    )
+                    new_scores = _prosody_group_scores(al_stats)
+                scores = new_scores
 
-        full_audio = np.concatenate(stitched)
-        sfx_enabled = bool(aud_cfg.get("micro_sfx_enabled", False))
-        sfx_gain_db = _clamp_micro_sfx_gain_db(float(aud_cfg.get("micro_sfx_gain_db", MICRO_SFX_DEFAULT_DB)))
-        sfx_kinds_cfg = aud_cfg.get("micro_sfx_events") if isinstance(aud_cfg.get("micro_sfx_events"), dict) else None
-        sfx_applied_count = 0
-        if sfx_enabled and micro_sfx_events:
-            full_audio, sfx_applied_count = apply_editorial_micro_sfx(
-                full_audio,
-                sr,
-                micro_sfx_events,
-                enabled=True,
-                gain_db=sfx_gain_db,
-                enabled_kinds=sfx_kinds_cfg,
-            )
-        write_wav_mono(vo_full_path, sr, full_audio)
-        # Apply 2-pass linear EBU R128 loudness normalization so vo_full.wav and final MP4 match -16 LUFS
-        try:
-            from citeline.produce.audio_sfx import normalize_wav_loudness
+            for gid in scores:
+                sh = (wav_map.get(gid) or {}).get("selfheal")
+                if isinstance(sh, dict) and int(sh.get("retry_count") or 0) >= max_resynth:
+                    sh["exhausted"] = True
+            if not heal_failed and al_stats.get("aligned"):
+                prealigned = (al_sents, al_stats)
 
-            norm_out = normalize_wav_loudness(
-                vo_full_path,
-                vo_full_path,
-                target_lufs=-16.0,
-                true_peak=-1.5,
-                lra=7.0,
-            )
-            if norm_out.is_file():
-                sr, full_audio = read_wav_mono(vo_full_path)
-        except Exception:
-            pass
-        try:
-            audit_path = out_dir / "audio_audit.json"
-            blocking_dead_air_cnt = sum(
-                1 for x in audio_audit_items if bool(x.get("must_resynth")) or float((x.get("dropout") or {}).get("max_dead_air_sec") or 0.0) >= DEAD_AIR_BLOCKING_SEC
-            )
-            audit_path.write_text(
-                json.dumps(
-                    {
-                        "flagged_count": len(audio_audit_items),
-                        "blocking_count": blocking_dead_air_cnt,
-                        "blocking_dead_air_count": blocking_dead_air_cnt,
-                        "blocking_prosody_count": 0,
-                        "asr_flagged_count": len(asr_anomalies),
-                        "items": audio_audit_items,
-                        "asr_anomalies": asr_anomalies,
-                        "prosody_splits": [],
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-        except Exception:
-            pass
+        sr = track["sr"]
+        full_audio = track["full_audio"]
+        manifest_sentences = track["manifest_sentences"]
+        audio_audit_items = track["audio_audit_items"]
+        asr_anomalies = track["asr_anomalies"]
+        sfx_info = track["sfx_info"]
 
     preview_path = out_dir / f"preview_{int(preview_sec)}s.wav"
     if preview_sec > 0:
@@ -1743,6 +2245,17 @@ def produce_commentary_audio(
     if external_audio_path is None:
         tts_cache_hits = sum(1 for v in wav_map.values() if v.get("cache_hit") is True)
         tts_cache_misses = sum(1 for v in wav_map.values() if v.get("cache_hit") is False)
+        selfheal_summary = _build_selfheal_summary(items, wav_map, max_resynth)
+    else:
+        selfheal_summary = {
+            "enabled": False,
+            "max_resynth_retries": 0,
+            "auto_retried": False,
+            "retry_count": 0,
+            "retried_item_count": 0,
+            "exhausted_count": 0,
+            "items": [],
+        }
 
     manifest: dict[str, Any] = {
         "topic": topic or script_md.stem,
@@ -1750,11 +2263,17 @@ def produce_commentary_audio(
         "duration_sec": round(len(full_audio) / sr, 3),
         "overrides_applied": overrides_applied,
         "micro_sfx": {
-            "enabled": bool(aud_cfg.get("micro_sfx_enabled", False)) if external_audio_path is None else False,
+            "enabled": bool(sfx_info.get("enabled")) if external_audio_path is None else False,
             "bgm_enabled": False,
-            "gain_db": _clamp_micro_sfx_gain_db(float(aud_cfg.get("micro_sfx_gain_db", MICRO_SFX_DEFAULT_DB))),
-            "applied_count": sfx_applied_count if external_audio_path is None else 0,
+            "gain_db": sfx_gain_db,
+            "source": sfx_info.get("source"),
+            "event_count": int(sfx_info.get("event_count") or 0),
+            "event_kinds": dict(sfx_info.get("event_kinds") or {}),
+            "applied_count": int(sfx_info.get("applied_count") or 0) if external_audio_path is None else 0,
         },
+        "auto_retried": bool(selfheal_summary["auto_retried"]),
+        "retry_count": int(selfheal_summary["retry_count"]),
+        "selfheal": selfheal_summary,
         "audio_qa_report": {
             "total_chunks": len(items),
             "anomaly_count": len(qa_anomalies),
@@ -1765,8 +2284,31 @@ def produce_commentary_audio(
         "sentences": manifest_sentences,
     }
 
-    lead_sec = float(aud_cfg["whisper_onset_lead_sec"])
-    if run_whisper:
+    # Sync final self-heal outcome (including prosody-phase retries) into audio_audit.json
+    if external_audio_path is None:
+        try:
+            audit_path = out_dir / "audio_audit.json"
+            if audit_path.is_file():
+                sync_audit = json.loads(audit_path.read_text(encoding="utf-8"))
+                sync_audit["auto_retried"] = bool(selfheal_summary["auto_retried"])
+                sync_audit["retry_count"] = int(selfheal_summary["retry_count"])
+                sync_audit["max_resynth_retries"] = int(selfheal_summary["max_resynth_retries"])
+                sync_audit["selfheal_items"] = selfheal_summary["items"]
+                for row in sync_audit.get("items") or []:
+                    sh_row = (wav_map.get(str(row.get("key") or "")) or {}).get("selfheal") or {}
+                    row["auto_retried"] = bool(sh_row.get("auto_retried"))
+                    row["retry_count"] = int(sh_row.get("retry_count") or 0)
+                    row["selected_attempt"] = int(sh_row.get("selected_attempt") or 0)
+                    row["selected_seed"] = sh_row.get("selected_seed")
+                audit_path.write_text(json.dumps(sync_audit, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    if run_whisper and prealigned is not None:
+        manifest["sentences"] = prealigned[0]
+        manifest["whisper_align_stats"] = prealigned[1]
+        manifest["align_stats"] = prealigned[1]
+    elif run_whisper:
         try:
             from citeline.produce.subtitle_align import align_manifest_subtitles
 
@@ -1809,6 +2351,12 @@ def produce_commentary_audio(
                     **sp,
                     "severity": p_cls["severity"],
                     "must_resynth": bool(p_cls["must_resynth"]),
+                    "auto_retried": bool(
+                        ((wav_map.get(str(sp.get("tts_group") or "")) or {}).get("selfheal") or {}).get("auto_retried")
+                    ),
+                    "retry_count": int(
+                        ((wav_map.get(str(sp.get("tts_group") or "")) or {}).get("selfheal") or {}).get("retry_count") or 0
+                    ),
                 }
             )
         audit_path = out_dir / "audio_audit.json"
@@ -1865,4 +2413,6 @@ def produce_commentary_audio(
         "overrides_applied": overrides_applied,
         "tts_cache_hits": tts_cache_hits,
         "tts_cache_misses": tts_cache_misses,
+        "auto_retried": bool(selfheal_summary["auto_retried"]),
+        "retry_count": int(selfheal_summary["retry_count"]),
     }
