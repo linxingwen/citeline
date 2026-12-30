@@ -1629,6 +1629,64 @@ def _detect_video_encoder() -> list[str]:
     return ["-c:v", "libx264", "-preset", "fast", "-crf", "19"]
 
 
+def _is_text_newspaper_card(sentence: dict[str, Any]) -> bool:
+    """Return True if a manifest sentence displays a text newspaper card (not host_center/vcard/news_photo)."""
+    st = str(sentence.get("shot_type") or "").strip()
+    if st in ("host_center", "news_photo"):
+        return False
+    ak = str(sentence.get("asset_key") or "").strip()
+    if ak.startswith(("vcard_", "photo_")):
+        return False
+    return True
+
+
+def _is_same_article_text_card_transition(prev_s: dict[str, Any], curr_s: dict[str, Any]) -> bool:
+    """Return True when adjacent sentences share chapter_id + non-empty evidence_item_id on text cards."""
+    prev_ch = str(prev_s.get("chapter_id") or "").strip()
+    curr_ch = str(curr_s.get("chapter_id") or "").strip()
+    if not prev_ch or prev_ch != curr_ch:
+        return False
+    prev_eid = str(prev_s.get("evidence_item_id") or "").strip()
+    curr_eid = str(curr_s.get("evidence_item_id") or "").strip()
+    if not prev_eid or prev_eid != curr_eid:
+        return False
+    return _is_text_newspaper_card(prev_s) and _is_text_newspaper_card(curr_s)
+
+
+def _build_render_transitions(
+    frame_keys: list[tuple[int, bool]],
+    sentences: list[dict[str, Any]],
+    *,
+    page_turn_frames: int,
+    crossfade_frames: int,
+) -> dict[int, tuple[str, tuple[int, bool], tuple[int, bool], float]]:
+    """Precompute per-frame transition windows: (kind, from_key, to_key, progress)."""
+    total_frames = len(frame_keys)
+    transitions: dict[int, tuple[str, tuple[int, bool], tuple[int, bool], float]] = {}
+    for fi in range(1, total_frames):
+        prev_key = frame_keys[fi - 1]
+        curr_key = frame_keys[fi]
+        if prev_key[0] == curr_key[0] or prev_key[0] < 0 or curr_key[0] < 0:
+            continue
+        prev_s = sentences[prev_key[0]]
+        curr_s = sentences[curr_key[0]]
+        is_ch_change = prev_s.get("chapter_id") != curr_s.get("chapter_id")
+        is_visual_change = (
+            prev_s.get("asset_key") != curr_s.get("asset_key")
+            or prev_s.get("shot_type") != curr_s.get("shot_type")
+        )
+        if is_ch_change:
+            span = min(page_turn_frames, total_frames - fi)
+            for off in range(span):
+                transitions[fi + off] = ("page_turn", prev_key, curr_key, (off + 1) / (span + 1))
+        elif is_visual_change and not _is_same_article_text_card_transition(prev_s, curr_s):
+            span = min(crossfade_frames, total_frames - fi)
+            for off in range(span):
+                if (fi + off) not in transitions:
+                    transitions[fi + off] = ("crossfade", prev_key, curr_key, (off + 1) / (span + 1))
+    return transitions
+
+
 def _blend_page_turn(
     prev_arr: Any,
     curr_arr: Any,
@@ -2323,28 +2381,12 @@ def render_video(
     crossfade_frames = max(3, int(round(fps * 0.17)))
 
     # Precompute transition windows: (kind, from_key, to_key, progress)
-    transitions: dict[int, tuple[str, tuple[int, bool], tuple[int, bool], float]] = {}
-    for fi in range(1, total_frames):
-        prev_key = frame_keys[fi - 1]
-        curr_key = frame_keys[fi]
-        if prev_key[0] == curr_key[0] or prev_key[0] < 0 or curr_key[0] < 0:
-            continue
-        prev_s = sentences[prev_key[0]]
-        curr_s = sentences[curr_key[0]]
-        is_ch_change = prev_s.get("chapter_id") != curr_s.get("chapter_id")
-        is_visual_change = (
-            prev_s.get("asset_key") != curr_s.get("asset_key")
-            or prev_s.get("shot_type") != curr_s.get("shot_type")
-        )
-        if is_ch_change:
-            span = min(page_turn_frames, total_frames - fi)
-            for off in range(span):
-                transitions[fi + off] = ("page_turn", prev_key, curr_key, (off + 1) / (span + 1))
-        elif is_visual_change:
-            span = min(crossfade_frames, total_frames - fi)
-            for off in range(span):
-                if (fi + off) not in transitions:
-                    transitions[fi + off] = ("crossfade", prev_key, curr_key, (off + 1) / (span + 1))
+    transitions = _build_render_transitions(
+        frame_keys,
+        sentences,
+        page_turn_frames=page_turn_frames,
+        crossfade_frames=crossfade_frames,
+    )
 
     motion_clips_raw = manifest.get("motion_clips") or {}
     motion_clips: dict[str, Path] = {}
@@ -2514,6 +2556,7 @@ def render_video(
                             is_ephemeral = False
                     ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
                     prog_px = int(round(width * ratio)) if show_chapter_bar else 0
+                    roi_backup: Optional[tuple[int, int, int, int, Any]] = None
                     if audio_levels is not None and tr is None and frame_idx < len(audio_levels):
                         st_s = sentences[state_key[0]] if (0 <= state_key[0] < len(sentences)) else {}
                         is_hc = str(st_s.get("shot_type") or "") == "host_center"
@@ -2524,8 +2567,17 @@ def render_video(
                             height=height,
                         )
                         if not is_ephemeral:
-                            arr = arr.copy()
-                            is_ephemeral = True
+                            geom_r = (
+                                _get_avatar_ring_geom(cx_r, cy_r, rad_r, 36, arr.shape[0], arr.shape[1])
+                                if getattr(arr.flags, "writeable", True)
+                                else None
+                            )
+                            if geom_r is not None:
+                                rx0, rx1, ry0, ry1 = geom_r["x0"], geom_r["x1"], geom_r["y0"], geom_r["y1"]
+                                roi_backup = (rx0, rx1, ry0, ry1, arr[ry0:ry1, rx0:rx1].copy())
+                            else:
+                                arr = arr.copy()
+                                is_ephemeral = True
                         _draw_avatar_audio_ring(
                             arr,
                             cx=cx_r,
@@ -2542,6 +2594,9 @@ def render_video(
                     proc.stdin.write(arr.tobytes())
                     if prog_px > 0 and not is_ephemeral:
                         arr[bar_y : bar_y + 4, :prog_px] = track_rgb
+                    if roi_backup is not None:
+                        rx0, rx1, ry0, ry1, patch = roi_backup
+                        arr[ry0:ry1, rx0:rx1] = patch
                 proc.stdin.close()
                 ret = proc.wait()
                 if ret != 0:

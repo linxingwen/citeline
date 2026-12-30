@@ -353,6 +353,157 @@ def _classify_photo_fit_mode(image_source: str | bytes) -> Literal["contain", "c
     return "cover"
 
 
+def build_chapter_title_card_html(
+    label: str,
+    title: str,
+    chapter_num: int,
+    total_chapters: int,
+    palette: Optional[dict[str, str]] = None,
+) -> str:
+    """Build a crisp minimal editorial-paper chapter transition card (1320x660) when no real news_photo exists."""
+    pal = palette or {}
+    paper_bg = str(pal.get("paper_bg") or "#f7f3ec").strip()
+    paper_grid = str(pal.get("paper_grid") or "#e3dacb").strip()
+    accent = str(pal.get("accent_color") or "#e68a3e").strip()
+    primary = str(pal.get("chapter_active_bg") or "#7c1d24").strip()
+
+    safe_total = max(1, int(total_chapters))
+    safe_num = max(1, min(safe_total, int(chapter_num)))
+    idx_text = f"{safe_num:02d} / {safe_total:02d}"
+
+    clean_label = (label or "").strip() or f"第 {safe_num} 章"
+    clean_title = (title or "").strip() or clean_label
+
+    if len(clean_title) <= 18:
+        title_px = 58
+    elif len(clean_title) <= 28:
+        title_px = 48
+    elif len(clean_title) <= 42:
+        title_px = 40
+    else:
+        title_px = 34
+
+    segments_html = "".join(
+        f'<span class="ch-seg{" active" if i == safe_num else ""}"></span>'
+        for i in range(1, safe_total + 1)
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    width: 1320px;
+    height: 660px;
+    background: #ffffff;
+    padding: 16px;
+    font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  }}
+  .chapter-card {{
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 4px;
+    border: 1px solid {html.escape(paper_grid)};
+    background-color: {html.escape(paper_bg)};
+    background-image:
+      linear-gradient(to right, {html.escape(paper_grid)} 1px, transparent 1px),
+      linear-gradient(to bottom, {html.escape(paper_grid)} 1px, transparent 1px);
+    background-size: 44px 44px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 58px 76px 48px;
+    overflow: hidden;
+  }}
+  .chapter-card::before {{
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 10px;
+    background: {html.escape(primary)};
+  }}
+  .eyebrow {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }}
+  .label-pill {{
+    display: inline-block;
+    background: {html.escape(primary)};
+    color: #fffdf9;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    padding: 6px 18px;
+    border-radius: 2px;
+  }}
+  .chapter-counter {{
+    font-family: Consolas, "SFMono-Regular", Menlo, monospace;
+    font-size: 24px;
+    font-weight: 700;
+    color: {html.escape(primary)};
+    letter-spacing: 2px;
+  }}
+  .main {{
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    padding: 12px 0;
+  }}
+  .chapter-title {{
+    font-size: {title_px}px;
+    font-weight: 800;
+    line-height: 1.28;
+    color: #1f1b16;
+    letter-spacing: 0.5px;
+    max-width: 1080px;
+    word-break: break-word;
+  }}
+  .accent-rule {{
+    width: 108px;
+    height: 6px;
+    background: {html.escape(accent)};
+    border-radius: 1px;
+  }}
+  .footer {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }}
+  .ch-seg {{
+    flex: 1;
+    height: 5px;
+    background: rgba(31, 27, 22, 0.14);
+    border-radius: 2px;
+  }}
+  .ch-seg.active {{
+    background: {html.escape(primary)};
+  }}
+</style>
+</head>
+<body>
+  <div class="chapter-card">
+    <div class="eyebrow">
+      <span class="label-pill">{html.escape(clean_label)}</span>
+      <span class="chapter-counter">{html.escape(idx_text)}</span>
+    </div>
+    <div class="main">
+      <h1 class="chapter-title">{html.escape(clean_title)}</h1>
+      <div class="accent-rule"></div>
+    </div>
+    <div class="footer">
+      {segments_html}
+    </div>
+  </div>
+</body>
+</html>"""
+
+
 def build_photo_card_html(
     img_data_uri: str,
     source_name: str,
