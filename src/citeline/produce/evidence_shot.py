@@ -173,6 +173,29 @@ def _is_bilibili_video(url: str) -> bool:
     return "bilibili.com/video/" in (url or "").lower()
 
 
+def _install_public_route_guard(page: Any) -> None:
+    """Register Playwright route guard rejecting non-http(s) and non-public targets.
+
+    Allows ``data:`` and ``about:blank`` so offline ``set_content`` rendering is unaffected.
+    """
+    from citeline.shared.url_safety import UnsafeURLError, validate_public_http_url
+
+    def _guard(route: Any) -> None:
+        req_url = str(getattr(getattr(route, "request", None), "url", "") or "").strip()
+        low = req_url.lower()
+        if low.startswith("data:") or low.startswith("about:blank"):
+            route.continue_()
+            return
+        try:
+            validate_public_http_url(req_url)
+        except UnsafeURLError:
+            route.abort()
+            return
+        route.continue_()
+
+    page.route("**/*", _guard)
+
+
 def _extract_lead_photo_url_script() -> str:
     """JS helper that picks the best clean editorial lead photo STRICTLY inside the article body (never sidebars/related feeds)."""
     return """() => {
@@ -3254,6 +3277,7 @@ def capture_evidence_cards(
     from playwright.sync_api import sync_playwright
 
     def _run_with_pages(live_page: Any, card_page: Any) -> None:
+        route_guard_installed = False
         if eff_mode == "editorial_html":
             # Resolve/extract news_photo assets FIRST so continuation_keys accurately knows which openers actually show photos vs fell back to text headers
             resolved_photos_pw: set[str] = set()
@@ -3317,6 +3341,9 @@ def capture_evidence_cards(
                         try:
                             resp = None
                             try:
+                                if not target_url.lower().startswith("file://") and not route_guard_installed:
+                                    _install_public_route_guard(live_page)
+                                    route_guard_installed = True
                                 resp = live_page.goto(target_url, wait_until="load", timeout=min(timeout_ms, 9000))
                             except Exception:
                                 if not (live_page.url or "").startswith(("http", "file", "mhtml")):

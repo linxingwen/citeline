@@ -372,7 +372,7 @@ def _build_commentary_tags(
                     tags.append(s)
                 if len(tags) >= max_tags:
                     break
-        except Exception:
+        except ImportError:
             pass
 
     for fb in fallback_tags:

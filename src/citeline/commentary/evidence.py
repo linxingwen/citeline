@@ -29,6 +29,29 @@ from PIL import Image, ImageDraw, ImageFont
 DEFAULT_FONT_PATH = Path("C:/Windows/Fonts/msyh.ttc")
 DEFAULT_STAGE_SIZE = (1920, 1080)
 
+
+def _install_public_route_guard(page) -> None:
+    """Register Playwright route guard rejecting non-http(s) and non-public targets.
+
+    Allows ``data:`` and ``about:blank`` so offline ``set_content`` rendering is unaffected.
+    """
+    from citeline.shared.url_safety import UnsafeURLError, validate_public_http_url
+
+    def _guard(route) -> None:
+        req_url = str(getattr(getattr(route, "request", None), "url", "") or "").strip()
+        low = req_url.lower()
+        if low.startswith("data:") or low.startswith("about:blank"):
+            route.continue_()
+            return
+        try:
+            validate_public_http_url(req_url)
+        except UnsafeURLError:
+            route.abort()
+            return
+        route.continue_()
+
+    page.route("**/*", _guard)
+
 DIRTY_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"安全验证"),
     re.compile(r"访问受限"),
@@ -271,6 +294,8 @@ def capture_official_redline_card(
                 locale="zh-CN",
             )
             page = context.new_page()
+            if not url.lower().startswith("file://"):
+                _install_public_route_guard(page)
             wait_ms = 200 if url.lower().startswith("file://") else 1500
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             page.wait_for_timeout(wait_ms)
@@ -650,6 +675,8 @@ def capture_webpage_context_card(
                 locale="zh-CN",
             )
             page = context.new_page()
+            if not url.lower().startswith("file://"):
+                _install_public_route_guard(page)
             wait_ms = 250 if url.lower().startswith("file://") else 1800
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             page.wait_for_timeout(wait_ms)
