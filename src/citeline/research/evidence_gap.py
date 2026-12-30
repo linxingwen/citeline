@@ -246,8 +246,9 @@ class EvidenceGapReport:
             ("1. 6 维自检缺失项", ("SIX_DIM",)),
             ("2. 非文章级直达 URL", ("URL",)),
             ("3. 无来源 / 无分母口径数字", ("NUMBER_SOURCE", "NUMBER_SCOPE")),
-            ("4. 微观账单锚点与口径边界提示", ("SCOPE_BOUNDARY",)),
         ]
+        if any(g.category == "SCOPE_BOUNDARY" for g in self.gaps):
+            sections.append(("4. 微观账单锚点与口径边界提示", ("SCOPE_BOUNDARY",)))
         for title, cats in sections:
             lines.append(f"## {title}")
             matched = [g for g in self.gaps if g.category in cats]
@@ -723,21 +724,22 @@ def _check_numbers(
 def _check_micro_anchor_and_boundary(brief_text: str) -> list[EvidenceGapItem]:
     """Lightweight non-blocking WARN hook checking micro-bill anchors and scope boundaries."""
     gaps: list[EvidenceGapItem] = []
-    macro_hits = [
-        m.group(0)
-        for m in FACTUAL_NUMBER_RE.finditer(brief_text)
-        if m.group(2) in _MACRO_AMOUNT_UNITS
-    ]
-    if len(macro_hits) < 3:
+    seen_macro: set[tuple[str, str]] = set()
+    for m in FACTUAL_NUMBER_RE.finditer(brief_text):
+        raw_num, unit = m.group(1), m.group(2)
+        if unit in _MACRO_AMOUNT_UNITS:
+            seen_macro.add((_norm_num_str(raw_num), unit))
+    if len(seen_macro) < 3:
         return gaps
 
+    macro_count = len(seen_macro)
     if not _MICRO_ANCHOR_CUE_RE.search(brief_text):
         gaps.append(
             EvidenceGapItem(
                 severity="WARN",
                 category="SCOPE_BOUNDARY",
                 code="MISSING_MICRO_ANCHOR",
-                message=f"底稿含 {len(macro_hits)} 处宏观体量指标，但未检出微观账单/个体成本锚点",
+                message=f"底稿含 {macro_count} 处宏观体量指标，但未检出微观账单/个体成本锚点",
                 location="research_brief.md",
                 suggestion="建议补一条单人/单户/单件可核验账目（如单价、月账单、小票或人均成本）",
             )
@@ -748,7 +750,7 @@ def _check_micro_anchor_and_boundary(brief_text: str) -> list[EvidenceGapItem]:
                 severity="WARN",
                 category="SCOPE_BOUNDARY",
                 code="MISSING_SCOPE_BOUNDARY",
-                message=f"底稿含 {len(macro_hits)} 处宏观体量指标，但未检出显式口径边界/分母说明",
+                message=f"底稿含 {macro_count} 处宏观体量指标，但未检出显式口径边界/分母说明",
                 location="research_brief.md",
                 suggestion="建议补充统计口径、分母对象、时间截至点及排除项（不含/仅限/公开边界）",
             )
