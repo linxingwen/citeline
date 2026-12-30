@@ -13,6 +13,7 @@ description: >-
 # 《引线简报》制作 SOP（渐进式规范体系）
 
 > **核心定位**：当前对话主模型担任总编导（闭卷选品、通读一手原文、撰写 `script.json` 并驱动独立子智能体多轮核查），Citeline 负责确定性采集、质检、离线报刊卡、`data_cards.py` 图表、`Qwen3-TTS-1.7B-Base` GPU 配音、`Qwen3-ASR-0.6B` / `Qwen3-ForcedAligner-0.6B` CUDA 对齐与 NVENC 渲染。
+> **节目定位与质量宪法 SSOT**：见 [docs/yinxian_brief_charter.md](../../../docs/yinxian_brief_charter.md)（四维质量标尺、参考信息四件套与防漂移红线，每次选品、写稿与审片均须回对照核验）。
 > **体量与参数 SSOT**：单期 **5–6 条**（最多 7 条）、单条 **220–450 字**、总长 **5–7 分钟**；极简开/闭场、正文纯干声无 BGM、静态右侧看板娘。声纹、语速、停顿、WPM 目标区间与禁露信源均以 `profiles/yinxian_brief.yaml` 为唯一真相源（**严禁在文案中硬背过时数值**）；脚本最小合法契约见 `docs/script_example.json`。
 > **写稿最高优先级**：`自然口播人话 > 事实与算术精确 > 信息密度 > 形式字数`。
 
@@ -43,12 +44,13 @@ description: >-
 先读 [references/broadcast_craft_and_storyboard.md](references/broadcast_craft_and_storyboard.md) 与 `docs/script_example.json`，再起草 `script.json`。
 
 ### 1. 本阶段核心红线（细则与正反例见参考手册）
+- **宪法编辑深度与反纯通稿红线**：目标 ≥70% 章节包含**真实人物/机构/专家原话直引**（区分于 `“两新”`/`“一函两书”` 等短术语引号），并补足微观算账切口（人均/单价/时间差/具体案例）；全期纯单边官方通稿 **≤ 2 条**（`script_eval.py` 自动检测 `editorial_depth_warnings`）。
 - **新闻结尾克制**：优先用一手回应、法定后续节点或权威原话自然收束，无则停在最后一条硬事实；**严禁**为刷 `script_eval` 软分而自写悬念/点评结语。
 - **自然口播与断句**：严禁电报体缩句、严禁拆断固定词组、严禁涩口短字挤压；单句塞不下拆成两句自然短口播。
 - **事实与算术复算**：所有加减、占比、倍数、汇率、时间跨度与主语口径必须显式核验（必要时用 Python 复算）。
 - **读音核查双红线**：以 `profiles/yinxian_brief.yaml`（`tts_engine: qwen3_tts`）为准——`compile_tts_spoken_text(..., engine="qwen3_tts")` 自动剥离旧 `<字|PINYIN>` 标签、将 `10年期` 等转写为 `十年期`，并应用 `config/tts_pronunciation.yaml` 的 `replacements:`；日常出片期遇新多音字仅在当期 `spoken_text` 绕过并记入 `data/bugs_todo.md`；**严禁凭直觉错改标准读音**（如 `少子化` 应读三声 shǎo）。
-- **开场实景图与防提前切卡**：`chapters` 的 `label`（5–8 字自然短标）与 `title`（完整标题）自动渲染为 `news_photo` 底部标题条，绑定正文 ≥300 字主报道源；同一 `tts_group` **首句必须与所绑卡片直接对应**，切题必须开新组（联动 `early_card_switch_warnings` 硬门禁）。
-- **静态数据图卡**：全期为 1–2 条数字密集新闻配 `VisualDataCardSpec`，`series` 必须采用扁平数组格式。
+- **开场实景图、防提前切卡与多事件拆组**：`chapters` 的 `label`（5–8 字自然短标）与 `title`（完整标题）自动渲染为 `news_photo` 底部标题条，绑定正文 ≥300 字主报道源；同一 `tts_group` **首句必须与所绑卡片直接对应**，且**章内切入新事件/新群体/新地点时必须立刻开新 `tts_group` 切卡**（防提前切卡及类似 `yinxian12` `03:33` 非师范生、`04:16` 都江堰的漏切卡）。
+- **静态数据图卡与反拍平表格墙**：全期为 1–2 条数字密集新闻配 `VisualDataCardSpec`，`series` 必须采用扁平数组格式；`subtitle` 与 `source_attribution` 发布日期必须 1:1 一致，`style: "highlight"` 焦点必须与绑定首句口播对齐（联动 `visual_card_warnings`）；**严禁把原始统计表格拍平成纯文本倾倒在文字卡上**。
 
 ### 2. 生成 `review_pack.md` 并执行 Antigravity 内闭环独立评审
 ```powershell
