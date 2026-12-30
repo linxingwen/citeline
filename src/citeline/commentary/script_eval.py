@@ -47,6 +47,19 @@ _NORM_PHRASE_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
 _SIGNOFF_RE = re.compile(r"感谢收看(?:本期)?《引线观察》[^。！？\n]*[。！？]?\s*$")
 
 DEFAULT_PASS_THRESHOLD = 75.0
+
+# ---------------------------------------------------------------------------
+# 《引线观察》 18–25 分钟体量口径（对标《睡前消息》；与 docs/yinxian_guancha_charter.md 同步）
+# 仅产生非阻断告警/提示，绝不改变 5 维 100 分制与既有阻断门禁。
+# ---------------------------------------------------------------------------
+COMMENTARY_TARGET_MINUTES: tuple[float, float] = (18.0, 25.0)
+COMMENTARY_EXTENDED_MAX_MINUTES = 30.0
+COMMENTARY_CHARS_PER_MIN = 417.0  # 7,500 字 ≈ 18 分钟（宪章口径：含标点的口播正文）
+COMMENTARY_CHAR_RANGE: tuple[int, int] = (7500, 10500)
+COMMENTARY_HARD_CHAR_RANGE: tuple[int, int] = (6500, 12500)
+COMMENTARY_TURN_RANGE: tuple[int, int] = (16, 24)
+COMMENTARY_TURN_SOFT_MARGIN = 2
+_SECONDARY_TOPIC_RE = re.compile(r"副题|回旋镖|往期|关联议题|关联副题")
 DEFAULT_MAX_MONOLOGUE_CHARS = 950
 DEFAULT_SEVERE_MONOLOGUE_CHARS = 1200
 
@@ -746,6 +759,68 @@ def _eval_ai_slop(clean_text: str, total_chars: int) -> dict[str, Any]:
     }
 
 
+def _eval_duration_structure(
+    turns: list[dict[str, Any]],
+    chapters: list[dict[str, Any]],
+    total_chars: int,
+) -> dict[str, Any]:
+    """Non-blocking 18–25 min volume gate: chars (7,500–10,500), turns (16–24), main + secondary topic."""
+    warnings: list[str] = []
+    notices: list[str] = []
+    est_min = round(total_chars / COMMENTARY_CHARS_PER_MIN, 1) if total_chars else 0.0
+    soft_lo, soft_hi = COMMENTARY_CHAR_RANGE
+    hard_lo, hard_hi = COMMENTARY_HARD_CHAR_RANGE
+    lo_min, hi_min = COMMENTARY_TARGET_MINUTES
+    secondary = [str(c.get("title", "")) for c in chapters if _SECONDARY_TOPIC_RE.search(str(c.get("title", "")))]
+
+    if total_chars < hard_lo:
+        warnings.append(
+            f"全文 {total_chars} 字（估算 {est_min:.1f} 分钟）低于下限 {hard_lo} 字，体量偏短："
+            f"《引线观察》定位 {lo_min:g}–{hi_min:g} 分钟（{soft_lo}–{soft_hi} 字），请补一手证据、算账与反方对照，严禁注水"
+        )
+    elif total_chars > hard_hi:
+        warnings.append(
+            f"全文 {total_chars} 字（估算 {est_min:.1f} 分钟）超过延展上限 {hard_hi} 字（约 {COMMENTARY_EXTENDED_MAX_MINUTES:g} 分钟），"
+            "体量超长：请拆分为两期或压缩副题"
+        )
+    elif total_chars < soft_lo:
+        notices.append(
+            f"全文 {total_chars} 字（估算 {est_min:.1f} 分钟）低于 {soft_lo} 字常规下限，贴近 {lo_min:g} 分钟下沿"
+        )
+    elif total_chars > soft_hi:
+        notices.append(
+            f"全文 {total_chars} 字（估算 {est_min:.1f} 分钟）进入 {hi_min:g}–{COMMENTARY_EXTENDED_MAX_MINUTES:g} 分钟深度大题延展区，"
+            "请确认为「1 主深题 + 1 关联副题/往期回旋镖」结构且无重复论据"
+        )
+        if not secondary:
+            notices.append("延展体量下未检测到关联副题/回旋镖章节（章节标题含「副题」「回旋镖」「往期」）")
+
+    t_lo, t_hi = COMMENTARY_TURN_RANGE
+    margin = COMMENTARY_TURN_SOFT_MARGIN
+    n_turns = len(turns)
+    if n_turns < t_lo - margin:
+        warnings.append(f"共 {n_turns} 轮，低于 {t_lo}–{t_hi} 轮建议区间（硬下限 {t_lo - margin}）：双人交锋偏少")
+    elif n_turns > t_hi + margin:
+        warnings.append(f"共 {n_turns} 轮，超出 {t_lo}–{t_hi} 轮建议区间（硬上限 {t_hi + margin}）：切换过碎")
+    elif n_turns < t_lo:
+        notices.append(f"共 {n_turns} 轮，略低于 {t_lo}–{t_hi} 轮建议区间")
+    elif n_turns > t_hi:
+        notices.append(f"共 {n_turns} 轮，略高于 {t_lo}–{t_hi} 轮建议区间")
+
+    return {
+        "estimated_minutes": est_min,
+        "total_chars": total_chars,
+        "turn_count": n_turns,
+        "has_secondary_topic": bool(secondary),
+        "secondary_topic_chapters": secondary,
+        "target_minutes": list(COMMENTARY_TARGET_MINUTES),
+        "target_chars": list(COMMENTARY_CHAR_RANGE),
+        "target_turns": list(COMMENTARY_TURN_RANGE),
+        "warnings": warnings,
+        "notices": notices,
+    }
+
+
 def evaluate_commentary_script(
     script_text_or_path: str | Path,
     *,
@@ -795,6 +870,12 @@ def evaluate_commentary_script(
     for d in dimensions.values():
         all_issues.extend(d["issues"])
 
+    duration_check = _eval_duration_structure(turns, chapters, total_chars)
+    for msg in duration_check["warnings"]:
+        all_issues.append({"dimension": "duration", "severity": "warning", "message": msg})
+    for msg in duration_check["notices"]:
+        all_issues.append({"dimension": "duration", "severity": "info", "message": msg})
+
     blocking_issues = [i["message"] for i in all_issues if i["severity"] == "error"]
     passed = (total_score >= pass_threshold) and (len(blocking_issues) == 0)
 
@@ -812,6 +893,7 @@ def evaluate_commentary_script(
             "total_chars": total_chars,
             "chapter_count": len(chapters),
             "turn_count": len(turns),
+            "estimated_minutes": duration_check["estimated_minutes"],
             "speaker_chars": dim_balance["details"]["speaker_chars"],
             "speaker_ratios": dim_balance["details"]["speaker_ratios"],
             "max_turn_chars": dim_balance["details"]["max_turn_chars"],
@@ -828,6 +910,7 @@ def evaluate_commentary_script(
                 + len(dim_repeat["details"]["repeated_stat_clusters"])
             ),
         },
+        "duration_check": duration_check,
         "dimensions": dimensions,
     }
 
