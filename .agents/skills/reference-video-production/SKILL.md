@@ -14,7 +14,7 @@ description: >-
 
 > **核心定位**：当前对话主模型担任总编导（闭卷选品、通读一手原文、撰写 `script.json` 并驱动独立子智能体多轮核查），Citeline 负责确定性采集、质检、离线报刊卡、`data_cards.py` 图表、`Qwen3-TTS-1.7B-Base` GPU 配音、`Qwen3-ASR-0.6B` / `Qwen3-ForcedAligner-0.6B` CUDA 对齐与 NVENC 渲染。
 > **节目定位与质量宪法 SSOT**：见 [docs/yinxian_brief_charter.md](../../../docs/yinxian_brief_charter.md)（四维质量标尺、参考信息四件套与防漂移红线，每次选品、写稿与审片均须回对照核验）。
-> **体量与参数 SSOT**：单期 **5–6 条**（最多 7 条）、单条 **220–450 字**、总长 **5–7 分钟**；极简开/闭场、正文纯干声无 BGM、静态右侧看板娘。声纹、语速、停顿、WPM 目标区间与禁露信源均以 `profiles/yinxian_brief.yaml` 为唯一真相源（**严禁在文案中硬背过时数值**）；脚本最小合法契约见 `docs/script_example.json`。
+> **体量与参数 SSOT**：总长 **8–12 分钟**（常规 **7–10 条**，或 **6–8 条**加厚纵横对照与微观算账；靠真新闻条数与信息增量拉长，禁注水），常规单条 **220–450 字**；极简开/闭场、正文严格零 BGM + 默认启用的克制编辑部微 SFX（`-24 ~ -20 dB`）、静态右侧看板娘。声纹、语速、停顿、WPM 目标区间与禁露信源均以 `profiles/yinxian_brief.yaml` 为唯一真相源（**严禁在文案中硬背过时数值**）；脚本最小合法契约见 `docs/script_example.json`。
 > **写稿最高优先级**：`自然口播人话 > 事实与算术精确 > 信息密度 > 形式字数`。
 
 ## 按阶段加载参考手册（渐进式披露，避免上下文过载）
@@ -33,7 +33,7 @@ description: >-
   --sources config/sources.editorial.example.yaml `
   --data-dir data/brief_live --track reference
 ```
-- **分层选品与补源**：从 `config/sources.editorial.example.yaml` 活跃源中精选 **5–6 条**跨题材新闻（不限于常规新闻客户端，主动结合一手公开记录与垂直社区线索并回查官方/权威源互证），主题相关条目相邻排布。
+- **分层选品与补源**：从 `config/sources.editorial.example.yaml` 活跃源中精选常规 **7–10 条**（或 **6–8 条**加厚纵横对照与微观算账）跨题材新闻（不限于常规新闻客户端，主动结合一手公开记录与垂直社区线索并回查官方/权威源互证），主题相关条目相邻排布。
 - **选品停顿门禁**：`shortlist` 完成后默认**立即停顿**，等制片人拍板当期选题后再进入补抓与写稿（除非用户已明确指定全部选题）。
 - **闭卷核验与记忆防重**：对 `raw_text` 不足 150 字的免费权威页面补抓全文入库，主模型通读一手全文并落盘 `data/studio_episodes/<ep>/briefs/t*_brief.json`；严格执行 72 小时时效红线、海外信源双轨合规与 `channel_memory.db` 三态防冷饭门禁（命中须填 `continuity_status` / `continuity_ref` / `delta_fact`）。
 
@@ -79,7 +79,7 @@ description: >-
      --data-dir data/brief_live --out-dir data/studio_episodes/<ep>/video `
      --episode-title "引线简报 YYYY年MM月DD日"
    ```
-   - 写入 SHA-256 绑定 `approval.json`，按 `profiles/yinxian_brief.yaml`（`tts_engine`、`tts_ref_wav`、`tts_ref_text`、`tts_temperature`、`tts_subtalker_temperature`、`tts_pause_ms`、`asr_engine`）与 `config/tts_pronunciation.yaml`（`replacements:` / `watchwords:`）增量合成 `vo.wav`（`tts_cache/` 单句缓存，`[2.1, 8.5]` 字/秒异常自动重试；内置比例式 `max_new_tokens` 防卡死、`-50 dB / 70ms+110ms / 22ms fade` 宽松呼吸切边与演播室 EQ/`-16 LUFS`），并通过 `CITELINE_GPU_PYTHON` CUDA 批量运行 `Qwen3-ASR-0.6B` 产出 `audio_audit.json`（含 `tts_engine`/`asr_backend`、RMS 断拍/语速异常 `items` + 拼音 ASR 异常 `asr_anomalies`），并在标准输出返回 `wpm_audit` 与 `high_risk_pronunciation_wavs`。
+   - 写入 SHA-256 绑定 `approval.json`，按 `profiles/yinxian_brief.yaml`（`tts_engine`、`tts_ref_wav`、`tts_ref_text`、`tts_temperature`、`tts_subtalker_temperature`、`tts_pause_ms`、`asr_engine`）与 `config/tts_pronunciation.yaml`（`replacements:` / `watchwords:`）增量合成 `vo.wav`（`tts_cache/` 单句缓存，`[2.1, 8.5]` 字/秒异常自动重试；**单句/单块 TTS 检出硬断拍（`≥ 0.55s`）或明显句内劈词（`≥ 0.20s`）时自动换 seed 重配自愈（上限 2 次，择优保留并记录）**；内置比例式 `max_new_tokens` 防卡死、`-50 dB / 70ms+110ms / 22ms fade` 宽松呼吸切边与演播室 EQ/`-16 LUFS`），并通过 `CITELINE_GPU_PYTHON` CUDA 批量运行 `Qwen3-ASR-0.6B` 产出 `audio_audit.json`（含 `tts_engine`/`asr_backend`、RMS 断拍/语速异常 `items` + 拼音 ASR 异常 `asr_anomalies`），并在标准输出返回 `wpm_audit` 与 `high_risk_pronunciation_wavs`。
    - **高危读音切片抽听**：核对 `audio_audit.json`（同时查 `items` 与顶层 `asr_anomalies`）及 `high_risk_pronunciation_wavs`；默认不批量直读整段 `vo.wav`，将高危 `tts_cache/` 切片路径与抽听清单交由用户人耳确认（自动转写与工具读取均无法可靠验证中文纯声调差异）；极短单句切片仅在用户明确要求时定向 `read_file` 辅助排查吞字/错词。
 2. **离线出图、强制对齐与 NVENC 渲染**：
    ```powershell
@@ -90,7 +90,7 @@ description: >-
      --data-dir data/brief_live --out-dir data/studio_episodes/<ep>/video `
      --episode-title "引线简报 YYYY年MM月DD日"
    ```
-   - 离线 `editorial_html` 报刊卡（含 `news_photo` 下三分之一标题条、繁转简、IDF 锚定、透明浮卡、公告 `contain` 防裁字）+ `align_manifest_subtitles(..., backend="auto")`（同步将句内劈词 `prosody_splits` 追加写入 `audio_audit.json` 并汇入 `02_video_review.md` B 栏）+ 双遍 EBU R128 响度归一化（`target_lufs` 见 profile）+ `h264_nvenc`（回退 `libx264`）输出 1080p30 成片、4:3+16:9 双安全区封面与 `publish_pack/publish_ready.md`。
+   - 离线 `editorial_html` 报刊卡（含 `news_photo` 下三分之一标题条、繁转简、IDF 锚定、透明浮卡、公告 `contain` 防裁字）+ **全屏静态原件/图卡默认克制缓推微运镜（Ken Burns，高亮叠完后整体缩放，确保高亮框与正文像素零漂移）** + **正文严格零 BGM、默认启用克制编辑部微 SFX（`-24 ~ -20 dB`）** + `align_manifest_subtitles(..., backend="auto")`（同步将句内劈词 `prosody_splits` 追加写入 `audio_audit.json` 并汇入 `02_video_review.md` B 栏）+ 双遍 EBU R128 响度归一化（`target_lufs` 见 profile）+ `h264_nvenc`（回退 `libx264`）输出 1080p30 成片、4:3+16:9 双安全区封面与 `publish_pack/publish_ready.md`。
    - 仅改图/改卡不改音频时，使用热重渲：`.venv\Scripts\python.exe -m citeline rerender --out-dir data/studio_episodes/<ep>/video`。
 
 ---
