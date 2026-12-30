@@ -324,6 +324,154 @@ def _extract_claims_from_script(
     return claims
 
 
+def _empty_visual_profile() -> dict[str, Any]:
+    return {
+        "opening_style": "",
+        "hero_motif": "",
+        "remotion_mix": {},
+        "card_type_mix": {},
+        "custom_svg_count": 0,
+        "real_media_count": 0,
+    }
+
+
+def _has_visual_profile_signal(vp: dict[str, Any] | None) -> bool:
+    if not isinstance(vp, dict) or not vp:
+        return False
+    return any(
+        bool(vp.get(k))
+        for k in (
+            "opening_style",
+            "hero_motif",
+            "remotion_mix",
+            "card_type_mix",
+            "custom_svg_count",
+            "real_media_count",
+        )
+    )
+
+
+def _normalize_cards_list(raw_cards: Any) -> list[dict[str, Any]]:
+    """Normalize cards collection from dict or list form into a flat list of card dicts."""
+    if isinstance(raw_cards, list):
+        return [c for c in raw_cards if isinstance(c, dict)]
+    if isinstance(raw_cards, dict):
+        items: list[dict[str, Any]] = []
+        for k, v in raw_cards.items():
+            if isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("id", str(k))
+                items.append(item)
+        return items
+    return []
+
+
+def _extract_cards_from_storyboard(sb: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract ordered card dicts from storyboard.json across supported shapes."""
+    if not isinstance(sb, dict):
+        return []
+    direct = _normalize_cards_list(sb.get("cards"))
+    if direct:
+        return direct
+    collected: list[dict[str, Any]] = []
+    for ch in sb.get("chapters") or []:
+        if not isinstance(ch, dict):
+            continue
+        ch_cards = _normalize_cards_list(ch.get("cards") or ch.get("beats") or ch.get("visual_cards"))
+        if ch_cards:
+            collected.extend(ch_cards)
+        elif ch.get("type") or ch.get("card_type"):
+            collected.append(ch)
+    if collected:
+        return collected
+    return _normalize_cards_list(sb.get("scenes"))
+
+
+def extract_visual_profile(episode_dir: Path) -> dict[str, Any]:
+    """Extract cross-episode visual profile from `cards_spec.yaml` (preferred) or `storyboard.json`.
+
+    Shared contract keys:
+    - opening_style: str
+    - hero_motif: str
+    - remotion_mix: dict[str, int]
+    - card_type_mix: dict[str, int]
+    - custom_svg_count: int
+    - real_media_count: int
+    """
+    ep_dir = Path(episode_dir)
+    profile = _empty_visual_profile()
+
+    spec: dict[str, Any] = {}
+    cards_yaml_p = ep_dir / "cards_spec.yaml"
+    sb_p = ep_dir / "storyboard.json"
+    cards: list[dict[str, Any]] = []
+
+    if cards_yaml_p.is_file():
+        try:
+            import yaml
+
+            loaded = yaml.safe_load(cards_yaml_p.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                spec = loaded
+                cards = _normalize_cards_list(spec.get("cards"))
+        except Exception:
+            spec = {}
+            cards = []
+
+    if not cards and sb_p.is_file():
+        try:
+            sb = json.loads(sb_p.read_text(encoding="utf-8-sig"))
+            if isinstance(sb, dict):
+                if not spec:
+                    spec = sb
+                cards = _extract_cards_from_storyboard(sb)
+        except Exception:
+            cards = []
+
+    vt = spec.get("visual_treatment") if isinstance(spec.get("visual_treatment"), dict) else {}
+    hero_motif = str(vt.get("hero_motif") or spec.get("hero_motif") or "").strip()
+    explicit_opening = str(vt.get("opening_style") or spec.get("opening_style") or "").strip()
+
+    card_type_mix: Counter[str] = Counter()
+    remotion_mix: Counter[str] = Counter()
+    custom_svg_count = 0
+    real_media_count = 0
+    first_opening = ""
+
+    svg_types = {"html_svg", "custom_svg"}
+    real_media_types = {"news_photo", "real_photo", "photo", "map"}
+
+    for card in cards:
+        raw_type = str(card.get("type") or card.get("card_type") or card.get("kind") or "").strip()
+        comp = str(
+            card.get("composition")
+            or card.get("remotion_composition")
+            or card.get("component")
+            or card.get("comp")
+            or ""
+        ).strip()
+        ctype = raw_type or ("motion_clip" if comp else "")
+        if ctype:
+            card_type_mix[ctype] += 1
+        if ctype in svg_types:
+            custom_svg_count += 1
+        if ctype in real_media_types:
+            real_media_count += 1
+        if ctype == "motion_clip" or comp:
+            remotion_key = comp or "motion_clip"
+            remotion_mix[remotion_key] += 1
+        if not first_opening and ctype:
+            first_opening = f"motion_clip:{comp}" if (ctype == "motion_clip" and comp) else ctype
+
+    profile["opening_style"] = explicit_opening or first_opening
+    profile["hero_motif"] = hero_motif
+    profile["remotion_mix"] = dict(remotion_mix)
+    profile["card_type_mix"] = dict(card_type_mix)
+    profile["custom_svg_count"] = custom_svg_count
+    profile["real_media_count"] = real_media_count
+    return profile
+
+
 def ingest_commentary_episode(
     store: ChannelMemoryStore,
     episode_dir: Path,
@@ -382,6 +530,8 @@ def ingest_commentary_episode(
             if len(desc_lines) >= 2:
                 summary = desc_lines[1][:300]
 
+    visual_profile = extract_visual_profile(ep_dir)
+
     store.upsert_episode(
         episode_id=ep_id,
         show_type="guancha",
@@ -395,6 +545,7 @@ def ingest_commentary_episode(
         duration_sec=duration_sec,
         summary=summary,
         chapters=chapters,
+        visual_profile=visual_profile if _has_visual_profile_signal(visual_profile) else None,
         source_dir=str(ep_dir),
         clear_children=True,
     )
@@ -448,6 +599,7 @@ def ingest_commentary_episode(
         "entities_count": len(ep.get("entities") or []),
         "claims_count": len(ep.get("claims") or []),
         "metrics_count": len(ep.get("metrics") or []),
+        "visual_profile": visual_profile,
     }
 
 
