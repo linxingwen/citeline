@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import socket
 from typing import Any
@@ -144,8 +145,15 @@ def get_with_safe_redirects(
             raise UnsafeURLError(f"仅允许有效的 http/https 链接：{current}")
     initial_host = (urlparse(current).hostname or "").lower().rstrip(".")
 
+    params = inspect.signature(client.get).parameters
+    accepts_follow = "follow_redirects" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
     for _ in range(max_redirects + 1):
-        resp = client.get(current, follow_redirects=False, **kwargs)
+        if accepts_follow:
+            resp = client.get(current, follow_redirects=False, **kwargs)
+        else:
+            resp = client.get(current, **kwargs)
         if resp.status_code not in _REDIRECT_STATUS_CODES:
             return resp
         location = resp.headers.get("location") or ""
