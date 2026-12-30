@@ -1,7 +1,9 @@
 # 微信公众号云端 Agent 运营提示词（对标《睡前消息编辑部》极客报刊风）
 
+> **⚠️ 历史归档说明**：本文属于早期公众号实验方案，其中引用的 `citeline gzh` CLI 子命令（`pack` / `render` / `draft`）**已退场**，当前仓库不再提供该入口。本文仅保留作提示词与排版风格的历史归档参考。
+
 > 适用对象：**Google Agent / Muse 等运行在云主机或网页端的 Agent**（无法访问本机硬盘）。
-> 标准闭环：本地 `citeline gzh pack` 导出单文件素材包 → 上传给云端 Agent 并粘贴下方提示词 → 云端 Agent 输出成稿 Markdown → 本地 `citeline gzh render` 一键生成微信排版 HTML 与高清图表 → 打开 `wechat_preview.html` 一键复制粘贴到微信公众平台。
+> 历史流程（`citeline gzh` 已退场）：本地导出单文件素材包 → 上传给云端 Agent 并粘贴下方提示词 → 云端 Agent 输出成稿 Markdown → 本地编译微信排版 HTML 与高清图表 → 人工复制粘贴到微信公众平台。
 
 ---
 
@@ -96,16 +98,18 @@ digest: 微信分享摘要（≤80字，突出核心反差与数字）
 
 ---
 
-## 二、日常本地操作速查（3 条命令）
+## 二、日常本地操作速查（已退场 · 仅作历史归档）
+
+> **⚠️ 注意**：以下 `citeline gzh pack` / `citeline gzh render` / `citeline gzh draft` 命令均**已退场**，当前 CLI 不再包含 `gzh` 子命令；保留于此仅作历史记录。
 
 ```powershell
-# 1. 导出当天素材包（把生成的 .md 文件上传给 Google Agent 或 Muse）
+# [已退场] 1. 导出当天素材包（把生成的 .md 文件上传给 Google Agent 或 Muse）
 .venv\Scripts\python.exe -m citeline gzh pack --data-dir data/brief_live --out data/gzh_episodes/20261218/source_pack.md --limit 15
 
-# 2. 把云端 Agent 吐出的成稿存为 article.md，一键编译微信内联 HTML + 高清图表
+# [已退场] 2. 把云端 Agent 吐出的成稿存为 article.md，一键编译微信内联 HTML + 高清图表
 .venv\Scripts\python.exe -m citeline gzh render --md data/gzh_episodes/20261218/article.md --out-dir data/gzh_episodes/20261218/wechat
 
-# 3. 两种发布方式二选一：
+# [已退场] 3. 两种发布方式二选一：
 #   (A) 零配置：浏览器打开 wechat_preview.html -> 点「一键复制富文本到微信公众号」-> 微信后台 Ctrl+V
 #   (B) 官方草稿箱 API（需在 .env 配置 WECHAT_APPID / WECHAT_APPSECRET，仅存草稿箱绝不自动群发）：
 .venv\Scripts\python.exe -m citeline gzh draft --out-dir data/gzh_episodes/20261218/wechat --thumb data/gzh_episodes/20261218/cover.png

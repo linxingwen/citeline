@@ -643,11 +643,17 @@ def write_code_audit_handoff(
             changed_files.append((parts[0].strip(), parts[-1].strip().replace("\\", "/")))
 
     pyproject_changed = "是（请核查依赖变更）" if any(f == "pyproject.toml" for _, f in changed_files) else "否"
+    protected_sample_prefixes = (
+        "data/studio_episodes/yinxian7/",
+        "data/studio_episodes/yinxian8/",
+        "data/studio_episodes/yinxian9/",
+        "data/commentary/ep01_consumption_tax/",
+        "data/commentary/harbin_sick_pig/",
+    )
     frozen_hits = [
         f
         for _, f in changed_files
-        if f.startswith("data/studio_episodes/yinxian7/")
-        or f.startswith("data/commentary/ep01_consumption_tax/")
+        if f.startswith(protected_sample_prefixes)
     ]
     frozen_check = (
         f"告警：检测到触碰 {', '.join(frozen_hits)}"

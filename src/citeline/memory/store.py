@@ -12,13 +12,61 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 import sqlite3
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 DEFAULT_MEMORY_DB = Path("data/memory/channel_memory.db")
+MEMORY_DB_ENV = "CITELINE_MEMORY_DB"
 VALID_EPISODE_STATUSES = ("published", "abandoned", "draft", "planned")
+
+
+def resolve_default_memory_db(cwd: Path | None = None) -> Path:
+    """Resolve the default channel memory SQLite path.
+
+    Priority:
+    1. ``CITELINE_MEMORY_DB`` environment variable (when non-empty).
+    2. ``<cwd>/data/memory/channel_memory.db`` if it already exists.
+    3. Main git repository's ``data/memory/channel_memory.db`` when running inside a git worktree.
+    4. Fallback to ``DEFAULT_MEMORY_DB`` (relative to cwd when ``cwd`` is None, else ``<cwd>/...``).
+    """
+    env_override = os.environ.get(MEMORY_DB_ENV, "").strip()
+    if env_override:
+        return Path(env_override)
+
+    base = Path(cwd) if cwd is not None else Path.cwd()
+    local_db = base / DEFAULT_MEMORY_DB
+    if local_db.is_file():
+        return local_db if cwd is not None else DEFAULT_MEMORY_DB
+
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(base),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            raw_common = proc.stdout.strip()
+            if raw_common:
+                common_path = Path(raw_common)
+                if not common_path.is_absolute():
+                    common_path = (base / common_path).resolve()
+                else:
+                    common_path = common_path.resolve()
+                main_root = common_path.parent
+                main_db = main_root / DEFAULT_MEMORY_DB
+                if main_db.is_file():
+                    return main_db
+    except Exception:
+        pass
+
+    return local_db if cwd is not None else DEFAULT_MEMORY_DB
 
 
 def _utc_now_iso() -> str:
@@ -29,7 +77,7 @@ class ChannelMemoryStore:
     """Bi-temporal episodic memory store backed by local SQLite + FTS5."""
 
     def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else DEFAULT_MEMORY_DB
+        self.db_path = Path(db_path) if db_path is not None else resolve_default_memory_db()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 

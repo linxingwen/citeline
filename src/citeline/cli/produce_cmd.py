@@ -1,4 +1,4 @@
-"""CLI handlers for produce, publish-pack, rerender, export-jianying, gzh, and handoff."""
+"""CLI handlers for produce, publish-pack, rerender, export-fcpxml, and handoff."""
 
 from __future__ import annotations
 
@@ -393,6 +393,19 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         )
         if getattr(args, "approve_script", False):
             approval_path = write_script_approval(out_dir, script)
+            if args.stage in ("audio", "all"):
+                try:
+                    rec = json.loads(approval_path.read_text(encoding="utf-8"))
+                    rec["self_approved_inline"] = True
+                    approval_path.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception as exc:
+                    print(f"[produce][WARN] 标记 self_approved_inline 失败：{exc}", file=sys.stderr, flush=True)
+                print(
+                    f"[produce][WARN] 同命令自签放行（self_approved_inline=True）："
+                    f"--stage {args.stage} 与 --approve-script 合并执行，建议先独立完成 --stage script 审稿后再放行。",
+                    file=sys.stderr,
+                    flush=True,
+                )
             print(f"[produce] 已写入文稿审批放行记录：{approval_path}", file=sys.stderr, flush=True)
 
         if args.stage == "script":

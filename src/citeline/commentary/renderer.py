@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import json
+import logging
 import re
 import subprocess
 from pathlib import Path
@@ -28,6 +29,8 @@ from .approval_gate import require_approval, resolve_episode_script_path
 from .audio import load_commentary_profile
 from .cards import load_cjk_font
 from .subtitles import format_broadcast_subtitle
+
+logger = logging.getLogger(__name__)
 
 W, H, FPS = 1920, 1080, 30
 
@@ -540,6 +543,7 @@ def render_commentary_episode(
     duration_sec: float | None = None,
     animated_builders: dict[str, Callable[[float], Image.Image]] | None = None,
     skip_approval_check: bool = False,
+    allow_unapproved_preview: bool = False,
     fps: int | None = None,
     enable_subtle_ken_burns: bool = True,
     ken_burns_max_zoom: float = KEN_BURNS_MAX_ZOOM,
@@ -559,8 +563,15 @@ def render_commentary_episode(
         resolve_sentence_snum,
     )
 
-    if not skip_approval_check and duration_sec is None and resolve_episode_script_path(episode_dir) is not None:
-        require_approval(episode_dir, stage="script")
+    if not skip_approval_check and resolve_episode_script_path(episode_dir) is not None:
+        if duration_sec is not None and allow_unapproved_preview:
+            logger.warning(
+                "allow_unapproved_preview=True: 跳过切片预览渲染审批门禁 (%s, duration_sec=%s)",
+                episode_dir,
+                duration_sec,
+            )
+        else:
+            require_approval(episode_dir, stage="script")
     prof = load_commentary_profile(profile_path)
     sb_path = storyboard_path or (episode_dir / "storyboard.json")
     sb = json.loads(sb_path.read_text(encoding="utf-8"))
