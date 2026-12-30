@@ -39,6 +39,24 @@ AGGREGATOR_DOMAINS: tuple[str, ...] = (
     "toutiao.com",
     "sina.cn",
 )
+
+# Encyclopedia endpoints disallowed as final L1/L2 primary citations (must trace back to primary sources)
+WIKIPEDIA_DOMAINS: tuple[str, ...] = (
+    "wikipedia.org",
+)
+
+# Micro-bill anchor & scope-boundary cues (lightweight non-blocking WARN hook for macro-heavy scripts)
+_MICRO_ANCHOR_UNITS: frozenset[str] = frozenset(
+    {"亿元", "万元", "万件", "万人", "万所", "万辆", "万头", "万吨", "亿", "万"}
+)
+_MICRO_ANCHOR_RE = re.compile(
+    r"(?:一顿|一碗|一斤|一升|一袋|一辆|一张(?:账单|发票|小票|收据|工资条|保单|门票)|一户|一个家庭|一家(?:店|口|工厂|企业)|一个人|人均|月薪|日薪|"
+    r"学费|餐费|补贴|差价|账单|发票|小票|毛利|成本|单价|元/人|元/月|元/年|元/斤|元/吨|块/斤)"
+)
+_SCOPE_BOUNDARY_RE = re.compile(
+    r"(?:口径|分母|基期|基准|仅限|不含|不包含|不包括|截至|样本|统计范围|区间|暂未披露|公开边界|口径边界)"
+)
+
 # High-frequency Chinese AI-cliché / mechanical prose patterns (emits STYLE WARN for human/editor review).
 # Synthesized from open-source Chinese De-AI guides (Humanizer-zh, plainspoken-writing, anti-vibe-writing)
 # while strictly avoiding false positives on legitimate fiscal/legal/policy terminology.
@@ -533,7 +551,17 @@ def run_fact_gate(
                 )
             )
             continue
-        host = parsed.netloc.lower()
+        host = (parsed.hostname or parsed.netloc).lower()
+        if any(host == dom or host.endswith("." + dom) for dom in WIKIPEDIA_DOMAINS):
+            issues.append(
+                GateIssue(
+                    "FAIL",
+                    "URL",
+                    f"事实条目 {fid} ({fsrc}) 不得以 wikipedia.org 作为最终 L1/L2 一手引用源 ({host})，请回溯官方统计机构/OECD/学术原件",
+                    raw_url[:100],
+                )
+            )
+            continue
         if any(host == dom or host.endswith("." + dom) for dom in AGGREGATOR_DOMAINS):
             issues.append(
                 GateIssue(
@@ -742,6 +770,30 @@ def run_fact_gate(
                         eh["sentence"],
                     )
                 )
+
+    # 6. Lightweight non-blocking micro-bill anchor & scope-boundary hook (for macro-heavy scripts)
+    macro_num_hits = [
+        m.group(0)
+        for m in NUMBER_WITH_UNIT_RE.finditer(body_text)
+        if m.group(2) in _MICRO_ANCHOR_UNITS
+    ]
+    if total_spoken_chars >= 600 and len(macro_num_hits) >= 4:
+        if not _MICRO_ANCHOR_RE.search(body_text):
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "EVIDENCE",
+                    f"宏观数字密集（{len(macro_num_hits)} 处亿/万级指标）但未检出微观账单/个体体感锚点，建议补一笔单人/单户/单件可核验账目",
+                )
+            )
+        if not _SCOPE_BOUNDARY_RE.search(body_text):
+            issues.append(
+                GateIssue(
+                    "WARN",
+                    "EVIDENCE",
+                    f"宏观数字密集（{len(macro_num_hits)} 处亿/万级指标）但未检出显式口径边界/分母说明（如口径/分母/不含/截至），建议补齐边界提示",
+                )
+            )
 
     passed = all(i.severity != "FAIL" for i in issues)
     ai_cliche_count = sum(1 for i in issues if i.category == "STYLE" and "AI 机械腔" in i.message)

@@ -382,11 +382,21 @@ def _collect_commentary_listen_rows(
     watchwords: list[str],
     replacement_keys: Optional[list[str]] = None,
     max_rows: int = 24,
-) -> str:
+) -> tuple[str, dict[str, int]]:
+    from citeline.commentary.audio import (
+        DEAD_AIR_BLOCKING_SEC,
+        PROSODY_SPLIT_BLOCKING_GAP_SEC,
+        classify_dead_air_issue,
+        classify_prosody_split,
+    )
+
     # Separate quotas so noisy dropout alerts never crowd out high-risk watchwords / replacements
     anom_quota = max(1, max_rows - 8)
+    blocking_rows: list[str] = []
     anom_rows: list[str] = []
     word_rows: list[str] = []
+    blocking_dead_air = 0
+    blocking_prosody = 0
     seen: set[tuple[str, str, str]] = set()
     sents = list(manifest.get("sentences") or [])
 
@@ -450,13 +460,36 @@ def _collect_commentary_listen_rows(
             drop = item.get("dropout") or {}
             cps = item.get("cps")
             key_ref = str(item.get("key") or "-")
-            if drop.get("flagged"):
+            if drop.get("flagged") or float(drop.get("max_dead_air_sec") or 0.0) >= DEAD_AIR_BLOCKING_SEC:
                 reason = str(drop.get("reason") or "RMS 断拍")
                 max_gap = float(drop.get("max_dead_air_sec") or 0.0)
-                if "comma_slot_outlier" in reason and max_gap < 0.55:
+                if "comma_slot_outlier" in reason and max_gap < DEAD_AIR_BLOCKING_SEC:
                     pass
                 else:
-                    _add(anom_rows, anom_quota, ts, spk, txt, "RMS 断拍", f"疑似断拍（{reason}）", key_ref)
+                    drop_cls = classify_dead_air_issue(drop)
+                    if drop_cls["severity"] == "BLOCKING":
+                        blocking_dead_air += 1
+                        _add(
+                            blocking_rows,
+                            anom_quota,
+                            ts,
+                            spk,
+                            txt,
+                            "🔴 阻断 · 硬断拍（必须重配）",
+                            f"硬断拍 {max_gap:.2f}s ≥ {DEAD_AIR_BLOCKING_SEC:.2f}s（{reason}），须重配消除",
+                            key_ref,
+                        )
+                    else:
+                        _add(
+                            anom_rows,
+                            anom_quota,
+                            ts,
+                            spk,
+                            txt,
+                            "RMS 断拍 · 轻微停顿提示",
+                            f"轻微停顿提示（{reason}）",
+                            key_ref,
+                        )
             if isinstance(cps, (int, float)) and (cps < 2.1 or cps > 8.5):
                 _add(anom_rows, anom_quota, ts, spk, txt, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", key_ref)
             asr_info = extract_asr_info(item) if isinstance(item.get("asr"), dict) else {}
@@ -507,7 +540,35 @@ def _collect_commentary_listen_rows(
             snip = str(sp.get("snippet") or "")
             gap_s = float(sp.get("gap_sec") or 0.0)
             gid_ref = str(sp.get("tts_group") or "-")
-            _add(anom_rows, anom_quota, ts, spk, snip, "句内劈词", f"无标点词内异常停顿 {gap_s:.2f}s", gid_ref)
+            p_cls = classify_prosody_split(sp)
+            is_blocking_split = (
+                p_cls["severity"] == "BLOCKING"
+                or str(sp.get("severity") or "").upper() == "BLOCKING"
+                or bool(sp.get("must_resynth"))
+            )
+            if is_blocking_split:
+                blocking_prosody += 1
+                _add(
+                    blocking_rows,
+                    anom_quota,
+                    ts,
+                    spk,
+                    snip,
+                    "🔴 阻断 · 句内劈词（必须重配）",
+                    f"明显词内劈断 {gap_s:.2f}s ≥ {PROSODY_SPLIT_BLOCKING_GAP_SEC:.2f}s，须重配消除",
+                    gid_ref,
+                )
+            else:
+                _add(
+                    anom_rows,
+                    anom_quota,
+                    ts,
+                    spk,
+                    snip,
+                    "句内劈词 · 轻微停顿提示",
+                    f"无标点词内轻微停顿 {gap_s:.2f}s",
+                    gid_ref,
+                )
 
     # 2. Legacy audio_qa_report anomalies inside vo_manifest.json
     qa = manifest.get("audio_qa_report") or {}
@@ -522,8 +583,9 @@ def _collect_commentary_listen_rows(
         reason = str(anom.get("reason") or anom.get("issue") or "语速/时长异常")
         _add(anom_rows, anom_quota, ts, spk, txt, "音频 QA 告警", reason, gid or "-")
 
+    combined_anom_rows = (blocking_rows + anom_rows)[:anom_quota]
     # 3. High-risk watchwords, pronunciation replacement keys & ASCII codes (guaranteed reserved quota)
-    word_quota = max(4, max_rows - len(anom_rows))
+    word_quota = max(4, max_rows - len(combined_anom_rows))
     seen_words: set[str] = set()
     for s in sents:
         if len(word_rows) >= word_quota:
@@ -550,10 +612,15 @@ def _collect_commentary_listen_rows(
                 seen_words.add(tok)
                 _add(word_rows, word_quota, ts, spk, f"「{tok}」{text}", "英文/代号", "核对字母/数字发音是否生硬", gid or "-")
 
-    rows = (anom_rows + word_rows)[:max_rows]
+    rows = (combined_anom_rows + word_rows)[:max_rows]
     if not rows:
         rows.append("| `--:--` | 小夏 / 沈清 | （未检出异常或观察词，建议抽听开场/收尾及关键数字句） | 常规抽听 | 核对气口与数字读法 | `-` |")
-    return "\n".join(rows)
+    stats = {
+        "blocking_count": blocking_dead_air + blocking_prosody,
+        "blocking_dead_air_count": blocking_dead_air,
+        "blocking_prosody_count": blocking_prosody,
+    }
+    return "\n".join(rows), stats
 
 
 def write_commentary_video_handoff(
@@ -622,7 +689,7 @@ def write_commentary_video_handoff(
 
     ep_pron_p = ep_dir / "pron_dict.json"
     watchwords, repl_keys = _load_pronunciation_meta(pron_yaml_path, ep_pron_p if ep_pron_p.is_file() else None)
-    human_rows = _collect_commentary_listen_rows(
+    human_rows, listen_stats = _collect_commentary_listen_rows(
         ep_dir=ep_dir,
         manifest=manifest,
         watchwords=watchwords,
@@ -643,6 +710,14 @@ def write_commentary_video_handoff(
             "human_listen_rows": human_rows,
         },
     )
+    if listen_stats["blocking_count"] > 0:
+        blocking_note = (
+            f"\n> **🔴 音频阻断门禁**：检出 **{listen_stats['blocking_count']}** 处必须重配项"
+            f"（硬断拍 {listen_stats['blocking_dead_air_count']} 处 / "
+            f"句内劈词 {listen_stats['blocking_prosody_count']} 处），"
+            "必须重配消除后方可放行成片。\n"
+        )
+        rendered = rendered.rstrip() + "\n" + blocking_note
     from citeline.shared.review_reel import format_review_reel_markdown, load_review_reel_index
 
     reel_info = load_review_reel_index([ep_dir / "audio", ep_dir])

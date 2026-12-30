@@ -61,6 +61,14 @@ DEFAULT_PROFILE: dict[str, Any] = {
         "whisper_model_size": "base",
         "whisper_onset_lead_sec": 0.12,
         "peak_ceiling_db": -1.0,
+        "micro_sfx_enabled": False,
+        "micro_sfx_gain_db": -22.0,
+        "micro_sfx_events": {
+            "page_turn": True,
+            "highlight": True,
+            "data_pop": True,
+            "chapter_thump": True,
+        },
     },
     "subtitles": {
         "max_clause_len": 29,
@@ -1195,6 +1203,188 @@ def build_pronunciation_review_reel(
     )
 
 
+# Audio QA severity thresholds (aligned with commentary 02_video_review.md B-column gate)
+DEAD_AIR_BLOCKING_SEC = 0.55
+PROSODY_SPLIT_BLOCKING_GAP_SEC = 0.20
+
+# Restrained editorial micro-SFX bounds (zero body BGM)
+MICRO_SFX_MIN_DB = -24.0
+MICRO_SFX_MAX_DB = -20.0
+MICRO_SFX_DEFAULT_DB = -22.0
+MICRO_SFX_KINDS: tuple[str, ...] = ("page_turn", "highlight", "data_pop", "chapter_thump")
+
+
+def classify_dead_air_issue(dropout: dict[str, Any] | None) -> dict[str, Any]:
+    """Classify an RMS dropout finding into blocking hard-break vs minor pause hint.
+
+    Hard breaks with ``max_dead_air_sec >= 0.55s`` are marked ``BLOCKING`` (must resynthesize);
+    shorter flagged gaps are downgraded to ``MINOR`` hints.
+    """
+    drop = dropout or {}
+    flagged = bool(drop.get("flagged"))
+    reason = str(drop.get("reason") or "")
+    max_gap = float(drop.get("max_dead_air_sec") or 0.0)
+    if max_gap >= DEAD_AIR_BLOCKING_SEC:
+        return {
+            "severity": "BLOCKING",
+            "must_resynth": True,
+            "label": "硬断拍（必须重配）",
+            "max_dead_air_sec": round(max_gap, 3),
+            "reason": reason or f"max_dead_air={max_gap:.2f}s>={DEAD_AIR_BLOCKING_SEC:.2f}s",
+        }
+    if flagged:
+        return {
+            "severity": "MINOR",
+            "must_resynth": False,
+            "label": "轻微停顿提示",
+            "max_dead_air_sec": round(max_gap, 3),
+            "reason": reason or "RMS 轻微停顿",
+        }
+    return {
+        "severity": "OK",
+        "must_resynth": False,
+        "label": "正常",
+        "max_dead_air_sec": round(max_gap, 3),
+        "reason": reason,
+    }
+
+
+def classify_prosody_split(split: dict[str, Any] | None) -> dict[str, Any]:
+    """Classify an intra-word prosody split into blocking (must resynth) vs minor hint."""
+    sp = split or {}
+    gap_sec = float(sp.get("gap_sec") or 0.0)
+    if gap_sec >= PROSODY_SPLIT_BLOCKING_GAP_SEC:
+        return {
+            "severity": "BLOCKING",
+            "must_resynth": True,
+            "label": "句内劈词（必须重配）",
+            "gap_sec": round(gap_sec, 3),
+        }
+    return {
+        "severity": "MINOR",
+        "must_resynth": False,
+        "label": "轻微词内停顿提示",
+        "gap_sec": round(gap_sec, 3),
+    }
+
+
+def _clamp_micro_sfx_gain_db(gain_db: float) -> float:
+    return max(MICRO_SFX_MIN_DB, min(MICRO_SFX_MAX_DB, float(gain_db)))
+
+
+def synthesize_editorial_micro_sfx(
+    kind: str,
+    *,
+    sample_rate: int = 24000,
+    gain_db: float = MICRO_SFX_DEFAULT_DB,
+) -> np.ndarray:
+    """Synthesize a deterministic, restrained editorial micro-SFX cue (-24..-20 dBFS peak).
+
+    Supported ``kind`` values:
+    - ``page_turn``: soft airy paper flick for evidence card turns
+    - ``highlight``: brief muted marker/underline sweep
+    - ``data_pop``: understated short tone tick for data callouts
+    - ``chapter_thump``: subtle low-frequency chapter transition pulse
+    """
+    norm_kind = (kind or "").strip().lower()
+    if norm_kind not in MICRO_SFX_KINDS:
+        raise ValueError(f"Unsupported micro-SFX kind: {kind!r} (expected one of {MICRO_SFX_KINDS})")
+
+    sr = max(8000, int(sample_rate))
+    target_peak = 10.0 ** (_clamp_micro_sfx_gain_db(gain_db) / 20.0)
+
+    if norm_kind == "page_turn":
+        from citeline.produce.audio_sfx import synthesize_page_turn_sfx
+
+        wave_arr = synthesize_page_turn_sfx(sample_rate=sr, duration_s=0.28).astype(np.float32)
+    elif norm_kind == "highlight":
+        dur = 0.16
+        n = max(1, int(round(sr * dur)))
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        p = t / dur
+        rng = np.random.default_rng(20261230)
+        noise = rng.standard_normal(n).astype(np.float32)
+        k_fast = max(3, int(sr / 3600))
+        k_slow = max(7, int(sr / 900))
+        lp_fast = np.convolve(noise, np.ones(k_fast, dtype=np.float32) / k_fast, mode="same")
+        lp_slow = np.convolve(noise, np.ones(k_slow, dtype=np.float32) / k_slow, mode="same")
+        env = np.sin(np.pi * np.clip(p, 0.0, 1.0)) ** 1.4
+        wave_arr = ((lp_fast - 0.8 * lp_slow) * env).astype(np.float32)
+    elif norm_kind == "data_pop":
+        dur = 0.09
+        n = max(1, int(round(sr * dur)))
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        freq = 580.0 + 300.0 * np.exp(-t * 28.0)
+        phase = 2.0 * np.pi * np.cumsum(freq) / float(sr)
+        env = np.exp(-t * 34.0) * np.minimum(1.0, t / 0.005)
+        wave_arr = (np.sin(phase) * env).astype(np.float32)
+    else:  # chapter_thump
+        dur = 0.30
+        n = max(1, int(round(sr * dur)))
+        t = np.arange(n, dtype=np.float32) / float(sr)
+        freq = 115.0 * np.exp(-t * 3.8) + 52.0
+        phase = 2.0 * np.pi * np.cumsum(freq) / float(sr)
+        env = np.exp(-t * 9.0) * np.minimum(1.0, t / 0.015)
+        wave_arr = (np.sin(phase) * env).astype(np.float32)
+
+    peak = float(np.max(np.abs(wave_arr))) if wave_arr.size else 0.0
+    if peak > 1e-6:
+        wave_arr = wave_arr / peak * target_peak
+    return np.clip(wave_arr, -target_peak, target_peak).astype(np.float32)
+
+
+def apply_editorial_micro_sfx(
+    audio: np.ndarray,
+    sr: int,
+    events: list[dict[str, Any]] | None,
+    *,
+    enabled: bool = False,
+    gain_db: float = MICRO_SFX_DEFAULT_DB,
+    enabled_kinds: dict[str, bool] | None = None,
+) -> tuple[np.ndarray, int]:
+    """Mix optional restrained micro-SFX cues onto a voiceover track (zero body BGM).
+
+    Each event dict expects ``{"time_sec": float, "kind": str}``. Returns ``(mixed_audio, applied_count)``.
+    When ``enabled=False``, returns the input array unchanged with ``applied_count=0``.
+    """
+    out = np.asarray(audio, dtype=np.float32)
+    if not enabled or not events or out.size == 0:
+        return out, 0
+
+    mixed = out.copy()
+    applied = 0
+    clamped_db = _clamp_micro_sfx_gain_db(gain_db)
+    cache: dict[str, np.ndarray] = {}
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        kind = str(ev.get("kind") or "").strip().lower()
+        if kind not in MICRO_SFX_KINDS:
+            continue
+        if enabled_kinds is not None and not enabled_kinds.get(kind, True):
+            continue
+        try:
+            t_sec = max(0.0, float(ev.get("time_sec", 0.0)))
+        except (TypeError, ValueError):
+            continue
+        start = int(round(t_sec * sr))
+        if start >= mixed.size:
+            continue
+        ev_db = _clamp_micro_sfx_gain_db(float(ev["gain_db"])) if ev.get("gain_db") is not None else clamped_db
+        cache_key = f"{kind}:{ev_db:.2f}"
+        cue = cache.get(cache_key)
+        if cue is None:
+            cue = synthesize_editorial_micro_sfx(kind, sample_rate=sr, gain_db=ev_db)
+            cache[cache_key] = cue
+        end = min(mixed.size, start + cue.size)
+        if end > start:
+            mixed[start:end] += cue[: end - start]
+            applied += 1
+
+    return np.clip(mixed, -1.0, 1.0).astype(np.float32), applied
+
+
 def produce_commentary_audio(
     script_md: Path,
     out_dir: Path,
@@ -1213,6 +1403,7 @@ def produce_commentary_audio(
     enable_asr_audit: bool = False,
     asr_auditor: Any = None,
     asr_model_size: str = "base",
+    micro_sfx_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run end-to-end dual-host commentary TTS (or human-audio relay), RMS normalization,
     stitching, forced/Whisper alignment, and strict single-line subtitle manifest rebuild.
@@ -1391,6 +1582,7 @@ def produce_commentary_audio(
                 except Exception:
                     asr_res = None
             if drop.get("flagged") or cps_bad:
+                drop_cls = classify_dead_air_issue(drop)
                 entry_item: dict[str, Any] = {
                     "key": it["id"],
                     "speaker": it["speaker"],
@@ -1399,6 +1591,8 @@ def produce_commentary_audio(
                     "full_sentence": it["display"],
                     "cps": cps,
                     "dropout": drop,
+                    "severity": drop_cls["severity"] if drop_cls["severity"] == "BLOCKING" else ("WARN" if cps_bad else drop_cls["severity"]),
+                    "must_resynth": bool(drop_cls["must_resynth"]),
                     "a": a,
                     "b": b,
                 }
@@ -1449,6 +1643,19 @@ def produce_commentary_audio(
                 c_cur = c_end
 
         full_audio = np.concatenate(stitched)
+        sfx_enabled = bool(aud_cfg.get("micro_sfx_enabled", False))
+        sfx_gain_db = _clamp_micro_sfx_gain_db(float(aud_cfg.get("micro_sfx_gain_db", MICRO_SFX_DEFAULT_DB)))
+        sfx_kinds_cfg = aud_cfg.get("micro_sfx_events") if isinstance(aud_cfg.get("micro_sfx_events"), dict) else None
+        sfx_applied_count = 0
+        if sfx_enabled and micro_sfx_events:
+            full_audio, sfx_applied_count = apply_editorial_micro_sfx(
+                full_audio,
+                sr,
+                micro_sfx_events,
+                enabled=True,
+                gain_db=sfx_gain_db,
+                enabled_kinds=sfx_kinds_cfg,
+            )
         write_wav_mono(vo_full_path, sr, full_audio)
         # Apply 2-pass linear EBU R128 loudness normalization so vo_full.wav and final MP4 match -16 LUFS
         try:
@@ -1467,10 +1674,16 @@ def produce_commentary_audio(
             pass
         try:
             audit_path = out_dir / "audio_audit.json"
+            blocking_dead_air_cnt = sum(
+                1 for x in audio_audit_items if bool(x.get("must_resynth")) or float((x.get("dropout") or {}).get("max_dead_air_sec") or 0.0) >= DEAD_AIR_BLOCKING_SEC
+            )
             audit_path.write_text(
                 json.dumps(
                     {
                         "flagged_count": len(audio_audit_items),
+                        "blocking_count": blocking_dead_air_cnt,
+                        "blocking_dead_air_count": blocking_dead_air_cnt,
+                        "blocking_prosody_count": 0,
                         "asr_flagged_count": len(asr_anomalies),
                         "items": audio_audit_items,
                         "asr_anomalies": asr_anomalies,
@@ -1536,6 +1749,12 @@ def produce_commentary_audio(
         "sample_rate": sr,
         "duration_sec": round(len(full_audio) / sr, 3),
         "overrides_applied": overrides_applied,
+        "micro_sfx": {
+            "enabled": bool(aud_cfg.get("micro_sfx_enabled", False)) if external_audio_path is None else False,
+            "bgm_enabled": False,
+            "gain_db": _clamp_micro_sfx_gain_db(float(aud_cfg.get("micro_sfx_gain_db", MICRO_SFX_DEFAULT_DB))),
+            "applied_count": sfx_applied_count if external_audio_path is None else 0,
+        },
         "audio_qa_report": {
             "total_chunks": len(items),
             "anomaly_count": len(qa_anomalies),
@@ -1580,6 +1799,18 @@ def produce_commentary_audio(
     # Merge Qwen3 character-level intra-word prosody split alerts into audio_audit.json
     align_prosody = list((manifest.get("align_stats") or {}).get("prosody_splits") or [])
     if align_prosody:
+        annotated_prosody: list[dict[str, Any]] = []
+        for sp in align_prosody:
+            if not isinstance(sp, dict):
+                continue
+            p_cls = classify_prosody_split(sp)
+            annotated_prosody.append(
+                {
+                    **sp,
+                    "severity": p_cls["severity"],
+                    "must_resynth": bool(p_cls["must_resynth"]),
+                }
+            )
         audit_path = out_dir / "audio_audit.json"
         try:
             existing_audit = (
@@ -1587,7 +1818,17 @@ def produce_commentary_audio(
                 if audit_path.is_file()
                 else {"flagged_count": 0, "items": []}
             )
-            existing_audit["prosody_splits"] = align_prosody
+            existing_audit["prosody_splits"] = annotated_prosody
+            blocking_dead = sum(
+                1
+                for x in (existing_audit.get("items") or [])
+                if bool(x.get("must_resynth"))
+                or float((x.get("dropout") or {}).get("max_dead_air_sec") or 0.0) >= DEAD_AIR_BLOCKING_SEC
+            )
+            blocking_prosody = sum(1 for x in annotated_prosody if bool(x.get("must_resynth")))
+            existing_audit["blocking_dead_air_count"] = blocking_dead
+            existing_audit["blocking_prosody_count"] = blocking_prosody
+            existing_audit["blocking_count"] = blocking_dead + blocking_prosody
             audit_path.write_text(
                 json.dumps(existing_audit, ensure_ascii=False, indent=2),
                 encoding="utf-8",

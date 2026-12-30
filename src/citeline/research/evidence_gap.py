@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from citeline.research.fact_gate import AGGREGATOR_DOMAINS, _norm_num_str
+from citeline.research.fact_gate import AGGREGATOR_DOMAINS, WIKIPEDIA_DOMAINS, _norm_num_str
 from citeline.research.url_resolver import is_redirect_wrapper_url
 
 # 6-dimension full-stack intelligence self-check definitions
@@ -139,6 +139,14 @@ _TABLE_PLACEHOLDER_CELLS: frozenset[str] = frozenset(
     {"", "-", "--", "—", "...", "…", "待补", "待核验", "待填", "tbd", "todo", "n/a", "na", "无", "none"}
 )
 
+_MICRO_ANCHOR_CUE_RE = re.compile(
+    r"(?:一顿|一碗|一斤|一升|一袋|一辆|一张(?:账单|发票|小票|收据|工资条|保单|门票)|一户|一个家庭|一家(?:店|口|工厂|企业)|一个人|人均|月薪|日薪|"
+    r"学费|餐费|补贴|差价|账单|发票|小票|毛利|成本|单价|元/人|元/月|元/年|元/斤|元/吨|块/斤)"
+)
+_SCOPE_BOUNDARY_CUE_RE = re.compile(
+    r"(?:口径|分母|基期|基准|仅限|不含|不包含|不包括|截至|样本|统计范围|区间|暂未披露|公开边界|口径边界)"
+)
+
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？；\n]+")
 
 
@@ -238,6 +246,7 @@ class EvidenceGapReport:
             ("1. 6 维自检缺失项", ("SIX_DIM",)),
             ("2. 非文章级直达 URL", ("URL",)),
             ("3. 无来源 / 无分母口径数字", ("NUMBER_SOURCE", "NUMBER_SCOPE")),
+            ("4. 微观账单锚点与口径边界提示", ("SCOPE_BOUNDARY",)),
         ]
         for title, cats in sections:
             lines.append(f"## {title}")
@@ -401,6 +410,17 @@ def _inspect_single_url(raw_url: str, *, location: str, label: str = "") -> Evid
             location=location,
             snippet=cleaned[:100],
             suggestion="定位到具体条目正文页面 URL",
+        )
+
+    if any(host == dom or host.endswith("." + dom) for dom in WIKIPEDIA_DOMAINS):
+        return EvidenceGapItem(
+            severity="FAIL",
+            category="URL",
+            code="URL_WIKIPEDIA_ENDPOINT",
+            message=f"{prefix}不得以 wikipedia.org 作为最终 L1/L2 一手引用源（{host}）",
+            location=location,
+            snippet=cleaned[:100],
+            suggestion="请回溯官方统计机构 / OECD / 学术原件并替换直达链接",
         )
 
     if any(host == dom or host.endswith("." + dom) for dom in AGGREGATOR_DOMAINS):
@@ -700,6 +720,42 @@ def _check_numbers(
     return checked_numbers, gaps
 
 
+def _check_micro_anchor_and_boundary(brief_text: str) -> list[EvidenceGapItem]:
+    """Lightweight non-blocking WARN hook checking micro-bill anchors and scope boundaries."""
+    gaps: list[EvidenceGapItem] = []
+    macro_hits = [
+        m.group(0)
+        for m in FACTUAL_NUMBER_RE.finditer(brief_text)
+        if m.group(2) in _MACRO_AMOUNT_UNITS
+    ]
+    if len(macro_hits) < 3:
+        return gaps
+
+    if not _MICRO_ANCHOR_CUE_RE.search(brief_text):
+        gaps.append(
+            EvidenceGapItem(
+                severity="WARN",
+                category="SCOPE_BOUNDARY",
+                code="MISSING_MICRO_ANCHOR",
+                message=f"底稿含 {len(macro_hits)} 处宏观体量指标，但未检出微观账单/个体成本锚点",
+                location="research_brief.md",
+                suggestion="建议补一条单人/单户/单件可核验账目（如单价、月账单、小票或人均成本）",
+            )
+        )
+    if not _SCOPE_BOUNDARY_CUE_RE.search(brief_text):
+        gaps.append(
+            EvidenceGapItem(
+                severity="WARN",
+                category="SCOPE_BOUNDARY",
+                code="MISSING_SCOPE_BOUNDARY",
+                message=f"底稿含 {len(macro_hits)} 处宏观体量指标，但未检出显式口径边界/分母说明",
+                location="research_brief.md",
+                suggestion="建议补充统计口径、分母对象、时间截至点及排除项（不含/仅限/公开边界）",
+            )
+        )
+    return gaps
+
+
 def check_evidence_gaps(
     brief_text: str,
     facts_bundle: dict[str, Any] | None = None,
@@ -710,8 +766,9 @@ def check_evidence_gaps(
     six_dim_found, six_dim_status, six_dim_gaps = _check_six_dimensions(brief_text)
     checked_urls, url_gaps = _check_urls(brief_text, facts_bundle)
     checked_numbers, number_gaps = _check_numbers(brief_text, facts_bundle)
+    boundary_gaps = _check_micro_anchor_and_boundary(brief_text)
 
-    gaps = [*six_dim_gaps, *url_gaps, *number_gaps]
+    gaps = [*six_dim_gaps, *url_gaps, *number_gaps, *boundary_gaps]
     passed = all(g.severity != "FAIL" for g in gaps)
     return EvidenceGapReport(
         passed=passed,
