@@ -824,7 +824,7 @@ def generate_progress_bar_mov(
         str(out_path),
     ]
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=180)
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
             return None
         return out_path
@@ -865,7 +865,7 @@ def prepare_resolve_stereo_wav(src_wav: Path, out_wav: Path, *, sample_rate: int
         str(out_wav),
     ]
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
         if proc.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 0:
             return out_wav
     except Exception:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import re
 import subprocess
@@ -24,6 +25,8 @@ import yaml
 
 from .approval_gate import require_approval
 from .subtitles import rebuild_single_line_manifest, split_semantic_clauses
+
+logger = logging.getLogger(__name__)
 
 # Audio QA severity thresholds (aligned with commentary 02_video_review.md B-column gate)
 DEAD_AIR_BLOCKING_SEC = 0.55
@@ -863,8 +866,13 @@ def _synth_speaker_batch(
             max_cps=max_cps_guard,
         )
         try:
-            drop = detect_audio_dropout((1, 2, sr_val, _float_wave_to_pcm16(seg_wave)), it["pron"])
-        except Exception:
+            drop = detect_audio_dropout(
+                (1, 2, sr_val, _float_wave_to_pcm16(seg_wave)),
+                it["pron"],
+                engine=host_engine or "omnivoice",
+            )
+        except Exception as exc:
+            logger.warning("detect_audio_dropout failed for %s: %s", it.get("id"), exc)
             drop = {"flagged": False, "max_dead_air_sec": 0.0, "reason": ""}
         max_dead_air = float(drop.get("max_dead_air_sec", 0.0) or 0.0)
         is_dead_air_bad = max_dead_air >= dead_air_retry_sec
@@ -881,6 +889,7 @@ def _synth_speaker_batch(
             "cache_key": cache_key,
             "seed": base_seed,
             "attempt": 0,
+            "engine": host_engine or "omnivoice",
         }
         sh_rec = _new_selfheal_record(base_seed, max_retries)
         sh_rec["attempts"].append(
@@ -978,6 +987,7 @@ def _synth_speaker_batch(
                 subtalker_temperature=float(host_cfg["subtalker_temperature"]) if host_cfg.get("subtalker_temperature") is not None else 0.40,
                 speed=eff_speed,
                 pause_ms=int(host_cfg.get("pause_ms", 280)),
+                seed=base_seed,
             )
             cmd = build_tts_cli_command(q3_cfg, text_file=txt_path, out_wav=wav_path, out_tl=tl_path)
         elif host_engine == "indextts25" and host_ref_wav:
@@ -1469,6 +1479,13 @@ def apply_editorial_micro_sfx(
     When ``enabled=False``, returns the input array unchanged with ``applied_count=0``.
     """
     out = np.asarray(audio, dtype=np.float32)
+    if out.ndim > 1:
+        if out.ndim == 2 and out.shape[1] <= 8:
+            out = out.mean(axis=1)
+        elif out.ndim == 2 and out.shape[0] <= 8:
+            out = out.mean(axis=0)
+        else:
+            raise ValueError(f"apply_editorial_micro_sfx expects 1D mono audio, got shape {out.shape}")
     if not enabled or not events or out.size == 0:
         return out, 0
 
@@ -1503,7 +1520,15 @@ def apply_editorial_micro_sfx(
             mixed[start:end] += cue[: end - start]
             applied += 1
 
-    return np.clip(mixed, -1.0, 1.0).astype(np.float32), applied
+    # Soft-limit peaks above knee with C1-continuous tanh curve (zero distortion below knee, no hard clipping)
+    knee = 0.90
+    peak = float(np.max(np.abs(mixed))) if mixed.size else 0.0
+    if peak > knee:
+        headroom = 1.0 - knee
+        excess = np.maximum(0.0, np.abs(mixed) - knee)
+        limited = np.sign(mixed) * (knee + headroom * np.tanh(excess / headroom))
+        mixed = np.where(np.abs(mixed) > knee, limited, mixed)
+    return mixed.astype(np.float32), applied
 
 
 _DATA_CARD_HINT_RE = re.compile(r"(chart|data|bar|stat|num|table|图表|数据|统计|账)", re.IGNORECASE)
@@ -1646,8 +1671,13 @@ def _assemble_tts_track(
 
         try:
             pcm_bytes = _float_wave_to_pcm16(seg)
-            drop = detect_audio_dropout((1, 2, sr, pcm_bytes), it["pron"])
-        except Exception:
+            drop = detect_audio_dropout(
+                (1, 2, sr, pcm_bytes),
+                it["pron"],
+                engine=str(wav_map[it["id"]].get("engine") or "omnivoice"),
+            )
+        except Exception as exc:
+            logger.warning("detect_audio_dropout failed for %s: %s", it.get("id"), exc)
             drop = {"flagged": False, "reason": ""}
         n_chars = count_spoken_chars(it["pron"])
         cps = round(n_chars / max(0.05, dur), 2)
@@ -1797,10 +1827,10 @@ def _assemble_tts_track(
         )
         if norm_out.is_file():
             sr, full_audio = read_wav_mono(vo_full_path)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("EBU R128 loudness normalization failed for %s: %s", vo_full_path, exc)
+    audit_path = out_dir / "audio_audit.json"
     try:
-        audit_path = out_dir / "audio_audit.json"
         blocking_dead_air_cnt = sum(
             1 for x in audio_audit_items if bool(x.get("must_resynth")) or float((x.get("dropout") or {}).get("max_dead_air_sec") or 0.0) >= DEAD_AIR_BLOCKING_SEC
         )
@@ -1826,8 +1856,8 @@ def _assemble_tts_track(
             ),
             encoding="utf-8",
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Failed to write audio_audit.json to %s: %s", audit_path, exc)
 
     return {
         "sr": sr,
@@ -2237,7 +2267,8 @@ def produce_commentary_audio(
             existing_audit["review_reel_json"] = review_reel_info.get("reel_json")
             existing_audit["review_reel_duration_sec"] = review_reel_info.get("duration_sec")
             audit_path.write_text(json.dumps(existing_audit, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
+        except Exception as exc:
+            logger.warning("Failed to build review reel or update audio_audit.json in %s: %s", out_dir, exc)
             review_reel_info = None
 
     tts_cache_hits = 0
@@ -2301,8 +2332,8 @@ def produce_commentary_audio(
                     row["selected_attempt"] = int(sh_row.get("selected_attempt") or 0)
                     row["selected_seed"] = sh_row.get("selected_seed")
                 audit_path.write_text(json.dumps(sync_audit, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to sync selfheal summary to %s: %s", out_dir / "audio_audit.json", exc)
 
     if run_whisper and prealigned is not None:
         manifest["sentences"] = prealigned[0]
@@ -2381,8 +2412,8 @@ def produce_commentary_audio(
                 json.dumps(existing_audit, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to merge prosody_splits into %s: %s", audit_path, exc)
 
     manifest_path = out_dir / "vo_manifest.json"
     loudness_audit = None
@@ -2390,7 +2421,8 @@ def produce_commentary_audio(
         from citeline.produce.audio_sfx import measure_ebur128_loudness
 
         loudness_audit = measure_ebur128_loudness(vo_full_path)
-    except Exception:
+    except Exception as exc:
+        logger.warning("EBU R128 loudness measurement failed for %s: %s", vo_full_path, exc)
         loudness_audit = None
     if loudness_audit is not None:
         manifest["loudness_audit"] = loudness_audit

@@ -44,6 +44,7 @@ class TTSBackendConfig:
     blend_weight: float = 0.0
     temperature: float = 0.45
     subtalker_temperature: float = 0.40
+    seed: Optional[int] = None
 
 
 def _resolve_existing_path(raw: Optional[str]) -> Optional[str]:
@@ -77,6 +78,7 @@ def resolve_tts_backend_config(
     pause_ms: int = 250,
     model_dir: Optional[str] = None,
     repo_dir: Optional[str] = None,
+    seed: Optional[int] = None,
 ) -> TTSBackendConfig:
     """Resolve effective TTS backend config (defaults to ``qwen3_tts``; retires legacy engines)."""
     eff_engine = (engine or "").strip().lower()
@@ -112,6 +114,7 @@ def resolve_tts_backend_config(
             blend_weight=float(tts_blend_weight or 0.0),
             temperature=float(temperature),
             subtalker_temperature=float(subtalker_temperature),
+            seed=int(seed) if seed is not None else None,
         )
 
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON") or ""
@@ -126,6 +129,7 @@ def resolve_tts_backend_config(
         duration_factor=duration_factor,
         pause_ms=pause_ms,
         cache_root=cache_root,
+        seed=int(seed) if seed is not None else None,
     )
 
 
@@ -221,6 +225,8 @@ def build_tts_cli_command(
             )
         if abs(float(cfg.speed) - 1.0) > 0.01:
             cmd.extend(["--speed", f"{float(cfg.speed):.3f}"])
+        if cfg.seed is not None:
+            cmd.extend(["--seed", str(int(cfg.seed))])
         if cfg.cache_root:
             cmd.extend(["--cache-root", str(cfg.cache_root)])
         return cmd
