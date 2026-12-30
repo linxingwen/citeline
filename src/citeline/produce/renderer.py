@@ -635,6 +635,7 @@ def build_render_manifest(
         "visual_theme": prof.visual_theme,
         "palette": prof.palette.model_dump(),
         "show_chapter_bar": prof.show_chapter_bar,
+        "enable_avatar_audio_ring": getattr(prof, "enable_avatar_audio_ring", True),
         "duration": round(duration, 3),
         "chapters": [ch.model_dump() for ch in script.chapters],
         "sentences": synced_sentences,
@@ -1327,9 +1328,9 @@ function drawRightPanel(active, centered = false) {{
     ctx.lineJoin = "round";
     ctx.lineWidth = centered ? 5 : 4;
     ctx.strokeStyle = night ? "rgba(15, 23, 42, 0.85)" : pal.titleStrokeRgba;
-    ctx.strokeText(showName, cx, cy - r - (centered ? 38 : 28));
+    ctx.strokeText(showName, cx, cy - r - (centered ? 52 : 44));
     ctx.fillStyle = "#fffdf8";
-    ctx.fillText(showName, cx, cy - r - (centered ? 38 : 28));
+    ctx.fillText(showName, cx, cy - r - (centered ? 52 : 44));
     ctx.restore();
   }}
 
@@ -1349,11 +1350,25 @@ function drawRightPanel(active, centered = false) {{
     ctx.beginPath();
     ctx.arc(cx, cy, r - 2, 0, Math.PI * 2);
     ctx.clip();
+    if (!centered) {{
+      // Mirror horizontally on the right-hand slot so the host faces the news card on the left
+      ctx.translate(cx, 0);
+      ctx.scale(-1, 1);
+      ctx.translate(-cx, 0);
+    }}
     const d = (r - 2) * 2;
-    const s = Math.max(d / avatarIm.naturalWidth, d / avatarIm.naturalHeight);
-    const aw = avatarIm.naturalWidth * s;
-    const ah = avatarIm.naturalHeight * s;
-    ctx.drawImage(avatarIm, cx - aw / 2, cy - ah / 2, aw, ah);
+    if (avatarIm.naturalHeight > avatarIm.naturalWidth * 1.15) {{
+      // Vertical portrait/bust artwork: frame head & shoulders centered instead of body midpoint
+      const s = (d / avatarIm.naturalWidth) * 0.88;
+      const aw = avatarIm.naturalWidth * s;
+      const ah = avatarIm.naturalHeight * s;
+      ctx.drawImage(avatarIm, cx - aw * 0.50, cy - r + r * 0.14, aw, ah);
+    }} else {{
+      const s = Math.max(d / avatarIm.naturalWidth, d / avatarIm.naturalHeight);
+      const aw = avatarIm.naturalWidth * s;
+      const ah = avatarIm.naturalHeight * s;
+      ctx.drawImage(avatarIm, cx - aw / 2, cy - ah / 2, aw, ah);
+    }}
     ctx.restore();
   }} else {{
     ctx.fillStyle = "#181a1f";
@@ -1384,11 +1399,11 @@ function formatBroadcastSubtitle(text) {{
   s = s.replace(/[，、；：]+([”’」』"'）\\)])/g, "$1");
   // Strip trailing weak punctuation while preserving ？ and ！
   s = s.replace(/[，。、；：]+$/g, "").trim();
-  // Replace internal pause commas/semicolons with crisp single space
-  s = s.replace(/[，；]+/g, " ");
-  // Remove redundant spaces between CJK characters and digits/ASCII
+  // Remove redundant spaces between CJK characters and digits/ASCII BEFORE turning commas into spaces
   s = s.replace(/([\u4e00-\u9fff])\\s+([\\dA-Za-z])/g, "$1$2");
   s = s.replace(/([\\dA-Za-z])\\s+([\u4e00-\u9fff])/g, "$1$2");
+  // Replace internal pause commas/semicolons with crisp single space (preserves break before digits/years)
+  s = s.replace(/[，；]+/g, " ");
   s = s.replace(/\\s{{2,}}/g, " ").trim();
   return s;
 }}
@@ -1475,7 +1490,8 @@ function drawChapterBar(active, t) {{
   const ratio = Math.min(1, Math.max(0, t / total));
   const spans = getChapterSpans();
   if (!spans.length) return;
-  const activeCh = active ? active.chapter_id : spans[0].chapter_id;
+  const isHostCenter = !!(active && active.shot_type === "host_center");
+  const activeCh = isHostCenter ? null : (active ? active.chapter_id : spans[0].chapter_id);
 
   const baseFontPx = spans.length >= 8 ? 16 : (spans.length >= 7 ? 18 : (spans.length >= 5 ? 21 : 24));
   ctx.textAlign = "center";
@@ -1691,6 +1707,205 @@ def _card_slot_rect(visual_theme: str, width: int = 1920, height: int = 1080) ->
     w = max(2, int(round(bw * sx)))
     h = max(2, int(round(bh * sy)))
     return (x, y, min(w, width - x), min(h, height - y))
+
+
+def _parse_rgb_triplet(raw: str, fallback: tuple[int, int, int] = (174, 150, 228)) -> tuple[int, int, int]:
+    """Parse ``"174, 150, 228"`` into an ``(r, g, b)`` integer tuple."""
+    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
+    if len(parts) == 3:
+        try:
+            vals = tuple(max(0, min(255, int(float(p)))) for p in parts)
+            return (vals[0], vals[1], vals[2])
+        except ValueError:
+            pass
+    return fallback
+
+
+def _avatar_circle_geometry(
+    visual_theme: str,
+    *,
+    centered: bool = False,
+    width: int = 1920,
+    height: int = 1080,
+) -> tuple[int, int, int]:
+    """Return ``(cx, cy, r)`` matching ``drawRightPanel`` in canvas JS."""
+    night = visual_theme == "deep_dive_night"
+    cx = 960 if centered else (1824 if night else 1670)
+    cy = 468 if centered else (972 if night else 492)
+    r = 168 if centered else (52 if night else 122)
+    if width == 1920 and height == 1080:
+        return (cx, cy, r)
+    sx, sy = width / 1920.0, height / 1080.0
+    sr = min(sx, sy)
+    return (int(round(cx * sx)), int(round(cy * sy)), max(8, int(round(r * sr))))
+
+
+def _compute_frame_audio_levels(
+    audio_path: Path,
+    total_frames: int,
+    fps: int,
+    *,
+    attack: float = 0.55,
+    release: float = 0.22,
+) -> Any:
+    """Compute smoothed per-frame RMS audio envelope normalized to ``[0.0, 1.0]``."""
+    import numpy as np
+
+    n = max(1, int(total_frames))
+    levels = np.zeros(n, dtype=np.float32)
+    p = Path(audio_path)
+    if not p.is_file() or fps <= 0:
+        return levels
+    try:
+        import soundfile as sf
+
+        data, sr = sf.read(str(p), dtype="float32")
+    except Exception:
+        return levels
+    if data.size == 0 or sr <= 0:
+        return levels
+    mono = data.mean(axis=1) if data.ndim > 1 else data.reshape(-1)
+    samples_per_frame = max(1.0, float(sr) / float(fps))
+    raw = np.zeros(n, dtype=np.float32)
+    for fi in range(n):
+        a = int(round(fi * samples_per_frame))
+        b = min(mono.size, max(a + 1, int(round((fi + 1) * samples_per_frame))))
+        if a >= mono.size:
+            break
+        seg = mono[a:b]
+        raw[fi] = float(np.sqrt(np.mean(seg * seg)))
+    pos = raw[raw > 1e-4]
+    if pos.size == 0:
+        return levels
+    ref = float(np.percentile(pos, 96))
+    if ref <= 1e-5:
+        return levels
+    norm = np.clip((raw - ref * 0.06) / (ref * 0.94), 0.0, 1.0)
+    cur = 0.0
+    for fi in range(n):
+        tgt = float(norm[fi])
+        coeff = attack if tgt > cur else release
+        cur += (tgt - cur) * coeff
+        levels[fi] = cur
+    return levels
+
+
+_AVATAR_RING_GEOM_CACHE: dict[tuple[int, int, int, int, int, int], dict[str, Any]] = {}
+
+
+def _get_avatar_ring_geom(
+    cx: int,
+    cy: int,
+    r: int,
+    num_bars: int,
+    h: int,
+    w: int,
+) -> Optional[dict[str, Any]]:
+    """Precompute and cache polar geometry masks for fast per-frame audio ring compositing."""
+    import math
+    import numpy as np
+
+    key = (cx, cy, r, num_bars, h, w)
+    cached = _AVATAR_RING_GEOM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    inner_r = r + max(5, int(round(r * 0.05)))
+    max_bar = max(14, int(round(r * 0.22)))
+    pad = inner_r + max_bar + 14
+    x0 = max(0, cx - pad)
+    x1 = min(w, cx + pad + 1)
+    y0 = max(0, cy - pad)
+    y1 = min(h, cy + pad + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    dx = (xx - cx).astype(np.float32)
+    dy = (yy - cy).astype(np.float32)
+    dist = np.sqrt(dx * dx + dy * dy)
+    ang = np.arctan2(dy, dx)
+    sector_w = (2.0 * math.pi) / float(max(1, num_bars))
+    ang_pos = (ang + math.pi) / sector_w
+    idx = np.floor(ang_pos).astype(np.float32)
+    frac = ang_pos - idx
+    ang_mask = ((frac >= 0.22) & (frac <= 0.78)).astype(np.float32)
+    geom = {
+        "x0": x0,
+        "x1": x1,
+        "y0": y0,
+        "y1": y1,
+        "inner_r": inner_r,
+        "max_bar": max_bar,
+        "dist": dist,
+        "idx": idx,
+        "ang_mask": ang_mask,
+    }
+    _AVATAR_RING_GEOM_CACHE[key] = geom
+    return geom
+
+
+def _draw_avatar_audio_ring(
+    frame_arr: Any,
+    *,
+    cx: int,
+    cy: int,
+    r: int,
+    level: float,
+    accent_rgb: tuple[int, int, int] = (250, 246, 255),
+    phase: float = 0.0,
+    num_bars: int = 36,
+) -> Any:
+    """Draw smooth, anti-aliased concentric podcast-style audio-reactive breathing rings."""
+    import math
+    import numpy as np
+
+    h, w, _ = frame_arr.shape
+    geom = _get_avatar_ring_geom(cx, cy, r, num_bars, h, w)
+    if geom is None:
+        return frame_arr
+
+    lv = float(max(0.0, min(1.0, level)))
+    breath = 0.12 + 0.06 * math.sin(phase * 2.1)
+    energy = max(lv, breath)
+    scale_r = r / 122.0
+
+    x0, x1, y0, y1 = geom["x0"], geom["x1"], geom["y0"], geom["y1"]
+    dist = geom["dist"]
+
+    roi = frame_arr[y0:y1, x0:x1].astype(np.float32)
+
+    # 1) Soft inner rim glow hugging the avatar border
+    r_inner = r + 3.0 * scale_r
+    inner_glow = np.exp(-0.5 * ((dist - r_inner) / (2.6 * scale_r)) ** 2) * (0.28 + 0.42 * energy)
+
+    # 2) Primary smooth voice-reactive breathing ring (r+7 .. r+24 scaled to avatar radius)
+    r_main = r + (7.0 + 17.0 * energy) * scale_r
+    main_ring = np.exp(-0.5 * ((dist - r_main) / (1.85 * scale_r)) ** 2) * (0.48 + 0.46 * energy)
+    # Subtle soft deep-violet shadow behind primary ring for crisp separation on purple grid
+    main_halo = np.exp(-0.5 * ((dist - r_main) / (6.0 * scale_r)) ** 2) * (0.18 + 0.28 * energy)
+
+    # 3) Outer ripple wave ring that expands gently on peaks
+    ripple_prog = (phase * 1.1) % 1.0
+    r_outer = r + (14.0 + 20.0 * max(energy, ripple_prog * 0.6)) * scale_r
+    outer_wave = (
+        np.exp(-0.5 * ((dist - r_outer) / (2.4 * scale_r)) ** 2)
+        * (0.10 + 0.34 * energy * (1.0 - 0.35 * ripple_prog))
+    )
+
+    # Composite subtle deep-violet halo first
+    halo_col = np.array((72, 60, 148), dtype=np.float32)
+    h_a = np.clip(main_halo, 0.0, 0.50)[..., None]
+    roi = roi * (1.0 - h_a) + halo_col * h_a
+
+    # Composite crisp bright white-lavender concentric rings
+    ring_alpha = np.clip(np.maximum.reduce([inner_glow, main_ring, outer_wave]), 0.0, 0.90)[..., None]
+    hi_col = np.array((252, 249, 255), dtype=np.float32)
+    soft_col = np.array(accent_rgb, dtype=np.float32)
+    mix_t = np.clip(main_ring * 0.9 + inner_glow * 0.5, 0.0, 1.0)[..., None]
+    col = soft_col * (1.0 - mix_t) + hi_col * mix_t
+    roi = roi * (1.0 - ring_alpha) + col * ring_alpha
+
+    frame_arr[y0:y1, x0:x1] = np.clip(roi, 0.0, 255.0).astype(np.uint8)
+    return frame_arr
 
 
 class _CardMotionClipDecoder:
@@ -2092,6 +2307,16 @@ def render_video(
     pal_dict = manifest.get("palette") or {}
     orange_rgb = _hex_to_rgb(str(pal_dict.get("accent_color") or "#e68a3e"))
     track_rgb = np.array([43, 48, 58], dtype=np.uint8)
+    visual_theme = str(manifest.get("visual_theme") or "reference_paper")
+    enable_avatar_ring = bool(manifest.get("enable_avatar_audio_ring", True))
+    audio_levels = (
+        _compute_frame_audio_levels(audio_path, total_frames, fps)
+        if enable_avatar_ring
+        else None
+    )
+    ring_rgb = _parse_rgb_triplet(str(pal_dict.get("accent_glow_rgb") or ""), fallback=tuple(int(x) for x in orange_rgb))
+    if visual_theme == "deep_dive_night":
+        ring_rgb = (56, 189, 248)
 
     sentences = manifest.get("sentences") or []
     page_turn_frames = max(4, int(round(fps * 0.40)))
@@ -2289,6 +2514,27 @@ def render_video(
                             is_ephemeral = False
                     ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
                     prog_px = int(round(width * ratio)) if show_chapter_bar else 0
+                    if audio_levels is not None and tr is None and frame_idx < len(audio_levels):
+                        st_s = sentences[state_key[0]] if (0 <= state_key[0] < len(sentences)) else {}
+                        is_hc = str(st_s.get("shot_type") or "") == "host_center"
+                        cx_r, cy_r, rad_r = _avatar_circle_geometry(
+                            visual_theme,
+                            centered=is_hc,
+                            width=width,
+                            height=height,
+                        )
+                        if not is_ephemeral:
+                            arr = arr.copy()
+                            is_ephemeral = True
+                        _draw_avatar_audio_ring(
+                            arr,
+                            cx=cx_r,
+                            cy=cy_r,
+                            r=rad_r,
+                            level=float(audio_levels[frame_idx]),
+                            accent_rgb=ring_rgb,
+                            phase=frame_idx / float(max(1, fps)),
+                        )
                     if prog_px > 0:
                         arr[bar_y : bar_y + 4, :prog_px] = orange_rgb
                     if frame_idx in preview_targets and preview_dir is not None:

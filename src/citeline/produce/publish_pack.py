@@ -513,6 +513,7 @@ def generate_publish_pack(
         cover_path=str(cover_path) if cover_path else "",
         cover_4x3_path=str(cover_4x3_path) if cover_4x3_path else "",
         cover_warning=cover_warning or "",
+        duration_sec=float(manifest.get("duration") or 0.0) if isinstance(manifest, dict) else 0.0,
     )
     ready_path = publish_dir / "publish_ready.md"
     ready_path.write_text(ready_md, encoding="utf-8")

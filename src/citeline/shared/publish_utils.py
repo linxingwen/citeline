@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional, Sequence
 
-TRAILING_PARTICLES: frozenset[str] = frozenset("与和及的在被把从为了着过于向对等或而但却也都就还")
+TRAILING_PARTICLES: frozenset[str] = frozenset("与和及的在被把从为了着过于向对等或而但却也都就还遭")
 
 TAG_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -97,9 +97,10 @@ def extract_clean_tags(
         else re.compile(r"[\s#【】《》“”\"'：:，,。！？?!]+")
     )
 
-    def _add(t: str) -> None:
+    def _add(t: str, limit: Optional[int] = None) -> None:
         s = strip_re.sub("", (t or "").strip())
-        if not (min_len <= len(s) <= max_len):
+        eff_max = limit if limit is not None else max_len
+        if not (min_len <= len(s) <= eff_max):
             return
         if s in TAG_STOPWORDS:
             return
@@ -133,12 +134,12 @@ def extract_clean_tags(
         for ch in chapters:
             raw = str(ch.get("label") or ch.get("title") or "").strip()
             clean = re.sub(r"^[一二三四五六七八九十\d]+[·、.．\s-]+", "", raw).strip()
-            if min_len <= len(clean) <= max_len:
-                _add(clean)
+            if min_len <= len(clean) <= max(max_len, 10):
+                _add(clean, limit=max(max_len, 10))
             else:
-                for tok in re.findall(r"[\u4e00-\u9fa5]{2,8}", clean):
+                for tok in re.findall(r"[A-Za-z0-9\u4e00-\u9fa5]{2,10}", clean):
                     if tok not in TAG_STOPWORDS:
-                        _add(tok[:max_len])
+                        _add(tok[:10], limit=max(max_len, 10))
                         break
             if len(tags) >= max_tags:
                 break
@@ -171,6 +172,7 @@ def render_publish_ready_md(
     cover_4x3_path: str = "",
     cover_warning: str = "",
     episode_num: Optional[int] = None,
+    duration_sec: float = 0.0,
 ) -> str:
     """Render unified 7-block one-click copyable ``publish_ready.md`` for both shows."""
     ep_num_str = str(episode_num) if episode_num is not None else extract_episode_num(topic_id)
@@ -199,8 +201,9 @@ def render_publish_ready_md(
             + "？欢迎评论区补充一线体感。\n"
             "注：本期全部数据与引文均对照公开一手报道核验，原文直达链接与章节时间轴已放在视频简介。"
         )
+        dur_min = max(1, round(duration_sec / 60.0)) if duration_sec and duration_sec > 0 else 5
         dynamic_text = (
-            f"本期《{show_name}》已更新！5 分钟快速读完 {len(ch_names)} 条重点公共新闻：{highlights}等。"
+            f"本期《{show_name}》已更新！{dur_min} 分钟快速读完 {len(ch_names)} 条重点公共新闻：{highlights}等。"
             "纯干声读报、逐条附一手原文出处与章节跳转，通勤或午休刷完刚好，欢迎留言聊聊你最关心哪一条。"
         )
 

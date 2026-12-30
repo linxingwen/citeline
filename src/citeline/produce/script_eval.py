@@ -1532,6 +1532,26 @@ def _eval_broadcast_factuality(
                 t_issues.append(msg)
                 issues.append(msg)
 
+            # 5c. Non-blocking keyword & wording consistency check between spoken_text and display_text
+            sp_text = (getattr(ln, "spoken_text", "") or "").strip()
+            if sp_text and disp:
+                for kw in ("一审", "二审", "未掌握", "配合警方取证", "补贴", "暂未", "拟中选", "不超过"):
+                    if kw in sp_text and kw not in disp:
+                        msg = f"[{title[:14]}] 字幕疑似省略口播关键限定词「{kw}」：「{disp[:24]}」"
+                        t_issues.append(msg)
+                        issues.append(msg)
+                from difflib import SequenceMatcher as _SM
+
+                _strip_num_re = re.compile(r"[\s，。；：、！？“”‘’\"'《》（）()%\d.a-zA-Z零一二三四五六七八九十两百千万亿点分之至到于]+")
+                _d_core = _strip_num_re.sub("", disp)
+                _s_core = _strip_num_re.sub("", sp_text)
+                if len(_d_core) >= 6 and len(_s_core) >= 6:
+                    _sim = _SM(None, _d_core, _s_core).ratio()
+                    if _sim < 0.88:
+                        msg = f"[{title[:14]}] 字幕与口播措辞偏差较大（相似度{_sim:.2f}）：「{disp[:22]}」"
+                        t_issues.append(msg)
+                        issues.append(msg)
+
             # 6. Source-tier & named-media visual binding check
             src_str = (ln.source_name or "").strip()
             hq_str = (ln.highlight_quote or "").strip()

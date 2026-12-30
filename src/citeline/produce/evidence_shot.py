@@ -497,9 +497,12 @@ def build_photo_card_html(
 _ZHCONV_FUNC = None
 _ZHCONV_CHECKED = False
 
+_PHOTO_CREDIT_RE = re.compile(
+    r"(?:圖像來源|图像来源|图片来源|图源)\s*[，,：:]?\s*(?:Getty\s*Images|Reuters|AP|AFP|VCG|视觉中国|[^\s，。！？；：\n]{1,16})"
+)
+
 _EDITORIAL_CLUTTER_RE = re.compile(
-    r"(?:圖像來源|图像来源|图片来源|图源)\s*[，,：:]?\s*(?:Getty\s*Images|Reuters|AP|AFP|VCG|视觉中国|[^\n]{1,30})"
-    r"|(?:A\+|A-|大字体|小字体|默认字体|字号\s*[：:])"
+    r"(?:A\+|A-|大字体|小字体|默认字体|字号\s*[：:])"
     r"|(?:订阅后继续阅读|本文共计\s*\d+\s*字|开通.{0,8}会员|登录.{0,8}继续阅读|扫码.{0,8}阅读|"
     r"展开全文|查看全文|相关报道|相关推荐|延伸阅读|猜你喜欢|责任编辑|版权声明|免责声明|上一篇|下一篇|分享到)"
     r"[^\n]{0,30}(?=\n|$)"
@@ -537,7 +540,8 @@ _DUP_LEAD_SENT_RE = re.compile(r"(?:^|(?<=[\n。！？]))([^\n。！？]{8,140}[
 
 def _clean_editorial_text(text: str) -> str:
     """Remove scraped webpage UI clutter, duplicate leads, bylines, stock credits, wire prefixes, and stray CJK spaces."""
-    s = _clean_caption_noise(text or "")
+    s = _PHOTO_CREDIT_RE.sub("", text or "")
+    s = _clean_caption_noise(s)
     s = _EDITORIAL_CLUTTER_RE.sub("", s)
     s = _WIRE_PREFIX_RE.sub("", s)
     s = _TRAILING_END_MARKER_RE.sub("", s.rstrip())
@@ -1289,7 +1293,8 @@ def build_evidence_card_html(
     width: 100%;
     height: fit-content;
     max-height: 560px;
-    background: #ffffff;
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(6px);
     border-radius: 8px;
     border: 1px solid rgba(15, 23, 42, 0.08);
     box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 3px 10px rgba(15, 23, 42, 0.08);
@@ -1619,7 +1624,8 @@ def build_clean_card_html(
     width: 100%;
     height: fit-content;
     max-height: 560px;
-    background: #ffffff;
+    background: rgba(255, 255, 255, 0.88);
+    backdrop-filter: blur(6px);
     border-radius: 8px;
     border: 1px solid rgba(15, 23, 42, 0.08);
     box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 3px 10px rgba(15, 23, 42, 0.08);

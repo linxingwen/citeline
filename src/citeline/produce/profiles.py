@@ -39,6 +39,7 @@ class ShowProfile(BaseModel):
     restricted_visual_sources: list[str] = Field(default_factory=list)
     palette: BrandPalette = Field(default_factory=BrandPalette)
     show_chapter_bar: bool = Field(default=True)
+    enable_avatar_audio_ring: bool = Field(default=True)
     enable_intro_chime: bool = Field(default=True)
     enable_page_turn_sfx: bool = Field(default=True)
     enable_remotion_data_cards: bool = Field(default=False)
