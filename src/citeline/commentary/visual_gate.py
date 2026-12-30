@@ -11,6 +11,7 @@ Audits every storyboard card (standard 1920x1080 or native Focus Mode 1560x796) 
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -934,3 +935,171 @@ def check_entity_consistency(
                 f"card_geos={sorted(card_geos)} vs spoken_geos={sorted(spoken_geos)}"
             )
     return issues
+
+
+def _cosine_similarity_dict(a: dict[str, Any], b: dict[str, Any]) -> float:
+    """Compute cosine similarity between two numeric count dicts (0.0 if either is empty/zero)."""
+    keys = set(a.keys()) | set(b.keys())
+    if not keys:
+        return 0.0
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for k in keys:
+        va = float(a.get(k) or 0.0)
+        vb = float(b.get(k) or 0.0)
+        dot += va * vb
+        norm_a += va * va
+        norm_b += vb * vb
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (math.sqrt(norm_a) * math.sqrt(norm_b))))
+
+
+def _jaccard_keys(a: dict[str, Any], b: dict[str, Any]) -> float:
+    """Compute Jaccard similarity between the active (count > 0) key sets of two dicts."""
+    ka = {str(k) for k, v in a.items() if float(v or 0) > 0}
+    kb = {str(k) for k, v in b.items() if float(v or 0) > 0}
+    union = ka | kb
+    if not union:
+        return 0.0
+    return len(ka & kb) / len(union)
+
+
+def audit_visual_variety(
+    current_profile: dict[str, Any],
+    recent_profiles: list[dict[str, Any]] | None = None,
+    similarity_threshold: float = 0.75,
+) -> dict[str, Any]:
+    """Cross-episode visual variety & anti-template-fatigue gate.
+
+    Parameters
+    ----------
+    current_profile:
+        Dict matching the shared `visual_profile` contract:
+        ``opening_style``, ``hero_motif``, ``remotion_mix``, ``card_type_mix``,
+        ``custom_svg_count``, ``real_media_count``.
+    recent_profiles:
+        Optional list of recent episode `visual_profile` dicts ordered most-recent-first.
+    similarity_threshold:
+        Warn when weighted similarity against the previous episode strictly exceeds this value.
+
+    Returns
+    -------
+    dict with ``passed`` (False only when ``no_custom_svg``), ``similarity_score``,
+    ``similarity_pct``, ``opening_streak``, ``warnings``, ``blocking_issues``,
+    ``colliding_items``, and ``comparison_summary``.
+    """
+    curr_opening = str(current_profile.get("opening_style") or "").strip().lower()
+    curr_motif = str(current_profile.get("hero_motif") or "").strip()
+    curr_remotion = dict(current_profile.get("remotion_mix") or {})
+    curr_cards = dict(current_profile.get("card_type_mix") or {})
+    curr_svg_count = int(current_profile.get("custom_svg_count") or 0)
+    curr_real_media = int(current_profile.get("real_media_count") or 0)
+
+    blocking_issues: list[str] = []
+    warnings: list[str] = []
+    colliding_items: list[str] = []
+
+    if curr_svg_count == 0:
+        blocking_issues.append(
+            "no_custom_svg: 本期原创 html_svg 数量为 0，每期至少须保留 1-2 张专属自由信息图"
+        )
+
+    recents = list(recent_profiles or [])
+    prev = recents[0] if recents else None
+
+    opening_streak = 1 if curr_opening else 0
+    if curr_opening:
+        for rp in recents:
+            rp_opening = str(rp.get("opening_style") or "").strip().lower()
+            if rp_opening == curr_opening:
+                opening_streak += 1
+            else:
+                break
+
+    opening_match = False
+    card_cosine = 0.0
+    remotion_jaccard = 0.0
+    similarity_score = 0.0
+
+    if prev is not None:
+        prev_opening = str(prev.get("opening_style") or "").strip().lower()
+        prev_motif = str(prev.get("hero_motif") or "").strip()
+        prev_remotion = dict(prev.get("remotion_mix") or {})
+        prev_cards = dict(prev.get("card_type_mix") or {})
+
+        opening_match = bool(curr_opening and prev_opening and curr_opening == prev_opening)
+        card_cosine = _cosine_similarity_dict(curr_cards, prev_cards)
+        remotion_jaccard = _jaccard_keys(curr_remotion, prev_remotion)
+        similarity_score = round(
+            0.35 * (1.0 if opening_match else 0.0)
+            + 0.35 * card_cosine
+            + 0.30 * remotion_jaccard,
+            4,
+        )
+
+        if opening_match:
+            colliding_items.append(f"opening_style={curr_opening}")
+        if curr_motif and prev_motif and curr_motif.lower() == prev_motif.lower():
+            colliding_items.append(f"hero_motif={curr_motif}")
+        shared_remotion = sorted(
+            {str(k) for k, v in curr_remotion.items() if float(v or 0) > 0}
+            & {str(k) for k, v in prev_remotion.items() if float(v or 0) > 0}
+        )
+        if shared_remotion:
+            colliding_items.append(f"remotion_mix={','.join(shared_remotion)}")
+        shared_cards = sorted(
+            {str(k) for k, v in curr_cards.items() if float(v or 0) > 0}
+            & {str(k) for k, v in prev_cards.items() if float(v or 0) > 0}
+        )
+        if shared_cards and card_cosine > 0.6:
+            colliding_items.append(f"card_type_mix(cos={card_cosine:.2f})={','.join(shared_cards)}")
+
+        if similarity_score > similarity_threshold:
+            detail = "；".join(colliding_items) if colliding_items else "整体配比接近"
+            warnings.append(
+                f"high_cross_episode_similarity: 相似度 {similarity_score * 100:.1f}% > "
+                f"{similarity_threshold * 100:.0f}%（撞车项：{detail}）"
+            )
+
+    comparison_summary: dict[str, Any] = {
+        "current": {
+            "opening_style": str(current_profile.get("opening_style") or "").strip(),
+            "hero_motif": curr_motif,
+            "custom_svg_count": curr_svg_count,
+            "real_media_count": curr_real_media,
+            "remotion_mix": curr_remotion,
+            "card_type_mix": curr_cards,
+        },
+        "previous": (
+            {
+                "opening_style": str(prev.get("opening_style") or "").strip(),
+                "hero_motif": str(prev.get("hero_motif") or "").strip(),
+                "custom_svg_count": int(prev.get("custom_svg_count") or 0),
+                "real_media_count": int(prev.get("real_media_count") or 0),
+                "remotion_mix": dict(prev.get("remotion_mix") or {}),
+                "card_type_mix": dict(prev.get("card_type_mix") or {}),
+            }
+            if prev is not None
+            else None
+        ),
+        "similarity_pct": round(similarity_score * 100.0, 1),
+        "opening_streak": opening_streak,
+        "colliding_items": colliding_items,
+    }
+
+    return {
+        "passed": len(blocking_issues) == 0,
+        "similarity_score": similarity_score,
+        "similarity_pct": round(similarity_score * 100.0, 1),
+        "similarity_threshold": similarity_threshold,
+        "opening_streak": opening_streak,
+        "opening_match": opening_match,
+        "card_type_cosine": round(card_cosine, 4),
+        "remotion_jaccard": round(remotion_jaccard, 4),
+        "colliding_items": colliding_items,
+        "warnings": warnings,
+        "blocking_issues": blocking_issues,
+        "comparison_summary": comparison_summary,
+    }

@@ -99,6 +99,26 @@
   3. **每期定制配额**：每期至少保留 **1–2 处为当期核心矛盾量身定制的自由 `html_svg` 或专属视觉隐喻**（如双轨时间轴、漏斗、结构拆解图、档案拼贴）；`FlowDiagram` 仅作可选备选，不再默认跨期调用；
   4. **双人头像出场原则**：沈清 × 小夏圆框头像仅在**开场破题、双人交锋、小夏反问、结语收束**等对话短镜中保留；公文、新闻原件、数据图表与机制图默认 `stage_mode: fullbleed` 全屏释放画幅。
 
+### 本期视觉导演单（Visual Treatment · 分镜前必填 5 行）
+
+正式编写 `cards_spec.yaml` 与分镜前，先结合 `callback_brief.md` 的跨期视觉冷却提醒填写以下 5 行导演单，并写入 `cards_spec.yaml` 顶层 `visual_treatment:` 字段（供 `audit_visual_variety` 与 `01_script_review.md` 自动读取对照）：
+
+1. **开场前 30s 破题形态（`opening_style`）**：如 `dark_chapter` / `webpage_evidence` / `html_svg` / `real_photo` / `motion_clip:<comp>`（与上期主动错开）；
+2. **本期独有 `Hero Visual Motif`（`hero_motif`）**：一句具象视觉隐喻（如“两道错位咬合的齿轮账本”）；
+3. **本期 1–2 张专属自由 `html_svg`**：列出定制信息图 ID 及它解释的核心矛盾（数量为 `0` 将被 `visual_variety_gate` 硬阻断 `no_custom_svg`）；
+4. **拟用动态积木与上期冷却对照**：说明拟用 Remotion 组件清单，并对照 `callback_brief.md` 标明上期已用、本期冷却/轮换项；
+5. **材质锚点**：本期引入的 1–2 个地图或无版权实景定格锚点，打破单一暗桌+白纸质感。
+
+```yaml
+visual_treatment:
+  opening_style: webpage_evidence
+  hero_motif: "财政缺口双轨天平"
+  custom_svg_ids: ["svg_fiscal_gap", "svg_cost_shift"]
+  remotion_plan: ["MicroBillLedger", "DocScrollHighlight"]
+  cooling_note: "上期已用 ProgressiveLedger，本期冷却"
+  material_anchor: "无版权县域财政局外景定格 + 省域热力地图"
+```
+
 ---
 
 ## 七、已上线表现力增强能力（2026-12 登记）
