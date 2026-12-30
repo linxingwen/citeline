@@ -1330,6 +1330,7 @@ def render_commentary_episode(
                     "loudness_audit": loud,
                     "video_health": vid_health,
                     "transition_audit": trans_audit,
+                    "rhythm_audit": trans_audit.get("rhythm_audit") if isinstance(trans_audit, dict) else None,
                     "transition_ledger": transition_ledger,
                     "motion_clip_eof_holds": motion_clip_eof_holds,
                     "dynamic_highlights_applied": dynamic_highlights_applied,

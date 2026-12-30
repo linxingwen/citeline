@@ -134,45 +134,90 @@ def audit_storyboard_rhythm(
     *,
     max_single_hold_sec: float = 22.0,
     min_card_hold_sec: float = 4.5,
+    opening_static_limit_sec: float = 30.0,
+    static_hold_warn_sec: float = 45.0,
 ) -> dict[str, Any]:
-    """6-dimension Slideshow Risk Scoring (inspired by OpenMontage governance).
+    """Slideshow Risk Scoring & Rhythm Audit for commentary storyboards.
 
     Evaluates storyboard pacing & visual variety before rendering to prevent static
     PowerPoint-like outputs:
-      1. Repetition / over-long holds (> max_single_hold_sec)
-      2. High-frequency flicker cuts (< min_card_hold_sec)
-      3. Weak visual diversity (low ratio of charts/evidence vs pure text/title cards)
-      4. Zero motion / static-only chart ratio
-      5. Consecutive duplicate asset runs
-      6. Chapter visual stagnation (single card covering an entire chapter)
-    Returns a 0..100 risk score (lower is better) plus actionable findings.
+      1. Opening static freeze (> opening_static_limit_sec on first shot)
+      2. Prolonged static holds (> static_hold_warn_sec, strictly excluding dynamic MP4/Remotion)
+      3. Repetition / over-long static holds (> max_single_hold_sec)
+      4. High-frequency flicker cuts (< min_card_hold_sec)
+      5. Weak visual diversity (low ratio of charts/evidence vs pure text/title cards)
+      6. Zero motion / static-only chart ratio & chapter visual stagnation
+    Returns a 0..100 risk score (lower is better) plus actionable findings and
+    explicit pacing/motion metrics (motion_ratio, avg_sec_per_card, 20-30s target).
     """
     if not storyboard_items:
         return {
             "slideshow_risk_score": 0,
             "risk_level": "low",
             "total_clips": 0,
+            "unique_assets": 0,
+            "motion_clips": 0,
+            "motion_ratio": 0.0,
+            "motion_duration_sec": 0.0,
+            "motion_duration_ratio": 0.0,
+            "total_duration_sec": 0.0,
+            "avg_sec_per_card": 0.0,
+            "cards_per_minute": 0.0,
+            "target_sec_per_card_range": [20.0, 30.0],
+            "pacing_in_target_range": False,
+            "opening_shot_is_motion": False,
+            "opening_shot_duration_sec": 0.0,
+            "opening_static_warning": False,
+            "static_holds_over_45s": [],
             "findings": [],
+            "rhythm_warnings": [],
         }
 
     # Merge consecutive identical assets into visual runs
     runs: list[dict[str, Any]] = []
     for item in storyboard_items:
-        motion_clip = str(item.get("motion_clip") or "")
-        asset = str(item.get("asset_path") or item.get("asset") or item.get("card") or motion_clip or "")
+        motion_clip = str(item.get("motion_clip") or "").strip()
+        raw_asset = str(item.get("asset_path") or item.get("asset") or item.get("card") or "").strip()
+        asset = motion_clip or raw_asset
         a = float(item.get("a", item.get("start", 0.0)))
         b = float(item.get("b", item.get("end", a)))
         cid = item.get("chapter_id", 0)
-        is_motion = asset.lower().endswith(".mp4") or bool(motion_clip) or bool(item.get("motion"))
+        is_motion = (
+            asset.lower().endswith(".mp4")
+            or bool(motion_clip)
+            or bool(item.get("motion"))
+            or bool(item.get("motion_kind"))
+            or bool(item.get("remotion_composition"))
+        )
         if runs and runs[-1]["asset"] == asset and runs[-1]["chapter_id"] == cid:
             runs[-1]["b"] = max(runs[-1]["b"], b)
+            runs[-1]["is_motion"] = bool(runs[-1]["is_motion"] or is_motion)
         else:
             runs.append({"asset": asset, "a": a, "b": b, "chapter_id": cid, "is_motion": is_motion})
 
     total_runs = len(runs)
     durations = [max(0.0, r["b"] - r["a"]) for r in runs]
-    long_holds = [r for r, d in zip(runs, durations) if d > max_single_hold_sec]
+    total_duration_sec = sum(durations)
+    motion_duration_sec = sum(d for r, d in zip(runs, durations) if r["is_motion"])
+
+    # Strictly distinguish static cards from dynamic MP4 / Remotion clips
+    long_holds = [r for r, d in zip(runs, durations) if (not r["is_motion"]) and d > max_single_hold_sec]
+    static_over_45s = [
+        {
+            "asset": Path(r["asset"]).name if r["asset"] else "",
+            "a": round(r["a"], 2),
+            "b": round(r["b"], 2),
+            "duration_sec": round(d, 2),
+            "chapter_id": r["chapter_id"],
+        }
+        for r, d in zip(runs, durations)
+        if (not r["is_motion"]) and d > static_hold_warn_sec
+    ]
     short_cuts = [r for r, d in zip(runs, durations) if 0.0 < d < min_card_hold_sec]
+
+    first_run = runs[0]
+    first_dur = durations[0]
+    opening_static_warning = (not first_run["is_motion"]) and (first_dur > opening_static_limit_sec)
 
     chart_or_ev = 0
     title_or_text = 0
@@ -192,6 +237,29 @@ def audit_storyboard_rhythm(
 
     score = 0
     findings: list[str] = []
+    rhythm_warnings: list[str] = []
+
+    if opening_static_warning:
+        pts = 15
+        score += pts
+        first_name = Path(first_run["asset"]).name if first_run["asset"] else ""
+        msg = (
+            f"opening_static_over_30s: first shot '{first_name}' is static for "
+            f"{first_dur:.1f}s > {opening_static_limit_sec:.0f}s (+{pts})"
+        )
+        findings.append(msg)
+        rhythm_warnings.append(msg)
+
+    if static_over_45s:
+        pts = min(30, len(static_over_45s) * 15)
+        score += pts
+        max_st = max(x["duration_sec"] for x in static_over_45s)
+        msg = (
+            f"static_hold_over_45s: {len(static_over_45s)} static clip(s) exceed "
+            f"{static_hold_warn_sec:.0f}s (max={max_st:.1f}s, +{pts})"
+        )
+        findings.append(msg)
+        rhythm_warnings.append(msg)
 
     if long_holds:
         pts = min(25, len(long_holds) * 8)
@@ -227,13 +295,30 @@ def audit_storyboard_rhythm(
 
     score = min(100, score)
     level = "high" if score >= 50 else ("medium" if score >= 25 else "low")
+    motion_ratio = round(motion_cnt / max(1, total_runs), 3)
+    motion_dur_ratio = round(motion_duration_sec / total_duration_sec, 3) if total_duration_sec > 0 else 0.0
+    avg_sec_per_card = round(total_duration_sec / max(1, total_runs), 2)
+    cards_per_minute = round(total_runs / (total_duration_sec / 60.0), 2) if total_duration_sec > 0 else 0.0
     return {
         "slideshow_risk_score": score,
         "risk_level": level,
         "total_clips": total_runs,
         "unique_assets": unique_assets,
         "motion_clips": motion_cnt,
+        "motion_ratio": motion_ratio,
+        "motion_duration_sec": round(motion_duration_sec, 2),
+        "motion_duration_ratio": motion_dur_ratio,
+        "total_duration_sec": round(total_duration_sec, 2),
+        "avg_sec_per_card": avg_sec_per_card,
+        "cards_per_minute": cards_per_minute,
+        "target_sec_per_card_range": [20.0, 30.0],
+        "pacing_in_target_range": bool(20.0 <= avg_sec_per_card <= 30.0),
+        "opening_shot_is_motion": bool(first_run["is_motion"]),
+        "opening_shot_duration_sec": round(first_dur, 2),
+        "opening_static_warning": bool(opening_static_warning),
+        "static_holds_over_45s": static_over_45s,
         "findings": findings,
+        "rhythm_warnings": rhythm_warnings,
     }
 
 
@@ -498,6 +583,8 @@ def audit_storyboard_transitions(
                 {
                     "asset": str(sh.get("asset") or ""),
                     "motion_clip": str(sh.get("motion_clip") or ""),
+                    "motion_kind": str(sh.get("motion_kind") or ""),
+                    "remotion_composition": str(sh.get("remotion_composition") or ""),
                     "a": min(b[0] for b in in_range),
                     "b": max(b[1] for b in in_range),
                     "chapter_id": cid_val,
@@ -516,6 +603,10 @@ def audit_storyboard_transitions(
     if cards_spec is not None:
         fails.extend(check_webpage_evidence_hl_coverage(cards_spec, ep, storyboard=storyboard))
 
+    rhythm_audit = audit_storyboard_rhythm(rhythm_items)
+    for rw in rhythm_audit.get("rhythm_warnings") or []:
+        warnings.append(rw)
+
     return {
         "passed": len(fails) == 0,
         "shot_count": len(sorted_shots),
@@ -524,7 +615,7 @@ def audit_storyboard_transitions(
         "fails": fails,
         "warnings": warnings,
         "motion_clip_checks": clip_checks,
-        "rhythm_audit": audit_storyboard_rhythm(rhythm_items),
+        "rhythm_audit": rhythm_audit,
     }
 
 
