@@ -1557,7 +1557,7 @@ def build_evidence_card_html(
     width: 100%;
     height: fit-content;
     max-height: 560px;
-    background: rgba(255, 255, 255, 0.72);
+    background: rgba(255, 255, 255, 0.96);
     backdrop-filter: blur(6px);
     border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.55);
@@ -1892,7 +1892,7 @@ def build_clean_card_html(
     width: 100%;
     height: fit-content;
     max-height: 560px;
-    background: rgba(255, 255, 255, 0.72);
+    background: rgba(255, 255, 255, 0.96);
     backdrop-filter: blur(6px);
     border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.55);
@@ -2119,7 +2119,7 @@ def _render_clean_card_pillow(
             cy0 = (height - card_h) // 2
             cy1 = cy0 + card_h
             draw.rounded_rectangle([(cx0, cy0 + 6), (cx1, cy1 + 6)], radius=10, fill=(15, 23, 42, 32))
-            draw.rounded_rectangle([(cx0, cy0), (cx1, cy1)], radius=8, fill=(255, 255, 255, 184), outline=(255, 255, 255, 160), width=1)
+            draw.rounded_rectangle([(cx0, cy0), (cx1, cy1)], radius=8, fill=(255, 255, 255, 245), outline=(255, 255, 255, 220), width=1)
             y = cy0 + 40
             for ln_txt in lines_wrapped:
                 draw.text((cx0 + 48, y), ln_txt, fill=(31, 41, 55, 255), font=body_font)
@@ -2441,7 +2441,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 4
+EDITORIAL_CARD_RENDER_VERSION = 5
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:

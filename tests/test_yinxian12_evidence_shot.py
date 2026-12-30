@@ -115,8 +115,8 @@ class TestSemiTransparentContinuationCards:
         cl_html = build_clean_card_html(item, focus_paragraph="第二段重点内容包含核心数据12345亿元。", continuation=True)
         for html_str in (ev_html, cl_html):
             assert "background: transparent !important;" in html_str
-            assert "rgba(255, 255, 255, 0.72)" in html_str
-            assert "rgba(255, 255, 255, 0.88)" not in html_str
+            assert "rgba(255, 255, 255, 0.96)" in html_str
+            assert "rgba(255, 255, 255, 0.72)" not in html_str
 
     def test_pillow_continuation_card_has_semitransparent_interior_alpha(self, tmp_path: Path) -> None:
         item = _make_item(raw_text="第二段重点内容包含核心数据12345亿元，用来验证半透明浮层卡片。")
@@ -132,7 +132,7 @@ class TestSemiTransparentContinuationCards:
             h, w = arr.shape[:2]
             interior_alpha = arr[h // 2 - 40 : h // 2 + 40, w // 2 + 120 : w // 2 + 260, 3]
             median_alpha = float(np.median(interior_alpha))
-            assert 150 <= median_alpha <= 210, f"Expected translucent card alpha, got {median_alpha}"
+            assert 238 <= median_alpha <= 250, f"Expected crisp bright-white translucent card alpha (~245), got {median_alpha}"
 
     def test_playwright_continuation_card_renders_true_semitransparent_png(self, tmp_path: Path) -> None:
         from playwright.sync_api import sync_playwright
@@ -157,9 +157,9 @@ class TestSemiTransparentContinuationCards:
             assert int(arr[0, 0, 3]) == 0
             # Sample inside the floating card white area (below text / right margin inside card)
             center_alpha = arr[h // 3 : 2 * h // 3, w // 4 : 3 * w // 4, 3]
-            # Background pixels of the floating card should dominate around alpha ~184 (0.72 * 255)
-            translucent_ratio = float(np.mean((center_alpha >= 165) & (center_alpha <= 205)))
-            assert translucent_ratio >= 0.55, f"Card interior is not semi-transparent (ratio={translucent_ratio:.2f})"
+            # Background pixels of the floating card should dominate around alpha ~245 (0.96 * 255)
+            translucent_ratio = float(np.mean((center_alpha >= 235) & (center_alpha <= 252)))
+            assert translucent_ratio >= 0.55, f"Card interior is not bright-white (~245 alpha) (ratio={translucent_ratio:.2f})"
 
 
 class TestFlatTableAvoidanceAndOrphanPolish:
