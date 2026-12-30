@@ -48,6 +48,8 @@ class ScriptEvalReport(BaseModel):
     high_risk_pronunciations: list[str] = Field(default_factory=list)
     ai_slop_warnings: list[str] = Field(default_factory=list)
     oversized_tts_group_warnings: list[str] = Field(default_factory=list)
+    visual_card_warnings: list[str] = Field(default_factory=list)
+    editorial_depth_warnings: list[str] = Field(default_factory=list)
     continuity_issues: list[dict[str, Any]] = Field(default_factory=list)
     ai_cliche_hits: int = Field(default=0)
     depth_ammo_coverage: float = Field(default=1.0)
@@ -148,7 +150,56 @@ _HOLLOW_ELEVATION_RE = re.compile(
 )
 
 _DIRECT_QUOTE_RE = re.compile(r"(?:“[^”]{4,}”|「[^」]{4,}」|\"[^\"]{6,}\")")
+_QUOTE_SPAN_INNER_RE = re.compile(r"(?:“([^”]{2,})”|「([^」]{2,})」|\"([^\"]{4,})\")")
+_QUOTE_ATTRIBUTION_BEFORE_RE = re.compile(
+    r"(?:称|表示|说|直言|指出|回应|强调|写道|总结|告诉|认为|呼吁|警告|提醒|透露|"
+    r"点名|解释|介绍|表态|回复|发文|发帖|留言|坦言|质疑|反对|反问|质问|吐槽|感慨|感叹)"
+    r"[^，。！？；\n]{0,6}[，,：:\s]{0,3}$"
+)
+_QUOTE_INTERNAL_PUNCT_RE = re.compile(r"[，,。！？；：]")
+_OFFICIAL_PRESS_RE = re.compile(
+    r"(?:印发|召开|部署|出台|通知|意见稿|发布会|公报|通稿|工作会议|联合印发|"
+    r"国家发改委|财政部|工信部|教育部|商务部|人社部|住建部|交通运输部|农业农村部|国家统计局|央行|国务院)"
+)
+_ACCIDENT_EXEMPT_RE = re.compile(
+    r"(?:死亡|遇难|伤亡|事故|喷爆|火灾|失火|通报|立案|查处|吃空饷|排查整治|被罚|处罚|注销|撤回|召回|赔付|拒赔)"
+)
 _DEPTH_AMMO_ROLES = frozenset({"rule_regulation", "historical_parallel", "media_commentary", "micro_account"})
+
+
+def _has_real_spoken_quote(text: str) -> bool:
+    """Return True if text has a real attributed/clause spoken quote (excluding short term-quotes like “两新”/“一函两书”)."""
+    if not text:
+        return False
+    for m in _QUOTE_SPAN_INNER_RE.finditer(text):
+        inner = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        core_len = len(_clean_text(inner))
+        if core_len <= 5:
+            continue
+        if core_len >= 10:
+            return True
+        if _QUOTE_INTERNAL_PUNCT_RE.search(inner):
+            return True
+        before = text[max(0, m.start() - 18) : m.start()]
+        if _QUOTE_ATTRIBUTION_BEFORE_RE.search(before):
+            return True
+    return False
+
+
+def _is_one_sided_press_release_chapter(full_topic_text: str) -> bool:
+    """Return True when a chapter reads like a pure one-sided official press release lacking counter-side/tension."""
+    if not full_topic_text:
+        return False
+    has_official_or_praise = bool(
+        _PRAISE_TARGET_RE.search(full_topic_text) or _OFFICIAL_PRESS_RE.search(full_topic_text)
+    )
+    if not has_official_or_praise:
+        return False
+    if _COUNTER_SIDE_RE.search(full_topic_text):
+        return False
+    if _ACCIDENT_EXEMPT_RE.search(full_topic_text):
+        return False
+    return True
 
 # ---------------------------------------------------------------------------
 # Deterministic Serious-News Chinese AI-ism Linter (warn-only, reusable across
@@ -915,7 +966,7 @@ def _eval_salience_contrast(
         body_lines = [ln for ln in t_lines if ln.claim_id is not None]
         body_text = "，".join(ln.display_text for ln in body_lines)
         full_topic_text = "，".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))
-        if _DIRECT_QUOTE_RE.search(full_topic_text):
+        if _has_real_spoken_quote(full_topic_text):
             topics_with_quote += 1
         blocks = _group_claim_blocks(t_lines)
 
@@ -999,9 +1050,6 @@ def _eval_salience_contrast(
                     t_issues.append(msg)
                     issues.append(msg)
 
-        _ACCIDENT_EXEMPT_RE = re.compile(
-            r"(死亡|遇难|伤亡|事故|喷爆|火灾|失火|通报|立案|查处|吃空饷|排查整治|被罚|处罚|注销|撤回|召回|赔付|拒赔)"
-        )
         if (
             strict_editorial
             and _PRAISE_TARGET_RE.search(full_topic_text)
@@ -1867,6 +1915,146 @@ def evaluate_continuity_delta_gate(
     return records, blocking_fails, warnings
 
 
+_CARD_FULL_DATE_RE = re.compile(r"(20\d{2}|19\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?")
+_CARD_YEAR_RE = re.compile(r"(?<!\d)(20\d{2}|19\d{2})(?!\d)")
+
+
+def _extract_card_dates_and_years(text: str) -> tuple[set[tuple[int, int, int]], set[int]]:
+    full_dates: set[tuple[int, int, int]] = set()
+    for m in _CARD_FULL_DATE_RE.finditer(text or ""):
+        try:
+            y, mon, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= mon <= 12 and 1 <= d <= 31:
+                full_dates.add((y, mon, d))
+        except ValueError:
+            pass
+    years = {int(m.group(1)) for m in _CARD_YEAR_RE.finditer(text or "")}
+    return full_dates, years
+
+
+def _card_item_mentioned_in_text(
+    item: dict[str, Any],
+    text: str,
+    *,
+    other_labels: Optional[list[str]] = None,
+) -> bool:
+    """Return True if a visual card series item's label or value is mentioned in text."""
+    if not text:
+        return False
+    clean_sent = _clean_text(text)
+
+    val = item.get("value")
+    if val is not None and str(val).strip() != "":
+        val_str = str(val).strip()
+        if _number_present_in_text(val_str, text):
+            return True
+        try:
+            fval = float(val_str.rstrip("%"))
+            if fval >= 10000 and fval % 1000 == 0:
+                wan = fval / 10000.0
+                wan_str = str(int(wan)) if wan.is_integer() else f"{wan:g}"
+                if any(f"{v}万" in text for v in _number_variants(wan_str)):
+                    return True
+        except ValueError:
+            pass
+
+    raw_label = str(item.get("label") or "").strip()
+    clean_label = _clean_text(raw_label)
+    if len(clean_label) >= 2 and clean_label in clean_sent:
+        return True
+
+    other_clean = [_clean_text(ol) for ol in (other_labels or []) if ol]
+    tokens = [
+        t for t in re.split(r"[\s/｜|·—–\-()（）\[\]【】,:：、]+", raw_label)
+        if len(_clean_text(t)) >= 2
+    ]
+    for tok in tokens:
+        ct = _clean_text(tok)
+        if len(ct) >= 2 and ct in clean_sent and not any(ct in oc for oc in other_clean):
+            return True
+    m_mon = re.search(r"(\d{1,2}月(?:\d{1,2}日)?)", raw_label)
+    if m_mon:
+        mon_tok = m_mon.group(1)
+        if mon_tok in text and not any(mon_tok in (ol or "") for ol in (other_labels or [])):
+            return True
+    return False
+
+
+def _eval_visual_card_consistency(
+    script: VideoScript,
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+) -> list[str]:
+    """Check VisualDataCardSpec date consistency and highlight-vs-first-bound-sentence alignment."""
+    warnings: list[str] = []
+    first_bound_line: dict[str, ScriptLine] = {}
+    for ln in script.lines:
+        cid = (getattr(ln, "visual_card_id", None) or "").strip()
+        if cid and cid not in first_bound_line:
+            first_bound_line[cid] = ln
+
+    seen_cards: set[str] = set()
+    for brief, _tid, title, _t_lines in topics:
+        if brief is None or not getattr(brief, "visual_cards", None):
+            continue
+        for card in brief.visual_cards:
+            if card.card_id in seen_cards:
+                continue
+            seen_cards.add(card.card_id)
+
+            # (a) Date consistency between subtitle and source_attribution
+            sub_dates, sub_years = _extract_card_dates_and_years(card.subtitle or "")
+            src_dates, src_years = _extract_card_dates_and_years(card.source_attribution or "")
+            if sub_years and src_years and sub_years.isdisjoint(src_years):
+                same_md_diff_year = any(
+                    (sd[1], sd[2]) == (td[1], td[2]) and sd[0] != td[0]
+                    for sd in sub_dates
+                    for td in src_dates
+                )
+                source_predates_subtitle = max(src_years) < max(sub_years)
+                if source_predates_subtitle or same_md_diff_year:
+                    warnings.append(
+                        f"[{title[:14]}] 图卡日期口径冲突（card_id={card.card_id}）："
+                        f"subtitle「{card.subtitle}」与 source_attribution「{card.source_attribution}」年份矛盾，请核对发布日期"
+                    )
+
+            # (b) Highlight alignment warning for bar_chart / comparison_table
+            if card.card_type in ("bar_chart", "comparison_table") and card.series:
+                hl_items = [
+                    it for it in card.series
+                    if isinstance(it, dict) and str(it.get("style") or "").strip().lower() == "highlight"
+                ]
+                other_items = [
+                    it for it in card.series
+                    if isinstance(it, dict) and str(it.get("style") or "").strip().lower() != "highlight"
+                ]
+                bound_ln = first_bound_line.get(card.card_id)
+                if hl_items and other_items and bound_ln is not None:
+                    first_txt = f"{bound_ln.display_text or ''} {bound_ln.spoken_text or ''}".strip()
+                    other_labels = [str(it.get("label") or "") for it in other_items]
+                    hl_labels = [str(it.get("label") or "") for it in hl_items]
+
+                    hl_mentioned = any(
+                        _card_item_mentioned_in_text(it, first_txt, other_labels=other_labels)
+                        for it in hl_items
+                    )
+                    emphasized_others = [
+                        it for it in other_items
+                        if _card_item_mentioned_in_text(it, first_txt, other_labels=hl_labels)
+                    ]
+                    if not hl_mentioned and emphasized_others:
+                        hl_preview = "、".join(
+                            str(it.get("label") or it.get("value") or "") for it in hl_items[:2]
+                        )
+                        other_preview = "、".join(
+                            str(it.get("label") or it.get("value") or "") for it in emphasized_others[:2]
+                        )
+                        warnings.append(
+                            f"[{title[:14]}] 图卡高亮焦点与首句错位（card_id={card.card_id}，Line {bound_ln.line_id}）："
+                            f"高亮项「{hl_preview}」未在绑定首句出现，而首句强调了「{other_preview}」，请对齐 highlight 与首句口播"
+                        )
+    return warnings
+
+
 def evaluate_episode_script(
     script: VideoScript,
     briefs: list[InvestigationBrief],
@@ -2177,7 +2365,7 @@ def evaluate_episode_script(
         ai_cliche_hits += sum(topic_text.count(p) for p in _AI_EVAL_CLICHES)
         ai_cliche_hits += len(_HOLLOW_ELEVATION_RE.findall(topic_text))
         notable_total += topic_text.count("值得注意的是")
-        if _DIRECT_QUOTE_RE.search(topic_text):
+        if _has_real_spoken_quote(topic_text):
             topics_with_quote += 1
         if brief is not None:
             d_claims = [c for c in brief.claims if c.evidence_role in _DEPTH_AMMO_ROLES]
@@ -2270,6 +2458,31 @@ def evaluate_episode_script(
                 "建议拆分为 <=2 句且 <=70 字，避免配音波动与静态卡滞留"
             )
 
+    # Non-blocking visual card date consistency & highlight alignment checks
+    visual_card_warnings = _eval_visual_card_consistency(script, topics)
+    for vcw in visual_card_warnings:
+        if vcw not in all_issues:
+            all_issues.append(vcw)
+        if vcw not in top_issues and len(top_issues) < 8:
+            top_issues.append(vcw)
+
+    # Non-blocking Charter editorial depth reminder: >2 pure one-sided official press-release chapters
+    editorial_depth_warnings: list[str] = []
+    one_sided_titles: list[str] = []
+    for _brief, _tid, title, t_lines in topics:
+        topic_text = "，".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))
+        if _is_one_sided_press_release_chapter(topic_text):
+            one_sided_titles.append(title[:14])
+    if len(one_sided_titles) > 2:
+        ed_msg = (
+            f"全片纯单边官方通稿章节达 {len(one_sided_titles)} 条"
+            f"（超过宪法上限 2 条：{'、'.join(one_sided_titles[:4])}），"
+            "建议补充纵向/横向对照、真实人物原话或微观算账切口"
+        )
+        editorial_depth_warnings.append(ed_msg)
+        if ed_msg not in all_issues:
+            all_issues.append(ed_msg)
+
     return ScriptEvalReport(
         total_score=total_score,
         grade=grade,
@@ -2284,6 +2497,8 @@ def evaluate_episode_script(
         high_risk_pronunciations=high_risk_pronunciations,
         ai_slop_warnings=ai_slop_warnings,
         oversized_tts_group_warnings=oversized_tts_group_warnings,
+        visual_card_warnings=visual_card_warnings,
+        editorial_depth_warnings=editorial_depth_warnings,
         continuity_issues=continuity_issues,
         ai_cliche_hits=ai_cliche_hits,
         depth_ammo_coverage=depth_ammo_coverage,
@@ -2337,6 +2552,16 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         lines.extend(["", "### `tts_group` 长度提醒（仅告警）", ""])
         for gw in report.oversized_tts_group_warnings:
             lines.append(f"- {gw}")
+
+    if report.visual_card_warnings:
+        lines.extend(["", "### 数据图卡一致性提醒（日期/高亮对位）", ""])
+        for vcw in report.visual_card_warnings:
+            lines.append(f"- {vcw}")
+
+    if report.editorial_depth_warnings:
+        lines.extend(["", "### 编辑深度与反纯通稿提醒（对齐宪法）", ""])
+        for edw in report.editorial_depth_warnings:
+            lines.append(f"- {edw}")
 
     if report.top_issues:
         lines.extend(["", "### 优先修复项", ""])
