@@ -1532,7 +1532,7 @@ def _eval_broadcast_factuality(
                 t_issues.append(msg)
                 issues.append(msg)
 
-            # 5c. Non-blocking keyword & wording consistency check between spoken_text and display_text
+            # 5c. Keyword & wording consistency check between spoken_text and display_text
             sp_text = (getattr(ln, "spoken_text", "") or "").strip()
             if sp_text and disp:
                 for kw in ("一审", "二审", "未掌握", "配合警方取证", "补贴", "暂未", "拟中选", "不超过"):
@@ -1542,12 +1542,18 @@ def _eval_broadcast_factuality(
                         issues.append(msg)
                 from difflib import SequenceMatcher as _SM
 
-                _strip_num_re = re.compile(r"[\s，。；：、！？“”‘’\"'《》（）()%\d.a-zA-Z零一二三四五六七八九十两百千万亿点分之至到于]+")
+                _strip_num_re = re.compile(
+                    r"[\s，。；：、！？“”‘’\"'《》「」『』〈〉（）()—–\-·%\d.a-zA-Z零〇一二三四五六七八九十两百千万亿点分之至到于]+"
+                )
                 _d_core = _strip_num_re.sub("", disp)
                 _s_core = _strip_num_re.sub("", sp_text)
                 if len(_d_core) >= 6 and len(_s_core) >= 6:
                     _sim = _SM(None, _d_core, _s_core).ratio()
-                    if _sim < 0.88:
+                    if _sim < 0.78:
+                        msg = f"[{title[:14]}] 字幕与口播严重不一致（相似度{_sim:.2f}）：「{disp[:22]}」"
+                        t_issues.append(msg)
+                        issues.append(msg)
+                    elif _sim < 0.88:
                         msg = f"[{title[:14]}] 字幕与口播措辞偏差较大（相似度{_sim:.2f}）：「{disp[:22]}」"
                         t_issues.append(msg)
                         issues.append(msg)
@@ -2050,7 +2056,7 @@ def evaluate_episode_script(
 
     news_photo_warnings = _eval_news_photo_sources(script, stores, min_chars=300)
 
-    # Collect hard structural blocking issues (mid-line period, trailing dunhao, source mismatch, mixed group, missing quote, dead photo item)
+    # Collect hard structural blocking issues (mid-line period, trailing dunhao, source mismatch, mixed group, missing quote, dead photo item, severe voice/display mismatch)
     blocking_markers = (
         "字幕中置句号残留",
         "顿号行尾劈行",
@@ -2058,6 +2064,7 @@ def evaluate_episode_script(
         "同组混绑多信源",
         "直接引语未在对应原文命中",
         "news_photo绑定信源失联",
+        "字幕与口播严重不一致",
     )
     blocking_issues: list[str] = []
     for iss in dim_fact.issues + news_photo_warnings:
