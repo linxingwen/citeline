@@ -209,6 +209,7 @@ def build_commentary_cover_html(
     aspect_ratio: AspectRatio = "16:9",
     max_chars_per_line: int = DEFAULT_MAX_HEADLINE_CHARS_PER_LINE,
     emit_warnings: bool = True,
+    require_bg_image: bool = False,
 ) -> str:
     """Build deterministic HTML cover with a restrained matte editorial frame for 《引线观察》."""
     if aspect_ratio not in RATIO_DIMENSIONS:
@@ -224,6 +225,11 @@ def build_commentary_cover_html(
     if emit_warnings:
         for w in validation["warnings"]:
             logger.warning("[%s] %s", w["code"], w["message"])
+    if require_bg_image and validation["bg_status"] != "ok":
+        raise ValueError(
+            f"封面生成已阻断（require_bg_image=True）：bg_status={validation['bg_status']}，"
+            f"path={bg_image_path!r}"
+        )
 
     bg_uri = validation["bg_uri"]
     bg_status = validation["bg_status"]
@@ -467,13 +473,9 @@ def generate_commentary_covers(
     glow_rgb: str = "139, 108, 184",
     max_chars_per_line: int = DEFAULT_MAX_HEADLINE_CHARS_PER_LINE,
     use_playwright: bool = True,
+    require_bg_image: bool = False,
 ) -> tuple[Path, Path]:
     """Render both native 16:9 (1920x1080) and 4:3 (1440x1080) 《引线观察》 covers and write metadata."""
-    out_png_16x9.parent.mkdir(parents=True, exist_ok=True)
-    if out_png_4x3 is None:
-        out_png_4x3 = out_png_16x9.with_name(f"{out_png_16x9.stem}_4x3{out_png_16x9.suffix}")
-    out_png_4x3.parent.mkdir(parents=True, exist_ok=True)
-
     validation = validate_commentary_cover_inputs(
         primary_headline,
         secondary_headline,
@@ -482,6 +484,16 @@ def generate_commentary_covers(
     )
     for w in validation["warnings"]:
         logger.warning("[%s] %s", w["code"], w["message"])
+    if require_bg_image and validation["bg_status"] != "ok":
+        raise ValueError(
+            f"封面生成已阻断（require_bg_image=True）：bg_status={validation['bg_status']}，"
+            f"path={bg_image_path!r}"
+        )
+
+    out_png_16x9.parent.mkdir(parents=True, exist_ok=True)
+    if out_png_4x3 is None:
+        out_png_4x3 = out_png_16x9.with_name(f"{out_png_16x9.stem}_4x3{out_png_16x9.suffix}")
+    out_png_4x3.parent.mkdir(parents=True, exist_ok=True)
 
     meta_path = out_png_16x9.with_name(f"{out_png_16x9.stem}_meta.json")
     meta_payload = {

@@ -383,6 +383,34 @@ def _build_commentary_tags(
     return tags[: min(max_tags, 10)]
 
 
+_DESC_TRUNCATE_SUFFIX = "\n…（更多一手参考链接见置顶评论）\n"
+
+
+def _truncate_description_lines(desc_lines: list[str], *, max_chars: int = 1950) -> str:
+    """Truncate description strictly on whole-line boundaries so URLs are never split mid-line."""
+    full_text = "\n".join(desc_lines) + "\n"
+    if len(full_text) <= max_chars:
+        return full_text
+
+    budget = max(0, max_chars - len(_DESC_TRUNCATE_SUFFIX))
+    kept: list[str] = []
+    used = 0
+    for line in desc_lines:
+        # Account for joining newline between lines
+        add_len = len(line) + (1 if kept else 0)
+        if used + add_len > budget:
+            break
+        kept.append(line)
+        used += add_len
+
+    # Trim trailing blank lines before appending notice
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if not kept:
+        return _DESC_TRUNCATE_SUFFIX.lstrip("\n")
+    return "\n".join(kept) + _DESC_TRUNCATE_SUFFIX
+
+
 def build_commentary_publish_pack(
     episode_dir: Path,
     *,
@@ -448,9 +476,7 @@ def build_commentary_publish_pack(
             prefix = f"{ep_lbl}：" if ep_lbl else ""
             desc_lines.append(f"- {prefix}{rel['title']}{bvid_part}")
 
-    desc_text = "\n".join(desc_lines) + "\n"
-    if len(desc_text) > 1950:
-        desc_text = desc_text[:1945].rstrip() + "\n…\n"
+    desc_text = _truncate_description_lines(desc_lines, max_chars=1950)
 
     target_dir = out_dir or episode_dir
     target_dir.mkdir(parents=True, exist_ok=True)

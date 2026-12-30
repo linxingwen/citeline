@@ -20,6 +20,7 @@ dependencies = [
     "numpy>=1.26.0",
     "matplotlib>=3.8.0",
     "beautifulsoup4>=4.12.0",
+    "soundfile>=0.12.0",
 ]
 
 [project.optional-dependencies]
@@ -42,6 +43,12 @@ defuddle = [
 ]
 aligner = [
     "qwen-asr>=0.0.6",
+]
+whisper = [
+    "faster-whisper>=1.0.0",
+]
+finance = [
+    "akshare>=1.14.0",
 ]
 
 [project.scripts]

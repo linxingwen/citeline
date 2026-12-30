@@ -223,15 +223,16 @@ def test_commentary_constants_match_charter() -> None:
     assert COMMENTARY_CHAR_RANGE == (7500, 10500)
     assert COMMENTARY_HARD_CHAR_RANGE == (6500, 12500)
     assert COMMENTARY_TURN_RANGE == (16, 24)
-    assert 7500 / COMMENTARY_CHARS_PER_MIN == pytest.approx(18.0, abs=0.05)
-    assert 10500 / COMMENTARY_CHARS_PER_MIN == pytest.approx(25.2, abs=0.1)
+    assert COMMENTARY_CHARS_PER_MIN == pytest.approx(335.0, abs=1e-6)
+    assert 7500 / COMMENTARY_CHARS_PER_MIN == pytest.approx(22.4, abs=0.1)
+    assert 10500 / COMMENTARY_CHARS_PER_MIN == pytest.approx(31.3, abs=0.1)
 
 
 def test_commentary_in_range_is_clean() -> None:
     d = _duration(_commentary_script(20, 430))
     assert d["warnings"] == [] and d["notices"] == []
     assert 7500 <= d["total_chars"] <= 10500
-    assert 18.0 <= d["estimated_minutes"] <= 25.5
+    assert 18.0 <= d["estimated_minutes"] <= 31.3
     assert d["turn_count"] == 20
 
 

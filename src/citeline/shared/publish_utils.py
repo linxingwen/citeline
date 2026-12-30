@@ -201,7 +201,7 @@ def render_publish_ready_md(
             + "？欢迎评论区补充一线体感。\n"
             "注：本期全部数据与引文均对照公开一手报道核验，原文直达链接与章节时间轴已放在视频简介。"
         )
-        dur_min = max(1, round(duration_sec / 60.0)) if duration_sec and duration_sec > 0 else 5
+        dur_min = max(1, round(duration_sec / 60.0)) if duration_sec and duration_sec > 0 else 10
         dynamic_text = (
             f"本期《{show_name}》已更新！{dur_min} 分钟快速读完 {len(ch_names)} 条重点公共新闻：{highlights}等。"
             "纯干声读报、逐条附一手原文出处与章节跳转，通勤或午休刷完刚好，欢迎留言聊聊你最关心哪一条。"
