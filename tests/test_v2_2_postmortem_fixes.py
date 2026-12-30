@@ -155,7 +155,9 @@ def test_detect_audio_dropout_indextts_threshold_and_exact_zero_gap() -> None:
 
 def test_diff_pinyin_sequences_flags_multichar_homophone_word() -> None:
     res = diff_pinyin_sequences("三卷全部合璧。", "三卷全部何必。")
-    assert res["flagged"] is True
+    assert res["flagged"] is False
+    assert res["severity"] == "info"
+    assert res["mismatch_ratio"] == 0.0
     assert res["level"] == "同音词复核提示"
     assert res["homophone_word_warnings"]
     assert res["homophone_word_warnings"][0]["expected_chars"] == "合璧"

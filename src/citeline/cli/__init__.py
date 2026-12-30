@@ -208,6 +208,18 @@ def main(argv: list[str] | None = None) -> int:
     p_rerender.add_argument("--out-mp4", type=Path, default=None, help="Optional output MP4 path (defaults to existing *.mp4 or <topic_id>.mp4)")
     p_rerender.add_argument("--fps", type=int, default=30, help="Output video FPS (default: 30)")
 
+    p_xfc = sub.add_parser("export-fcpxml", help="Export DaVinci Resolve 18.6 FCPXML 1.9 + pixel-identical subtitles + UTF-8 SRT for a 《引线简报》 episode")
+    p_xfc.add_argument("--episode-dir", type=Path, required=True, help="Episode directory or video output directory containing manifest.json")
+    p_xfc.add_argument("--out-dir", type=Path, default=None, help="Optional output directory for .fcpxml and Resolve assets")
+    p_xfc.add_argument("--manifest", type=Path, default=None, help="Optional explicit manifest.json path")
+    p_xfc.add_argument("--audio", type=Path, default=None, help="Optional explicit VO WAV path")
+    p_xfc.add_argument("--fps", type=int, default=30, help="Timeline FPS (default: 30)")
+    p_xfc.add_argument("--fcpxml-name", default=None, help="Optional output .fcpxml filename")
+    p_xfc.add_argument("--srt-name", default=None, help="Optional output .srt filename")
+    p_xfc.add_argument("--no-progress-bar", action="store_true", help="Omit smooth V4_PROGRESS overlay track")
+    p_xfc.add_argument("--no-broadcast-subtitles", action="store_true", help="Omit pixel-identical V3_SUBTITLES PNG track")
+    p_xfc.add_argument("--no-cache", action="store_true", help="Disable cached derived media reuse")
+
     p_er = sub.add_parser(
         "eval-recall",
         help="Audit Reference-Info (参考信息) story recall against local archive, shortlist & dead sources",
@@ -248,11 +260,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_mem = sub.add_parser(
         "memory",
-        help="Bi-temporal cross-episode memory & prediction ledger: ingest, recall, ledger, resolve, set-bvid, stats",
+        help="Bi-temporal cross-episode memory & prediction ledger: ingest, recall, ledger, resolve, set-bvid, set-status, stats",
     )
     p_mem.add_argument(
         "memory_action",
-        choices=("ingest", "recall", "ledger", "resolve", "set-bvid", "stats"),
+        choices=("ingest", "recall", "ledger", "resolve", "set-bvid", "set-status", "stats"),
         help="Memory system action",
     )
     p_mem.add_argument("--db", type=Path, default=None, help="Path to SQLite memory DB (default: data/memory/channel_memory.db)")
@@ -264,18 +276,18 @@ def main(argv: list[str] | None = None) -> int:
     p_mem.add_argument("--query", default="", help="New topic or news text to recall related prior episodes")
     p_mem.add_argument("--top-k", type=int, default=3, help="Max related episodes to recall (default: 3)")
     p_mem.add_argument("--out", type=Path, default=None, help="Optional Markdown output path (for recall / ledger)")
-    p_mem.add_argument("--status", choices=("open", "verified", "falsified", "superseded", "all"), default="open", help="Claim status filter or target status")
+    p_mem.add_argument("--status", choices=("open", "verified", "falsified", "superseded", "all", "published", "abandoned", "draft", "planned"), default="open", help="Claim/episode status filter or target status")
     p_mem.add_argument("--claim-id", type=int, default=None, help="Claim ID to resolve")
     p_mem.add_argument("--by-episode", default="", help="Episode ID that verified/falsified a prior claim")
     p_mem.add_argument("--note", default="", help="Resolution note (for resolve)")
 
     p_comm = sub.add_parser(
         "commentary",
-        help="Long-form commentary (《引线观察》) tools: approve, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render, export-otio, export-fcpxml, import-otio",
+        help="Long-form commentary (《引线观察》) tools: approve, script-eval, audio, cover, resolve-urls, retro, publish-pack, fix-subtitles, visual-gate, render, export-otio, export-fcpxml, import-otio",
     )
     p_comm.add_argument(
         "commentary_action",
-        choices=("approve", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets", "export-otio", "export-fcpxml", "import-otio"),
+        choices=("approve", "script-eval", "audio", "cover", "resolve-urls", "retro", "publish-pack", "fix-subtitles", "visual-gate", "render", "handoff", "build-assets", "export-otio", "export-fcpxml", "import-otio"),
         help="Commentary pipeline action",
     )
     p_comm.add_argument("--handoff-stage", choices=("script", "video"), default="script", help="Handoff sheet stage (for handoff)")
@@ -335,6 +347,10 @@ def main(argv: list[str] | None = None) -> int:
     p_comm.add_argument("--per-sentence-audio", action="store_true", help="Emit per-sentence A1 clips when individual WAVs exist (for export-otio)")
     p_comm.add_argument("--presets", type=Path, default=None, help="Optional custom resolve_motion_presets.yaml path (for export-fcpxml)")
     p_comm.add_argument("--fcpxml-name", default=None, help="Optional output .fcpxml filename (for export-fcpxml)")
+    p_comm.add_argument("--pass-threshold", type=float, default=None, help="Pass score threshold for commentary script-eval (default: 75.0)")
+    p_comm.add_argument("--max-monologue-chars", type=int, default=None, help="Soft monologue length cap for commentary script-eval")
+    p_comm.add_argument("--skip-script-eval", action="store_true", help="Skip pre-TTS script-eval check during commentary audio")
+    p_comm.add_argument("--strict-script-eval", action="store_true", help="Fail commentary audio when pre-TTS script-eval does not pass")
 
     args = parser.parse_args(argv)
     env_file = getattr(args, "env_file", Path(".env"))
