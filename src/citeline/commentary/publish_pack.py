@@ -7,6 +7,7 @@ reference URLs from `verified_facts.json`, outputting `bilibili_description.txt`
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,62 @@ from citeline.shared.publish_utils import (
     extract_main_title_stem as _extract_commentary_main_stem,
     render_publish_ready_md,
 )
+
+_COMMENTARY_EXTRA_TAG_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "消费",
+        "专项",
+        "行动",
+        "方案",
+        "提振",
+        "促进",
+        "加强",
+        "推进",
+        "相关",
+        "重点",
+        "措施",
+        "意见",
+        "规划",
+        "实施",
+        "落地",
+        "建设",
+        "发展",
+        "提升",
+        "优化",
+        "改革",
+        "政策",
+        "行业",
+        "市场",
+        "政府",
+        "国家",
+        "领域",
+        "核心",
+        "关键",
+        "部分",
+        "全部",
+    }
+)
+
+_ALL_COMMENTARY_TAG_STOPWORDS: frozenset[str] = _TAG_STOPWORDS | _COMMENTARY_EXTRA_TAG_STOPWORDS
+
+_CHAPTER_NUM_PREFIX_RE = re.compile(
+    r"^(?:第[一二三四五六七八九十百\d]+[章节部分期]\s*[·、.．:：\-]?\s*|"
+    r"[一二三四五六七八九十]{1,3}\s*[·、.．:：\-]\s*|"
+    r"\d{1,2}\s*(?:[·、.．:：\-]\s*|\s+))"
+)
+
+
+def _strip_chapter_number(label: str) -> str:
+    """Strip mechanical chapter numbers (e.g. ``01 ``, ``02、``, ``一·``) for conversational copy."""
+    s = (label or "").strip()
+    cleaned = _CHAPTER_NUM_PREFIX_RE.sub("", s).strip()
+    return cleaned or s
+
+
+def _clean_reference_title(raw: str) -> str:
+    """Clean source/article reference title without mid-title ellipsis truncation."""
+    cleaned = clean_article_title(clean_source_name(raw), max_len=240)
+    return cleaned.rstrip("…").strip()
 
 
 def _fmt_ts(sec: float) -> str:
@@ -134,10 +191,9 @@ _DOUBLE_PUNCT_TOKENS: tuple[str, ...] = ("？：", "：：", "？！", "！？",
 
 
 def _sanitize_title_text(text: str) -> str:
-    """Normalize whitespace and collapse malformed double punctuation without altering core meaning."""
-    import re
-
+    """Normalize whitespace, drop leading brand brackets, and collapse double punctuation."""
     s = re.sub(r"\s+", " ", (text or "").strip())
+    s = re.sub(r"^【\s*(?:引线观察|引线简报)[^】]*】\s*", "", s).strip()
     s = re.sub(r"^《[^》]+》\s*", "", s).strip()
     s = re.sub(r"[？?]\s*[：:]", "：", s)
     s = re.sub(r"[：:]\s*[：:]", "：", s)
@@ -228,11 +284,11 @@ def _build_commentary_title_options(
         else:
             cand1 = _fit_stem_with_suffix(stem, f"深度复盘{tail}")
 
-    # Option 2: Mechanism & cost/incentive breakdown (declarative, domain-neutral, no clickbait)
+    # Option 2: Mechanism & cost/incentive breakdown (declarative, natural, domain-neutral, no clickbait)
     cand2 = ""
     for tpl in (
-        f"{stem}：利益链条与制度边界全复盘{tail}",
-        f"{stem}：利益链与制度边界{tail}",
+        f"{stem}：利益链条与成本账本拆解{tail}",
+        f"{stem}：成本与制度边界拆解{tail}",
         f"{stem}：机制与账本拆解{tail}",
     ):
         if len(tpl) <= 45:
@@ -244,7 +300,7 @@ def _build_commentary_title_options(
     # Option 3: Ethical information-gap question (concrete anchor + causal bottleneck, no hardcoded "监管漏洞")
     cand3 = ""
     for tpl in (
-        f"{stem}，关键卡点究竟出在哪一环？{tail}",
+        f"{stem}，到底卡在了哪一环？{tail}",
         f"{stem}，症结究竟卡在哪？{tail}",
         f"{stem}，卡点出在哪？{tail}",
     ):
@@ -272,19 +328,20 @@ def _build_commentary_tags(
     facts_bundle: dict[str, Any],
     max_tags: int = 10,
 ) -> list[str]:
-    """Extract 8-10 clean 2-6 char search tags from topic & verified_facts (delegates to `shared.publish_utils`)."""
+    """Extract 8-10 clean 2-6 char search tags, filtering generic stopwords from jieba extraction."""
     fact_texts = [
         f"{f.get('source', '')} {f.get('claim', '')} {f.get('text', '')} {f.get('summary', '')}"
         for f in (facts_bundle.get("facts") or [])
         if isinstance(f, dict)
     ]
     corpus = f"{topic} " + " ".join(fact_texts)
-    return extract_clean_tags(
+    fallback_tags = ("公共治理", "制度分析", "财经观察", "时事评论", "深度解析")
+    raw_tags = extract_clean_tags(
         show_name=show_name,
         corpus=corpus,
         domain_keywords=_COMMENTARY_DOMAIN_TAGS,
         default_seeds=("深度评述", "社会观察", "社科"),
-        fallback_tags=("公共治理", "制度分析", "财经观察", "时事评论", "深度解析"),
+        fallback_tags=fallback_tags,
         jieba_text=topic + " " + " ".join(fact_texts[:12]),
         use_jieba=True,
         min_len=2,
@@ -293,6 +350,37 @@ def _build_commentary_tags(
         strip_ascii_digits=True,
         filter_particles=True,
     )
+    tags = [t for t in raw_tags if t not in _ALL_COMMENTARY_TAG_STOPWORDS]
+
+    if len(tags) < max_tags:
+        jieba_text = topic + " " + " ".join(fact_texts[:12])
+        try:
+            import jieba.posseg as pseg
+
+            strip_re = re.compile(r"[\s#【】《》“”\"'：:，,。！？?!0-9A-Za-z._-]+")
+            for word, flag in pseg.cut(jieba_text):
+                if flag not in ("ns", "nt", "nz", "n", "vn"):
+                    continue
+                s = strip_re.sub("", (word or "").strip())
+                if not (2 <= len(s) <= 5):
+                    continue
+                if s in _ALL_COMMENTARY_TAG_STOPWORDS:
+                    continue
+                if s[-1] in _TRAILING_PARTICLES or s[0] in _TRAILING_PARTICLES:
+                    continue
+                if s not in tags:
+                    tags.append(s)
+                if len(tags) >= max_tags:
+                    break
+        except Exception:
+            pass
+
+    for fb in fallback_tags:
+        if len(tags) >= min(8, max_tags):
+            break
+        if fb not in tags and fb not in _ALL_COMMENTARY_TAG_STOPWORDS:
+            tags.append(fb)
+    return tags[: min(max_tags, 10)]
 
 
 def build_commentary_publish_pack(
@@ -332,7 +420,7 @@ def build_commentary_publish_pack(
     for f in facts_bundle.get("facts") or []:
         url = (f.get("url") or "").strip()
         raw_src = (f.get("source") or f.get("id") or "公开信源").strip()
-        src = clean_article_title(clean_source_name(raw_src)) or raw_src
+        src = _clean_reference_title(raw_src) or raw_src
         if url and url not in seen_urls:
             seen_urls.add(url)
             references.append({"source": src, "url": url})
@@ -385,7 +473,21 @@ def build_commentary_publish_pack(
 
     mp4_cands = sorted(episode_dir.glob("*1080p*.mp4")) or sorted(episode_dir.glob("*.mp4"))
     cov16 = episode_dir / "cover_16x9.png"
-    cov43 = episode_dir / "cover_16x9_4x3.png"
+    cov43 = next(
+        (
+            cand
+            for cand in (
+                episode_dir / "cover_16x9_4x3.png",
+                episode_dir / "cover_4x3.png",
+            )
+            if cand.is_file()
+        ),
+        None,
+    )
+    clean_chapters_for_copy = [
+        {**ch, "label": _strip_chapter_number(str(ch.get("label") or ch.get("title") or ""))}
+        for ch in chapters
+    ]
     ready_md = render_publish_ready_md(
         show_type="guancha",
         show_name=show_name,
@@ -394,10 +496,10 @@ def build_commentary_publish_pack(
         recommended_zone=recommended_zone,
         recommended_tags=recommended_tags,
         description_text=desc_text,
-        chapters=chapters,
+        chapters=clean_chapters_for_copy,
         mp4_path=str(mp4_cands[0]) if mp4_cands else "",
         cover_path=str(cov16) if cov16.is_file() else "",
-        cover_4x3_path=str(cov43) if cov43.is_file() else "",
+        cover_4x3_path=str(cov43) if cov43 is not None else "",
         episode_num=episode_num,
     )
     ready_path.write_text(ready_md, encoding="utf-8")

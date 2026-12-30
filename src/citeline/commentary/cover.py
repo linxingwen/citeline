@@ -13,8 +13,10 @@ Directly mirrors 《引线简报》's purple marker-brush shell (`citeline.produ
 from __future__ import annotations
 
 import html
+import json
+import logging
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from citeline.produce.cover import (
     RATIO_DIMENSIONS,
@@ -23,6 +25,91 @@ from citeline.produce.cover import (
 )
 
 AspectRatio = Literal["16:9", "4:3"]
+DEFAULT_MAX_HEADLINE_CHARS_PER_LINE = 10
+
+logger = logging.getLogger(__name__)
+
+
+def validate_commentary_cover_inputs(
+    primary_headline: str,
+    secondary_headline: str = "",
+    *,
+    bg_image_path: Optional[Path] = None,
+    max_chars_per_line: int = DEFAULT_MAX_HEADLINE_CHARS_PER_LINE,
+) -> dict[str, Any]:
+    """Validate cover background image and per-line headline length, returning structured warnings."""
+    hl1 = (primary_headline or "").strip()
+    hl2 = (secondary_headline or "").strip()
+    warnings: list[dict[str, Any]] = []
+
+    bg_uri = ""
+    if bg_image_path is None or not str(bg_image_path).strip():
+        bg_status = "missing"
+        warnings.append(
+            {
+                "code": "missing_bg_image",
+                "severity": "warning",
+                "field": "bg_image_path",
+                "message": "未提供主题底图路径（bg_image_path 为空），禁止纯紫黑空框静默放行，请补充主题底图。",
+            }
+        )
+    else:
+        bg_p = Path(bg_image_path)
+        if not bg_p.is_file():
+            bg_status = "invalid"
+            warnings.append(
+                {
+                    "code": "invalid_bg_image",
+                    "severity": "warning",
+                    "field": "bg_image_path",
+                    "path": str(bg_p),
+                    "message": f"主题底图路径无效或文件不存在：{bg_p}",
+                }
+            )
+        else:
+            bg_uri = _encode_image_data_uri(bg_p)
+            if not bg_uri:
+                bg_status = "invalid"
+                warnings.append(
+                    {
+                        "code": "invalid_bg_image",
+                        "severity": "warning",
+                        "field": "bg_image_path",
+                        "path": str(bg_p),
+                        "message": f"主题底图无法读取或编码为 data URI：{bg_p}",
+                    }
+                )
+            else:
+                bg_status = "ok"
+
+    for line_no, field, text in (
+        (1, "primary_headline", hl1),
+        (2, "secondary_headline", hl2),
+    ):
+        if text and len(text) > max_chars_per_line:
+            warnings.append(
+                {
+                    "code": "headline_line_too_long",
+                    "severity": "warning",
+                    "field": field,
+                    "line": line_no,
+                    "chars": len(text),
+                    "limit": max_chars_per_line,
+                    "text": text,
+                    "message": (
+                        f"封面主字第 {line_no} 行超长（{len(text)} 字 > {max_chars_per_line} 字上限）："
+                        f"「{text}」，请精简以保障 16:9/4:3 双安全区清晰可读、不复读标题。"
+                    ),
+                }
+            )
+
+    return {
+        "bg_status": bg_status,
+        "bg_uri": bg_uri,
+        "headline_lengths": {"primary": len(hl1), "secondary": len(hl2)},
+        "max_chars_per_line": max_chars_per_line,
+        "warnings": warnings,
+    }
 
 
 def build_banana_bg_prompt(
@@ -118,15 +205,29 @@ def build_commentary_cover_html(
     host_sticker_path: Optional[Path] = None,
     cohost_sticker_path: Optional[Path] = None,
     badge_text: str = "引线观察",
-    glow_rgb: str = "168, 85, 247",
+    glow_rgb: str = "139, 108, 184",
     aspect_ratio: AspectRatio = "16:9",
+    max_chars_per_line: int = DEFAULT_MAX_HEADLINE_CHARS_PER_LINE,
+    emit_warnings: bool = True,
 ) -> str:
-    """Build deterministic HTML cover matching the 《引线简报》 purple-frame shell adapted for 《引线观察》."""
+    """Build deterministic HTML cover with a restrained matte editorial frame for 《引线观察》."""
     if aspect_ratio not in RATIO_DIMENSIONS:
         raise ValueError(f"Unsupported aspect_ratio: {aspect_ratio!r} (expected '16:9' or '4:3')")
 
     width, height = RATIO_DIMENSIONS[aspect_ratio]
-    bg_uri = _encode_image_data_uri(bg_image_path)
+    validation = validate_commentary_cover_inputs(
+        primary_headline,
+        secondary_headline,
+        bg_image_path=bg_image_path,
+        max_chars_per_line=max_chars_per_line,
+    )
+    if emit_warnings:
+        for w in validation["warnings"]:
+            logger.warning("[%s] %s", w["code"], w["message"])
+
+    bg_uri = validation["bg_uri"]
+    bg_status = validation["bg_status"]
+    warning_codes = ",".join(w["code"] for w in validation["warnings"])
     duo_uri = _encode_image_data_uri(duo_sticker_path)
     host_uri = "" if duo_uri else _encode_image_data_uri(host_sticker_path)
     cohost_uri = "" if duo_uri else _encode_image_data_uri(cohost_sticker_path)
@@ -134,7 +235,7 @@ def build_commentary_cover_html(
     bg_css = (
         f"background-image: url('{bg_uri}');"
         if bg_uri
-        else "background: linear-gradient(135deg, #1b1838 0%, #2a244e 48%, #3c3466 78%, #151226 100%);"
+        else "background: linear-gradient(135deg, #161826 0%, #222338 52%, #2c2842 82%, #12131e 100%);"
     )
     hl1 = primary_headline.strip()
     hl2 = secondary_headline.strip()
@@ -171,34 +272,27 @@ def build_commentary_cover_html(
   <svg class="overlay-svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <linearGradient id="purple-main" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="#a855f7"/>
-        <stop offset="50%" stop-color="#8b5cf6"/>
-        <stop offset="100%" stop-color="#7c3aed"/>
+        <stop offset="0%" stop-color="#8b72b5"/>
+        <stop offset="50%" stop-color="#6d5494"/>
+        <stop offset="100%" stop-color="#4e3b70"/>
       </linearGradient>
       <linearGradient id="gold-grad" x1="0%" y1="0%" x2="0%" y2="100%">
         <stop offset="0%" stop-color="#fff066"/>
         <stop offset="52%" stop-color="#ffd018"/>
         <stop offset="100%" stop-color="#f59e0b"/>
       </linearGradient>
-      <filter id="frame-glow" x="-6%" y="-6%" width="112%" height="112%">
-        <feGaussianBlur stdDeviation="7" result="blur"/>
-        <feMerge>
-          <feMergeNode in="blur"/>
-          <feMergeNode in="SourceGraphic"/>
-        </feMerge>
-      </filter>
       <filter id="text-shadow" x="-10%" y="-20%" width="120%" height="150%">
         <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#000000" flood-opacity="0.72"/>
       </filter>
     </defs>
 
-    <path d="{p1}" fill="none" stroke="rgba({glow_rgb}, 0.34)" stroke-width="24"
-          stroke-linejoin="round" stroke-linecap="round" filter="url(#frame-glow)"/>
-    <path d="{p1}" fill="none" stroke="url(#purple-main)" stroke-width="14"
+    <path d="{p1}" fill="none" stroke="rgba({glow_rgb}, 0.14)" stroke-width="15"
           stroke-linejoin="round" stroke-linecap="round"/>
-    <path d="{p2}" fill="none" stroke="#a855f7" stroke-width="6.5" stroke-opacity="0.85"
+    <path d="{p1}" fill="none" stroke="url(#purple-main)" stroke-width="10"
           stroke-linejoin="round" stroke-linecap="round"/>
-    <path d="{p3}" fill="none" stroke="#c4b5fd" stroke-width="2.5" stroke-opacity="0.58"
+    <path d="{p2}" fill="none" stroke="#6d5494" stroke-width="4" stroke-opacity="0.72"
+          stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="{p3}" fill="none" stroke="#d4cbe6" stroke-width="1.5" stroke-opacity="0.34"
           stroke-dasharray="320 28 190 22 460 24" stroke-linejoin="round" stroke-linecap="round"/>
 
     <text x="{tx}" y="{ty1}" font-size="{hl1_size}" font-weight="900" letter-spacing="2"
@@ -272,7 +366,7 @@ def build_commentary_cover_html(
     display: inline-block;
   }}
   .issue-pill-accent {{
-    background: linear-gradient(135deg, #a855f7 0%, #7c3aed 100%);
+    background: linear-gradient(135deg, #785da6 0%, #57407f 100%);
     padding: 0 11px 12px 0;
     border-radius: 16px;
     clip-path: polygon(0 0, 100% 0, 100% 74%, 94.5% 100%, 0 100%);
@@ -339,7 +433,7 @@ def build_commentary_cover_html(
   }}
 </style>
 </head>
-<body>
+<body data-bg-status="{html.escape(bg_status)}" data-warning-codes="{html.escape(warning_codes)}">
   <div class="inner-stage">
     <div class="bg-photo"></div>
     <div class="bg-vignette"></div>
@@ -370,14 +464,38 @@ def generate_commentary_covers(
     host_sticker_path: Optional[Path] = None,
     cohost_sticker_path: Optional[Path] = None,
     badge_text: str = "引线观察",
-    glow_rgb: str = "168, 85, 247",
+    glow_rgb: str = "139, 108, 184",
+    max_chars_per_line: int = DEFAULT_MAX_HEADLINE_CHARS_PER_LINE,
     use_playwright: bool = True,
 ) -> tuple[Path, Path]:
-    """Render both native 16:9 (1920x1080) and 4:3 (1440x1080) 《引线观察》 covers."""
+    """Render both native 16:9 (1920x1080) and 4:3 (1440x1080) 《引线观察》 covers and write metadata."""
     out_png_16x9.parent.mkdir(parents=True, exist_ok=True)
     if out_png_4x3 is None:
         out_png_4x3 = out_png_16x9.with_name(f"{out_png_16x9.stem}_4x3{out_png_16x9.suffix}")
     out_png_4x3.parent.mkdir(parents=True, exist_ok=True)
+
+    validation = validate_commentary_cover_inputs(
+        primary_headline,
+        secondary_headline,
+        bg_image_path=bg_image_path,
+        max_chars_per_line=max_chars_per_line,
+    )
+    for w in validation["warnings"]:
+        logger.warning("[%s] %s", w["code"], w["message"])
+
+    meta_path = out_png_16x9.with_name(f"{out_png_16x9.stem}_meta.json")
+    meta_payload = {
+        "ok": len(validation["warnings"]) == 0,
+        "bg_status": validation["bg_status"],
+        "bg_image_path": str(bg_image_path) if bg_image_path is not None else "",
+        "headline_lengths": validation["headline_lengths"],
+        "max_chars_per_line": max_chars_per_line,
+        "warnings": validation["warnings"],
+        "cover_16x9": str(out_png_16x9),
+        "cover_4x3": str(out_png_4x3),
+        "ratios": ["16:9", "4:3"],
+    }
+    meta_path.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     html_16x9 = build_commentary_cover_html(
         primary_headline,
@@ -389,6 +507,8 @@ def generate_commentary_covers(
         badge_text=badge_text,
         glow_rgb=glow_rgb,
         aspect_ratio="16:9",
+        max_chars_per_line=max_chars_per_line,
+        emit_warnings=False,
     )
     html_4x3 = build_commentary_cover_html(
         primary_headline,
@@ -400,6 +520,8 @@ def generate_commentary_covers(
         badge_text=badge_text,
         glow_rgb=glow_rgb,
         aspect_ratio="4:3",
+        max_chars_per_line=max_chars_per_line,
+        emit_warnings=False,
     )
     if not use_playwright:
         out_png_16x9.write_bytes(b"\x89PNG\r\n\x1a\n" + f"16:9:{primary_headline}".encode("utf-8")[:24])
