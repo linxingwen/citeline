@@ -5,6 +5,7 @@ Gate 1 research and `related_episodes` payloads for `publish_pack.py`.
 """
 from __future__ import annotations
 
+from collections import Counter
 import re
 from typing import Any
 
@@ -14,6 +15,89 @@ from .ingest import extract_entities
 from .store import ChannelMemoryStore
 
 _TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9]{2,}")
+
+_OPENING_ALTERNATIVES: list[tuple[str, str]] = [
+    ("webpage_evidence", "原件直击（webpage_evidence）"),
+    ("motion_clip:MicroBillLedger", "微观账单（MicroBillLedger）"),
+    ("html_svg", "反常识大数字 / 定制图（html_svg）"),
+    ("real_photo", "实景切入（real_photo）"),
+]
+
+
+def build_visual_cooling_advice(recent_profiles: list[dict[str, Any]]) -> list[str]:
+    """Generate cross-episode opening/template cooling suggestions from recent visual profiles."""
+    if not recent_profiles:
+        return []
+    window_2 = [
+        str((item.get("visual_profile") or {}).get("opening_style") or "").strip()
+        for item in recent_profiles[:2]
+    ]
+    window_2 = [s for s in window_2 if s]
+    window_3 = [
+        str((item.get("visual_profile") or {}).get("opening_style") or "").strip()
+        for item in recent_profiles[:3]
+    ]
+    window_3 = [s for s in window_3 if s]
+
+    counts_2 = Counter(window_2)
+    counts_3 = Counter(window_3)
+    repeated = [style for style, cnt in counts_2.items() if cnt >= 2]
+    if not repeated:
+        repeated = [style for style, cnt in counts_3.items() if cnt >= 2]
+
+    used_set = set(window_3)
+    alternatives = [label for key, label in _OPENING_ALTERNATIVES if key not in used_set]
+    if not alternatives:
+        alternatives = [label for _, label in _OPENING_ALTERNATIVES]
+    alt_str = " / ".join(alternatives[:3])
+
+    advice: list[str] = []
+    if repeated:
+        for style in repeated:
+            advice.append(
+                f"⚠️ **冷却建议**：开场形态 `{style}` 在近 1–2 期（或近 3 期）已重复使用，"
+                f"本期建议主动冷却并切换为：{alt_str}。"
+            )
+    elif window_2:
+        advice.append(
+            f"上一期开场形态为 `{window_2[0]}`，本期可优先轮换至：{alt_str}。"
+        )
+    return advice
+
+
+def render_visual_profile_section(recent_profiles: list[dict[str, Any]]) -> str:
+    """Render the Markdown block for recent visual profiles and cooling recommendations."""
+    lines = ["## 近 3 期视觉画像与本期冷却建议", ""]
+    if not recent_profiles:
+        lines.append("暂无已记录的近 3 期视觉画像（入库含 `cards_spec.yaml` 或 `storyboard.json` 的剧集后自动填充）。")
+        lines.append("")
+        return "\n".join(lines)
+
+    for item in recent_profiles[:3]:
+        ep_num = item.get("episode_num")
+        ep_id = str(item.get("episode_id") or "")
+        title = str(item.get("title") or ep_id)
+        label = f"第{ep_num}期" if ep_num is not None else ep_id
+        vp = item.get("visual_profile") or {}
+        opening = str(vp.get("opening_style") or "-")
+        hero = str(vp.get("hero_motif") or "-")
+        remotion_mix = vp.get("remotion_mix") or {}
+        card_type_mix = vp.get("card_type_mix") or {}
+        svg_cnt = int(vp.get("custom_svg_count") or 0)
+        media_cnt = int(vp.get("real_media_count") or 0)
+
+        remotion_str = ", ".join(f"{k}:{v}" for k, v in remotion_mix.items()) if remotion_mix else "无"
+        type_str = ", ".join(f"{k}:{v}" for k, v in card_type_mix.items()) if card_type_mix else "无"
+        lines.append(
+            f"- **{label}**《{title}》｜开场：`{opening}` ｜ Hero Motif：`{hero}` ｜ "
+            f"积木分布：{remotion_str} ｜ 卡片类型：{type_str} ｜ 原创图数：`{svg_cnt}` ｜ 实景媒体数：`{media_cnt}`"
+        )
+
+    lines.append("")
+    for tip in build_visual_cooling_advice(recent_profiles):
+        lines.append(f"- {tip}")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _query_terms(query: str) -> list[str]:
@@ -31,6 +115,7 @@ def recall_related_memory(
     exclude_episode_id: str = "",
     exclude_parent_key: str = "",
     include_abandoned: bool = False,
+    show_type: str = "guancha",
     top_k: int = 3,
     min_score: float = 0.14,
 ) -> list[dict[str, Any]]:
@@ -38,6 +123,9 @@ def recall_related_memory(
     q_clean = (query or "").strip()
     if not q_clean:
         return []
+
+    recent_visual_profiles = store.get_recent_visual_profiles(show_type=show_type, limit=3)
+    visual_cooling_advice = build_visual_cooling_advice(recent_visual_profiles)
 
     q_entities = {name for name, _, _ in extract_entities(q_clean, title=q_clean, max_entities=12)}
     q_bigrams = _salient_bigrams(q_clean)
@@ -131,6 +219,8 @@ def recall_related_memory(
                     f"可在口播中克制带一句（≤15字）：例如“我们在{ep_label}算过这笔账/提示过这个风险”，"
                     f"并将往期链接放入简介底部【相关往期回顾】。"
                 ),
+                "recent_visual_profiles": recent_visual_profiles,
+                "visual_cooling_advice": visual_cooling_advice,
             }
         )
 
@@ -138,8 +228,24 @@ def recall_related_memory(
     return ranked[: max(1, int(top_k))]
 
 
-def render_callback_brief(query: str, matches: list[dict[str, Any]]) -> str:
+def render_callback_brief(
+    query: str,
+    matches: list[dict[str, Any]],
+    *,
+    store: ChannelMemoryStore | None = None,
+    recent_visual_profiles: list[dict[str, Any]] | None = None,
+    show_type: str = "guancha",
+) -> str:
     """Render a concise Markdown callback brief for Gate 1 research & drafting."""
+    resolved_profiles = recent_visual_profiles
+    if resolved_profiles is None:
+        if store is not None:
+            resolved_profiles = store.get_recent_visual_profiles(show_type=show_type, limit=3)
+        elif matches and isinstance(matches[0].get("recent_visual_profiles"), list):
+            resolved_profiles = matches[0]["recent_visual_profiles"]
+        else:
+            resolved_profiles = []
+
     lines = [
         "# 跨期回溯底账卡（Channel Memory Callback Brief）",
         "",
@@ -149,7 +255,10 @@ def render_callback_brief(query: str, matches: list[dict[str, Any]]) -> str:
     ]
     if not matches:
         lines.append("未命中高相关往期记录，本期为全新独立议题。")
-        return "\n".join(lines) + "\n"
+        lines.append("")
+        if resolved_profiles:
+            lines.append(render_visual_profile_section(resolved_profiles))
+        return "\n".join(lines).rstrip() + "\n"
 
     for idx, m in enumerate(matches, start=1):
         bvid_str = f" ｜ `{m['bvid']}`" if m.get("bvid") else ""
@@ -170,6 +279,8 @@ def render_callback_brief(query: str, matches: list[dict[str, Any]]) -> str:
                 lines.append(f"  - {per}{mt['metric_key']} -> **{mt['raw_value']}**{tag}")
         lines.append(f"- **克制口播建议**：{m['callback_hint']}")
         lines.append("")
+    if resolved_profiles:
+        lines.append(render_visual_profile_section(resolved_profiles))
     return "\n".join(lines)
 
 

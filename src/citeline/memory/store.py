@@ -112,6 +112,7 @@ class ChannelMemoryStore:
                     duration_sec REAL NOT NULL DEFAULT 0.0,
                     summary TEXT NOT NULL DEFAULT '',
                     chapters_json TEXT NOT NULL DEFAULT '[]',
+                    visual_profile_json TEXT NOT NULL DEFAULT '{}',
                     source_dir TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -221,6 +222,8 @@ class ChannelMemoryStore:
             conn.execute("ALTER TABLE episodes ADD COLUMN parent_episode_key TEXT NOT NULL DEFAULT ''")
         if "status" not in ep_cols:
             conn.execute("ALTER TABLE episodes ADD COLUMN status TEXT NOT NULL DEFAULT 'published'")
+        if "visual_profile_json" not in ep_cols:
+            conn.execute("ALTER TABLE episodes ADD COLUMN visual_profile_json TEXT NOT NULL DEFAULT '{}'")
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_show_num_item
@@ -286,10 +289,11 @@ class ChannelMemoryStore:
         duration_sec: float = 0.0,
         summary: str = "",
         chapters: list[dict[str, Any]] | None = None,
+        visual_profile: dict[str, Any] | None = None,
         source_dir: str = "",
         clear_children: bool = True,
     ) -> dict[str, Any]:
-        """Idempotently upsert an episode or single brief item. Preserves existing non-empty bvid and status."""
+        """Idempotently upsert an episode or single brief item. Preserves existing non-empty bvid, status, and visual_profile."""
         now = _utc_now_iso()
         norm_show = self.normalize_show_type(show_type)
         clean_title = title.strip()
@@ -297,7 +301,7 @@ class ChannelMemoryStore:
         clean_parent = (parent_episode_key or episode_id).strip()
         with self._connect() as conn:
             prev = conn.execute(
-                "SELECT bvid, status, created_at FROM episodes WHERE episode_id = ?",
+                "SELECT bvid, status, visual_profile_json, created_at FROM episodes WHERE episode_id = ?",
                 (episode_id,),
             ).fetchone()
             final_bvid = bvid.strip() or (str(prev["bvid"]) if prev else "")
@@ -307,14 +311,20 @@ class ChannelMemoryStore:
                 final_status = str(prev["status"]).strip().lower()
             else:
                 final_status = "published"
+            if visual_profile is not None:
+                final_visual_profile_json = json.dumps(visual_profile, ensure_ascii=False)
+            elif prev and str(prev["visual_profile_json"] or "").strip():
+                final_visual_profile_json = str(prev["visual_profile_json"]).strip()
+            else:
+                final_visual_profile_json = "{}"
             created_at = str(prev["created_at"]) if prev else now
             conn.execute(
                 """
                 INSERT INTO episodes (
                     episode_id, show_type, episode_num, item_index, item_title, parent_episode_key,
-                    title, published_at, bvid, status, duration_sec, summary, chapters_json, source_dir,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, published_at, bvid, status, duration_sec, summary, chapters_json,
+                    visual_profile_json, source_dir, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(episode_id) DO UPDATE SET
                     show_type = excluded.show_type,
                     episode_num = excluded.episode_num,
@@ -328,6 +338,7 @@ class ChannelMemoryStore:
                     duration_sec = excluded.duration_sec,
                     summary = excluded.summary,
                     chapters_json = excluded.chapters_json,
+                    visual_profile_json = excluded.visual_profile_json,
                     source_dir = excluded.source_dir,
                     updated_at = excluded.updated_at
                 """,
@@ -345,6 +356,7 @@ class ChannelMemoryStore:
                     float(duration_sec),
                     summary.strip(),
                     json.dumps(chapters or [], ensure_ascii=False),
+                    final_visual_profile_json,
                     source_dir,
                     created_at,
                     now,
@@ -686,6 +698,12 @@ class ChannelMemoryStore:
                 return None
             ep = dict(row)
             ep["chapters"] = json.loads(ep.pop("chapters_json", "[]") or "[]")
+            raw_vp = ep.pop("visual_profile_json", "{}") or "{}"
+            try:
+                parsed_vp = json.loads(raw_vp)
+                ep["visual_profile"] = parsed_vp if isinstance(parsed_vp, dict) else {}
+            except Exception:
+                ep["visual_profile"] = {}
             ep["entities"] = [
                 dict(r)
                 for r in conn.execute(
@@ -1059,6 +1077,63 @@ class ChannelMemoryStore:
             "synced": synced,
             "unmatched_archives": unmatched,
         }
+
+    def get_recent_visual_profiles(
+        self,
+        show_type: str = "guancha",
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Return recent episodes with non-empty visual profiles ordered newest-first."""
+        max_items = max(0, int(limit))
+        if max_items == 0:
+            return []
+        norm_show = self.normalize_show_type(show_type)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT episode_id, episode_num, title, published_at, status, visual_profile_json
+                FROM episodes
+                WHERE show_type = ?
+                  AND COALESCE(status, 'published') != 'abandoned'
+                  AND TRIM(COALESCE(visual_profile_json, '')) NOT IN ('', '{}', 'null')
+                ORDER BY published_at DESC, COALESCE(episode_num, -1) DESC, episode_id DESC
+                """,
+                (norm_show,),
+            ).fetchall()
+
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                vp = json.loads(str(r["visual_profile_json"] or "{}"))
+            except Exception:
+                continue
+            if not isinstance(vp, dict) or not vp:
+                continue
+            has_signal = any(
+                bool(vp.get(k))
+                for k in (
+                    "opening_style",
+                    "hero_motif",
+                    "remotion_mix",
+                    "card_type_mix",
+                    "custom_svg_count",
+                    "real_media_count",
+                )
+            )
+            if not has_signal:
+                continue
+            results.append(
+                {
+                    "episode_id": str(r["episode_id"]),
+                    "episode_num": r["episode_num"],
+                    "title": str(r["title"] or ""),
+                    "published_at": str(r["published_at"] or ""),
+                    "visual_profile": vp,
+                }
+            )
+            if len(results) >= max_items:
+                break
+        return results
 
     def list_episodes(
         self,
