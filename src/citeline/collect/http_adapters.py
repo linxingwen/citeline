@@ -99,14 +99,20 @@ class _BaseHttpAdapter:
             req_headers = {"User-Agent": "CitelineResearch/2.1 (contact@citeline.local)"}
         with httpx.Client(
             timeout=self._timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             trust_env=not _is_loopback(self.base_url),
             headers=req_headers,
         ) as client:
+            from citeline.shared.url_safety import get_with_safe_redirects
+
             last_exc: Exception | None = None
             for attempt in range(2):
                 try:
-                    resp = client.get(url)
+                    resp = get_with_safe_redirects(
+                        client,
+                        url,
+                        allow_initial_loopback=_is_loopback(self.base_url),
+                    )
                     if resp.status_code in (502, 503, 504) and attempt == 0:
                         continue
                     resp.raise_for_status()
@@ -326,14 +332,16 @@ class DirectListAdapter(_BaseHttpAdapter):
             return resp
         with httpx.Client(
             timeout=self._timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             trust_env=not _is_direct_domestic_or_loopback(self.base_url),
             headers={"User-Agent": _DIRECT_UA},
         ) as client:
+            from citeline.shared.url_safety import get_with_safe_redirects
+
             last_exc: Exception | None = None
             for attempt in range(2):
                 try:
-                    resp = client.get(url)
+                    resp = get_with_safe_redirects(client, url)
                     if resp.status_code in (502, 503, 504) and attempt == 0:
                         continue
                     resp.raise_for_status()

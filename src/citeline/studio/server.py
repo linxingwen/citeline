@@ -217,11 +217,70 @@ def _build_llm_env(model: str, cfg: CitelineConfig, *, smart_tier: str = "balanc
     return env
 
 
-def _parse_extra_args(raw: str) -> list[str]:
+_SHORTLIST_ALLOWED_VALUE_ARGS = frozenset({"--pack-size", "--window-hours", "--max-age-days"})
+_SHORTLIST_ALLOWED_BOOL_ARGS: frozenset[str] = frozenset()
+_PRODUCE_ALLOWED_VALUE_ARGS = frozenset({"--fps", "--max-news-age-days"})
+_PRODUCE_ALLOWED_BOOL_ARGS = frozenset(
+    {
+        "--skip-tts",
+        "--skip-live-shot",
+        "--force-recapture",
+        "--no-align-whisper",
+        "--enable-remotion-cards",
+        "--allow-archive-topic",
+        "--allow-ugc-sources",
+        "--prefer-snapshot",
+    }
+)
+
+
+def _parse_extra_args(
+    raw: str,
+    *,
+    allowed_value_flags: frozenset[str] = frozenset(),
+    allowed_bool_flags: frozenset[str] = frozenset(),
+) -> list[str]:
     text = (raw or "").strip()
     if not text:
         return []
-    return shlex.split(text)
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise ValueError(f"extra_args 格式无效：{exc}") from exc
+
+    safe: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if not tok.startswith("-"):
+            raise ValueError(f"不允许的位置参数：{tok}")
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag in allowed_bool_flags:
+                raise ValueError(f"布尔参数 {flag} 不接受赋值")
+            if flag not in allowed_value_flags:
+                raise ValueError(f"不允许的额外参数：{flag}")
+            if not val:
+                raise ValueError(f"参数 {flag} 缺少取值")
+            safe.append(f"{flag}={val}")
+            i += 1
+            continue
+
+        if tok in allowed_bool_flags:
+            safe.append(tok)
+            i += 1
+            continue
+
+        if tok in allowed_value_flags:
+            if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
+                raise ValueError(f"参数 {tok} 缺少有效取值")
+            safe.extend([tok, tokens[i + 1]])
+            i += 2
+            continue
+
+        raise ValueError(f"不允许的额外参数：{tok}")
+
+    return safe
 
 
 _MIN_INGEST_CHARS = 80
@@ -254,6 +313,9 @@ def _fetch_url_for_ingest(url: str) -> UnifiedItem:
     """Synchronously fetch a single external URL into a UnifiedItem (AgentReach first, HTTP fallback)."""
     from citeline.collect.agent_reach_adapter import AgentReachAdapter, resolve_agent_reach_command
     from citeline.investigate.web_retriever import extract_clean_text, infer_actor_level
+    from citeline.shared.url_safety import get_with_safe_redirects, validate_public_http_url
+
+    url = validate_public_http_url(url)
 
     reach_err: str = ""
     if resolve_agent_reach_command() is not None:
@@ -276,8 +338,8 @@ def _fetch_url_for_ingest(url: str) -> UnifiedItem:
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     try:
-        with httpx.Client(follow_redirects=True, timeout=15.0, headers=headers) as client:
-            resp = client.get(url)
+        with httpx.Client(follow_redirects=False, timeout=15.0, headers=headers) as client:
+            resp = get_with_safe_redirects(client, url)
             resp.raise_for_status()
             ct = resp.headers.get("content-type")
             raw_bytes = resp.content
@@ -1020,7 +1082,16 @@ def create_studio_app(
             cmd.append("--llm-judge")
         if req.synthesize and track == "deep_dive":
             cmd.append("--synthesize")
-        cmd.extend(_parse_extra_args(req.extra_args))
+        try:
+            cmd.extend(
+                _parse_extra_args(
+                    req.extra_args,
+                    allowed_value_flags=_SHORTLIST_ALLOWED_VALUE_ARGS,
+                    allowed_bool_flags=_SHORTLIST_ALLOWED_BOOL_ARGS,
+                )
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         smart_tier = "precision" if (req.synthesize and track == "deep_dive") else "fast"
         try:
@@ -1099,8 +1170,12 @@ def create_studio_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         url = req.url.strip()
-        if not (url.startswith("http://") or url.startswith("https://")):
-            raise HTTPException(status_code=400, detail="请输入以 http:// 或 https:// 开头的完整链接")
+        from citeline.shared.url_safety import UnsafeURLError, validate_public_http_url
+
+        try:
+            url = validate_public_http_url(url)
+        except UnsafeURLError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         meta = detail["meta"]
         selected_topics: list[dict[str, Any]] = [
@@ -1282,7 +1357,16 @@ def create_studio_app(
             cmd.append("--allow-ugc-sources")
         if req.max_claims is not None and req.max_claims > 0:
             cmd.extend(["--max-claims", str(req.max_claims)])
-        cmd.extend(_parse_extra_args(req.extra_args))
+        try:
+            cmd.extend(
+                _parse_extra_args(
+                    req.extra_args,
+                    allowed_value_flags=_PRODUCE_ALLOWED_VALUE_ARGS,
+                    allowed_bool_flags=_PRODUCE_ALLOWED_BOOL_ARGS,
+                )
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         stage_labels = {"script": "闸门 1：生成编导润色口播稿", "review": "闸门 2：抓取证据卡与审片板", "all": "闸门 3：全量配音渲染与封面"}
         env_ovr = None
@@ -1407,7 +1491,12 @@ def create_studio_app(
         folder.mkdir(parents=True, exist_ok=True)
         if os.name == "nt":
             os.startfile(str(folder))  # type: ignore[attr-defined]
-        return {"opened": True, "path": str(folder)}
+            return {"opened": True, "path": str(folder)}
+        return {
+            "opened": False,
+            "path": str(folder),
+            "message": "当前系统不支持自动打开本地目录，请手动前往该路径查看。",
+        }
 
     return app
 
