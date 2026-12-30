@@ -41,7 +41,7 @@ Resolve 通过绝对路径引用外部媒体，**磁盘目录即唯一事实源*
 1. **时间线命名规范**：`<ep>_<deliverable>_<aspect>_v<NN>`
    - 示例：`ep03_main_16x9_v01`、`ep03_main_16x9_v02`、`ep03_teaser_9x16_v01`。
    - 严禁覆盖同名时间线；每次结构性重导必须递增版本号 `v<NN>`，旧时间线移入 `06_IMPORTS_ARCHIVE`。
-2. **FCPXML 导出命名规范**：`<ep>_v<NN>.fcpxml`（例如 `ep03_v01.fcpxml`；当前 `export_commentary_fcpxml` 默认文件名为 `<ep>.fcpxml`，Python API 可通过 `fcpxml_name` 参数指定版本号，CLI `citeline commentary export-fcpxml` 目前尚未暴露 `--fcpxml-name`，迭代多版本时应通过 `--out-dir` 分目录导出或导出后显式重命名归档）。
+2. **FCPXML 导出命名规范**：`<ep>_v<NN>.fcpxml`（例如 `ep03_v01.fcpxml`；`export_commentary_fcpxml` 默认文件名为 `<ep>.fcpxml`，Python API 与 CLI `citeline commentary export-fcpxml --fcpxml-name <ep>_v<NN>.fcpxml` 均已暴露自定义文件名参数）。
 3. **`Project.db` 绝对禁令**：**严禁任何脚本、工具或人工直接读写 Resolve 本地 SQLite 数据库 `Project.db`**。所有工程操作仅允许通过两条官方安全通道：
    - 离线交换文件：FCPXML 1.9（`citeline commentary export-fcpxml`）或 OTIO（`citeline commentary export-otio`）；
    - 运行时内部桥接：`citeline.ops.resolve_mcp` + Resolve 内置 Lua 脚本 `citeline_resolve_bridge.lua`（`Workspace -> Scripts -> Utility -> citeline_resolve_bridge`）。
@@ -86,31 +86,30 @@ Resolve 通过绝对路径引用外部媒体，**磁盘目录即唯一事实源*
 
 ---
 
-## 六、热更新 vs 全量重导决策矩阵（现状 vs 目标态）
+## 六、热更新 vs 全量重导决策矩阵（`main @ 33d29bb` 已落地能力）
 
-> **诚实口径声明**：必须严格区分**当前代码仓库现状（`feat/resolve-fcpxml-presets @ 075f2f6`）**与**后续补齐 `replace_clip` 后的目标态**，严禁把未实现能力当作现成功能使用。
+> **事实基准声明**：本节与当前 **`main @ 33d29bb`** 代码事实严格对齐。`replace_clip`、6-Bin 自动隔离（`01_TIMELINES`–`06_IMPORTS_ARCHIVE`）、FCPXML 1.9 默认 MCP 导入、`--fcpxml-name` 与 `overrides.json` 接线均已落地；仅 Windows Resolve 18.6.6 下对透明 `qtrle` `.mov` 及 Render Cache 的首次实机刷新需按第 7.2 节人工复核。
 
-### 6.1 当前代码现状（As-Is，已落地 `replace_clip` + 6-Bin + FCPXML 一键导入）
+### 6.1 当前已落地能力清单（`main @ 33d29bb`）
 - **原地写入与热更新指令均已就绪**：`citeline_resolve_bridge.lua` 与 `resolve_mcp.py` 现已内置 `add_markers`（审片打标）与 `replace_clip`（调用 `TimelineItem:GetMediaPoolItem():ReplaceClip(newAbsPath)`），`import_otio` 导入前默认自动建立并切换至 `01_TIMELINES` 6-Bin 结构。
 - **一键导入已切换 FCPXML 1.9 默认通道**：`resolve_import_citeline_episode` 默认导出并导入 7+1 轨 FCPXML 1.9（`<ep>_main_16x9_v01`），仅在显式传 `format="otio"` 时走旧版 OTIO + SRT；同时修复了此前 `resolve_mcp.py` 调用 `export_commentary_otio` / `import_otio_overrides` 的位置参数 `TypeError`。
 - **`fcpxml_bridge.py` 已接入 `overrides.json` 与 `--fcpxml-name`**：结构迭代期运行 `citeline commentary export-fcpxml --episode-dir <dir> --overrides <ov> --fcpxml-name <ep>_v02.fcpxml` 可直接消费补丁层（镜头启停/起止/模式/预设、高亮偏移/启停、字幕 `display`）。
 - **实机复核提醒**：`ReplaceClip` 在 Windows Resolve 18.6.6 下对透明 `qtrle` `.mov` 及渲染缓存的刷新表现，首次实机调用时需按第 7.2 节确认无旧缓存残留。
 
-### 6.2 补齐 `replace_clip` 后的目标态（To-Be）
-在 `citeline_resolve_bridge.lua` 与 `resolve_mcp.py` 补齐基于 Resolve API **`TimelineItem:GetMediaPoolItem():ReplaceClip(newAbsPath)`** 的热更新命令后，人机协作按是否改变时间结构分为两类：
+### 6.2 人机热更新决策矩阵（按是否改变时间结构）
 
 > **共享 `MediaPoolItem` 联动风险红线**：`ReplaceClip(newAbsPath)` 修改的是底层 `MediaPoolItem` 而非单个时间线片段。对于每镜独立命名的资产（如 `sub_XXXX_<sha1>.png`、`{clip_name}_studio.png`、`{clip_name}_sweep.mov`）可安全原地替换；但对于 `fcpxml_bridge.py` 在 `asset_map` 中去重复用的共享资产（如 `V4` 头像、`V5` 章节底栏、或多镜头复用的同一张 `V2` 图卡），调用 `ReplaceClip` 会**联动更新所有引用该 `MediaPoolItem` 的时间线片段**——若仅需修改其中一处，必须先导出独立新文件并单独替换该镜头，严禁误改共享 `MediaPoolItem`。
 
-| 修改场景 | 是否改变时长/结构 | 当前现状（As-Is） | 目标态（补齐 `replace_clip` 后） | 关键前提与说明 |
-| :--- | :---: | :--- | :--- | :--- |
-| **添加审片/修改意见标记** | 否 | **原地热更新**（`resolve_add_markers`） | **原地热更新**（`resolve_add_markers`） | 零破坏，两阶段均可用 |
-| **修改 `fullbleed` 图卡/原件内容**（同分辨率、同展示时长） | 否 | 导出新版 FCPXML，新建时间线重导 | **原地热更新**（生成新版本号 PNG → `ReplaceClip`） | 完整保留人工转场、调色与 `V8`/`A2-A3` |
-| **修改 `studio` 图卡内容**（同展示时长） | 否 | 重新生成派生图 + 新建时间线重导 | **原地热更新**（先重生成带圆角阴影的新版 `otio_assets/{clip_name}_studio_vN.png` → `ReplaceClip`） | **不可直接拿裸图替换 `_studio.png`**，必须先走派生圆角阴影合成 |
-| **修正单句字幕错别字**（不改停顿与句长） | 否 | 重导 FCPXML + 新建时间线 | **原地热更新**（生成 `sub_XXXX_<new_sha1>.png` → 按 `V7` 片段名 `sub_XXXX` 定位并 `ReplaceClip`） | 利用时间线片段名 `sub_XXXX` 与内容哈希文件名的解耦设计 |
-| **替换同帧数扫光 `.mov` / 头像 PNG / 章节底栏 PNG** | 否 | 重导 FCPXML + 新建时间线 | **原地热更新**（新版本号文件 → `ReplaceClip`） | 扫光 `.mov` 帧数必须与原片段严格一致 |
-| **修改单句配音且音频变长/变短** | **是** | **必须新建 `v<NN+1>` 时间线全量重导** | **必须新建 `v<NN+1>` 时间线全量重导** | 音频变长会导致后续全部句子、字幕、高亮时间戳整体漂移，严禁原地硬塞 |
-| **增删镜头、调换镜头顺序、调整镜头时长** | **是** | **必须新建 `v<NN+1>` 时间线全量重导** | **必须新建 `v<NN+1>` 时间线全量重导** | 改变 Spine / Lane 拓扑结构，必须走版本化新时间线 |
-| **增减章节或修改工程帧率（30fps ↔ 60fps）** | **是** | **必须新建 `v<NN+1>` 时间线全量重导** | **必须新建 `v<NN+1>` 时间线全量重导** | 涉及 `V5` 底栏重算与 `V6` 进度条重渲染 |
+| 修改场景 | 是否改变时长/结构 | 推荐协作策略（`main @ 33d29bb`） | 关键前提与说明 |
+| :--- | :---: | :--- | :--- |
+| **添加审片/修改意见标记** | 否 | **原地热更新**（`resolve_add_markers`） | 零破坏，两阶段均可用 |
+| **修改 `fullbleed` 图卡/原件内容**（同分辨率、同展示时长） | 否 | **原地热更新**（生成新版本号 PNG → `resolve_replace_clip`） | 完整保留人工转场、调色与 `V8`/`A2-A3` |
+| **修改 `studio` 图卡内容**（同展示时长） | 否 | **原地热更新**（先重生成带圆角阴影的新版 `otio_assets/{clip_name}_studio_vN.png` → `resolve_replace_clip`） | **不可直接拿裸图替换 `_studio.png`**，必须先走派生圆角阴影合成 |
+| **修正单句字幕错别字**（不改停顿与句长） | 否 | **原地热更新**（生成 `sub_XXXX_<new_sha1>.png` → 按 `V7` 片段名 `sub_XXXX` 定位并 `resolve_replace_clip`） | 利用时间线片段名 `sub_XXXX` 与内容哈希文件名的解耦设计 |
+| **替换同帧数扫光 `.mov` / 头像 PNG / 章节底栏 PNG** | 否 | **原地热更新**（新版本号文件 → `resolve_replace_clip`） | 扫光 `.mov` 帧数必须与原片段严格一致；共享资产注意联动风险 |
+| **修改单句配音且音频变长/变短** | **是** | **必须新建 `v<NN+1>` 时间线全量重导** | 音频变长会导致后续全部句子、字幕、高亮时间戳整体漂移，严禁原地硬塞 |
+| **增删镜头、调换镜头顺序、调整镜头时长** | **是** | **必须新建 `v<NN+1>` 时间线全量重导** | 改变 Spine / Lane 拓扑结构，必须走版本化新时间线 |
+| **增减章节或修改工程帧率（30fps ↔ 60fps）** | **是** | **必须新建 `v<NN+1>` 时间线全量重导** | 涉及 `V5` 底栏重算与 `V6` 进度条重渲染 |
 
 ---
 
@@ -123,7 +122,7 @@ Resolve 通过绝对路径引用外部媒体，**磁盘目录即唯一事实源*
 - **阶段 B：精修锁定（`LOCKED`）**
   - 触发条件：制片人确认结构定稿，导出 **“人工精修前 `.drp`”**，开始在 Resolve 中执行调色、转场、`V8` B-roll 叠加或 `A2/A3` 混音。
   - 锁定红线：**进入 `LOCKED` 后，严禁覆盖或重建已锁定时间线**。
-  - 允许操作：① AI 通过 `add_markers` 写入审片/校对标记；② 目标态 `replace_clip` 就绪后，仅允许以**不可变新文件名**原地热更新等时长单资产；若遇 P0 级事实/配音硬伤必须改时长，须先经制片人批准，导出新版时间线并人工迁移 `V8`/`A2-A3` 轨道。
+  - 允许操作：① AI 通过 `add_markers` 写入审片/校对标记；② `replace_clip` 已就绪，仅允许以**不可变新文件名**原地热更新等时长单资产（首次实机调用按 7.2 节确认缓存刷新）；若遇 P0 级事实/配音硬伤必须改时长，须先经制片人批准，导出新版时间线并人工迁移 `V8`/`A2-A3` 轨道。
 
 ### 7.2 Render Cache (`CacheClip`) 清理排障规范
 当通过新文件热更新图卡、字幕或透明扫光 `.mov` 后，若 Resolve 播放监视器仍出现旧图残影、错字未刷新或透明通道异常，按以下顺序排查：

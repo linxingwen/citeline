@@ -17,6 +17,8 @@ BILIBILI_MANAGE_URL = "https://member.bilibili.com/platform/upload-manager/artic
 BILIBILI_NAV_API = "https://api.bilibili.com/x/web-interface/nav"
 BILIBILI_ARCHIVES_API = "https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=30"
 BILIBILI_DIAGNOSE_COMPARE_API = "https://member.bilibili.com/x/web/data/archive_diagnose/compare?size=30"
+BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+BILIBILI_REPLY_API = "https://api.bilibili.com/x/v2/reply"
 
 
 def _bp_to_ratio(raw: Any) -> Optional[float]:
@@ -362,6 +364,191 @@ def bilibili_pull_analytics(*, data_dir: Optional[Path] = None) -> dict[str, Any
         "history_path": str(history_path),
         "daily_brief_path": str(brief_md),
     }
+
+
+def parse_bilibili_comments(payload: dict[str, Any], *, limit: int = 20) -> list[dict[str, Any]]:
+    """Parse Bilibili reply API payload into normalized high-like comment records (read-only)."""
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    raw_replies = data.get("replies") or []
+    upper_top = ((data.get("upper") or {}).get("top") or {}) if isinstance(data.get("upper"), dict) else {}
+    top_rpid = str(upper_top.get("rpid") or "") if isinstance(upper_top, dict) else ""
+
+    rows: list[dict[str, Any]] = []
+    seen_rpid: set[str] = set()
+    candidates = list(raw_replies)
+    if isinstance(upper_top, dict) and upper_top.get("rpid"):
+        candidates.insert(0, upper_top)
+
+    for item in candidates:
+        if not isinstance(item, dict):
+            continue
+        rpid = str(item.get("rpid") or "").strip()
+        if rpid and rpid in seen_rpid:
+            continue
+        content = item.get("content") if isinstance(item.get("content"), dict) else {}
+        message = str(content.get("message") or "").strip()
+        if not message:
+            continue
+        member = item.get("member") if isinstance(item.get("member"), dict) else {}
+        if rpid:
+            seen_rpid.add(rpid)
+        rows.append(
+            {
+                "rpid": rpid,
+                "uname": str(member.get("uname") or "").strip(),
+                "mid": str(member.get("mid") or "").strip(),
+                "message": message,
+                "like": int(item.get("like", 0) or 0),
+                "rcount": int(item.get("rcount", 0) or 0),
+                "ctime": int(item.get("ctime", 0) or 0),
+                "is_top": bool(top_rpid and rpid == top_rpid),
+            }
+        )
+
+    rows.sort(key=lambda r: (r["like"], r["rcount"]), reverse=True)
+    return rows[: max(1, int(limit))]
+
+
+def bilibili_fetch_top_comments(
+    bvid: str,
+    *,
+    limit: int = 20,
+    sort: str = "like",
+    client: Any | None = None,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """Read-only fetch of top-liked Bilibili comments for a video by `bvid`.
+
+    Does NOT perform any write action and does NOT modify proxy settings.
+    Accepts an optional `httpx.Client`-compatible `client` for unit-test mocking.
+    """
+    clean_bvid = (bvid or "").strip()
+    if not clean_bvid:
+        return {"ok": False, "bvid": "", "error": "empty_bvid", "comments": []}
+
+    import httpx
+
+    sort_code = 2 if sort in ("like", "hot") else 0
+    owns_client = client is None
+    http = client if client is not None else httpx.Client(timeout=timeout)
+    try:
+        view_resp = http.get(BILIBILI_VIEW_API, params={"bvid": clean_bvid})
+        if getattr(view_resp, "status_code", 200) >= 400:
+            return {
+                "ok": False,
+                "bvid": clean_bvid,
+                "error": f"view_api_http_{view_resp.status_code}",
+                "comments": [],
+            }
+        view_payload = view_resp.json()
+        if int(view_payload.get("code", -1)) != 0:
+            return {
+                "ok": False,
+                "bvid": clean_bvid,
+                "error": f"view_api_code_{view_payload.get('code')}: {view_payload.get('message', '')}",
+                "comments": [],
+            }
+        vdata = view_payload.get("data") or {}
+        aid = vdata.get("aid")
+        if not aid:
+            return {"ok": False, "bvid": clean_bvid, "error": "missing_aid", "comments": []}
+
+        reply_resp = http.get(
+            BILIBILI_REPLY_API,
+            params={"type": 1, "oid": aid, "sort": sort_code, "ps": max(1, min(50, int(limit))), "pn": 1},
+        )
+        if getattr(reply_resp, "status_code", 200) >= 400:
+            return {
+                "ok": False,
+                "bvid": clean_bvid,
+                "aid": aid,
+                "error": f"reply_api_http_{reply_resp.status_code}",
+                "comments": [],
+            }
+        reply_payload = reply_resp.json()
+        if int(reply_payload.get("code", -1)) != 0:
+            return {
+                "ok": False,
+                "bvid": clean_bvid,
+                "aid": aid,
+                "error": f"reply_api_code_{reply_payload.get('code')}: {reply_payload.get('message', '')}",
+                "comments": [],
+            }
+
+        comments = parse_bilibili_comments(reply_payload, limit=limit)
+        return {
+            "ok": True,
+            "bvid": clean_bvid,
+            "aid": aid,
+            "title": str(vdata.get("title") or "").strip(),
+            "sort": sort,
+            "count": len(comments),
+            "comments": comments,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "bvid": clean_bvid, "error": str(exc), "comments": []}
+    finally:
+        if owns_client and hasattr(http, "close"):
+            http.close()
+
+
+def record_published_bvid_to_memory(
+    episode_id: str,
+    bvid: str,
+    *,
+    memory_db: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Fault-tolerant writeback of a real published `bvid` into `ChannelMemoryStore`."""
+    clean_ep = (episode_id or "").strip()
+    clean_bvid = (bvid or "").strip()
+    if not clean_bvid:
+        return {"ok": False, "skipped": True, "reason": "empty_bvid"}
+    if not clean_ep:
+        return {"ok": False, "skipped": True, "reason": "empty_episode_id"}
+
+    base_dir = Path(data_dir) if data_dir is not None else Path("data")
+    db_path = Path(memory_db) if memory_db is not None else (base_dir / "memory" / "channel_memory.db")
+    if not db_path.is_file():
+        return {"ok": False, "skipped": True, "reason": "memory_db_not_found", "db_path": str(db_path)}
+
+    try:
+        import re as _re
+        from citeline.memory import ChannelMemoryStore
+
+        store = ChannelMemoryStore(db_path)
+        updated = store.set_episode_bvid_by_parent_key(clean_ep, clean_bvid, status="published")
+        matched_by = "parent_key_or_episode_id" if updated > 0 else ""
+
+        if updated == 0:
+            m = _re.match(r"^(yinxian|jianbao|brief|guancha)[_\-]?ep?(\d+)$", clean_ep, _re.I)
+            if m:
+                show_raw = m.group(1).lower()
+                show_norm = "guancha" if show_raw == "guancha" else "jianbao"
+                ep_num = int(m.group(2))
+                updated = store.set_episode_bvid_by_show_num(show_norm, ep_num, clean_bvid)
+                if updated > 0:
+                    store.set_episode_status_by_show_num(show_norm, ep_num, "published")
+                    matched_by = f"show_num:{show_norm}#{ep_num}"
+
+        return {
+            "ok": updated > 0,
+            "db_path": str(db_path),
+            "episode_id": clean_ep,
+            "bvid": clean_bvid,
+            "updated_items": updated,
+            "matched_by": matched_by or "none",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "db_path": str(db_path),
+            "episode_id": clean_ep,
+            "bvid": clean_bvid,
+            "error": str(exc),
+        }
 
 
 def bilibili_publish_video(

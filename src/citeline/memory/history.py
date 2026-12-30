@@ -230,6 +230,9 @@ class ChannelHistoryIndex:
                 except Exception:
                     meta = {}
 
+            if str(meta.get("status") or "").strip().lower() == "abandoned":
+                continue
+
             video_dir = ep_dir / "video"
             has_mp4 = video_dir.is_dir() and any(video_dir.glob("*.mp4"))
             if produced_only and not has_mp4:

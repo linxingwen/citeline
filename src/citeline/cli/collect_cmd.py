@@ -73,6 +73,12 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
     store = ArchiveStore(data_dir)
 
     if args.command == "collect":
+        from citeline.collect.source_probe import resolve_source_health_path, summarize_source_health
+
+        health_path = resolve_source_health_path(data_dir)
+        health_summary = summarize_source_health(health_path)
+        if health_summary.get("summary_line"):
+            print(f"[citeline] {health_summary['summary_line']}", file=sys.stderr)
         adapters = _cli_pkg()._build_adapters(args.sources, cfg)
         preflight = _cli_pkg().ensure_collect_services(cfg, adapters=adapters, auto_start=not args.no_auto_start)
         for hint in preflight.hints:
@@ -128,19 +134,32 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
 
 
     if args.command == "probe-sources":
-        from citeline.collect.source_probe import probe_sources_config
+        from citeline.collect.source_probe import (
+            probe_sources_config,
+            resolve_source_health_path,
+            summarize_source_health,
+        )
 
         if not args.no_auto_start:
             adapters = _cli_pkg()._build_adapters(args.sources, cfg)
             _cli_pkg().ensure_collect_services(cfg, adapters=adapters, auto_start=True)
-        results = probe_sources_config(args.sources, cfg, include_disabled=args.include_disabled)
+        health_path = resolve_source_health_path(data_dir)
+        results = probe_sources_config(
+            args.sources,
+            cfg,
+            include_disabled=args.include_disabled,
+            health_state_path=health_path,
+        )
         ok_n = sum(1 for r in results if r.ok)
+        health_summary = summarize_source_health(health_path)
         print(
             json.dumps(
                 {
                     "total": len(results),
                     "ok": ok_n,
                     "failed": len(results) - ok_n,
+                    "degraded": health_summary.get("degraded", 0),
+                    "health_state_path": str(health_path),
                     "results": [r.to_dict() for r in results],
                 },
                 ensure_ascii=False,

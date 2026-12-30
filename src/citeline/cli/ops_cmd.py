@@ -21,6 +21,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             bilibili_login,
             bilibili_publish_video,
             bilibili_pull_analytics,
+            record_published_bvid_to_memory,
         )
 
         ops_base = args.data_dir or Path("data")
@@ -90,6 +91,17 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 allow_high_risk=args.allow_high_risk,
                 data_dir=ops_base,
             )
+            real_bvid = str(res.get("bvid") or "").strip()
+            if res.get("ok") and real_bvid and not args.dry_run:
+                try:
+                    res["memory_writeback"] = record_published_bvid_to_memory(
+                        ep_id,
+                        real_bvid,
+                        memory_db=getattr(args, "memory_db", None),
+                        data_dir=ops_base,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    res["memory_writeback"] = {"ok": False, "error": str(exc)}
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
 
