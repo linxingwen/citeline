@@ -363,11 +363,27 @@ def diff_pinyin_sequences(expected_text: str, asr_text: str) -> dict[str, Any]:
             }
         )
     ratio = sm.ratio() if (exp_py or asr_py) else 1.0
-    level = "定向抽听提示" if mismatches else ("同音词复核提示" if homophone_word_warnings else "定向抽听提示")
-    out_mismatches = mismatches if mismatches else homophone_word_warnings
+    if mismatches:
+        level = "定向抽听提示"
+        severity = "warning"
+        flagged = True
+        out_mismatches = mismatches
+    elif homophone_word_warnings:
+        # Pure homophone replacements (mismatch_ratio == 0) are downgraded to info so they
+        # never drown out genuine syllable/character misreads, while staying traceable.
+        level = "同音词复核提示"
+        severity = "info"
+        flagged = False
+        out_mismatches = homophone_word_warnings
+    else:
+        level = "定向抽听提示"
+        severity = "ok"
+        flagged = False
+        out_mismatches = []
     return {
         "level": level,
-        "flagged": bool(mismatches or homophone_word_warnings),
+        "severity": severity,
+        "flagged": flagged,
         "similarity": round(ratio, 4),
         "mismatch_ratio": round(1.0 - ratio, 4),
         "expected_pinyin": " ".join(exp_py),
@@ -536,14 +552,24 @@ def run_pinyin_asr_audit_for_utterances(
     device: str = "auto",
     asr_engine: str = "auto",
     gpu_python: Optional[str] = None,
+    review_reel_dir: Optional[Path] = None,
+    audio_audit_items: Optional[list[dict[str, Any]]] = None,
+    high_risk_items: Optional[list[dict[str, Any]]] = None,
+    max_reel_sec: float = 60.0,
 ) -> dict[str, Any]:
     """Run toneless-pinyin ASR audit across utterances and return structured anomaly rows.
 
     In ``auto`` / ``qwen3`` mode, prefers isolated CUDA ``Qwen3-ASR-0.6B`` via
     ``CITELINE_GPU_PYTHON`` (single batched model load). Gracefully falls back to
     ``faster-whisper`` in ``auto`` mode when CUDA worker is unavailable.
+    When ``review_reel_dir`` is provided, also builds ``pronunciation_review_reel.wav``
+    + JSON index (filtering out pure homophones and skipping gracefully if empty).
     """
     import os
+    from citeline.shared.review_reel import (
+        build_review_reel_from_utterances,
+        is_pure_homophone_asr,
+    )
 
     if not utterances:
         return {
@@ -552,7 +578,9 @@ def run_pinyin_asr_audit_for_utterances(
             "asr_backend": "none",
             "audited_count": 0,
             "flagged_count": 0,
+            "homophone_info_count": 0,
             "asr_anomalies": [],
+            "homophone_info_items": [],
             "by_key": {},
         }
 
@@ -635,6 +663,7 @@ def run_pinyin_asr_audit_for_utterances(
 
     audited_count = 0
     asr_anomalies: list[dict[str, Any]] = []
+    homophone_info_items: list[dict[str, Any]] = []
     by_key: dict[str, dict[str, Any]] = {}
 
     for utt_idx, utt in enumerate(utterances):
@@ -665,7 +694,9 @@ def run_pinyin_asr_audit_for_utterances(
             continue
         audited_count += 1
 
-        if res.get("flagged"):
+        pure_homo = is_pure_homophone_asr(res)
+        has_homo_warnings = bool(res.get("homophone_word_warnings"))
+        if res.get("flagged") and not pure_homo:
             a_sec = float(utt.get("a") or 0.0)
             b_sec = float(utt.get("b") or a_sec)
             key = str(utt.get("key") or "")
@@ -688,6 +719,7 @@ def run_pinyin_asr_audit_for_utterances(
                 "wav_path": str(wav_p),
                 "wav_name": wav_p.name,
                 "level": str(res.get("level") or "定向抽听提示"),
+                "severity": str(res.get("severity") or "warning"),
                 "flagged": True,
                 "reason": detail,
                 "diff": detail,
@@ -700,6 +732,7 @@ def run_pinyin_asr_audit_for_utterances(
             if key and key not in by_key:
                 by_key[key] = {
                     "flagged": True,
+                    "severity": row["severity"],
                     "level": row["level"],
                     "reason": detail,
                     "diff": detail,
@@ -708,13 +741,74 @@ def run_pinyin_asr_audit_for_utterances(
                     "asr_text": row["asr_text"],
                     "mismatches": mismatches,
                 }
+        elif pure_homo and (res.get("flagged") or has_homo_warnings):
+            a_sec = float(utt.get("a") or 0.0)
+            b_sec = float(utt.get("b") or a_sec)
+            key = str(utt.get("key") or "")
+            disp = str(utt.get("text") or expected)
+            mismatches = list(res.get("mismatches") or res.get("homophone_word_warnings") or [])
+            detail = (
+                str(res.get("reason") or "").strip()
+                or str(res.get("diff") or "").strip()
+                or format_pinyin_mismatches(mismatches)
+                or "同音词复核"
+            )
+            homophone_info_items.append(
+                {
+                    "i": int(utt.get("i") or 0),
+                    "key": key,
+                    "a": round(a_sec, 3),
+                    "b": round(b_sec, 3),
+                    "mm_ss": _fmt_mm_ss(a_sec),
+                    "text": disp[:60],
+                    "spoken_text": expected[:60],
+                    "wav_path": str(wav_p),
+                    "wav_name": wav_p.name,
+                    "level": "同音词复核提示",
+                    "severity": "info",
+                    "flagged": False,
+                    "reason": detail,
+                    "diff": detail,
+                    "similarity": res.get("similarity"),
+                    "mismatch_ratio": res.get("mismatch_ratio", 0.0),
+                    "asr_text": str(res.get("asr_text") or ""),
+                    "mismatches": mismatches,
+                    "homophone_word_warnings": list(res.get("homophone_word_warnings") or mismatches),
+                }
+            )
 
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "status": "completed",
         "asr_backend": asr_backend,
         "audited_count": audited_count,
         "flagged_count": len(asr_anomalies),
+        "homophone_info_count": len(homophone_info_items),
         "asr_anomalies": asr_anomalies,
+        "homophone_info_items": homophone_info_items,
         "by_key": by_key,
     }
+    if review_reel_dir is not None:
+        try:
+            reel_info = build_review_reel_from_utterances(
+                Path(review_reel_dir),
+                utterances,
+                asr_anomalies=asr_anomalies,
+                audio_audit_items=audio_audit_items,
+                high_risk_items=high_risk_items,
+                max_reel_sec=max_reel_sec,
+            )
+            out_payload["review_reel_wav"] = reel_info.get("reel_wav")
+            out_payload["review_reel_json"] = reel_info.get("reel_json")
+            out_payload["review_reel_duration_sec"] = reel_info.get("duration_sec", 0.0)
+        except Exception:
+            out_payload["review_reel_wav"] = None
+            out_payload["review_reel_json"] = None
+            out_payload["review_reel_duration_sec"] = 0.0
+    return out_payload
+
+
+from citeline.shared.review_reel import (  # noqa: E402, F401
+    build_pronunciation_review_reel,
+    build_review_reel_from_utterances,
+)
