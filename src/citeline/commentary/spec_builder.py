@@ -189,7 +189,7 @@ def _shot_time_bounds(
 
 # Remotion compositions whose per-item timing props are expressed in SECONDS (``enterSec`` / ``blurSec``);
 # every other keyword-synced composition (ProgressiveLedger / TimelineProgression / FlowDiagram) uses FRAMES.
-_SEC_TIMED_COMPOSITIONS = {"subtractivebarchart", "layeredsvgscene", "cutoutannotated"}
+_SEC_TIMED_COMPOSITIONS = {"subtractivebarchart", "layeredsvgscene", "cutoutannotated", "microbillledger"}
 _FRAME_TIMED_COMPOSITIONS = {"progressiveledger", "timelineprogression", "flowdiagram", "docscrollhighlight"}
 _SEC_TIMED_CARD_TYPES = {"layered_svg_scene", "cutout_annotated"}
 
@@ -241,7 +241,7 @@ def _sync_items_seconds(
         if not isinstance(it, dict):
             enters.append(0.0)
             continue
-        kw = it.get("trigger_keyword")
+        kw = it.get("trigger_keyword") or it.get("trigger")
         if isinstance(kw, str) and kw.strip():
             t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
             if t_kw is not None:
@@ -257,10 +257,10 @@ def _sync_items_seconds(
                 items[i]["enterSec"] = round(enters[i], 3)
     for i in range(len(items) - 1):
         it = items[i]
-        if isinstance(it, dict) and it.get("trigger_keyword"):
+        if isinstance(it, dict) and (it.get("trigger_keyword") or it.get("trigger")):
             it["blurSec"] = round(max(enters[i] + hold_min, enters[i + 1] - blur_gap), 3)
     last = items[-1]
-    if isinstance(last, dict) and last.get("trigger_keyword"):
+    if isinstance(last, dict) and (last.get("trigger_keyword") or last.get("trigger")):
         last["blurSec"] = None
     return enters[-1]
 
@@ -315,9 +315,9 @@ def sync_motion_props_with_vo(
                 hl_min_frame, min(dur_frames - hl_tail_pad, int(round((t_kw - shot_a) * eff_fps)))
             )
 
-    # Seconds-timed compositions (SubtractiveBarChart rows / LayeredSvgScene nodes / CutoutAnnotated annotations)
+    # Seconds-timed compositions (SubtractiveBarChart rows / LayeredSvgScene nodes / CutoutAnnotated annotations / MicroBillLedger items)
     sec_last_enter: Optional[float] = None
-    for sec_key in ("rows", "nodes", "annotations"):
+    for sec_key in ("rows", "nodes", "annotations", "items"):
         sec_items = props.get(sec_key)
         if not (isinstance(sec_items, list) and sec_items):
             continue

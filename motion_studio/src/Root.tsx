@@ -2,6 +2,7 @@ import React from "react";
 import { CalculateMetadataFunction, Composition } from "remotion";
 import { DocScrollHighlight } from "./scenes/DocScrollHighlight";
 import { ProgressiveLedger } from "./scenes/ProgressiveLedger";
+import { MicroBillLedger } from "./compositions/MicroBillLedger";
 import { TimelineProgression } from "./scenes/TimelineProgression";
 import { FlowDiagram } from "./scenes/FlowDiagram";
 import { CutoutAnnotated } from "./scenes/CutoutAnnotated";
@@ -96,6 +97,21 @@ export const RemotionRoot: React.FC = () => {
           sourceNote: "数据来源：财政部 2021–2025 年财政收支情况 · 华泰证券测算",
         }}
         calculateMetadata={makeDynamicMeta(300, 30)}
+      />
+      <Composition
+        id="MicroBillLedger"
+        component={MicroBillLedger as unknown as React.ComponentType<Record<string, unknown>>}
+        durationInFrames={270}
+        fps={30}
+        width={1920}
+        height={1080}
+        defaultProps={{
+          themeId: "brand_purple",
+          kicker: "MICRO LEDGER · 微观拆账",
+          heading: "单户月度隐性账单拆解",
+          sourceNote: "来源：引线观察 · 微观账单演示口径",
+        }}
+        calculateMetadata={makeDynamicMeta(270, 30)}
       />
       <Composition
         id="TimelineProgression"
