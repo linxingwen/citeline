@@ -15,6 +15,7 @@ Features:
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import re
 import subprocess
@@ -41,6 +42,29 @@ DEFAULT_PALETTE = {
     "chapter_active": (34, 36, 68), # #222444 active chapter block
     "divider": (42, 45, 74),        # #2A2D4A clean hairline divider
 }
+
+
+# Bounded LRU caps to prevent unbounded RGBA RAM growth on long 1080p60 renders
+_MAX_CARD_CACHE_ITEMS = 12
+_MAX_FULLBLEED_STATIC_CACHE_ITEMS = 6
+
+
+def _lru_get(cache: OrderedDict[Any, Any], key: Any) -> Any | None:
+    if key not in cache:
+        return None
+    cache.move_to_end(key)
+    return cache[key]
+
+
+def _lru_put(cache: OrderedDict[Any, Any], key: Any, value: Any, max_size: int) -> Any:
+    if key in cache:
+        cache.move_to_end(key)
+        cache[key] = value
+        return value
+    while len(cache) >= max(1, int(max_size)):
+        cache.popitem(last=False)
+    cache[key] = value
+    return value
 
 
 def _hex_to_rgb(hex_str: str, fallback: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -841,21 +865,21 @@ def render_commentary_episode(
         (right_cfg["id"], True): _build_base(right_cfg["id"], True),
     }
 
-    card_cache: dict[tuple[str, bool], Image.Image] = {}
-    fullbleed_static_cache: dict[str, Image.Image] = {}
+    card_cache: OrderedDict[tuple[str, bool], Image.Image] = OrderedDict()
+    fullbleed_static_cache: OrderedDict[str, Image.Image] = OrderedDict()
     hl_rects_cache: dict[str, list[dict[str, Any]]] = {}
-    motion_cache: dict[tuple[str, bool], list[Image.Image]] = {}
     sub_fonts: dict[int, ImageFont.FreeTypeFont] = {}
     chap_fonts: dict[int, ImageFont.FreeTypeFont] = {21: load_cjk_font(21, True)}
     chapter_slots = _compute_chapter_slots(spans, full_duration, bar_w=W, min_slot_w=140)
 
     def _get_fullbleed_static(path_str: str) -> Image.Image:
-        if path_str not in fullbleed_static_cache:
-            im = Image.open(path_str).convert("RGB")
-            if im.size != (W, H):
-                im = im.resize((W, H), Image.Resampling.LANCZOS)
-            fullbleed_static_cache[path_str] = im.convert("RGBA")
-        return fullbleed_static_cache[path_str]
+        cached = _lru_get(fullbleed_static_cache, path_str)
+        if cached is not None:
+            return cached
+        im = Image.open(path_str).convert("RGB")
+        if im.size != (W, H):
+            im = im.resize((W, H), Image.Resampling.LANCZOS)
+        return _lru_put(fullbleed_static_cache, path_str, im.convert("RGBA"), _MAX_FULLBLEED_STATIC_CACHE_ITEMS)
 
     hl_done_cache: dict[tuple[str, float, float], Image.Image] = {}
 
@@ -892,60 +916,51 @@ def render_commentary_episode(
                 hl_rects_cache[meta_path_str] = []
         return hl_rects_cache[meta_path_str]
 
-    def _get_motion_frames(path_str: str, focus: bool) -> list[Image.Image]:
-        """Decode a short (3-5s) HyperFrames MP4 data card into rounded RGBA frames once per render."""
-        k = (path_str, focus)
-        if k in motion_cache:
-            return motion_cache[k]
-        w, h = (1560, 796) if focus else (1260, 708)
-        frames: list[Image.Image] = []
-        try:
-            proc = subprocess.Popen(
-                [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    path_str,
-                    "-vf",
-                    f"fps={eff_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
-                    "-f",
-                    "rawvideo",
-                    "-pix_fmt",
-                    "rgb24",
-                    "pipe:1",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            assert proc.stdout is not None
-            frame_bytes = w * h * 3
-            max_frames = eff_fps * 12  # cap safety at 12s per motion card
-            while len(frames) < max_frames:
-                chunk = proc.stdout.read(frame_bytes)
-                if len(chunk) < frame_bytes:
-                    break
-                im = Image.frombytes("RGB", (w, h), chunk)
-                frames.append(_round_card_image(im, w, h))
-            proc.stdout.close()
-            proc.wait(timeout=10)
-        except Exception:
-            frames = []
-        motion_cache[k] = frames
-        return frames
+    studio_clip_reader: _MotionClipReader | None = None
+    studio_clip_key: tuple[str, bool] | None = None
+    studio_clip_last_ae: int = -1
+    studio_clip_last_card: Image.Image | None = None
+
+    def _close_studio_clip_reader() -> None:
+        nonlocal studio_clip_reader, studio_clip_key, studio_clip_last_ae, studio_clip_last_card
+        if studio_clip_reader is not None:
+            studio_clip_reader.close()
+        studio_clip_reader = None
+        studio_clip_key = None
+        studio_clip_last_ae = -1
+        studio_clip_last_card = None
+
+    def _ensure_studio_clip_reader(path_str: str, focus: bool) -> _MotionClipReader:
+        nonlocal studio_clip_reader, studio_clip_key, studio_clip_last_ae, studio_clip_last_card
+        desired = (path_str, bool(focus))
+        if studio_clip_reader is None or studio_clip_key != desired:
+            _close_studio_clip_reader()
+            w, h = (1560, 796) if focus else (1260, 708)
+            studio_clip_reader = _MotionClipReader(Path(path_str), width=w, height=h, fps=eff_fps)
+            studio_clip_key = desired
+            studio_clip_last_ae = -1
+            studio_clip_last_card = None
+        return studio_clip_reader
 
     def _get_card(path_str: str, focus: bool, rel_frame: int = 0) -> Image.Image:
+        nonlocal studio_clip_last_ae, studio_clip_last_card
+        w, h = (1560, 796) if focus else (1260, 708)
         if path_str.lower().endswith(".mp4"):
-            mframes = _get_motion_frames(path_str, focus)
-            if mframes:
-                idx = max(0, min(len(mframes) - 1, rel_frame))
-                return mframes[idx]
+            reader = _ensure_studio_clip_reader(path_str, focus)
+            if studio_clip_last_card is None or rel_frame != studio_clip_last_ae:
+                raw_im = reader.read_frame()
+                if raw_im is not None:
+                    studio_clip_last_card = _round_card_image(raw_im, w, h)
+                    studio_clip_last_ae = rel_frame
+            if studio_clip_last_card is not None:
+                return studio_clip_last_card
+            return Image.new("RGBA", (w, h), (0, 0, 0, 0))
         k = (path_str, focus)
-        if k not in card_cache:
-            w, h = (1560, 796) if focus else (1260, 708)
-            card_cache[k] = _round_card_image(Image.open(path_str).convert("RGB"), w, h)
-        return card_cache[k]
+        cached = _lru_get(card_cache, k)
+        if cached is not None:
+            return cached
+        rounded = _round_card_image(Image.open(path_str).convert("RGB"), w, h)
+        return _lru_put(card_cache, k, rounded, _MAX_CARD_CACHE_ITEMS)
 
     sub_layer_cache: dict[str, Image.Image] = {}
 
@@ -1156,6 +1171,7 @@ def render_commentary_episode(
 
                 # Fullscreen static editorial evidence / html_svg (zero avatar nesting + optional dynamic highlight sweep)
                 if cur_is_static_fb:
+                    _close_studio_clip_reader()
                     if active_clip_reader is not None:
                         _record_eof_hold(active_clip_reader, active_clip_path)
                         active_clip_reader.close()
@@ -1224,6 +1240,7 @@ def render_commentary_episode(
 
                 # Fullscreen external motion MP4 clip slot (fullbleed Remotion scene)
                 if cur_is_fullbleed:
+                    _close_studio_clip_reader()
                     if cur_clip != active_clip_path:
                         if active_clip_reader is not None:
                             _record_eof_hold(active_clip_reader, active_clip_path)
@@ -1286,8 +1303,12 @@ def render_commentary_episode(
                 aname = Path(cur_asset).name
                 in_grow = (aname in builders) and (0 <= ae < grow_frames)
                 is_motion_mp4 = cur_asset.lower().endswith(".mp4")
-                mframes_len = len(_get_motion_frames(cur_asset, cur_focus)) if is_motion_mp4 else 0
-                in_motion = is_motion_mp4 and (0 <= ae < mframes_len)
+                if is_motion_mp4:
+                    st_reader = _ensure_studio_clip_reader(cur_asset, cur_focus)
+                    in_motion = (ae >= 0) and (not st_reader._eof)
+                else:
+                    _close_studio_clip_reader()
+                    in_motion = False
 
                 if not (in_focus or in_card or in_spk or in_grow or in_motion or in_stage_fade):
                     key = (cur_spk, cur_focus, cur_asset, sub_text, cid, int(t * 2.0))
@@ -1368,6 +1389,7 @@ def render_commentary_episode(
                 last_bytes = canvas.convert("RGB").tobytes()
                 proc.stdin.write(last_bytes)
         finally:
+            _close_studio_clip_reader()
             if active_clip_reader is not None:
                 _record_eof_hold(active_clip_reader, active_clip_path)
                 active_clip_reader.close()
