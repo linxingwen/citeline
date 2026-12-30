@@ -13,6 +13,7 @@ from typing import Any, Optional
 from citeline.produce.data_cards import make_visual_card_asset_key
 from citeline.produce.evidence_shot import (
     EvidenceCardAsset,
+    build_chapter_title_card_html,
     compute_paragraph_idf,
     is_png_transparent_floating,
     make_asset_key,
@@ -29,7 +30,7 @@ def _is_redline_run(asset_key: str, shot_type: str) -> bool:
     if shot_type in ("host_center", "context_clean", "news_photo"):
         return False
     ak = str(asset_key or "")
-    if not ak or ak.startswith(("clean_", "photo_", "vcard_")):
+    if not ak or ak.startswith(("clean_", "photo_", "vcard_", "ch_title_")):
         return False
     return True
 
@@ -40,6 +41,7 @@ def _stabilize_shot_dwell_times(
     min_dwell_sec: float = 4.5,
     available_assets: Optional[set[str]] = None,
     clean_asset_resolver: Optional[Any] = None,
+    transparent_cards: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     """Merge rapid intra-chapter visual cuts shorter than `min_dwell_sec` into adjacent runs.
 
@@ -76,7 +78,7 @@ def _stabilize_shot_dwell_times(
         tgt_ak: str,
         tgt_st: str,
     ) -> bool:
-        if tgt_st == "host_center" or str(tgt_ak or "").startswith("vcard_"):
+        if tgt_st == "host_center" or str(tgt_ak or "").startswith(("vcard_", "ch_title_")):
             return False
         if _is_redline_run(tgt_ak, tgt_st):
             src_claims = _run_claim_ids(src_start, src_end)
@@ -153,15 +155,22 @@ def _stabilize_shot_dwell_times(
             i = j + 1
 
         chapter_first_visual_run: dict[str, int] = {}
-        for r_idx, (_, _, ch, _, st, _) in enumerate(runs):
+        chapter_first_text_run: dict[str, int] = {}
+        for r_idx, (_, _, ch, ak_r, st, _) in enumerate(runs):
             if st != "host_center" and ch not in chapter_first_visual_run:
                 chapter_first_visual_run[ch] = r_idx
+            if (
+                st not in ("host_center", "news_photo")
+                and not str(ak_r or "").startswith(("vcard_", "photo_", "ch_title_"))
+                and ch not in chapter_first_text_run
+            ):
+                chapter_first_text_run[ch] = r_idx
 
         merged_any = False
         for r_idx, (start_i, end_i, ch, ak, st, dwell) in enumerate(runs):
             if st == "host_center":
                 continue
-            if str(ak or "").startswith("vcard_"):
+            if str(ak or "").startswith(("vcard_", "ch_title_")):
                 continue
             if st == "news_photo" and chapter_first_visual_run.get(ch) == r_idx:
                 continue
@@ -174,9 +183,12 @@ def _stabilize_shot_dwell_times(
             if r_idx + 1 < len(runs) and runs[r_idx + 1][2] == ch:
                 cands.append(r_idx + 1)
 
+            is_ch_first_text = chapter_first_text_run.get(ch) == r_idx
             target_r: Optional[int] = None
             for cand_r in cands:
                 c_s, c_e, _, c_ak, c_st, _ = runs[cand_r]
+                if is_ch_first_text and transparent_cards and c_ak in transparent_cards:
+                    continue
                 if _can_absorb_into_target(start_i, end_i, c_s, c_e, c_ak, c_st):
                     target_r = cand_r
                     break
@@ -221,6 +233,7 @@ def stabilize_manifest_dwell_times(
         sents,
         min_dwell_sec=min_dwell_sec,
         available_assets=avail,
+        transparent_cards=set(manifest.get("transparent_cards") or []),
     )
     return updated
 
@@ -306,6 +319,39 @@ def _inline_manifest_images(
     return out
 
 
+def _build_chapter_title_svg_data_uri(
+    label: str,
+    title: str,
+    chapter_num: int,
+    total_chapters: int,
+    palette: Optional[dict[str, str]] = None,
+) -> str:
+    """Lightweight offline SVG preview of a chapter title card (upgraded to Playwright PNG in render_video)."""
+    import html as _html
+
+    pal = palette or {}
+    paper_bg = str(pal.get("paper_bg") or "#f7f3ec").strip()
+    paper_grid = str(pal.get("paper_grid") or "#e3dacb").strip()
+    primary = str(pal.get("chapter_active_bg") or "#7c1d24").strip()
+    safe_total = max(1, int(total_chapters))
+    safe_num = max(1, min(safe_total, int(chapter_num)))
+    clean_label = _html.escape((label or "").strip() or f"第 {safe_num} 章")
+    clean_title = _html.escape((title or "").strip() or clean_label)
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="1320" height="660" viewBox="0 0 1320 660">'
+        f'<rect width="1320" height="660" fill="#ffffff"/>'
+        f'<rect x="16" y="16" width="1288" height="628" rx="4" fill="{_html.escape(paper_bg)}" stroke="{_html.escape(paper_grid)}"/>'
+        f'<rect x="16" y="16" width="10" height="628" fill="{_html.escape(primary)}"/>'
+        f'<text x="92" y="110" font-size="26" font-weight="700" fill="{_html.escape(primary)}" '
+        f'font-family="Microsoft YaHei, PingFang SC, sans-serif">{safe_num:02d} / {safe_total:02d} · {clean_label}</text>'
+        f'<text x="92" y="340" font-size="48" font-weight="900" fill="#181a1f" '
+        f'font-family="Microsoft YaHei, PingFang SC, sans-serif">{clean_title}</text>'
+        f'</svg>'
+    )
+    b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    return f"data:image/svg+xml;base64,{b64}"
+
+
 def build_render_manifest(
     script: VideoScript,
     timeline: dict[str, Any],
@@ -316,12 +362,16 @@ def build_render_manifest(
     profile: Optional[ShowProfile] = None,
     host_avatar_path: Optional[Path] = None,
     skip_dwell_stabilize: bool = False,
+    chapter_title_fallback: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Combine VideoScript, TTS timeline.json, and PNG assets into one render manifest."""
     raw_sentences = timeline.get("sentences", [])
     duration = float(timeline.get("duration") or 0.0)
     if duration <= 0.0 and raw_sentences:
         duration = float(raw_sentences[-1]["b"]) + 0.5
+
+    prof = profile or REFERENCE_PROFILE
+    palette_dict = prof.palette.model_dump()
 
     # Encode unique images once & track transparent RGBA floating cards
     image_map: dict[str, str] = {}
@@ -331,6 +381,57 @@ def build_render_manifest(
         if getattr(asset, "is_transparent", False) or (p.exists() and is_png_transparent_floating(p)):
             transparent_cards.append(key)
         image_map[key] = _format_manifest_image_ref(p, embed_base64=embed_base64, base_dir=base_dir)
+    transparent_set = set(transparent_cards)
+
+    # Index chapters for photo-less chapter title card fallback
+    chapter_meta_by_id: dict[str, tuple[str, str, int, int]] = {}
+    all_chapters = list(getattr(script, "chapters", None) or [])
+    total_ch_count = max(1, len(all_chapters))
+    for ch_idx, ch_obj in enumerate(all_chapters, start=1):
+        cid = str(getattr(ch_obj, "chapter_id", "") or "").strip()
+        if not cid:
+            continue
+        ch_label = str(getattr(ch_obj, "label", "") or cid).strip()
+        ch_title = str(getattr(ch_obj, "title", "") or ch_label).strip()
+        chapter_meta_by_id[cid] = (ch_label, ch_title, ch_idx, total_ch_count)
+
+    chapter_title_cards: dict[str, str] = {}
+
+    def _ensure_chapter_title_card(ch_id: str) -> str:
+        safe_cid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(ch_id or "ch")).strip("_") or "ch"
+        title_key = f"ch_title_{safe_cid}"
+        if title_key not in chapter_title_cards:
+            lbl, ttl, c_num, c_tot = chapter_meta_by_id.get(
+                ch_id, (ch_id or "章节", ch_id or "章节", 1, total_ch_count)
+            )
+            chapter_title_cards[title_key] = build_chapter_title_card_html(
+                label=lbl,
+                title=ttl,
+                chapter_num=c_num,
+                total_chapters=c_tot,
+                palette=palette_dict,
+            )
+            if title_key not in image_map:
+                existing_png = (base_dir / "evidence_cards" / f"{title_key}.png") if base_dir is not None else None
+                if existing_png is not None and existing_png.is_file():
+                    image_map[title_key] = _format_manifest_image_ref(
+                        existing_png,
+                        embed_base64=embed_base64,
+                        base_dir=base_dir,
+                    )
+                else:
+                    image_map[title_key] = _build_chapter_title_svg_data_uri(
+                        lbl,
+                        ttl,
+                        c_num,
+                        c_tot,
+                        palette=palette_dict,
+                    )
+        return title_key
+
+    use_title_fallback_for_photo = (
+        chapter_title_fallback if chapter_title_fallback is not None else (base_dir is not None)
+    )
 
     lines_by_idx = {ln.line_id: ln for ln in script.lines}
     has_tts_groups = any(ln.tts_group is not None for ln in script.lines)
@@ -479,6 +580,32 @@ def build_render_manifest(
             return base_k
         return cands[0][0] if cands else None
 
+    def _upgrade_continuation_to_masthead(ch_id: str, ln: Any, ak: str, st: str) -> tuple[str, str]:
+        """Ensure the first text card of any chapter never downgrades to a headerless continuation card."""
+        if st in ("host_center", "news_photo") or not ak or ak.startswith(("vcard_", "photo_", "ch_title_")):
+            return (ak, st)
+        if ak not in transparent_set:
+            return (ak, st)
+        eid = getattr(ln, "evidence_item_id", None) if ln else None
+        if eid:
+            lead_k = make_clean_card_key(eid)
+            if lead_k in assets and lead_k not in transparent_set:
+                return (lead_k, "context_clean")
+        for iid in chapter_items.get(ch_id, []):
+            ck = make_clean_card_key(iid)
+            if ck in assets and ck not in transparent_set:
+                return (ck, "context_clean")
+        allowed_prefixes = {iid[:10] for iid in chapter_items.get(ch_id, []) if iid}
+        for k, a in assets.items():
+            if k in transparent_set or k.startswith(("vcard_", "photo_", "ch_title_")):
+                continue
+            a_iid = getattr(a, "item_id", "") or ""
+            if a_iid and (a_iid in chapter_items.get(ch_id, []) or a_iid[:10] in allowed_prefixes):
+                return (k, "context_clean" if k.startswith("clean_") else st)
+        return (ak, st)
+
+    seen_chapter_first_text: set[str] = set()
+
     def _resolve_asset_and_shot(ln: Any, query_text: str = "") -> tuple[str, str]:
         raw_shot = getattr(ln, "shot_type", "editorial_clipping") if ln else "editorial_clipping"
         if raw_shot == "host_center":
@@ -486,44 +613,73 @@ def build_render_manifest(
         ch_id = getattr(ln, "chapter_id", "") if ln else ""
         q_ctx = query_text or (getattr(ln, "display_text", "") if ln else "")
         is_chapter_opener = bool(ln and getattr(ln, "claim_id", None) is None and raw_shot != "host_center")
+        is_first_ch_text = bool(ch_id and ch_id not in seen_chapter_first_text)
+
+        def _finalize(ak_val: str, st_val: str) -> tuple[str, str]:
+            is_text_card = (
+                st_val not in ("host_center", "news_photo")
+                and bool(ak_val)
+                and not ak_val.startswith(("vcard_", "photo_", "ch_title_"))
+            )
+            if is_text_card and ch_id and ch_id not in seen_chapter_first_text:
+                ak_val, st_val = _upgrade_continuation_to_masthead(ch_id, ln, ak_val, st_val)
+                seen_chapter_first_text.add(ch_id)
+            return (ak_val, st_val)
+
         if ln and getattr(ln, "visual_card_id", None):
             vc_cand = make_visual_card_asset_key(ln.visual_card_id)
             if vc_cand in assets:
                 return (vc_cand, raw_shot)
         if ln and raw_shot == "context_clean" and ln.evidence_item_id:
-            clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=is_chapter_opener)
+            clean_cand = _pick_clean_asset_key(
+                ln.evidence_item_id,
+                q_ctx,
+                prefer_lead=(is_chapter_opener or is_first_ch_text),
+            )
             if clean_cand and clean_cand in assets:
-                return (clean_cand, "context_clean")
+                return _finalize(clean_cand, "context_clean")
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:
                 return (photo_cand, "context_clean")
-        if ln and raw_shot == "news_photo" and ln.evidence_item_id:
-            photo_cand = make_photo_asset_key(ln.evidence_item_id)
-            if photo_cand in assets:
-                return (photo_cand, "news_photo")
-            # NEVER fall back a missing news_photo to an unrelated red-underline card or another chapter!
-            clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=is_chapter_opener)
-            if clean_cand and clean_cand in assets:
-                if _is_stub_clean_asset(clean_cand):
-                    prim_clean = _chapter_primary_clean_key(ch_id, exclude_item=ln.evidence_item_id)
-                    if prim_clean:
-                        return (prim_clean, "context_clean")
-                return (clean_cand, "context_clean")
-            prim_clean = _chapter_primary_clean_key(ch_id, exclude_item=ln.evidence_item_id)
-            if prim_clean:
-                return (prim_clean, "context_clean")
+        if ln and raw_shot == "news_photo":
+            if ln.evidence_item_id:
+                photo_cand = make_photo_asset_key(ln.evidence_item_id)
+                if photo_cand in assets:
+                    return (photo_cand, "news_photo")
+            # Photo-less news_photo opener: wire up build_chapter_title_card_html when enabled or no clean masthead exists
+            if use_title_fallback_for_photo and ch_id and is_chapter_opener:
+                return (_ensure_chapter_title_card(ch_id), "news_photo")
+            if ln.evidence_item_id:
+                # NEVER fall back a missing news_photo to an unrelated red-underline card or another chapter!
+                clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=True)
+                if clean_cand and clean_cand in assets and clean_cand not in transparent_set:
+                    if _is_stub_clean_asset(clean_cand):
+                        prim_clean = _chapter_primary_clean_key(ch_id, exclude_item=ln.evidence_item_id)
+                        if prim_clean and prim_clean not in transparent_set:
+                            return _finalize(prim_clean, "context_clean")
+                    return _finalize(clean_cand, "context_clean")
+                prim_clean = _chapter_primary_clean_key(ch_id, exclude_item=ln.evidence_item_id)
+                if prim_clean and prim_clean not in transparent_set:
+                    return _finalize(prim_clean, "context_clean")
+            if ch_id:
+                return (_ensure_chapter_title_card(ch_id), "news_photo")
         if ln and ln.evidence_item_id and ln.highlight_quote:
             cand = make_asset_key(ln.evidence_item_id, ln.highlight_quote)
             if cand in assets:
-                return (cand, "editorial_clipping" if raw_shot == "news_photo" else raw_shot)
+                return _finalize(cand, "editorial_clipping" if raw_shot == "news_photo" else raw_shot)
         if ln and ln.evidence_item_id:
-            clean_cand = _pick_clean_asset_key(ln.evidence_item_id, q_ctx, prefer_lead=is_chapter_opener)
+            clean_cand = _pick_clean_asset_key(
+                ln.evidence_item_id,
+                q_ctx,
+                prefer_lead=(is_chapter_opener or is_first_ch_text),
+            )
             if clean_cand and clean_cand in assets:
-                return (clean_cand, "context_clean" if raw_shot != "host_center" else "host_center")
+                return _finalize(clean_cand, "context_clean" if raw_shot != "host_center" else "host_center")
             photo_cand = make_photo_asset_key(ln.evidence_item_id)
             if photo_cand in assets:
                 return (photo_cand, "news_photo" if raw_shot != "host_center" else "host_center")
-        return _pick_chapter_fallback_asset(ch_id, raw_shot)
+        fb_ak, fb_st = _pick_chapter_fallback_asset(ch_id, raw_shot)
+        return _finalize(fb_ak, fb_st)
 
     synced_sentences: list[dict[str, Any]] = []
     sub_idx = 0
@@ -605,11 +761,11 @@ def build_render_manifest(
         synced_sentences = _stabilize_shot_dwell_times(
             synced_sentences,
             min_dwell_sec=4.5,
-            available_assets=set(assets.keys()),
+            available_assets=set(assets.keys()) | set(chapter_title_cards.keys()),
             clean_asset_resolver=_pick_clean_asset_key,
+            transparent_cards=transparent_set,
         )
 
-    prof = profile or REFERENCE_PROFILE
     if host_avatar_path is not None and host_avatar_path.is_file():
         image_map["__host_avatar__"] = _format_manifest_image_ref(
             host_avatar_path,
@@ -644,6 +800,8 @@ def build_render_manifest(
     }
     if motion_clips:
         manifest_out["motion_clips"] = motion_clips
+    if chapter_title_cards:
+        manifest_out["chapter_title_cards"] = chapter_title_cards
     return manifest_out
 
 
@@ -662,7 +820,7 @@ def _infer_item_id_from_asset_key(
     assets: Optional[dict[str, EvidenceCardAsset]] = None,
 ) -> str:
     ak = (asset_key or "").strip()
-    if not ak:
+    if not ak or ak.startswith("ch_title_"):
         return ""
     if assets and ak in assets:
         return str(getattr(assets[ak], "item_id", "") or "")
@@ -742,6 +900,99 @@ def inspect_news_photo_quality(img_path: Path, *, crop_top_ratio: Optional[float
         if content_ratio < 0.38:
             return f"tiny_bordered_graphic (border_uniform={border_uniform:.2f}, content_box={content_ratio:.2f})"
 
+    return None
+
+
+def inspect_visual_card_blank_body(
+    img_source: Any,
+    *,
+    min_non_bg_ratio: float = 0.012,
+    y_range: tuple[float, float] = (0.24, 0.78),
+    x_range: tuple[float, float] = (0.10, 0.90),
+) -> Optional[str]:
+    """Deterministic blank-body pixel audit for rendered `vcard_*` data card PNGs.
+
+    Inspects the central body ROI (default y=24%..78%, x=10%..90%, excluding header & footer).
+    Returns a diagnostic reason string when the body region is nearly uniform/blank; else None.
+    """
+    try:
+        import numpy as np
+        from PIL import Image
+
+        if isinstance(img_source, (bytes, bytearray)):
+            raw_im = Image.open(io.BytesIO(img_source))
+        else:
+            p = Path(img_source)
+            if not p.is_file():
+                return None
+            raw_im = Image.open(p)
+
+        with raw_im as im:
+            if im.mode in ("RGBA", "LA") or ("transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+            else:
+                rgb = im.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.float32)
+    except Exception:
+        return None
+
+    h, w, _ = arr.shape
+    if h < 32 or w < 32:
+        return "tiny_or_corrupt_data_card"
+
+    y0 = max(0, min(h - 1, int(round(h * y_range[0]))))
+    y1 = max(y0 + 1, min(h, int(round(h * y_range[1]))))
+    x0 = max(0, min(w - 1, int(round(w * x_range[0]))))
+    x1 = max(x0 + 1, min(w, int(round(w * x_range[1]))))
+    roi = arr[y0:y1, x0:x1]
+    if roi.size == 0:
+        return None
+
+    bg_rgb = np.median(roi, axis=(0, 1))
+    dist = np.max(np.abs(roi - bg_rgb), axis=2)
+    non_bg_ratio = float(np.mean(dist > 18.0))
+    if non_bg_ratio < float(min_non_bg_ratio):
+        return f"blank_data_card_body (non_bg_ratio={non_bg_ratio:.4f} < {min_non_bg_ratio:.4f})"
+    return None
+
+
+def _load_manifest_image_source(
+    key: str,
+    *,
+    assets: Optional[dict[str, EvidenceCardAsset]] = None,
+    manifest: Optional[dict[str, Any]] = None,
+) -> Optional[Any]:
+    """Resolve a rendered asset PNG as a Path or raw bytes for pixel-level audits."""
+    if assets and key in assets:
+        p = Path(str(getattr(assets[key], "image_path", "") or ""))
+        if p.is_file():
+            return p
+    images_map = (manifest or {}).get("images")
+    if isinstance(images_map, dict):
+        val = images_map.get(key)
+        if isinstance(val, str) and val:
+            if val.startswith("data:image/") and ";base64," in val:
+                try:
+                    return base64.b64decode(val.split(";base64,", 1)[1])
+                except Exception:
+                    return None
+            if val.startswith("file://"):
+                from urllib.parse import urlparse
+                from urllib.request import url2pathname
+
+                parsed = urlparse(val)
+                raw_path = url2pathname(parsed.path)
+                if parsed.netloc and parsed.netloc not in ("", "localhost"):
+                    raw_path = f"//{parsed.netloc}{raw_path}"
+                p = Path(raw_path)
+                if p.is_file():
+                    return p
+            else:
+                p = Path(val)
+                if p.is_file():
+                    return p
     return None
 
 
@@ -946,6 +1197,35 @@ def audit_rendered_manifest(
             if reason:
                 bad_photo_warnings.append({"asset_key": k, "image_path": str(img_p), "reason": reason})
 
+    # Pixel-level blank-body check for rendered vcard_* data cards (blocks passed=False via empty_card_warnings)
+    vcard_keys: list[str] = []
+    if assets:
+        for k in assets:
+            if str(k).startswith("vcard_") and k not in vcard_keys:
+                vcard_keys.append(str(k))
+    manifest_images = manifest.get("images")
+    if isinstance(manifest_images, dict):
+        for k in manifest_images:
+            if str(k).startswith("vcard_") and k not in vcard_keys:
+                vcard_keys.append(str(k))
+    already_empty_keys = {str(w.get("asset_key") or "") for w in empty_card_warnings}
+    for k in vcard_keys:
+        if k in already_empty_keys:
+            continue
+        img_src = _load_manifest_image_source(k, assets=assets, manifest=manifest)
+        if img_src is None:
+            continue
+        blank_reason = inspect_visual_card_blank_body(img_src)
+        if blank_reason:
+            empty_card_warnings.append(
+                {
+                    "asset_key": k,
+                    "reason": blank_reason,
+                    "source": "pixel_body_audit",
+                }
+            )
+            already_empty_keys.add(k)
+
     # 5. Premature intra-group card switch check (A-class):
     # First sentence in a multi-sentence `clean_*` group barely overlaps card text
     # while a later sentence in the same group strongly matches it.
@@ -1118,36 +1398,119 @@ function getSentenceAt(t) {{
   return active;
 }}
 
-function splitLongSubtitleCue(text, a, b, t) {{
+function _plainSubLen(s) {{
+  return (s || "").replace(/[，。；：、！？“”‘’"'《》（）()「」『』\\s]/g, "").length;
+}}
+
+function _splitSubtitleSegments(text, maxPlain = 24, maxChunks = 3) {{
   const s = (text || "").trim();
-  const plainLen = s.replace(/[，。；：、！？“”‘’"'《》（）()\\s]/g, "").length;
-  if (plainLen <= 30 || b <= a + 1.2) {{
-    return s;
+  if (_plainSubLen(s) <= maxPlain || maxChunks <= 1) {{
+    return [s];
   }}
+  const OPEN_Q = new Set(["“", "「", "『", "《", "‘", "（", "("]);
+  const CLOSE_Q = new Set(["”", "」", "』", "》", "’", "）", ")"]);
+  const STRONG_P = new Set(["，", "；", "：", "。", "！", "？"]);
+  const MED_P = new Set(["、", " "]);
+  const trackAsciiDq = ((s.match(/"/g) || []).length % 2 === 0);
+
   const mid = s.length / 2;
-  let bestIdx = -1;
-  let bestDist = 1e9;
-  for (let i = 6; i < s.length - 6; i++) {{
+  let depth = 0;
+  let inAsciiDq = false;
+  let bestTier1 = -1, bestDist1 = 1e9;
+  let bestTier2 = -1, bestDist2 = 1e9;
+  let bestQuoteOpen = -1, bestDistQ = 1e9;
+
+  for (let i = 0; i < s.length; i++) {{
     const ch = s[i];
-    if (ch === "，" || ch === "；" || ch === "、" || ch === "：" || ch === " ") {{
-      const d = Math.abs(i - mid);
-      if (d < bestDist) {{
-        bestDist = d;
-        bestIdx = i;
+    if (OPEN_Q.has(ch)) {{
+      if (depth === 0 && !inAsciiDq && i >= 4 && i <= s.length - 4) {{
+        const lLen = _plainSubLen(s.slice(0, i));
+        const rLen = _plainSubLen(s.slice(i));
+        if (lLen >= 4 && rLen >= 4) {{
+          const d = Math.abs(i - mid);
+          if (d < bestDistQ) {{
+            bestDistQ = d;
+            bestQuoteOpen = i;
+          }}
+        }}
+      }}
+      depth += 1;
+      continue;
+    }}
+    if (CLOSE_Q.has(ch)) {{
+      depth = Math.max(0, depth - 1);
+      continue;
+    }}
+    if (trackAsciiDq && ch === '"') {{
+      inAsciiDq = !inAsciiDq;
+      continue;
+    }}
+    if (depth > 0 || inAsciiDq) continue;
+    if (i < 4 || i > s.length - 5) continue;
+    const lLen = _plainSubLen(s.slice(0, i + 1));
+    const rLen = _plainSubLen(s.slice(i + 1));
+    if (lLen < 4 || rLen < 4) continue;
+    const d = Math.abs(i - mid);
+    if (STRONG_P.has(ch)) {{
+      if (d < bestDist1) {{
+        bestDist1 = d;
+        bestTier1 = i;
+      }}
+    }} else if (MED_P.has(ch)) {{
+      if (d < bestDist2) {{
+        bestDist2 = d;
+        bestTier2 = i;
       }}
     }}
   }}
-  if (bestIdx < 0) {{
+
+  let left = "", right = "";
+  if (bestTier1 >= 0) {{
+    left = s.slice(0, bestTier1 + 1).trim();
+    right = s.slice(bestTier1 + 1).trim();
+  }} else if (bestTier2 >= 0) {{
+    left = s.slice(0, bestTier2 + 1).trim();
+    right = s.slice(bestTier2 + 1).trim();
+  }} else if (bestQuoteOpen >= 0) {{
+    left = s.slice(0, bestQuoteOpen).trim();
+    right = s.slice(bestQuoteOpen).trim();
+  }} else {{
+    return [s];
+  }}
+  if (!left || !right) return [s];
+
+  const out = [];
+  if (maxChunks > 2 && _plainSubLen(left) > maxPlain) {{
+    out.push(..._splitSubtitleSegments(left, maxPlain, maxChunks - 1));
+  }} else {{
+    out.push(left);
+  }}
+  const rem = Math.max(1, maxChunks - out.length);
+  if (rem > 1 && _plainSubLen(right) > maxPlain) {{
+    out.push(..._splitSubtitleSegments(right, maxPlain, rem));
+  }} else {{
+    out.push(right);
+  }}
+  return out;
+}}
+
+function splitLongSubtitleCue(text, a, b, t) {{
+  const s = (text || "").trim();
+  if (_plainSubLen(s) <= 24 || b <= a + 1.2) {{
     return s;
   }}
-  const left = s.slice(0, bestIdx + 1).trim();
-  const right = s.slice(bestIdx + 1).trim();
-  if (!left || !right) {{
-    return s;
+  const parts = _splitSubtitleSegments(s, 24, 3);
+  if (parts.length <= 1) return s;
+  const totalLen = parts.reduce((acc, p) => acc + Math.max(1, p.length), 0);
+  let cursor = a;
+  for (let i = 0; i < parts.length; i++) {{
+    const segEnd = (i === parts.length - 1) ? b : cursor + (b - a) * (Math.max(1, parts[i].length) / totalLen);
+    if (t < segEnd || i === parts.length - 1) {{
+      return parts[i];
+    }}
+    cursor = segEnd;
   }}
-  const splitRatio = left.length / Math.max(1, left.length + right.length);
-  const splitT = a + (b - a) * splitRatio;
-  return t < splitT ? left : right;
+  return parts[parts.length - 1];
 }}
 
 function getDisplaySubtitle(t) {{
@@ -1635,7 +1998,7 @@ def _is_text_newspaper_card(sentence: dict[str, Any]) -> bool:
     if st in ("host_center", "news_photo"):
         return False
     ak = str(sentence.get("asset_key") or "").strip()
-    if ak.startswith(("vcard_", "photo_")):
+    if ak.startswith(("vcard_", "photo_", "ch_title_")):
         return False
     return True
 
@@ -2060,11 +2423,102 @@ class _CardMotionClipDecoder:
                 pass
 
 
-def _expand_long_subtitle_manifest(manifest: dict[str, Any], *, max_plain_chars: int = 30) -> dict[str, Any]:
-    """Split >30-char single-line subtitle entries into two consecutive cues for MP4 rendering.
+_SUB_PUNCT_RE = re.compile(r"[，。；：、！？“”‘’\"'《》（）()「」『』\s]")
+_SUB_OPEN_QUOTES = set("“「『《‘（(")
+_SUB_CLOSE_QUOTES = set("”」』》’）)")
+_SUB_STRONG_PAUSES = set("，；：。！？")
+_SUB_MED_PAUSES = set("、 ")
+
+
+def _plain_subtitle_len(text: str) -> int:
+    return len(_SUB_PUNCT_RE.sub("", text or ""))
+
+
+def _split_subtitle_text_safely(
+    txt: str,
+    *,
+    max_plain_chars: int = 24,
+    max_chunks: int = 3,
+) -> list[str]:
+    """Split long subtitle text into mobile-friendly chunks (<=max_plain_chars) without breaking unclosed quotes."""
+    s = (txt or "").strip()
+    if not s or _plain_subtitle_len(s) <= max_plain_chars or max_chunks <= 1:
+        return [s] if s else []
+
+    track_ascii_dq = (s.count('"') % 2 == 0) and ('"' in s)
+    mid = len(s) / 2.0
+    depth = 0
+    in_ascii_dq = False
+
+    best_t1, best_d1 = -1, 1e9
+    best_t2, best_d2 = -1, 1e9
+    best_qopen, best_dq = -1, 1e9
+
+    for i, ch in enumerate(s):
+        if ch in _SUB_OPEN_QUOTES:
+            if depth == 0 and not in_ascii_dq and 4 <= i <= len(s) - 4:
+                if _plain_subtitle_len(s[:i]) >= 4 and _plain_subtitle_len(s[i:]) >= 4:
+                    d = abs(i - mid)
+                    if d < best_dq:
+                        best_dq = d
+                        best_qopen = i
+            depth += 1
+            continue
+        if ch in _SUB_CLOSE_QUOTES:
+            depth = max(0, depth - 1)
+            continue
+        if track_ascii_dq and ch == '"':
+            in_ascii_dq = not in_ascii_dq
+            continue
+        if depth > 0 or in_ascii_dq:
+            continue
+        if i < 4 or i > len(s) - 5:
+            continue
+        l_len = _plain_subtitle_len(s[: i + 1])
+        r_len = _plain_subtitle_len(s[i + 1 :])
+        if l_len < 4 or r_len < 4:
+            continue
+        d = abs(i - mid)
+        if ch in _SUB_STRONG_PAUSES:
+            if d < best_d1:
+                best_d1 = d
+                best_t1 = i
+        elif ch in _SUB_MED_PAUSES:
+            if d < best_d2:
+                best_d2 = d
+                best_t2 = i
+
+    if best_t1 >= 0:
+        left, right = s[: best_t1 + 1].strip(), s[best_t1 + 1 :].strip()
+    elif best_t2 >= 0:
+        left, right = s[: best_t2 + 1].strip(), s[best_t2 + 1 :].strip()
+    elif best_qopen >= 0:
+        left, right = s[:best_qopen].strip(), s[best_qopen:].strip()
+    else:
+        return [s]
+
+    if not left or not right:
+        return [s]
+
+    out: list[str] = []
+    if max_chunks > 2 and _plain_subtitle_len(left) > max_plain_chars:
+        out.extend(_split_subtitle_text_safely(left, max_plain_chars=max_plain_chars, max_chunks=max_chunks - 1))
+    else:
+        out.append(left)
+
+    rem = max(1, max_chunks - len(out))
+    if rem > 1 and _plain_subtitle_len(right) > max_plain_chars:
+        out.extend(_split_subtitle_text_safely(right, max_plain_chars=max_plain_chars, max_chunks=rem))
+    else:
+        out.append(right)
+    return out
+
+
+def _expand_long_subtitle_manifest(manifest: dict[str, Any], *, max_plain_chars: int = 24) -> dict[str, Any]:
+    """Split >24-char single-line subtitle entries into quote-safe consecutive cues for MP4 rendering.
 
     Preserves ``chapter_id``, ``asset_key``, ``shot_type``, and ``tts_group`` so card/chapter
-    transitions never re-trigger between the two halves.
+    transitions never re-trigger between split halves.
     """
     sents = manifest.get("sentences") or []
     if not sents:
@@ -2075,36 +2529,25 @@ def _expand_long_subtitle_manifest(manifest: dict[str, Any], *, max_plain_chars:
         txt = str(s.get("text") or "").strip()
         a_s = float(s.get("a") or 0.0)
         b_s = float(s.get("b") or a_s)
-        plain_len = len(re.sub(r"[，。；：、！？“”‘’\"'《》（）()\s]", "", txt))
+        plain_len = _plain_subtitle_len(txt)
         if plain_len <= max_plain_chars or b_s <= a_s + 1.2:
             expanded.append(s)
             continue
-        mid = len(txt) / 2.0
-        best_idx = -1
-        best_dist = 1e9
-        for i in range(6, len(txt) - 6):
-            if txt[i] in "，；、： ":
-                d = abs(i - mid)
-                if d < best_dist:
-                    best_dist = d
-                    best_idx = i
-        if best_idx < 0:
+        max_chunks = 3 if (b_s - a_s) >= 2.4 else 2
+        parts = _split_subtitle_text_safely(txt, max_plain_chars=max_plain_chars, max_chunks=max_chunks)
+        if len(parts) <= 1:
             expanded.append(s)
             continue
-        left = txt[: best_idx + 1].strip()
-        right = txt[best_idx + 1 :].strip()
-        if not left or not right:
-            expanded.append(s)
-            continue
-        ratio = len(left) / max(1, len(left) + len(right))
-        split_t = round(a_s + (b_s - a_s) * ratio, 4)
-        s1 = dict(s)
-        s1["b"] = split_t
-        s1["text"] = left
-        s2 = dict(s)
-        s2["a"] = split_t
-        s2["text"] = right
-        expanded.extend((s1, s2))
+        total_chars = sum(max(1, len(p)) for p in parts)
+        cursor = a_s
+        for idx_p, part in enumerate(parts):
+            seg_end = b_s if idx_p == len(parts) - 1 else round(cursor + (b_s - a_s) * (max(1, len(part)) / total_chars), 4)
+            seg_s = dict(s)
+            seg_s["a"] = cursor
+            seg_s["b"] = seg_end
+            seg_s["text"] = part
+            expanded.append(seg_s)
+            cursor = seg_end
         changed = True
     if not changed:
         return manifest
@@ -2306,6 +2749,55 @@ def _concat_segments_with_audio(
     return out_mp4
 
 
+def _materialize_chapter_title_cards(
+    manifest: dict[str, Any],
+    *,
+    asset_base_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Render any manifest `chapter_title_cards` HTML to crisp 1320x660 PNGs via Playwright."""
+    title_cards = manifest.get("chapter_title_cards")
+    if not isinstance(title_cards, dict) or not title_cards:
+        return manifest
+    images = dict(manifest.get("images") or {})
+    to_render: list[tuple[str, str]] = []
+    for k, html_doc in title_cards.items():
+        if not isinstance(html_doc, str) or not html_doc.strip():
+            continue
+        cur_ref = str(images.get(k) or "")
+        # Skip if already backed by a real PNG data URI or existing PNG file
+        if cur_ref.startswith("data:image/png;base64,"):
+            continue
+        if cur_ref and not cur_ref.startswith("data:image/svg+xml"):
+            cand = Path(cur_ref)
+            if not cand.is_absolute() and asset_base_dir is not None:
+                cand = asset_base_dir / cand
+            if cand.is_file():
+                continue
+        to_render.append((str(k), html_doc))
+    if not to_render:
+        return manifest
+
+    from playwright.sync_api import sync_playwright
+
+    cards_dir = (asset_base_dir / "evidence_cards") if asset_base_dir is not None else None
+    if cards_dir is not None:
+        cards_dir.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1320, "height": 660}, device_scale_factor=1)
+        for k, html_doc in to_render:
+            page.set_content(html_doc, wait_until="load")
+            png_bytes = page.screenshot(type="png")
+            if cards_dir is not None:
+                png_path = cards_dir / f"{k}.png"
+                png_path.write_bytes(png_bytes)
+            images[k] = f"data:image/png;base64,{base64.b64encode(png_bytes).decode('ascii')}"
+        browser.close()
+    out = dict(manifest)
+    out["images"] = images
+    return out
+
+
 def render_video(
     manifest: dict[str, Any],
     out_mp4: Path,
@@ -2330,8 +2822,9 @@ def render_video(
     from playwright.sync_api import sync_playwright
 
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    render_manifest = _expand_long_subtitle_manifest(manifest)
     asset_base_dir = player_html_path.parent if player_html_path is not None else out_mp4.parent
+    render_manifest = _materialize_chapter_title_cards(manifest, asset_base_dir=asset_base_dir)
+    render_manifest = _expand_long_subtitle_manifest(render_manifest)
     html_text = build_player_html(render_manifest, width=width, height=height, base_dir=asset_base_dir, inline_images=True)
     if player_html_path is not None:
         player_html_path.parent.mkdir(parents=True, exist_ok=True)

@@ -23,6 +23,10 @@ RATIO_DIMENSIONS: dict[str, tuple[int, int]] = {
     "4:3": (1440, 1080),
 }
 
+# Overscan inset (%) on .bg-photo inside overflow-hidden .inner-stage to crop ~9.7% off all
+# four edges, preventing source media corner watermarks from leaking onto episode covers.
+COVER_BG_SAFE_INSET_PCT = 12
+
 
 def _encode_image_data_uri(path: Optional[Path]) -> str:
     if path is None or not path.is_file():
@@ -241,7 +245,7 @@ def build_cover_html(
   }}
   .bg-photo {{
     position: absolute;
-    inset: -10px;
+    inset: -{COVER_BG_SAFE_INSET_PCT}%;
     {bg_css}
     background-size: cover;
     background-position: center;
@@ -251,6 +255,7 @@ def build_cover_html(
     position: absolute;
     inset: 0;
     background:
+      radial-gradient(ellipse at center, rgba(8,10,22,0.0) 56%, rgba(6,8,18,0.52) 100%),
       linear-gradient(90deg, rgba(8,10,22,0.48) 0%, rgba(8,10,22,0.22) 55%, rgba(8,10,22,0.12) 100%),
       linear-gradient(180deg, rgba(8,10,22,0.20) 0%, rgba(8,10,22,0.06) 46%, rgba(6,8,18,0.48) 100%);
   }}
