@@ -93,7 +93,48 @@ def _common_series_unit(series: list[dict[str, Any]]) -> str:
     return html.escape(next(iter(units))) if len(units) == 1 else ""
 
 
-DATA_CARD_RENDER_VERSION = 4
+def _decimal_places_of(value: float) -> int:
+    """Return significant fractional decimal places of a finite float (capped at 4)."""
+    if not math.isfinite(value) or abs(value - round(value)) < 1e-9:
+        return 0
+    s = f"{round(value, 4):.4f}".rstrip("0").rstrip(".")
+    if "." not in s:
+        return 0
+    return len(s.split(".", 1)[1])
+
+
+def _series_unit_decimals(series: list[dict[str, Any]]) -> dict[str, int]:
+    """Compute consistent decimal places per unit group across numeric series items."""
+    by_unit: dict[str, int] = {}
+    for pt in series:
+        if not isinstance(pt, dict):
+            continue
+        raw_val = pt.get("value")
+        if raw_val is None or isinstance(raw_val, bool):
+            continue
+        try:
+            fv = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fv):
+            continue
+        unit_key = str(pt.get("unit") or "").strip()
+        dp = _decimal_places_of(fv)
+        by_unit[unit_key] = max(by_unit.get(unit_key, 0), dp)
+    return by_unit
+
+
+def _format_series_value(value: float, decimals: int) -> str:
+    """Format a series value with consistent decimal places (avoiding -0.0 or scientific notation)."""
+    clean_v = 0.0 if abs(value) < 1e-12 else float(value)
+    if decimals > 0:
+        return f"{clean_v:.{decimals}f}"
+    if abs(clean_v - round(clean_v)) < 1e-9:
+        return str(int(round(clean_v)))
+    return f"{clean_v:g}"
+
+
+DATA_CARD_RENDER_VERSION = 5
 
 
 def make_visual_card_asset_key(card_id: str) -> str:
@@ -317,6 +358,7 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
     )
 
     grid_ys = [_y(gv) for gv in ticks]
+    unit_decimals = _series_unit_decimals(series)
     has_explicit_style = any(str(pt.get("style") or "").strip().lower() in ("lead", "highlight", "primary", "muted", "dashed") for pt in series)
     bar_w = min(84.0, slot * (0.56 if n >= 6 else 0.48))
     val_font = 17 if n >= 7 else 19
@@ -324,6 +366,7 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
         v = float(pt.get("value", 0.0))
         raw_unit = str(pt.get("unit") or "")
         unit = html.escape(raw_unit)
+        val_str = _format_series_value(v, unit_decimals.get(raw_unit.strip(), 0))
         style_tag = str(pt.get("style") or "").strip().lower()
         cx = pad_l + slot * (idx + 0.5)
         bx = cx - bar_w / 2.0
@@ -356,7 +399,7 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
             min_y=float(val_font + 4),
             max_y=float(h - pad_b + 24),
         )
-        raw_val_str = f"{v:g}{raw_unit}"
+        raw_val_str = f"{val_str}{raw_unit}"
         val_units = _visual_text_units(raw_val_str)
         pill_w = max(28.0, val_units * val_font * 0.58 + 12.0)
         pill_h = float(val_font + 6)
@@ -370,7 +413,7 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
         val_fill = tok["sub"] if (has_explicit_style and style_tag == "muted") else tok["title"]
         parts.append(
             f'<text x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{val_fill}" '
-            f'font-size="{val_font}" font-weight="700" style="font-variant-numeric: tabular-nums;">{v:g}{unit}</text>'
+            f'font-size="{val_font}" font-weight="700" style="font-variant-numeric: tabular-nums;">{val_str}{unit}</text>'
         )
         lines = wrapped_labels[idx]
         base_lbl_y = (h - 36) if has_two_lines else (h - 18)
@@ -458,15 +501,18 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
         f'<polyline fill="none" stroke="{tok["series_primary"]}" stroke-width="3.5" '
         f'stroke-linecap="square" stroke-linejoin="miter" points="{poly_pts}"/>'
     )
+    unit_decimals = _series_unit_decimals(series)
     for idx, (cx, cy, pt) in enumerate(coords):
         v = float(pt.get("value", 0.0))
-        unit = html.escape(str(pt.get("unit") or ""))
+        raw_unit = str(pt.get("unit") or "")
+        unit = html.escape(raw_unit)
+        val_str = _format_series_value(v, unit_decimals.get(raw_unit.strip(), 0))
         lbl = html.escape(str(pt.get("label") or ""))
         dot_fill = tok["series_lead"] if idx == len(coords) - 1 else tok["series_primary"]
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="{dot_fill}" stroke="{tok["bg"]}" stroke-width="2"/>')
         parts.append(
             f'<text x="{cx:.1f}" y="{cy - 14:.1f}" text-anchor="middle" fill="{tok["title"]}" '
-            f'font-size="19" font-weight="700" style="font-variant-numeric: tabular-nums;">{v:g}{unit}</text>'
+            f'font-size="19" font-weight="700" style="font-variant-numeric: tabular-nums;">{val_str}{unit}</text>'
         )
         parts.append(
             f'<text x="{cx:.1f}" y="{h - 18}" text-anchor="middle" fill="{tok["text"]}" font-size="18">{lbl}</text>'
@@ -475,29 +521,178 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
     return "\n".join(parts)
 
 
+def _has_non_blank_rows(rows: list[list[str]]) -> bool:
+    return any(
+        isinstance(row, list) and any(str(cell or "").strip() for cell in row)
+        for row in (rows or [])
+    )
+
+
+def _is_zero_or_blank_cell(cell: str) -> bool:
+    """Return True if a table cell string is blank or represents a numeric zero."""
+    s = (cell or "").strip()
+    if not s:
+        return True
+    s_clean = s.rstrip("%％").replace(",", "").strip()
+    if not s_clean:
+        return False
+    try:
+        fv = float(s_clean)
+        return math.isfinite(fv) and fv == 0.0
+    except ValueError:
+        return False
+
+
 def _render_table_html(spec: VisualDataCardSpec) -> str:
     """Booktabs-style editorial three-line comparison table (no boxed header fills or zebra clutter)."""
-    th_cells = "".join(f"<th>{html.escape(col)}</th>" for col in spec.columns)
-    row_blocks: list[str] = []
-    for row in spec.rows:
-        tds = []
-        for idx, cell in enumerate(row):
-            cls = ' class="lead-col"' if idx == 0 else ""
-            tds.append(f"<td{cls}>{html.escape(cell)}</td>")
-        row_blocks.append(f"<tr>{''.join(tds)}</tr>")
-    return f"""
+    if _has_non_blank_rows(spec.rows):
+        th_cells = "".join(f"<th>{html.escape(col)}</th>" for col in spec.columns)
+        row_blocks: list[str] = []
+        for row in spec.rows:
+            tds = []
+            for idx, cell in enumerate(row):
+                cls = ' class="lead-col"' if idx == 0 else ""
+                tds.append(f"<td{cls}>{html.escape(cell)}</td>")
+            row_blocks.append(f"<tr>{''.join(tds)}</tr>")
+        return f"""
     <table class="booktabs">
       <thead><tr>{th_cells}</tr></thead>
       <tbody>{''.join(row_blocks)}</tbody>
     </table>
     """
 
+    # Fallback: structured comparison table synthesized from spec.series when rows are absent
+    series_items = [pt for pt in (spec.series or []) if isinstance(pt, dict)]
+    has_note = any(
+        str(pt.get("note") or pt.get("detail") or pt.get("sub") or "").strip()
+        for pt in series_items
+    )
+    cols = [str(c or "").strip() for c in (spec.columns or [])]
+    col0 = cols[0] if len(cols) >= 1 and cols[0] else "对比项目"
+    col1 = cols[1] if len(cols) >= 2 and cols[1] else "关键指标"
+    th_parts = [
+        f"<th>{html.escape(col0)}</th>",
+        f'<th class="val-col">{html.escape(col1)}</th>',
+    ]
+    if has_note:
+        col2 = cols[2] if len(cols) >= 3 and cols[2] else "说明"
+        th_parts.append(f"<th>{html.escape(col2)}</th>")
+
+    unit_decimals = _series_unit_decimals(series_items)
+    row_blocks = []
+    for pt in series_items:
+        lbl = str(pt.get("label") or "").strip()
+        raw_unit = str(pt.get("unit") or "").strip()
+        raw_val = pt.get("value")
+        val_display = ""
+        if raw_val is not None and not isinstance(raw_val, bool):
+            try:
+                fv = float(raw_val)
+                if math.isfinite(fv):
+                    val_display = f"{_format_series_value(fv, unit_decimals.get(raw_unit, 0))}{raw_unit}"
+                else:
+                    val_display = f"{str(raw_val).strip()}{raw_unit}"
+            except (TypeError, ValueError):
+                val_display = f"{str(raw_val).strip()}{raw_unit}"
+        style_tag = str(pt.get("style") or "").strip().lower()
+        if style_tag in ("highlight", "lead"):
+            tr_cls = ' class="row-highlight"'
+        elif style_tag == "muted":
+            tr_cls = ' class="row-muted"'
+        else:
+            tr_cls = ""
+        tds = [
+            f'<td class="lead-col">{html.escape(lbl)}</td>',
+            f'<td class="val-col">{html.escape(val_display)}</td>',
+        ]
+        if has_note:
+            note_txt = str(pt.get("note") or pt.get("detail") or pt.get("sub") or "").strip()
+            tds.append(f"<td>{html.escape(note_txt)}</td>")
+        row_blocks.append(f"<tr{tr_cls}>{''.join(tds)}</tr>")
+
+    return f"""
+    <table class="booktabs series-table">
+      <thead><tr>{''.join(th_parts)}</tr></thead>
+      <tbody>{''.join(row_blocks)}</tbody>
+    </table>
+    """
+
 
 def validate_visual_card_spec(spec: VisualDataCardSpec) -> list[str]:
-    """Validate VisualDataCardSpec chart data to hard-block empty, nested, or all-zero charts."""
+    """Validate VisualDataCardSpec chart and table data to hard-block empty, nested, or all-zero cards."""
     import math as _math
 
     errors: list[str] = []
+    if spec.card_type == "comparison_table":
+        has_rows = isinstance(spec.rows, list) and len(spec.rows) > 0
+        has_series = isinstance(spec.series, list) and len(spec.series) > 0
+        if not has_rows and not has_series:
+            errors.append(f"[{spec.card_id}] comparison_table 的 rows 与 series 均为空，严禁渲染空白表格。")
+            return errors
+
+        if has_rows and _has_non_blank_rows(spec.rows):
+            non_blank_cells = [
+                str(c or "").strip()
+                for row in spec.rows
+                if isinstance(row, list)
+                for c in row
+                if str(c or "").strip()
+            ]
+            value_cells = [
+                str(c or "").strip()
+                for row in spec.rows
+                if isinstance(row, list) and len(row) >= 2
+                for c in row[1:]
+            ]
+            if value_cells and all(_is_zero_or_blank_cell(c) for c in value_cells):
+                errors.append(f"[{spec.card_id}] comparison_table 的 rows 数值/对照列全为空白或 0，已拦截。")
+            elif not value_cells and all(_is_zero_or_blank_cell(c) for c in non_blank_cells):
+                errors.append(f"[{spec.card_id}] comparison_table 的 rows 全为空白或 0，已拦截。")
+            return errors
+
+        if has_rows and not has_series:
+            errors.append(f"[{spec.card_id}] comparison_table 的 rows 全为空白内容，已拦截。")
+            return errors
+
+        # Validate comparison_table series fallback
+        numeric_vals: list[float] = []
+        text_vals: list[str] = []
+        for idx, pt in enumerate(spec.series):
+            if not isinstance(pt, dict):
+                errors.append(f"[{spec.card_id}] series[{idx}] 不是对象 dict。")
+                continue
+            if ("labels" in pt or "values" in pt) and "value" not in pt:
+                errors.append(
+                    f"[{spec.card_id}] series[{idx}] 使用了非法嵌套格式（含 labels/values），"
+                    '必须改用扁平点结构 {"label": "...", "value": 123.4, "unit": "..."}。'
+                )
+                continue
+            lbl = str(pt.get("label") or "").strip()
+            if not lbl:
+                errors.append(f"[{spec.card_id}] series[{idx}] 缺少非空 label。")
+            raw_val = pt.get("value")
+            if raw_val is None or isinstance(raw_val, bool):
+                errors.append(f"[{spec.card_id}] series[{idx}] 缺少数值或文本 value。")
+                continue
+            try:
+                fv = float(raw_val)
+                if not _math.isfinite(fv):
+                    errors.append(f"[{spec.card_id}] series[{idx}].value={raw_val!r} 无法解析为有限数值。")
+                else:
+                    numeric_vals.append(fv)
+            except (TypeError, ValueError):
+                s_val = str(raw_val).strip()
+                if not s_val:
+                    errors.append(f"[{spec.card_id}] series[{idx}] 的 value 为空白。")
+                else:
+                    text_vals.append(s_val)
+
+        if numeric_vals and not text_vals and all(v == 0.0 for v in numeric_vals):
+            errors.append(f"[{spec.card_id}] comparison_table 的 series 所有数据点均为 0（全零空表），已拦截。")
+        elif not numeric_vals and not text_vals and not errors:
+            errors.append(f"[{spec.card_id}] comparison_table 的 series 无有效数据点，已拦截。")
+        return errors
+
     if spec.card_type not in ("bar_chart", "line_chart"):
         return errors
 
@@ -663,6 +858,34 @@ def build_data_card_html(
     font-weight: 700;
     color: {tok["title"]};
     width: 22%;
+  }}
+  .booktabs.series-table td.lead-col {{
+    width: 56%;
+  }}
+  .booktabs th.val-col,
+  .booktabs td.val-col {{
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }}
+  .booktabs td.val-col {{
+    font-weight: 700;
+    color: {tok["title"]};
+  }}
+  .booktabs tbody tr.row-highlight td {{
+    background: {tok["series_dashed_fill"]};
+  }}
+  .booktabs tbody tr.row-highlight td.lead-col {{
+    border-left: 4px solid {tok["series_lead"]};
+    padding-left: 14px;
+    color: {tok["series_lead"]};
+  }}
+  .booktabs tbody tr.row-highlight td.val-col {{
+    color: {tok["series_lead"]};
+    font-weight: 800;
+  }}
+  .booktabs tbody tr.row-muted td {{
+    color: {tok["sub"]};
   }}
   .card-note {{
     font-size: 14px;
