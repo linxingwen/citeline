@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import logging
+import sys
 from pathlib import Path
 
 from citeline.config import CitelineConfig
+
+logger = logging.getLogger(__name__)
 
 
 def _cli_pkg():
@@ -80,8 +84,6 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             script_eval_summary: dict[str, object] | None = None
             if not getattr(args, "skip_script_eval", False):
                 try:
-                    import sys
-
                     from citeline.commentary.script_eval import evaluate_commentary_episode
 
                     eval_report = evaluate_commentary_episode(
@@ -104,8 +106,9 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                         if getattr(args, "strict_script_eval", False) and not eval_report["passed"]:
                             print(json.dumps({"ok": False, "error": "script-eval 前置门禁未通过", "script_eval": eval_report}, ensure_ascii=False, indent=2))
                             return 4
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("commentary audio script-eval precheck failed: %s", exc)
+                    print(f"[script-eval][WARN] 文稿预检异常（未阻断音频生成）：{exc}", file=sys.stderr)
             try:
                 res = produce_commentary_audio(
                     script_md=args.script,
@@ -418,8 +421,12 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
 
                     write_commentary_video_handoff(episode_dir=args.episode_dir)
                     init_commentary_engine_retro(handoff_dir=args.episode_dir / "handoff", episode_id=args.episode_dir.name)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("commentary post-render handoff/publish_pack failed: %s", exc)
+                    print(
+                        f"[commentary][WARN] 后置交接产物生成失败（publish_pack / 02_video_review.md / 03_engine_retro.md）：{exc}",
+                        file=sys.stderr,
+                    )
             return 0
 
         if args.commentary_action == "handoff":
