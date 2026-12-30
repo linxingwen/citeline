@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import sys
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +13,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from citeline.audio.indextts_cli import (
-    align_subsentence_rms,
-    split_indextts_sentences,
-    trim_vad_edges,
-)
 from citeline.audio.qwen3_worker import resolve_local_hf_snapshot
 from citeline.audio.tts_backend import make_tts_cache_key
 from citeline.collect.http_adapters import RssHubAdapter
@@ -59,33 +55,6 @@ def _make_pcm_wav_bytes(samples: np.ndarray, sr: int = 22050) -> bytes:
         wf.setframerate(sr)
         wf.writeframes(pcm16.tobytes())
     return buf.getvalue()
-
-
-def test_split_indextts_sentences_never_splits_mid_sentence_and_ignores_pinyin_tags() -> None:
-    s = "她主张让地方政府回归公共服务、市场监管、产业培育的本位，而非成为企业风险的兜底者。第二句也很短。"
-    parts = split_indextts_sentences(s, max_chars=75)
-    assert len(parts) == 2
-    assert "公共服务、市场监管、产业培育" in parts[0]
-    assert parts[1] == "第二句也很短。"
-
-    tagged = "去年五月，第二、第三卷已先行返<还|HUAN2>，本次回归的《四时令》促成帛书合璧。"
-    assert split_indextts_sentences(tagged, max_chars=40) == [tagged]
-
-
-def test_trim_vad_edges_and_align_subsentence_rms() -> None:
-    sr = 16000
-    t = np.arange(sr // 2) / sr
-    loud = 0.20 * np.sin(2 * math.pi * 220 * t).astype(np.float32)
-    quiet = 0.08 * np.sin(2 * math.pi * 220 * t).astype(np.float32)
-    padded = np.concatenate([np.zeros(sr // 4, dtype=np.float32), loud, np.zeros(sr // 4, dtype=np.float32)])
-    trimmed = trim_vad_edges(padded, sr, lead_ms=35, trail_ms=45)
-    # 0.5s speech + ~0.08s margins (definitely much shorter than 1.0s original)
-    assert 0.52 <= len(trimmed) / sr <= 0.65
-
-    aligned = align_subsentence_rms([loud, quiet], max_gain_db=10.0)
-    r1 = float(np.sqrt(np.mean(aligned[0] ** 2)))
-    r2 = float(np.sqrt(np.mean(aligned[1] ** 2)))
-    assert abs(20.0 * math.log10(r1 / r2)) < 0.5
 
 
 def test_normalize_indextts_dunhao_and_watchwords() -> None:
@@ -202,7 +171,7 @@ Path(args.timeline).write_text(json.dumps({{"duration": 1.25, "sentences": sents
         vo_txt,
         out_wav,
         out_tl,
-        tts_python=str(Path(__file__).parents[1] / ".venv" / "Scripts" / "python.exe"),
+        tts_python=sys.executable,
         tts_script=str(mock_cli),
         voice="mock_v",
     )

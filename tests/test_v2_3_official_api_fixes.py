@@ -9,27 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from citeline.audio import qwen3_worker
-from citeline.audio.indextts_cli import merge_short_indextts_sentences
 from citeline.produce import audio_audit, renderer, subtitle_align
 from citeline.produce.profiles import DEEP_DIVE_PROFILE, REFERENCE_PROFILE
 from citeline.produce.remotion_cards import build_remotion_props_for_card
 from citeline.schema.models import VisualDataCardSpec
-
-
-def test_merge_short_indextts_sentences_respects_plain_len() -> None:
-    sents = [
-        "12月26日，国家文物局在北京举行发布会。",
-        "子弹库战国帛书第一卷回归祖国，三卷全部合璧。",
-        "2025年5月，第二第三卷已先行返<还|HUAN2>。",
-        "好的，本期引线简报就是这些，我们下期再见。",
-    ]
-    merged = merge_short_indextts_sentences(sents, max_chars=50)
-    assert len(merged) == 2
-    assert "举行发布会。" in merged[0] and "三卷全部合璧。" in merged[0]
-    assert "返<还|HUAN2>" in merged[1] and "下期再见。" in merged[1]
-
-    # Disabled when max_chars <= 0
-    assert merge_short_indextts_sentences(sents, max_chars=0) == sents
 
 
 def test_qwen3_worker_batch_align_and_asr_context(tmp_path: Path, monkeypatch) -> None:

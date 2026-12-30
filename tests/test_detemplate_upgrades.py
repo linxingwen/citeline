@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from citeline.audio.qwen3_tts_cli import build_effective_af
@@ -35,20 +36,14 @@ def test_qwen3_speed_atempo_and_cli_arg(tmp_path: Path) -> None:
     assert "--speed" in argv
     assert "1.080" in argv
 
-    # Ensure indextts25 does NOT receive unsupported --speed flag
-    cfg_idx = resolve_tts_backend_config(
-        engine="indextts25",
-        tts_python="python",
-        tts_ref_wav=str(tmp_path / "ref.wav"),
-        speed=1.08,
-    )
-    argv_idx = build_tts_cli_command(
-        cfg_idx,
-        text_file=tmp_path / "in.txt",
-        out_wav=tmp_path / "out.wav",
-        out_tl=tmp_path / "tl.json",
-    )
-    assert "--speed" not in argv_idx
+    # Legacy indextts25 is retired and raises a clear migration error
+    with pytest.raises(ValueError, match="retired.*qwen3_tts"):
+        resolve_tts_backend_config(
+            engine="indextts25",
+            tts_python="python",
+            tts_ref_wav=str(tmp_path / "ref.wav"),
+            speed=1.08,
+        )
 
 
 def test_avatar_x_offset_ratio_shifts_horizontally(tmp_path: Path) -> None:

@@ -7,7 +7,10 @@ import subprocess
 import wave
 from pathlib import Path
 
+import pytest
+
 from citeline.audio.tts_backend import (
+    TTSBackendConfig,
     build_tts_cli_command,
     make_tts_cache_key,
     resolve_tts_backend_config,
@@ -76,46 +79,54 @@ def test_strip_inline_pronunciation_and_pinyin_diff() -> None:
 
 
 def test_tts_backend_config_cmd_and_cache_key_isolation() -> None:
-    # Explicit legacy python+script without engine -> stays omnivoice
-    legacy = resolve_tts_backend_config(tts_python="py.exe", tts_script="tts.py", voice="female_news_low", speed=0.84)
-    assert legacy.engine == "omnivoice"
+    # Unspecified engine with no custom CLI defaults to qwen3_tts
+    default_cfg = resolve_tts_backend_config(voice="profiles/voices/ref.wav", speed=1.0)
+    assert default_cfg.engine == "qwen3_tts"
+
+    # Explicit custom python+script without engine -> generic custom_cli (for mock harnesses)
+    custom = resolve_tts_backend_config(tts_python="py.exe", tts_script="tts.py", voice="female_news_low", speed=0.84)
+    assert custom.engine == "custom_cli"
+
+    # Retired legacy engines raise clear migration errors directing users to qwen3_tts
+    for retired in ("indextts25", "omnivoice"):
+        with pytest.raises(ValueError, match="retired.*qwen3_tts"):
+            resolve_tts_backend_config(engine=retired, tts_python="py.exe", voice="v")
+        with pytest.raises(ValueError, match="retired.*qwen3_tts"):
+            build_tts_cli_command(
+                TTSBackendConfig(
+                    engine=retired,
+                    python_exe="py.exe",
+                    script_path="legacy.py",
+                    voice_or_ref="v",
+                    speed=1.0,
+                ),
+                text_file=Path("vo.txt"),
+                out_wav=Path("vo.wav"),
+                out_tl=Path("tl.json"),
+            )
+
     k_legacy = make_tts_cache_key(engine="omnivoice", voice_or_ref="female_news_low", speed=0.84, spoken_text="你好")
-
-    idx_cfg = resolve_tts_backend_config(
-        engine="indextts25",
-        tts_python=r"D:\ai_models\indextts_env\Scripts\python.exe",
-        tts_ref_wav="profiles/voices/female_news_low.wav",
-        duration_factor=0.90,
-        pause_ms=250,
-    )
-    assert idx_cfg.engine == "indextts25"
-    assert idx_cfg.duration_factor == 0.90
-    cmd = build_tts_cli_command(idx_cfg, text_file=Path("vo.txt"), out_wav=Path("vo.wav"), out_tl=Path("tl.json"))
-    assert "--duration-factor" in cmd and "0.900" in cmd
-    assert "--speed" not in cmd
-
-    k_idx_fast = make_tts_cache_key(
-        engine="indextts25",
+    k_q3 = make_tts_cache_key(
+        engine="qwen3_tts",
         voice_or_ref="profiles/voices/female_news_low.wav",
-        speed=0.81,
-        duration_factor=0.90,
+        speed=1.0,
         spoken_text="你好",
     )
-    k_idx_std = make_tts_cache_key(
-        engine="indextts25",
+    k_q3_seed = make_tts_cache_key(
+        engine="qwen3_tts",
         voice_or_ref="profiles/voices/female_news_low.wav",
-        speed=0.81,
-        duration_factor=1.00,
+        speed=1.0,
+        seed=7,
         spoken_text="你好",
     )
-    assert k_idx_fast != k_legacy
-    assert k_idx_fast != k_idx_std
+    assert k_q3 != k_legacy
+    assert k_q3 != k_q3_seed
 
 
-def test_synthesize_voiceover_indextts25_and_qwen3_asr_mocked(tmp_path: Path, monkeypatch) -> None:
+def test_synthesize_voiceover_rejects_retired_engines_and_runs_qwen3_mocked(tmp_path: Path, monkeypatch) -> None:
     fake_py = tmp_path / "fake_py.exe"
     fake_py.write_text("", encoding="utf-8")
-    fake_script = tmp_path / "fake_indextts.py"
+    fake_script = tmp_path / "fake_qwen3_tts.py"
     fake_script.write_text("", encoding="utf-8")
     fake_gpu_py = tmp_path / "fake_gpu_py.exe"
     fake_gpu_py.write_text("", encoding="utf-8")
@@ -130,6 +141,19 @@ def test_synthesize_voiceover_indextts25_and_qwen3_asr_mocked(tmp_path: Path, mo
     )
     out_wav = tmp_path / "vo.wav"
     out_tl = tmp_path / "timeline.json"
+
+    for retired in ("indextts25", "omnivoice"):
+        with pytest.raises(ValueError, match="retired.*qwen3_tts"):
+            synthesize_voiceover(
+                vo_file,
+                out_wav,
+                out_tl,
+                tts_engine=retired,
+                tts_python=str(fake_py),
+                tts_script=str(fake_script),
+                tts_ref_wav=str(ref_wav),
+            )
+
     captured_texts: list[str] = []
 
     def _fake_run(cmd, **kwargs):
@@ -145,7 +169,7 @@ def test_synthesize_voiceover_indextts25_and_qwen3_asr_mocked(tmp_path: Path, mo
             out_p.write_text(json.dumps({"device": "cuda", "results": res}, ensure_ascii=False), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        # IndexTTS subprocess
+        # Qwen3-TTS subprocess
         tf = Path(cmd[cmd.index("--text-file") + 1])
         captured_texts.append(tf.read_text(encoding="utf-8"))
         ow = Path(cmd[cmd.index("--out") + 1])
@@ -171,11 +195,11 @@ def test_synthesize_voiceover_indextts25_and_qwen3_asr_mocked(tmp_path: Path, mo
         vo_file,
         out_wav,
         out_tl,
-        tts_engine="indextts25",
+        tts_engine="qwen3_tts",
         tts_python=str(fake_py),
         tts_script=str(fake_script),
         tts_ref_wav=str(ref_wav),
-        duration_factor=0.90,
+        tts_ref_text="参考文本。",
         pronunciation_dict_path="config/tts_pronunciation.yaml",
         enable_asr_audit=True,
         asr_engine="qwen3",
@@ -183,9 +207,9 @@ def test_synthesize_voiceover_indextts25_and_qwen3_asr_mocked(tmp_path: Path, mo
     )
 
     assert captured_texts and "十年期国债收益率回落" in captured_texts[0]
-    assert "押<解|JIE4>" in captured_texts[0]
+    assert "<" not in captured_texts[0]
     audit = json.loads((tmp_path / "audio_audit.json").read_text(encoding="utf-8"))
-    assert audit["tts_engine"] == "indextts25"
+    assert audit["tts_engine"] == "qwen3_tts"
     assert audit["asr_backend"] == "qwen3_asr"
     assert audit["asr_status"] == "completed"
     assert audit["asr_flagged_count"] == 0
@@ -242,16 +266,16 @@ def test_qwen3_align_subprocess_fallback_and_prosody_splits(tmp_path: Path, monk
 
 
 def test_show_profile_tts_engine_fields() -> None:
+    default_prof = ShowProfile(profile_id="test_default")
+    assert default_prof.tts_engine == "qwen3_tts"
     prof = ShowProfile(
-        profile_id="test_idx",
-        tts_engine="indextts25",
+        profile_id="test_q3",
+        tts_engine="qwen3_tts",
         tts_ref_wav="profiles/voices/female_news_low.wav",
-        tts_duration_factor=0.90,
         tts_style_instruct="语速偏快、平淡克制",
         asr_engine="qwen3",
     )
-    assert prof.tts_engine == "indextts25"
-    assert prof.tts_duration_factor == 0.90
+    assert prof.tts_engine == "qwen3_tts"
     assert prof.asr_engine == "qwen3"
     # Verify local standalone ASR helper handles empty list cleanly
     empty_res = run_pinyin_asr_audit_for_utterances([], asr_engine="qwen3")
