@@ -285,6 +285,80 @@ def lint_commentary_script_ai_slop(script_text: str) -> dict[str, Any]:
     return lint_chinese_ai_slop(cleaned, check_ending=True)
 
 
+def _build_visual_profile_from_cards_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Derive a lightweight `visual_profile` dict from a parsed `cards_spec.yaml`."""
+    vt = spec.get("visual_treatment") if isinstance(spec.get("visual_treatment"), dict) else {}
+    cards = [c for c in (spec.get("cards") or []) if isinstance(c, dict)]
+    card_type_mix: dict[str, int] = {}
+    remotion_mix: dict[str, int] = {}
+    custom_svg_count = 0
+    real_media_count = 0
+    first_opening = ""
+    for idx, c in enumerate(cards):
+        ctype = str(c.get("type") or "unknown").strip().lower()
+        card_type_mix[ctype] = card_type_mix.get(ctype, 0) + 1
+        comp = str(c.get("remotion_composition") or "").strip()
+        if comp:
+            remotion_mix[comp] = remotion_mix.get(comp, 0) + 1
+        if ctype == "html_svg":
+            custom_svg_count += 1
+        if ctype in ("real_photo", "photo", "map_anchor", "cutout_annotated"):
+            real_media_count += 1
+        if idx == 0:
+            first_opening = f"motion_clip:{comp}" if (ctype == "motion_clip" and comp) else ctype
+    return {
+        "opening_style": str(vt.get("opening_style") or first_opening or "").strip(),
+        "hero_motif": str(vt.get("hero_motif") or "").strip(),
+        "remotion_mix": remotion_mix,
+        "card_type_mix": card_type_mix,
+        "custom_svg_count": custom_svg_count,
+        "real_media_count": real_media_count,
+    }
+
+
+def _format_visual_variety_section(audit: dict[str, Any]) -> str:
+    """Format the 5-second producer review block for `01_script_review.md`."""
+    comp = audit.get("comparison_summary") or {}
+    curr = comp.get("current") or {}
+    prev = comp.get("previous")
+    blocking = list(audit.get("blocking_issues") or [])
+    warnings = list(audit.get("warnings") or [])
+    passed = bool(audit.get("passed", True))
+    sim_pct = float(audit.get("similarity_pct", round(float(audit.get("similarity_score", 0.0)) * 100.0, 1)))
+    streak = int(audit.get("opening_streak", 0))
+
+    if blocking:
+        badge = "🔴 阻断（缺原创 `html_svg`）"
+    elif warnings:
+        badge = "🟡 需制片人把关（跨期相似度偏高）"
+    else:
+        badge = "✅ 通过"
+
+    prev_opening = str(prev.get("opening_style") or "-") if isinstance(prev, dict) else "（无上期基线）"
+    prev_motif = str(prev.get("hero_motif") or "-") if isinstance(prev, dict) else "-"
+    prev_svg = str(prev.get("custom_svg_count", "-")) if isinstance(prev, dict) else "-"
+    prev_real = str(prev.get("real_media_count", "-")) if isinstance(prev, dict) else "-"
+
+    lines = [
+        "## 跨期视觉防同质化自检",
+        f"- **结论**：{badge} ｜ **相似度**：`{sim_pct:.1f}%` ｜ **连续同开场**：`{streak}` 期",
+        "",
+        "| 维度 | 本期 | 上期 |",
+        "| --- | --- | --- |",
+        f"| 开场形态 (`opening_style`) | `{curr.get('opening_style') or '-'}` | `{prev_opening}` |",
+        f"| 核心视觉母题 (`hero_motif`) | {curr.get('hero_motif') or '-'} | {prev_motif} |",
+        f"| 原创 `html_svg` 数 | `{curr.get('custom_svg_count', 0)}` | `{prev_svg}` |",
+        f"| 实景/地图锚点数 | `{curr.get('real_media_count', 0)}` | `{prev_real}` |",
+    ]
+    for issue in blocking:
+        lines.append(f"- **🔴 阻断**：{issue}")
+    for warn in warnings:
+        lines.append(f"- **🟡 告警**：{warn}")
+    if not blocking and not warnings and passed:
+        lines.append("- （未检出跨期撞车或原创信息图缺失告警）")
+    return "\n".join(lines)
+
+
 def write_commentary_script_handoff(
     *,
     episode_dir: Path,
@@ -294,6 +368,7 @@ def write_commentary_script_handoff(
     date_str: Optional[str] = None,
     template_dir: Optional[Path] = None,
     pron_yaml_path: Optional[Path] = None,
+    visual_variety_audit: Optional[dict[str, Any]] = None,
 ) -> tuple[Path, int]:
     """Generate ``01_script_review.md`` for a commentary episode without mutating source files."""
     ep_dir = Path(episode_dir)
@@ -370,6 +445,29 @@ def write_commentary_script_handoff(
             "script_body": script_body.strip(),
         },
     )
+
+    eff_vv_audit = visual_variety_audit
+    if eff_vv_audit is None:
+        cards_spec_p = ep_dir / "cards_spec.yaml"
+        if cards_spec_p.is_file():
+            try:
+                spec_data = yaml.safe_load(cards_spec_p.read_text(encoding="utf-8"))
+                if isinstance(spec_data, dict):
+                    from citeline.commentary.visual_gate import audit_visual_variety
+
+                    curr_prof = _build_visual_profile_from_cards_spec(spec_data)
+                    eff_vv_audit = audit_visual_variety(curr_prof)
+            except Exception:
+                eff_vv_audit = None
+
+    if eff_vv_audit is not None:
+        vv_md = _format_visual_variety_section(eff_vv_audit)
+        anchor = "## 完整双人正文（"
+        if anchor in rendered:
+            rendered = rendered.replace(anchor, f"{vv_md}\n\n{anchor}", 1)
+        else:
+            rendered = rendered.rstrip() + "\n\n" + vv_md + "\n"
+
     out_path = hdir / "01_script_review.md"
     out_path.write_text(rendered, encoding="utf-8")
     return out_path, round_num
