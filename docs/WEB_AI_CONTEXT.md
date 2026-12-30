@@ -1,5 +1,7 @@
 # Citeline 项目全景上下文与网页版 AI 协助手册
 
+> **⚠️ 历史文档提醒（已由新版宪法与 SOP 替代）**：本文部分条目（如旧版篇幅、Ollama、OmniVoice 等）已过时。当前唯一真相源请优先查阅：`docs/yinxian_brief_charter.md`、`AGENTS.md`、`.agents/skills/reference-video-production/SKILL.md` 及 `profiles/yinxian_brief.yaml`。
+
 > **用途**：本文件专供网页版 AI（ChatGPT / Gemini / Claude / DeepSeek 等）一次性加载，使其在**无法直接读取本地代码仓库与终端**的情况下，全面掌握 Citeline 项目的架构、模块职责、数据结构、CLI 参数、硬件边界与排障方法，从而高效辅助人类操作员独立完成选题、核查、出片与人工贴代码排障。
 
 ---

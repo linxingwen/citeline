@@ -1,5 +1,7 @@
 # Citeline 日常使用手册与人工审核守则
 
+> **⚠️ 历史文档提醒（已由新版宪法与 SOP 替代）**：本文保留早期 `0.1.0` / Ollama 说明供参考，当前生产流程与环境配置请以 `docs/yinxian_brief_charter.md`、`AGENTS.md` 及 `.agents/skills/reference-video-production/SKILL.md` 为准。
+
 > 适用版本：`citeline 0.1.0`（覆盖 `01_collect` 采集 ──▶ `02_investigate` 深度核查 ──▶ `citeline review` 15 分钟人工审核台）
 
 ---
