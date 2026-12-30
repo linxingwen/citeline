@@ -10,9 +10,9 @@ Strictly follows `docs/resolve_collaboration_spec.md` Resolve 18.6.6 safety redl
 - Track layout (full 1920x1080 transparent RGBA parity with `renderer.py`):
   - `V1_BG` (Spine)          : Clean theme grid background PNG (`otio_assets/bg_produce_grid.png`)
   - `V2_CARDS` (`lane=1`)    : Pre-positioned 1920x1080 RGBA evidence/data/photo cards in left slot & Remotion MP4 clips
-  - `V3_AVATAR` (`lane=2`)   : Host avatar + halo + show title (centered on `host_center`, mirrored right-side on body)
-  - `V4_CHAPTER_BAR` (`lane=3`): Bottom 68px chapter navigation bar with active chapter highlight & top progress line
-  - `V5_SUBTITLES` (`lane=4`): Quote-safe, <=24-char split transparent RGBA broadcast subtitle PNGs
+  - `V3_SUBTITLES` (`lane=2`): Quote-safe, <=24-char split transparent RGBA broadcast subtitle PNGs
+  - `V4_AVATAR` (`lane=3`)   : Host avatar + halo + show title (centered on `host_center`, mirrored right-side on body)
+  - `V5_CHAPTER_BAR` (`lane=4`): Bottom 68px chapter navigation bar with active chapter highlight & top progress line
   - `A1_VO` (`lane=-1`)      : 48kHz Stereo PCM16 WAV voiceover
   - External `.srt`          : UTF-8 subtitles with `<0.18s` micro-gap anti-flicker bridge
 
@@ -1034,8 +1034,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fps", type=int, default=DEFAULT_FPS, help="Timeline FPS (default: 30)")
     parser.add_argument("--fcpxml-name", default=None, help="Optional output .fcpxml filename (e.g. yinxian10_v02.fcpxml)")
     parser.add_argument("--srt-name", default=None, help="Optional output .srt filename")
-    parser.add_argument("--no-progress-bar", action="store_true", help="Skip rendering V4_CHAPTER_BAR PNGs")
-    parser.add_argument("--no-broadcast-subtitles", action="store_true", help="Skip rendering V5_SUBTITLES RGBA PNGs")
+    parser.add_argument("--no-progress-bar", action="store_true", help="Skip rendering V5_CHAPTER_BAR PNGs")
+    parser.add_argument("--no-broadcast-subtitles", action="store_true", help="Skip rendering V3_SUBTITLES RGBA PNGs")
     parser.add_argument("--no-cache", action="store_true", help="Force regenerate derived media assets")
     args = parser.parse_args(argv)
 

@@ -779,6 +779,53 @@ local function handle_command(res, req)
             }
         end
         local mpi = matched_item:GetMediaPoolItem()
+        local allow_shared = (args.allow_shared_replace == true)
+        if not allow_shared then
+            local matched_fp = ''
+            if mpi and mpi.GetClipProperty then
+                matched_fp = tostring(mpi:GetClipProperty('File Path') or ''):lower():gsub('\\', '/')
+            end
+            local base_name = matched_fp:match('([^/]+)$') or matched_fp
+            local lower_name = tostring(matched_name or ''):lower()
+            local shared_keywords = { 'avatar', 'host', 'chapter_bar', 'bg' }
+            local hit_kw = nil
+            for k = 1, #shared_keywords do
+                local kw = shared_keywords[k]
+                if lower_name:find(kw, 1, true) or base_name:find(kw, 1, true) then
+                    hit_kw = kw
+                    break
+                end
+            end
+            local ref_count = 0
+            for ti = 1, t_count do
+                local items = tl:GetItemListInTrack(track_type, ti) or {}
+                for j = 1, #items do
+                    local it = items[j]
+                    local nm = (it.GetName and it:GetName()) or ''
+                    local it_mpi = (it.GetMediaPoolItem and it:GetMediaPoolItem()) or nil
+                    local fp = ''
+                    if it_mpi and it_mpi.GetClipProperty then
+                        fp = tostring(it_mpi:GetClipProperty('File Path') or ''):lower():gsub('\\', '/')
+                    end
+                    if (matched_fp ~= '' and fp == matched_fp) or (matched_fp == '' and nm == matched_name) then
+                        ref_count = ref_count + 1
+                    end
+                end
+            end
+            if hit_kw or ref_count > 1 then
+                local reason = hit_kw and ('keyword=' .. hit_kw) or ('ref_count=' .. tostring(ref_count))
+                return {
+                    ok = false,
+                    blocked = true,
+                    shared_asset = true,
+                    matched_keyword = hit_kw,
+                    ref_count = ref_count,
+                    clip_name = matched_name,
+                    timeline = tl:GetName(),
+                    error = 'Refusing replace_clip on shared asset (' .. reason .. '). Save an independent copy or pass allow_shared_replace=true.',
+                }
+            end
+        end
         local ok_rep = (mpi and mpi.ReplaceClip and mpi:ReplaceClip(new_path)) == true
         return {
             ok = ok_rep,
