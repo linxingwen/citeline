@@ -66,7 +66,7 @@ class ShowProfile(BaseModel):
     include_stance_shifts: bool = Field(default=False)
     include_core_question: bool = Field(default=False)
 
-    tts_engine: Literal["indextts25", "qwen3_tts", "omnivoice"] = Field(default="omnivoice")
+    tts_engine: Literal["qwen3_tts", "indextts25", "omnivoice"] = Field(default="qwen3_tts")
     tts_ref_wav: Optional[str] = Field(default=None)
     tts_ref_text: Optional[str] = Field(default=None)
     tts_blend_ref_wav: Optional[str] = Field(default=None)

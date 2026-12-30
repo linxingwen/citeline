@@ -9,22 +9,26 @@ from pathlib import Path
 from typing import Optional
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-INDEXTTS_CLI_SCRIPT = Path(__file__).resolve().parent / "indextts_cli.py"
 QWEN3_TTS_CLI_SCRIPT = Path(__file__).resolve().parent / "qwen3_tts_cli.py"
 QWEN3_WORKER_SCRIPT = Path(__file__).resolve().parent / "qwen3_worker.py"
 
-DEFAULT_INDEXTTS_PYTHON = ""
-DEFAULT_INDEXTTS_MODEL_DIR = ""
-DEFAULT_INDEXTTS_REPO_DIR = ""
 DEFAULT_GPU_PYTHON = ""
 DEFAULT_MODEL_CACHE = ""
+RETIRED_TTS_ENGINES = frozenset({"indextts25", "omnivoice"})
+
+
+def _raise_retired_engine_error(engine: str) -> None:
+    raise ValueError(
+        f"Legacy TTS engine {engine!r} has been retired in Citeline v2.4. "
+        "Please migrate your profile or CITELINE_TTS_ENGINE to 'qwen3_tts' (Qwen3-TTS-1.7B-Base)."
+    )
 
 
 @dataclass(frozen=True)
 class TTSBackendConfig:
     """Resolved execution contract for a single TTS synthesis invocation."""
 
-    engine: str  # "indextts25" | "qwen3_tts" | "omnivoice"
+    engine: str  # "qwen3_tts" | "custom_cli" (retired: "indextts25", "omnivoice")
     python_exe: str
     script_path: str
     voice_or_ref: str
@@ -74,14 +78,17 @@ def resolve_tts_backend_config(
     model_dir: Optional[str] = None,
     repo_dir: Optional[str] = None,
 ) -> TTSBackendConfig:
-    """Resolve effective TTS backend config with full backward compatibility for mock OmniVoice CLIs."""
+    """Resolve effective TTS backend config (defaults to ``qwen3_tts``; retires legacy engines)."""
     eff_engine = (engine or "").strip().lower()
     if not eff_engine:
-        # Preserve backward compatibility when callers explicitly inject legacy tts_python/tts_script
+        # Preserve generic mock/custom CLI injection for isolated unit tests
         if tts_python or tts_script:
-            eff_engine = "omnivoice"
+            eff_engine = "custom_cli"
         else:
-            eff_engine = (os.getenv("CITELINE_TTS_ENGINE") or "omnivoice").strip().lower()
+            eff_engine = (os.getenv("CITELINE_TTS_ENGINE") or "qwen3_tts").strip().lower()
+
+    if eff_engine in RETIRED_TTS_ENGINES:
+        _raise_retired_engine_error(eff_engine)
 
     cache_root = os.getenv("CITELINE_MODEL_CACHE") or DEFAULT_MODEL_CACHE
 
@@ -107,29 +114,11 @@ def resolve_tts_backend_config(
             subtalker_temperature=float(subtalker_temperature),
         )
 
-    if eff_engine == "indextts25":
-        py_exe = tts_python or os.getenv("CITELINE_INDEXTTS_PYTHON") or DEFAULT_INDEXTTS_PYTHON
-        script_file = tts_script or str(INDEXTTS_CLI_SCRIPT)
-        ref_wav = _resolve_existing_path(tts_ref_wav or voice or os.getenv("CITELINE_TTS_REF_WAV")) or ""
-        eff_dur = float(duration_factor) if duration_factor is not None else 0.90
-        return TTSBackendConfig(
-            engine="indextts25",
-            python_exe=py_exe,
-            script_path=script_file,
-            voice_or_ref=ref_wav,
-            speed=speed,
-            duration_factor=eff_dur,
-            pause_ms=pause_ms,
-            model_dir=model_dir or os.getenv("CITELINE_INDEXTTS_MODEL_DIR") or DEFAULT_INDEXTTS_MODEL_DIR,
-            repo_dir=repo_dir or os.getenv("CITELINE_INDEXTTS_REPO_DIR") or DEFAULT_INDEXTTS_REPO_DIR,
-            cache_root=cache_root,
-        )
-
     py_exe = tts_python or os.getenv("CITELINE_TTS_PYTHON") or ""
     script_file = tts_script or os.getenv("CITELINE_TTS_SCRIPT") or ""
     voice_name = voice or os.getenv("CITELINE_TTS_VOICE", "male_young_low")
     return TTSBackendConfig(
-        engine=eff_engine or "omnivoice",
+        engine=eff_engine or "custom_cli",
         python_exe=py_exe,
         script_path=script_file,
         voice_or_ref=voice_name,
@@ -194,7 +183,9 @@ def build_tts_cli_command(
     pause_ms: Optional[int] = None,
     cache_dir: Optional[Path] = None,
 ) -> list[str]:
-    """Build subprocess argv for either IndexTTS-2.5 or legacy OmniVoice CLI."""
+    """Build subprocess argv for Qwen3-TTS or a generic custom/mock CLI."""
+    if cfg.engine in RETIRED_TTS_ENGINES:
+        _raise_retired_engine_error(cfg.engine)
     eff_pause = cfg.pause_ms if pause_ms is None else pause_ms
     if cfg.engine == "qwen3_tts":
         cmd = [
@@ -230,31 +221,6 @@ def build_tts_cli_command(
             )
         if abs(float(cfg.speed) - 1.0) > 0.01:
             cmd.extend(["--speed", f"{float(cfg.speed):.3f}"])
-        if cfg.cache_root:
-            cmd.extend(["--cache-root", str(cfg.cache_root)])
-        return cmd
-
-    if cfg.engine == "indextts25":
-        cmd = [
-            cfg.python_exe,
-            cfg.script_path,
-            "--text-file",
-            str(text_file),
-            "--voice",
-            str(cfg.voice_or_ref),
-            "--duration-factor",
-            f"{0.90 if cfg.duration_factor is None else cfg.duration_factor:.3f}",
-            "--pause-ms",
-            str(eff_pause),
-            "--out",
-            str(out_wav),
-            "--timeline",
-            str(out_tl),
-        ]
-        if cfg.model_dir:
-            cmd.extend(["--model-dir", str(cfg.model_dir)])
-        if cfg.repo_dir:
-            cmd.extend(["--repo-dir", str(cfg.repo_dir)])
         if cfg.cache_root:
             cmd.extend(["--cache-root", str(cfg.cache_root)])
         return cmd

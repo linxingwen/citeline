@@ -337,6 +337,10 @@ from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument("--text-file")
 p.add_argument("--voice")
+p.add_argument("--ref-text", default="")
+p.add_argument("--temperature", type=float, default=0.45)
+p.add_argument("--subtalker-temperature", type=float, default=0.40)
+p.add_argument("--cache-root", default="")
 p.add_argument("--speed", type=float)
 p.add_argument("--pause-ms", type=int)
 p.add_argument("--out")
@@ -360,6 +364,7 @@ Path(args.timeline).write_text(json.dumps({{"duration": len(lines)*dur_per, "sen
         vo_path,
         tmp_path / "vo.wav",
         tmp_path / "tl.json",
+        tts_engine="qwen3_tts",
         tts_python=sys.executable,
         tts_script=str(mock_tts),
         voice="female_news_low",
@@ -378,6 +383,7 @@ Path(args.timeline).write_text(json.dumps({{"duration": len(lines)*dur_per, "sen
         vo_path,
         tmp_path / "vo.wav",
         tmp_path / "tl.json",
+        tts_engine="qwen3_tts",
         tts_python=sys.executable,
         tts_script=str(mock_tts),
         voice="female_news_low",
@@ -399,6 +405,7 @@ Path(args.timeline).write_text(json.dumps({{"duration": len(lines)*dur_per, "sen
         raw_vo,
         tmp_path / "vo2.wav",
         tmp_path / "tl2.json",
+        tts_engine="qwen3_tts",
         tts_python=sys.executable,
         tts_script=str(mock_tts),
         voice="female_news_low",

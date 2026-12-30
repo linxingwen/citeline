@@ -608,7 +608,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             )
             pron_map_audio = (
                 load_tts_pronunciation_map(profile.pronunciation_dict_path)
-                if backend_cfg_audio.engine in ("omnivoice", "qwen3_tts")
+                if backend_cfg_audio.engine == "qwen3_tts"
                 else None
             )
             vo_parsed = _parse_vo_lines(vo_lines_path)
