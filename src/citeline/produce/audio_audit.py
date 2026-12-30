@@ -241,6 +241,70 @@ def detect_tail_cutoff(
     }
 
 
+def audit_tts_audio(
+    wav_or_pcm: Union[Path, str, PcmTuple],
+    spoken_text: str,
+    *,
+    engine: str = "omnivoice",
+    key: str = "",
+    text: str = "",
+    duration_sec: Optional[float] = None,
+    cached: bool = False,
+    wav_path: Optional[Union[Path, str]] = None,
+    wav_name: str = "",
+) -> dict[str, Any]:
+    """Run combined RMS dead-air dropout, speaking-rate (CPS), and tail-cutoff audit on a TTS clip.
+
+    Returns a structured item dict suitable for ``audio_audit.json["items"][]`` with
+    ``flagged=True`` and an aggregated ``reason`` whenever any check fires.
+    """
+    from citeline.shared.audio_utils import strip_tts_inline_pronunciation
+
+    spk_plain = strip_tts_inline_pronunciation(spoken_text or "")
+    drop_info = detect_audio_dropout(wav_or_pcm, spk_plain, engine=engine)
+    decoded = _decode_pcm_mono_float(wav_or_pcm)
+    if decoded is None:
+        tail_info: dict[str, Any] = {
+            "ok": False,
+            "flagged": False,
+            "reason": "unreadable_audio",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "end_rms": 0.0,
+        }
+        eff_dur = max(0.05, float(duration_sec or 0.05))
+    else:
+        sr, arr = decoded
+        tail_info = detect_tail_cutoff(arr, sr)
+        raw_dur = (arr.size / float(sr)) if sr > 0 else 0.05
+        eff_dur = max(0.05, float(duration_sec) if duration_sec is not None else raw_dur)
+
+    cn_count = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_plain))
+    cps = cn_count / eff_dur
+    rate_bad = cn_count >= 10 and (cps < 2.1 or cps > 8.5)
+
+    reasons: list[str] = []
+    if drop_info.get("flagged"):
+        reasons.append(str(drop_info.get("reason") or "dropout"))
+    if tail_info.get("flagged"):
+        reasons.append(str(tail_info.get("reason") or "tail_cutoff"))
+    if rate_bad:
+        reasons.append(f"cps={cps:.2f}")
+
+    return {
+        "key": key,
+        "text": (text or spk_plain)[:40],
+        "cps": round(cps, 2),
+        "dropout": drop_info,
+        "tail_cutoff": tail_info,
+        "flagged": bool(reasons),
+        "reason": "; ".join(reasons),
+        "cached": bool(cached),
+        "wav_path": str(wav_path) if wav_path else "",
+        "wav_name": wav_name,
+    }
+
+
 _CHINESE_DIGIT_MAP = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
 
 

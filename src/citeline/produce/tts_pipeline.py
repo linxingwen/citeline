@@ -177,7 +177,7 @@ def synthesize_voiceover(
                 seen_missing.add(key)
                 missing_unique.append((key, disp, spk))
 
-    def _run_tts_cli(text_file: Path, out_wav: Path, out_tl: Path, pause: int) -> None:
+    def _run_tts_cli(text_file: Path, out_wav: Path, out_tl: Path, pause: int, *, seed: Optional[int] = None) -> None:
         cmd = build_tts_cli_command(
             backend_cfg,
             text_file=text_file,
@@ -185,6 +185,8 @@ def synthesize_voiceover(
             out_tl=out_tl,
             pause_ms=pause,
         )
+        if seed is not None and backend_cfg.engine == "qwen3_tts":
+            cmd.extend(["--seed", str(int(seed))])
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             raise RuntimeError(f"TTS ({backend_cfg.engine}) failed (code={res.returncode}): {res.stderr or res.stdout}")
@@ -221,7 +223,7 @@ def synthesize_voiceover(
                 _run_tts_cli(vo_lines_path, out_audio_path, timeline_path, pause=pause_ms)
                 return out_audio_path, timeline_path
 
-            from citeline.produce.audio_audit import detect_audio_dropout
+            from citeline.produce.audio_audit import audit_tts_audio
 
             for (key, disp_u, spk_u), sent in zip(missing_unique, sents):
                 a_idx = max(0, int(round(float(sent["a"]) * sr)))
@@ -230,33 +232,45 @@ def synthesize_voiceover(
                     b_idx = min(total_samples, a_idx + max(1, int(0.05 * sr)))
                 slice_bytes = raw_bytes[a_idx * frame_bytes : b_idx * frame_bytes]
 
-                # Guard against anomalous TTS speaking rate or abnormal interior RMS dead-air dropout
+                # Guard against anomalous TTS speaking rate, interior RMS dead-air dropout, or tail cutoff
                 spk_plain = strip_tts_inline_pronunciation(spk_u)
                 cn_count = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_plain))
                 dur_sec = max(0.05, (b_idx - a_idx) / max(1, sr))
-                cps = cn_count / dur_sec
-                rate_bad = cn_count >= 10 and (cps < 2.1 or cps > 8.5)
-                drop_info = detect_audio_dropout((nch, sw, sr, slice_bytes), spk_plain, engine=backend_cfg.engine)
-                drop_bad = bool(drop_info.get("flagged"))
+                init_audit = audit_tts_audio(
+                    (nch, sw, sr, slice_bytes),
+                    spk_plain,
+                    engine=backend_cfg.engine,
+                    key=key,
+                    text=disp_u,
+                    duration_sec=dur_sec,
+                )
 
-                def _cand_rank(c_cps: float, c_drop: dict[str, Any]) -> tuple[int, float, float]:
+                def _cand_rank(c_audit: dict[str, Any]) -> tuple[int, float, float]:
+                    c_cps = float(c_audit.get("cps") or 0.0)
+                    c_drop = c_audit.get("dropout") or {}
+                    c_tail = c_audit.get("tail_cutoff") or {}
                     c_rate_ok = 0 if not (cn_count >= 10 and (c_cps < 2.1 or c_cps > 8.5)) else 1
                     c_drop_ok = 0 if not c_drop.get("flagged") else 1
-                    return (c_rate_ok + c_drop_ok, float(c_drop.get("excess_dead_air_sec") or 0.0), abs(c_cps - 4.6))
+                    c_tail_ok = 0 if not c_tail.get("flagged") else 1
+                    return (
+                        c_rate_ok + c_drop_ok + c_tail_ok,
+                        float(c_drop.get("excess_dead_air_sec") or 0.0),
+                        abs(c_cps - 4.6),
+                    )
 
                 best_bytes = slice_bytes
-                best_cps = cps
-                best_drop = drop_info
-                best_rank = _cand_rank(cps, drop_info)
+                best_audit = init_audit
+                best_rank = _cand_rank(init_audit)
 
-                if rate_bad or drop_bad:
+                if init_audit.get("flagged"):
                     for retry_i in range(2):
                         r_txt = tmp_root / f"retry_{key}_{retry_i}.txt"
                         r_wav = tmp_root / f"retry_{key}_{retry_i}.wav"
                         r_tl = tmp_root / f"retry_{key}_{retry_i}.json"
                         r_txt.write_text(f"{disp_u} || {spk_u}\n", encoding="utf-8")
+                        retry_seed = (42 + (retry_i + 1) * 101) if backend_cfg.engine == "qwen3_tts" else None
                         try:
-                            _run_tts_cli(r_txt, r_wav, r_tl, pause=80)
+                            _run_tts_cli(r_txt, r_wav, r_tl, pause=80, seed=retry_seed)
                             rpcm = _read_pcm_wav(r_wav)
                             if rpcm is not None:
                                 rnch, rsw, rsr, rbytes = rpcm
@@ -274,36 +288,36 @@ def synthesize_voiceover(
                                     except Exception:
                                         pass
                                     rdur = max(0.05, (len(rbytes) // frame_bytes) / max(1, sr))
-                                    rcps = cn_count / rdur
-                                    rdrop = detect_audio_dropout(
+                                    r_audit = audit_tts_audio(
                                         (rnch, rsw, rsr, rbytes),
                                         spk_plain,
                                         engine=backend_cfg.engine,
+                                        key=key,
+                                        text=disp_u,
+                                        duration_sec=rdur,
                                     )
-                                    rrank = _cand_rank(rcps, rdrop)
+                                    rrank = _cand_rank(r_audit)
                                     if rrank < best_rank:
                                         best_rank = rrank
                                         best_bytes = rbytes
-                                        best_cps = rcps
-                                        best_drop = rdrop
+                                        best_audit = r_audit
                                     if rrank[0] == 0:
                                         break
                         except Exception:
                             break
                     slice_bytes = best_bytes
 
-                still_severe = cn_count >= 10 and (best_cps < 1.2 or best_cps > 12.0)
-                still_flagged = bool(best_drop.get("flagged")) or (cn_count >= 10 and (best_cps < 2.1 or best_cps > 8.5))
+                best_cps = float(best_audit.get("cps") or 0.0)
+                best_drop = best_audit.get("dropout") or {}
+                best_tail = best_audit.get("tail_cutoff") or {}
+                still_flagged = bool(best_audit.get("flagged"))
                 if still_flagged:
                     flagged_dir = effective_cache / "_flagged"
                     flagged_wav = flagged_dir / f"{key}.wav"
                     if len(slice_bytes) > 0:
                         _write_pcm_wav(flagged_wav, nch, sw, sr, slice_bytes)
                     warn_item = {
-                        "key": key,
-                        "text": disp_u[:40],
-                        "cps": round(best_cps, 2),
-                        "dropout": best_drop,
+                        **best_audit,
                         "cached": False,
                         "wav_path": str(flagged_wav) if flagged_wav.is_file() else "",
                         "wav_name": f"_flagged/{key}.wav" if flagged_wav.is_file() else "",
@@ -311,7 +325,7 @@ def synthesize_voiceover(
                     audit_warnings.append(warn_item)
                     print(
                         f"[produce][WARN] TTS 切片异常（已落盘 _flagged，未写入永久缓存）key={key} cps={best_cps:.2f} "
-                        f"dropout={best_drop.get('reason') or 'none'} text={disp_u[:28]}",
+                        f"dropout={best_drop.get('reason') or 'none'} tail={best_tail.get('reason') or 'none'} text={disp_u[:28]}",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -356,9 +370,9 @@ def synthesize_voiceover(
             encoding="utf-8",
         )
 
-        # Enrich dropout/rate audit items with stitched timestamps, also audit cache-hit utterances
+        # Enrich dropout/rate/tail-cutoff audit items with stitched timestamps, also audit cache-hit utterances
         # so partial cache hits never wipe prior warnings from audio_audit.json.
-        from citeline.produce.audio_audit import detect_audio_dropout as _detect_drop_cached
+        from citeline.produce.audio_audit import audit_tts_audio as _audit_tts_cached
 
         seen_warn_keys = {str(w.get("key") or "") for w in audit_warnings}
         for key, (disp_c, spk_c), sent_obj in zip(keys, entries, timeline_sents):
@@ -368,23 +382,21 @@ def synthesize_voiceover(
             if not cand_wav.is_file():
                 continue
             spk_plain_c = strip_tts_inline_pronunciation(spk_c)
-            cn_c = len(re.findall(r"[\u4e00-\u9fff0-9]", spk_plain_c))
             dur_c = max(0.05, float(sent_obj.get("b") or 0.0) - float(sent_obj.get("a") or 0.0))
-            cps_c = cn_c / dur_c
-            drop_c = _detect_drop_cached(cand_wav, spk_plain_c, engine=backend_cfg.engine)
-            if bool(drop_c.get("flagged")) or (cn_c >= 10 and (cps_c < 2.1 or cps_c > 8.5)):
+            audit_c = _audit_tts_cached(
+                cand_wav,
+                spk_plain_c,
+                engine=backend_cfg.engine,
+                key=key,
+                text=disp_c,
+                duration_sec=dur_c,
+                cached=True,
+                wav_path=cand_wav,
+                wav_name=cand_wav.name,
+            )
+            if audit_c.get("flagged"):
                 seen_warn_keys.add(key)
-                audit_warnings.append(
-                    {
-                        "key": key,
-                        "text": disp_c[:40],
-                        "cps": round(cps_c, 2),
-                        "dropout": drop_c,
-                        "cached": True,
-                        "wav_path": str(cand_wav),
-                        "wav_name": cand_wav.name,
-                    }
-                )
+                audit_warnings.append(audit_c)
 
         ts_by_key: dict[str, dict[str, Any]] = {}
         for key, sent_obj in zip(keys, timeline_sents):
