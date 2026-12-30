@@ -1,5 +1,6 @@
 # 《引线观察》双层舞台与 Remotion 动效规范（SSOT）
 
+> **上位宪法（SSOT）**：节目定位、时长口径与四维质量底线见 [yinxian_guancha_charter.md](yinxian_guancha_charter.md)。
 > **适用范围**：《引线观察》（深度评述）视觉与动效层。
 > **与现有流程关系**：本文件是 [commentary-deep-research/SKILL.md](file:///c:/Users/jinx/Desktop/proj/citeline/.agents/skills/commentary-deep-research/SKILL.md) 第 5 节的动效细则单一真相源（SSOT）。色彩与构图宪法统一收口至 [commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)；DaVinci Resolve 18.6 轨道契约、热更新与引擎安全区见 [resolve_collaboration_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/resolve_collaboration_spec.md) 及 [resolve_motion_presets.yaml](file:///c:/Users/jinx/Desktop/proj/citeline/config/resolve_motion_presets.yaml)。
 > **动效双轨分工（Remotion vs Resolve FCPXML 1.9）**：
@@ -25,10 +26,14 @@
 
 ---
 
-## 2. 渲染帧率与管线标准
+## 2. 渲染帧率、节奏与管线标准
 
 - **审稿 / 预演阶段**：统一 **`1080p30`**（渲染快，方便反复核验节奏与对位）。
 - **终版成片阶段**：统一 **`1080p60`**（`60` 是 `30` 的 **2:1 整数倍**，平台转码 `30fps` 时均匀隔帧抽取，对 30fps 观众零影响；同时显著提升长公文滚动、数字跳变与矢量描边的丝滑度）。
+- **视觉节奏与动态占比硬标尺**：
+  - 节奏硬目标 **`20–30s/卡`**（15 分钟 30–40 卡）；**开场前 30 秒内必须完成首次视觉推进**（原件、实景或核心数字切入）；
+  - 严控 **`>45s` 纯静帧**（严格区分静态图 vs 动态 MP4），将 `rhythm_audit` 压回 **`low`**；
+  - Remotion 动态镜头占比向 **`30%–40%`** 演进；单期克制引入 **1–2 个地图或无版权实景定格锚点**，丰富画面材质层次。
 - **统一缓动与防硬跳纪律**：
   - 全片统一使用 `EDITORIAL_EASE = Easing.bezier(0.22, 1, 0.36, 1)`；
   - 所有元素的 `opacity` / 边框色 / 阴影 / 缩放 **必须走连续插值函数**（如 `computeFocusOpacity()` / `computeActiveWeight()`），严禁用 `if/else` 状态切换造成“硬跳变亮/变暗”。
@@ -44,7 +49,7 @@
 1. **原件证据优先（Document as Character）**：
    - 凡口播引用公文、统计公报、新闻报道或民间原话，**直接展示保留真实网页报头/版式上下文的原件截图（`webpage_evidence`）**，通过压暗周边 + 红框/荧光高亮锁定当前句；只有“截图说不清”的抽象机制/多期走势/结构拆解，才按内容现场制作 **单期自由 `html_svg` 信息图**、精确数据柱图或 Remotion 动态组件。
 2. **纯干声友好与一致性原则（Coherence Principle）**：
-   - 《引线观察》默认纯干声无 BGM。视觉动作采用**编辑部 / 信息板语言**（滚动、划线、节点生长、切换），**默认禁用高频纪录片式慢推图表（Ken Burns）**，避免观众产生“缺 BGM”的违和感。
+   - 《引线观察》坚持**正文零 BGM**，仅允许极克制的编辑部功能性微 SFX（`-24 ~ -20 dB` 级翻页/划线/数据弹出/章节低频转场）。视觉动作采用**编辑部 / 信息板语言**（滚动、划线、节点生长、切换），**默认禁用高频纪录片式慢推图表（Ken Burns）**，避免观众产生“缺 BGM”的违和感。
    - **唯一克制例外（`documentary_push_in`）**：`config/resolve_motion_presets.yaml` 中的 `documentary_push_in`（`1.00 → 1.035` 微幅慢推）**仅限极少数超长（`≥14s`，对应 `long_hold_threshold_sec: 14.0`）静态档案/报纸头版画面**克制使用，且严格受反重复规则（`avoid_consecutive_same_push: true`，严禁相邻镜头连续使用）及 Resolve 18.6.6 静帧关键帧安全区约束（注：由于 Resolve 18.6.6 静帧 PNG 严禁挂 FCPXML 关键帧，`fcpxml_bridge.py` 对 `is_still=True` 会跳过关键帧输出；静态档案如需慢推，须渲染为视频片段 `<asset-clip>` 或在 Resolve Inspector 中人工打点）。
    - **剥离诱人细节（Seductive Details）**：严禁堆砌与论证无关的装饰插图、粒子背景或纯炫技转场，让观众工作记忆 100% 聚焦在论据与数字上。
 3. **去冗余原则（Redundancy Principle / 画面不是字幕）**：
@@ -78,7 +83,7 @@
 
 ---
 
-## 5. 四大高频动效积木（可复用契约）
+## 5. 七大高频动效积木（可复用契约）
 
 | 组件 ID | 适用内容 | 关键规范 |
 | :--- | :--- | :--- |
@@ -121,7 +126,7 @@
 - **固定不变的（~25% 骨架）**：午夜靛紫 `#16182C` + 冷白原件 `#F6F7F9` 默认基色（可显式切换变奏主题）、中文字体栈、安全边距、右上角留白、`EDITORIAL_EASE` 缓动曲线、去冗余纪律与连续插值防硬跳。
 - **每期允许自由定制的（~75% 演出）**：
   1. **参数级变奏**：同一种积木可自由切换布局方向（横/竖时间轴、左-右或上-下流向链）、节点数量（2–6 个）、主色调语义强调、纸张/暗板形态。
-  2. **允许单期专属组件（One-Off Scene）**：遇到特殊题材（例如：多方博弈矩阵、地图/区域对比、财务瀑布图、双公文并排找茬），**鼓励在 `motion_studio/src/episodes/<ep>/` 下临时编写本期专属 React/SVG 动画**，无需为了复用强行塞进 4 个通用积木。
+  2. **允许单期专属组件（One-Off Scene）**：遇到特殊题材（例如：多方博弈矩阵、地图/区域对比、财务瀑布图、双公文并排找茬），**鼓励在 `motion_studio/src/episodes/<ep>/` 下临时编写本期专属 React/SVG 动画**，无需为了复用强行塞进 7 个通用积木。
   3. **主题变奏**：虽默认午夜靛紫 `#16182C`，但重磅调查/司法问责类可显式切换 `editorial_slate`，消费/民生对比类可新增低饱和新变奏。
 
 ---
@@ -133,7 +138,7 @@
 | **帧率错配导致白渲染** | 预演 `30fps` 与终版 `60fps` 混拼时帧率不一致 | `renderer.py` 已原生支持可选 `fps: 60` 与 `motion_clip` 槽位；混流前用 `ffprobe` 校验帧率一致，预演期统一 `30fps`、终版统一 `60fps`。 |
 | **动效与口播时间轴脱节** | 组件内写死 `enterFrame`（如第 `160` 帧），配音微调或语速变化后全偏 | 正式接入时**禁止写死帧号**，改为按 **秒数 × `fps`** 或绑定 `audio` 对齐时间戳JSON 驱动关键帧。 |
 | **真实长文本溢出/裁切** | 演示文案短而规整，真实公文标题/机构名可能超长换行 | 公文滚动页使用流式 HTML 排版 + 自动计算 `scrollY`；数据板强制字数约束（标签 ≤8 字）并在出片前交由网页端多模态审片提示词重点核验长文本溢出与裁切。 |
-| **渲染耗时/内存膨胀** | 若把 15 分钟全期都丢进 Chromium 渲染会拖慢出片 | 采用 **混合编排**：演播室静态/轻切换仍走现有 Citeline 管线；仅核心证据滚动、拆账、时间轴、流向链（单期约 6–12 段）走 Remotion。 |
+| **渲染耗时/内存膨胀** | 若把 15 分钟全期都丢进 Chromium 渲染会拖慢出片 | 采用 **混合编排**：演播室静态/轻切换仍走现有 Citeline 管线；仅核心证据滚动、拆账、时间轴、流向链走 Remotion，动态镜头占比向 **`30%–40%`** 演进（15 分钟约 10–16 段）。 |
 | **跨设备/仓库丢失风险** | 早期原型位于 gitignore 的 `data/` 下 | 已迁出纯源码至受版本管理的 `motion_studio/` 目录（`.gitignore` 仅忽略 `motion_studio/node_modules/` 与 `motion_studio/out/`）。 |
 | **中文字体与依赖差异** | 硬编码 Windows 字体名，跨机器或缺字会回退变丑 | `FONT_STACK` 保留多级回退；后续如需更强杂志感，可将开源免费可商用字体（如思源黑体/宋体）本地打包进 `public/fonts/`。 |
 

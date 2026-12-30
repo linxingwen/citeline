@@ -11,6 +11,7 @@ description: >
 
 # 《引线观察》（沈清 × 小夏）全栈调研与双人社论 SOP
 
+> **上位宪法（SSOT）**：节目定位、时长口径与四维质量底线见 [docs/yinxian_guancha_charter.md](../../../docs/yinxian_guancha_charter.md)。
 > **选品准则（SSOT）**：动笔选品与双题并置前，先按 [docs/editorial_selection_principles.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/editorial_selection_principles.md) 执行一票否决与 7 条硬尺子评估（7–21 天发酵窗口，不追 24 小时快讯）。
 
 ## 1. 核心分析范式（4 把刀）
@@ -35,7 +36,7 @@ description: >
 3. **中文社科与田野**：`site:ncpssd.cn`（免费全文）、社科网、北大/清华/武大公开田野研究；若有 PDF 用 `paper-processing` 提取。
 4. **严肃媒体白名单**：`caixin.com`、`thepaper.cn`、`jiemian.com`、`lifeweek.com.cn`、`infzm.com`、`eeo.com.cn`、`yicai.com`、`bjnews.com.cn`。
 5. **线上活田野**：用 `agent-reach` 只读采集一线从业者与当事人真实复盘，再与官文/账本对账。
-6. **STORM 红蓝对抗 + Python 算账 + 边界披露**：并行 4–5 个 `research` 子智能体（含魔鬼代言人找最强反方与落地难点）；凡涉及缺口、成本、补贴效率必须跑 Python 脚本验算；未公开或付费墙数据严禁编造，文末明示口径边界。
+6. **STORM 红蓝对抗 + Python 算账 + 边界披露**：并行 4–5 个 `research` 子智能体（含魔鬼代言人找最强反方与落地难点）；凡涉及缺口、成本、补贴效率必须跑 Python 脚本验算；未公开或付费墙数据严禁编造，文末明示口径边界；**严禁将 `wikipedia.org` 作为最终 L1/L2 引用源**（海外对照须回溯至官方统计机构、OECD 或学术原件）。
 
 **6 维调研完成度硬自检表（`research_brief.md` 顶部必填，缺项须显式汇报制片人）**：
 - `[ ]` 1. 中国硬底账 ｜ `[ ]` 2. 全球学术 ｜ `[ ]` 3. 中文社科/纵轴 ｜ `[ ]` 4. 严肃媒体 ｜ `[ ]` 5. 线上活田野 ｜ `[ ]` 6. STORM 红蓝对抗 + Python 算账 + 公开边界
@@ -54,11 +55,11 @@ description: >
 
 > **口播写稿与听觉清晰度（SSOT）**：单主干右分支、数字尺度翻译、90 秒注意力重置与 `fact_gate` 口播 `STYLE WARN` 细则见 [docs/commentary_spoken_guide.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_spoken_guide.md)。
 
-- **节目名称与体量**：**《引线观察》**（开场“各位观众好，欢迎收看《引线观察》”，结尾“本期《引线观察》就到这里，我们下期见”）；单主深题 **5,000–7,500 字（12–18 分钟）**，全期 **12–18 轮**，按题材自然组织结构。
+- **节目名称与体量**：**《引线观察》**（开场“各位观众好，欢迎收看《引线观察》”，结尾“本期《引线观察》就到这里，我们下期见”）；单主深题 **5,000–7,500 字（12–18 分钟，甜点 12–16 分钟）**，全期 **12–18 轮**，按题材自然组织结构，**每期至少落 1 个具象家庭/机构微观账单锚点贯穿首尾**。
 - **85:15 单核主讲结构**（声纹、参考音频与头像唯一真相源见 `profiles/yinxian_guancha.yaml`）：
   - **沈清（右主讲，~85%）**：`qwen3_tts`（`W4`：70% `shenqing_serena_ref.wav` + 30% `xiaoxia_p1_ref.wav` 声纹融合，`temperature=0.45 / subtalker_temperature=0.40`），`profiles/avatars/shenqing_v2.png`（严肃 Q 版圆框头像）。唯一主讲，单块 400–900 字；接话首句 6–15 字直给回答（禁“先说结论/拆成三笔账”垫话），段尾讲完事实就戛然而止，留气口给小夏，不强行升华总结。
   - **小夏（左副播，~15%，出场 5–8 次）**：`qwen3_tts`（`P1`：`xiaoxia_p1_ref.wav`），`profiles/avatars/xiaoxia_v2.png`。首轮交代新闻事实与时间锚点；中段以 15–60 字短打直插痛点或反常识质疑（全期喊 1–2 次“沈清”即可，禁机械交棒与一惊一乍捧哏）。
-- **配音与播报基线**：纯中文口语正则化（禁中阿混排）；`max_tts_chunk_len=72`；句内 `110ms` / 句尾 `280ms` / 换段 `360ms` / 换人 `420ms`；宽松呼吸切边（`-50 dB` / 句前 `70ms` / 句尾 `110ms` / 淡入淡出 `22ms`）、比例式 `max_new_tokens` 防卡死与演播室 EQ/`-16 LUFS`；`2.1–8.5 字/秒` 异常自动重试，本地 `Qwen3-ASR-0.6B` 逐句审计。拆掉双破折号长嵌套句，标明具体年月锚点，避免易粘连顿号简称与生硬多音词。
+- **配音与播报基线**：纯中文口语正则化（禁中阿混排）；**正文零 BGM**，仅允许极克制的编辑部功能性微 SFX（`-24 ~ -20 dB` 级翻页/划线/数据弹出/章节低频转场）；`max_tts_chunk_len=72`；句内 `110ms` / 句尾 `280ms` / 换段 `360ms` / 换人 `420ms`；宽松呼吸切边（`-50 dB` / 句前 `70ms` / 句尾 `110ms` / 淡入淡出 `22ms`）、比例式 `max_new_tokens` 防卡死与演播室 EQ/`-16 LUFS`；`2.1–8.5 字/秒` 异常自动重试，本地 `Qwen3-ASR-0.6B` 逐句审计，**`audio_audit.json` 中 `max_dead_air ≥ 0.55s` 硬断拍与明显 `prosody_splits` 句内劈词强制重配清零**。拆掉双破折号长嵌套句，标明具体年月锚点，避免易粘连顿号简称与生硬多音词。
 - **3 条通用文风红线**：
   1. **禁 AI 咨询/辩论套话与抽象空壳词**：不用“底层逻辑”“制度错位”“安全冗余”“正方/反方”“撕掉滤镜”“从来不是……而是……”等套话，改用具体的人、钱、动作和后果直说。
   2. **禁内部方法论黑话直进口播**：`ACH`、`事前验尸`、`系统动力学`、`防作弊补丁`、`工程防呆` 等仅限 `research_brief.md` 内部推演，绝不照搬进台词。
@@ -101,7 +102,7 @@ description: >
 - **双层舞台与 Remotion 动效规范（SSOT）**：全屏动效片段统一遵循 [docs/commentary_motion_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_motion_spec.md) 与 [docs/commentary_visual_direction.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/commentary_visual_direction.md)——执行 **「预演 `1080p30` → 终版 `1080p60`」**、去冗余原则（画面不是字幕）、纯干声友好；`DocScrollHighlight`、`ProgressiveLedger`、`FlowDiagram`（可选备选）均须严格受词级时间戳驱动且无残文、无悬空箭头。
 
 ### 5.2 去播客化节奏与真图索引红绿灯
-- **去播客化节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡）。**彻底弃用 `two_col_contrast`（`VS` 模板卡）作为常规卡**——凡口播引用公文、统计公报、新闻报道或民间原话，**必须直接展示保留真实网页报头/版式上下文的原件截图（`webpage_evidence`）**，通过压暗周边 + 红框/荧光高亮锁定当前句；只有“截图说不清”的机制/走势/结构才按内容现场设计 **单期自由 `html_svg` 信息图**、精确数据柱图或 Remotion 动态组件。
+- **去播客化节奏加密**：控制在 **20–30 秒/卡**（15 分钟至少 30–40 卡）；**开场前 30 秒内必须完成首次视觉推进**；严控 **`>45s` 纯静帧**（严格区分静态图 vs 动态 MP4），将 `rhythm_audit` 压回 **`low`**；Remotion 动态镜头占比向 **`30%–40%`** 演进；单期克制引入 **1–2 个地图或无版权实景定格锚点**。**彻底弃用 `two_col_contrast`（`VS` 模板卡）作为常规卡**——凡口播引用公文、统计公报、新闻报道或民间原话，**必须直接展示保留真实网页报头/版式上下文的原件截图（`webpage_evidence`）**，通过压暗周边 + 红框/荧光高亮锁定当前句；只有“截图说不清”的机制/走势/结构才按内容现场设计 **单期自由 `html_svg` 信息图**、精确数据柱图或 Remotion 动态组件。
 - **声画严密咬合**：数据图与动效**严禁挂在副播 2–6 秒过渡问句上**，必须绑定到主讲实际报出对应数据/机制的段落；优先采用**音频先行**流程（先跑 `vo_manifest.json` 拿到真实镜头时长，再按真实时长生成 Remotion `durationInFrames`），杜绝演到一半硬切或超长定格。
 - **真图版权红绿灯**：
   - 🟢 **绿灯（优先）**：政府公文/处罚书/招采原件截图；新闻标题+关键段落/表格截图（标出处）；官方发布会定格图（标出处）；Unsplash / Pexels / Wikimedia 无版权实景底图 + 自绘图表。
@@ -110,6 +111,6 @@ description: >
 
 ### 5.3 量化体检与交付验收
 - **门禁 3（`visual_gate.py`，0 FAIL）**：边缘 0 裁切、密集图有效占比 `≥75%`、WCAG 对比度 `≥7.0:1`、有效字高 `≥30–36px`。
-- **音频与交付交接单**：默认加载 `config/tts_pronunciation.yaml`，输出 `audio_audit.json`、`loudness_audit`（`-16.0 LUFS`）、`render_audit.json`、`handoff/02_video_review.md` 与 `publish_pack/publish_ready.md`。
+- **音频与交付交接单**：默认加载 `config/tts_pronunciation.yaml`，输出 `audio_audit.json`（确认 `max_dead_air ≥ 0.55s` 硬断拍与明显 `prosody_splits` 句内劈词清零）、`loudness_audit`（`-16.0 LUFS`）、`render_audit.json`（确认 `rhythm_audit` 压回 `low`）、`handoff/02_video_review.md` 与 `publish_pack/publish_ready.md`（同步核验 `16:9` 与 `4:3` 双安全区封面、兼容 `cover_4x3.png`、高对比主视觉与 4–8 字短钩子）。
 - **门禁 4（视觉原件核验 + 网页端切片验货）**：遵循 **「一手证据流与按需自由展现原则」**（对标《睡前消息》文献流与 Vox/Johnny Harris 原件聚焦手法，**已废除“静音关声看懂 70%”的旧规则**——口播讲逻辑，画面只放当前提到的真实原件或必要信息图，严禁为无声可读把口播改写成 bullet PPT）。默认不用 `read_file` 直读 `.mp4`；先裁 1–2 段核心切片，提示用户上传至网页端多模态模型并附上审片提示词（覆盖：精确时间戳 `MM:SS`、真实原件高亮是否清晰、排版/溢出/裁切、右上角水印留白、动效连续性与声画对位、疑似错音/多音字，以及修改优先级），回传结果确认无瑕后再全量 `h264_nvenc` 渲染。
 - **DaVinci Resolve 18.6 精修协作入口（SSOT）**：如需进入达芬奇人工精修或人机协同审改，统一遵循 [docs/resolve_collaboration_spec.md](file:///c:/Users/jinx/Desktop/proj/citeline/docs/resolve_collaboration_spec.md) 与 [config/resolve_motion_presets.yaml](file:///c:/Users/jinx/Desktop/proj/citeline/config/resolve_motion_presets.yaml)——通过 `citeline commentary export-fcpxml --episode-dir <dir>` 导出 7+1 轨 FCPXML 1.9，并通过内置 Lua Bridge（`python -m citeline.ops.resolve_mcp --bridge-status`）对接 Resolve；严格执行**两阶段锁定红线**（阶段 A 结构迭代期可递增 `v01~v0N` 重导新时间线；阶段 B 进入 `LOCKED` 人工精修并导出 `.drp` 后**严禁覆盖或重建已锁定时间线**），且**严禁直接读写 `Project.db`**。
