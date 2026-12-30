@@ -1176,99 +1176,23 @@ def build_pronunciation_review_reel(
     gap_sec: float = 0.45,
 ) -> dict[str, Any]:
     """Concatenate unique risky/flagged utterance WAVs into one short review reel for rapid ear QA."""
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    bounds = item_bounds or {}
-    item_by_id = {str(it.get("id") or ""): it for it in items}
+    from citeline.shared.review_reel import (
+        build_pronunciation_review_reel as _shared_build_pronunciation_review_reel,
+    )
 
-    ordered_keys: list[str] = []
-    reasons_by_key: dict[str, list[str]] = {}
-    terms_by_key: dict[str, list[str]] = {}
-
-    def _add(k: str, reason: str, terms: list[str] | None = None) -> None:
-        if not k or k not in wav_map:
-            return
-        if k not in reasons_by_key:
-            ordered_keys.append(k)
-            reasons_by_key[k] = []
-            terms_by_key[k] = []
-        if reason not in reasons_by_key[k]:
-            reasons_by_key[k].append(reason)
-        for t in (terms or []):
-            if t and t not in terms_by_key[k]:
-                terms_by_key[k].append(t)
-
-    # Priority: 1. Real ASR mismatches (mismatch_ratio > 0, highest first)
-    #           2. RMS/dropout/CPS anomalies
-    #           3. High-risk polyphone/foreign terms
-    # Pure homophone matches (mismatch_ratio == 0) are excluded so they don't crowd out real defects.
-    real_asr = []
-    for row in (asr_anomalies or []):
-        asr_info = row.get("asr")
-        if not asr_info:
-            real_asr.append(row)
-            continue
-        ratio = asr_info.get("mismatch_ratio")
-        if ratio is None or float(ratio) > 0.0:
-            real_asr.append(row)
-    real_asr.sort(key=lambda r: float(((r.get("asr") or {}).get("mismatch_ratio")) or 0.0), reverse=True)
-    for row in real_asr:
-        _add(str(row.get("key") or ""), "asr_anomaly")
-    for row in (audio_audit_items or []):
-        _add(str(row.get("key") or ""), "rms_or_cps_anomaly")
-    for row in (high_risk_items or []):
-        _add(str(row.get("key") or ""), "high_risk_term", list(row.get("matched_terms") or []))
-
-    reel_waves: list[np.ndarray] = []
-    entries: list[dict[str, Any]] = []
-    gap_wave = np.zeros(int(sr * gap_sec), dtype=np.float32)
-    cur_t = 0.0
-    for k in ordered_keys:
-        seg = np.asarray(wav_map[k]["wave"], dtype=np.float32)
-        seg_dur = len(seg) / float(sr)
-        if entries and (cur_t + seg_dur) > max_reel_sec:
-            break
-        if reel_waves:
-            reel_waves.append(gap_wave)
-            cur_t += gap_sec
-        reel_a = round(cur_t, 3)
-        reel_b = round(cur_t + seg_dur, 3)
-        reel_waves.append(seg)
-        cur_t += seg_dur
-        it = item_by_id.get(k, {})
-        ep_a, ep_b = bounds.get(k, (None, None))
-        entries.append(
-            {
-                "chunk_id": k,
-                "speaker_cn": str(it.get("speaker_cn") or ""),
-                "reel_a": reel_a,
-                "reel_b": reel_b,
-                "ep_a": ep_a,
-                "ep_b": ep_b,
-                "reasons": reasons_by_key[k],
-                "matched_terms": terms_by_key[k],
-                "text": str(it.get("display") or it.get("text") or ""),
-            }
-        )
-
-    reel_wav = out_dir / "pronunciation_review_reel.wav"
-    reel_json = out_dir / "pronunciation_review_reel.json"
-    if reel_waves:
-        write_wav_mono(reel_wav, sr, np.concatenate(reel_waves))
-        duration_sec = round(cur_t, 3)
-    else:
-        duration_sec = 0.0
-        reel_wav = None  # type: ignore[assignment]
-
-    payload = {
-        "reel_wav": str(reel_wav) if reel_wav is not None else None,
-        "duration_sec": duration_sec,
-        "selected_count": len(entries),
-        "total_candidates": len(ordered_keys),
-        "entries": entries,
-    }
-    reel_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {**payload, "reel_json": str(reel_json)}
+    return _shared_build_pronunciation_review_reel(
+        out_dir,
+        items,
+        wav_map,
+        sr,
+        high_risk_items=high_risk_items,
+        asr_anomalies=asr_anomalies,
+        audio_audit_items=audio_audit_items,
+        item_bounds=item_bounds,
+        max_reel_sec=max_reel_sec,
+        gap_sec=gap_sec,
+        write_empty_index=True,
+    )
 
 
 def produce_commentary_audio(

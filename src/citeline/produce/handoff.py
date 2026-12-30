@@ -411,24 +411,32 @@ def _collect_human_listen_rows(
                 _add(ts, text, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", wav_name)
             asr_info = item.get("asr")
             if isinstance(asr_info, dict) and asr_info.get("flagged"):
-                detail = str(asr_info.get("reason") or asr_info.get("diff") or "").strip()
-                if not detail and isinstance(asr_info.get("mismatches"), list):
-                    from citeline.produce.audio_audit import format_pinyin_mismatches
+                from citeline.shared.review_reel import is_pure_homophone_asr
 
-                    detail = format_pinyin_mismatches(asr_info["mismatches"])
-                detail = detail or "拼音差异"
-                _add(ts, text, "拼音 ASR 提示", f"对账差异：{detail}（仍须人耳确认声调）", wav_name)
+                if not is_pure_homophone_asr(asr_info):
+                    detail = str(asr_info.get("reason") or asr_info.get("diff") or "").strip()
+                    if not detail and isinstance(asr_info.get("mismatches"), list):
+                        from citeline.produce.audio_audit import format_pinyin_mismatches
+
+                        detail = format_pinyin_mismatches(asr_info["mismatches"])
+                    detail = detail or "拼音差异"
+                    _add(ts, text, "拼音 ASR 提示", f"对账差异：{detail}（仍须人耳确认声调）", wav_name)
+
+        from citeline.shared.review_reel import extract_asr_info, is_pure_homophone_asr
 
         for asr_row in (audit_data.get("asr_anomalies") or audit_data.get("asr_items") or []):
             if not isinstance(asr_row, dict):
                 continue
+            asr_info = extract_asr_info(asr_row)
+            if is_pure_homophone_asr(asr_info):
+                continue
             key = str(asr_row.get("key") or "")
             text = str(asr_row.get("text") or "")
-            detail = str(asr_row.get("reason") or asr_row.get("diff") or "").strip()
-            if not detail and isinstance(asr_row.get("mismatches"), list):
+            detail = str(asr_info.get("reason") or asr_info.get("diff") or "").strip()
+            if not detail and isinstance(asr_info.get("mismatches"), list):
                 from citeline.produce.audio_audit import format_pinyin_mismatches
 
-                detail = format_pinyin_mismatches(asr_row["mismatches"])
+                detail = format_pinyin_mismatches(asr_info["mismatches"])
             detail = detail or "拼音差异"
             ts = (
                 str(asr_row.get("mm_ss") or "").strip()
@@ -546,6 +554,13 @@ def write_video_handoff(
         f".venv\\Scripts\\python.exe -m citeline memory set-bvid --show jianbao --episode-num {ep_num_hint} --bvid <BV...>\n"
         "```\n"
     )
+    from citeline.shared.review_reel import format_review_reel_markdown, load_review_reel_index
+
+    reel_info = load_review_reel_index([video_dir, video_dir / "audio", video_dir.parent / "audio"])
+    reel_md = format_review_reel_markdown(reel_info)
+    if reel_md:
+        rendered = rendered.rstrip() + "\n" + reel_md
+
     out_path = handoff_dir / "02_video_review.md"
     out_path.write_text(rendered + bvid_footer, encoding="utf-8")
     return out_path

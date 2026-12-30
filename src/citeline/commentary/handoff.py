@@ -413,6 +413,25 @@ def _collect_commentary_listen_rows(
         return rid or "未知"
 
     # 1. audio_audit.json (filter <0.55s normal comma_slot_outlier noise; keep >=0.55s breaks, prosody_splits, CPS, ASR)
+    from citeline.shared.review_reel import (
+        extract_asr_info,
+        format_review_reel_markdown,
+        is_pure_homophone_asr,
+        load_review_reel_index,
+    )
+
+    def _format_asr_detail(asr_info: dict[str, Any]) -> str:
+        detail = str(asr_info.get("reason") or asr_info.get("diff") or "").strip()
+        if not detail and isinstance(asr_info.get("mismatches"), list):
+            from citeline.produce.audio_audit import format_pinyin_mismatches
+
+            detail = format_pinyin_mismatches(asr_info["mismatches"])
+        if not detail:
+            asr_txt = str(asr_info.get("asr_text") or "").strip()
+            if asr_txt:
+                detail = f"ASR 转写：{asr_txt[:32]}"
+        return detail or "拼音差异"
+
     audit_path = ep_dir / "audio" / "audio_audit.json"
     if not audit_path.is_file():
         audit_path = ep_dir / "audio_audit.json"
@@ -440,9 +459,44 @@ def _collect_commentary_listen_rows(
                     _add(anom_rows, anom_quota, ts, spk, txt, "RMS 断拍", f"疑似断拍（{reason}）", key_ref)
             if isinstance(cps, (int, float)) and (cps < 2.1 or cps > 8.5):
                 _add(anom_rows, anom_quota, ts, spk, txt, "语速异常", f"实测 {cps:.2f} 字/秒，听是否吞字或拖音", key_ref)
-            asr = item.get("asr")
-            if isinstance(asr, dict) and asr.get("flagged"):
-                _add(anom_rows, anom_quota, ts, spk, txt, "拼音 ASR 提示", str(asr.get("reason") or "拼音差异"), key_ref)
+            asr_info = extract_asr_info(item) if isinstance(item.get("asr"), dict) else {}
+            if asr_info and asr_info.get("flagged") and not is_pure_homophone_asr(asr_info):
+                _add(
+                    anom_rows,
+                    anom_quota,
+                    ts,
+                    spk,
+                    txt,
+                    "拼音 ASR 提示",
+                    f"对账差异：{_format_asr_detail(asr_info)}（仍须人耳确认声调）",
+                    key_ref,
+                )
+
+        # Read top-level asr_anomalies / asr_items (supports both flat and nested `asr` payloads)
+        for asr_row in (audit_data.get("asr_anomalies") or audit_data.get("asr_items") or []):
+            if not isinstance(asr_row, dict):
+                continue
+            asr_info = extract_asr_info(asr_row)
+            if is_pure_homophone_asr(asr_info):
+                continue
+            a = asr_row.get("a")
+            ts = (
+                str(asr_row.get("mm_ss") or "").strip()
+                or (format_mm_ss(float(a)) if isinstance(a, (int, float)) else "--:--")
+            )
+            spk = _speaker_label(asr_row.get("speaker_cn"), asr_row.get("speaker"))
+            txt = str(asr_row.get("text") or asr_row.get("full_sentence") or "")
+            key_ref = str(asr_row.get("key") or "-")
+            _add(
+                anom_rows,
+                anom_quota,
+                ts,
+                spk,
+                txt,
+                "拼音 ASR 提示",
+                f"对账差异：{_format_asr_detail(asr_info)}（仍须人耳确认声调）",
+                key_ref,
+            )
 
         for sp in audit_data.get("prosody_splits") or []:
             if not isinstance(sp, dict):
@@ -589,6 +643,12 @@ def write_commentary_video_handoff(
             "human_listen_rows": human_rows,
         },
     )
+    from citeline.shared.review_reel import format_review_reel_markdown, load_review_reel_index
+
+    reel_info = load_review_reel_index([ep_dir / "audio", ep_dir])
+    reel_md = format_review_reel_markdown(reel_info)
+    if reel_md:
+        rendered = rendered.rstrip() + "\n" + reel_md
     out_path = hdir / "02_video_review.md"
     out_path.write_text(rendered, encoding="utf-8")
     return out_path
