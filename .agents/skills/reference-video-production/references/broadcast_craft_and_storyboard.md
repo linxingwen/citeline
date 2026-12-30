@@ -10,7 +10,7 @@
 ### 1. 极简首尾与「参考信息四件套」
 - **节目首尾**：严格对齐 `profiles/yinxian_brief.yaml` 模板（开场 `host_center` 1 句，结尾 `host_center` 1 句）；严禁过渡水句（`先来看`/`再来看`/`最后来看`/`产经市场关注`/`宏观面来看`/`引发热议`/`备受关注`/`最新进展`）。
 - **条目衔接**：相邻条目有逻辑关联时用 **5–15 字自然短句**软串联（例：`稳市之外，央行例会还盯上了债市。`）；无关联时直接以日期/主体/硬数字冷切。
-- **单条 220–450 字多源拼图（短突发快讯设 150–180 字短讯席位，约 30–35 秒）**（优先聚合 2–3 个不同归档信源）：
+- **全期体量与单条 220–450 字多源拼图（总长 8–12 分钟，常规 7–10 条，或 6–8 条加厚纵横对照与微观算账，靠真新闻条数与信息增量拉长，禁注水；短突发快讯设 150–180 字短讯席位，约 30–35 秒）**（优先聚合 2–3 个不同归档信源）：
   1. **硬事实与关键条款**：直奔数字、生效时间与关键约束；
   2. **高比例真实原话直引（≥70% 章节）**：保留当事人、一线从业者、专家或机构发言人的实名原话锋芒，**严禁以 `“两新”`/`“一函两书”` 等短术语引号冒充原话直引**；
   3. **纵向/横向正反对照**：补齐历史时间线、同行案例或市场分歧，**全期纯单边官方通稿 ≤ 2 条**（超限将触发 `script_eval.py` 的 `editorial_depth_warnings`）；
@@ -66,7 +66,7 @@
   - 核实时间锚点与分母口径（初始预算 vs 修正预算、单次 vs 累计、同比 vs 环比）。
 
 ### 5. TTS 读音核查与多音字双红线（`Qwen3-TTS-1.7B-Base` 基线）
-主引擎已切换为离线 Apache-2.0 `Qwen3-TTS-12Hz-1.7B-Base`（`profiles/yinxian_brief.yaml` 配置 `tts_engine: qwen3_tts`、`xiaoxia_p1_ref.wav`、`tts_temperature: 0.45`、`tts_subtalker_temperature: 0.40`、`tts_pause_ms: 300`）。`compile_tts_spoken_text(..., engine="qwen3_tts")` 会将 `10年期` 等前置转写为 `十年期`、自动剥离旧 `<字|PINYIN>` 标签（`qwen3_tts` 不使用行内拼音标签，也不再需要顿号/引号硬删补丁），并应用 `config/tts_pronunciation.yaml` 的 `replacements:` 词典。写稿与审核 `spoken_text` 时须严守**双向红线**：
+主引擎已切换为离线 Apache-2.0 `Qwen3-TTS-12Hz-1.7B-Base`（`profiles/yinxian_brief.yaml` 配置 `tts_engine: qwen3_tts`、`xiaoxia_p1_ref.wav`、`tts_temperature: 0.45`、`tts_subtalker_temperature: 0.40`、`tts_pause_ms: 300`）。**正文严格零 BGM，默认启用克制的编辑部微 SFX（`-24 ~ -20 dB`）**；**单句/单块 TTS 检出硬断拍（`≥ 0.55s`）或明显句内劈词（`≥ 0.20s`）时自动换 seed 重配自愈（上限 2 次，择优保留并记录）**。`compile_tts_spoken_text(..., engine="qwen3_tts")` 会将 `10年期` 等前置转写为 `十年期`、自动剥离旧 `<字|PINYIN>` 标签（`qwen3_tts` 不使用行内拼音标签，也不再需要顿号/引号硬删补丁），并应用 `config/tts_pronunciation.yaml` 的 `replacements:` 词典。写稿与审核 `spoken_text` 时须严守**双向红线**：
 1. **正向必查（防漏错音）**：重点扫描多音字、司法/金融专词、生僻地名与英文缩写（例如 `押解` 正确读 **`yā jiè`**）。日常出片期按引擎冻结原则，遇新多音字仅在当期 `spoken_text` 绕过并记入 `data/bugs_todo.md`，集中维护窗口再补入 `config/tts_pronunciation.yaml` 的 `replacements:` / `watchwords:`。
 2. **反向红线（严禁拍脑袋错改标准音）**：`yinxian9` 教训——`少子化` 的“少”正确标准普通话读音为**三声 `shǎo`**（意为“子女数量少”），**不是**四声 `shào`。
    - **铁律**：对任何词做读音标注或词典替换前，必须同时满足两项条件：① 核实《现代汉语词典》标准词义与声调；② 确有 TTS 实测误读或 `tts_pronunciation.yaml` 既有记录。**严禁凭语感臆断声调或无依据批量改字。**
@@ -115,7 +115,7 @@
 ```
 
 ### 3. 红线卡、透明浮卡与 `data_cards.py` 静态图卡
-- **克制标红**：每条仅挑 **2–3 处**逐字拷贝自 `raw_text` 的 `highlight_quote` 做 `editorial_clipping`，其余用 `context_clean`；同章节同文章首卡带报头、续卡自动透明底浮卡。
+- **克制标红与默认微运镜**：每条仅挑 **2–3 处**逐字拷贝自 `raw_text` 的 `highlight_quote` 做 `editorial_clipping`，其余用 `context_clean`；同章节同文章首卡带报头、续卡自动透明底浮卡；**全屏静态原件/图卡默认启用克制缓推微运镜（Ken Burns，高亮叠完后整体缩放，确保高亮框与正文像素零漂移）**。
 - **图文归因一致**：口播点名的媒体/机构必须与该行 `evidence_item_id` 对应来源 100% 一致，严禁把官方通报挂在第三方评论稿标题下。
 - **静态数据图卡（《引线简报》默认关闭 Remotion 动效图卡）**：全期为数字最密集的 **1–2 条**新闻在 `brief.visual_cards` 定义 `VisualDataCardSpec`（`bar_chart` / `line_chart` / `comparison_table`）并绑定 `visual_card_id`。**仅 2 个对比数字不出大柱状图**（改用一句话/报刊卡）；Remotion 动效留给深度栏目《引线观察》。
   - **图卡日期与高亮 1:1 对齐（联动 `script_eval.py` `visual_card_warnings`）**：`subtitle` 与 `source_attribution` 中的发布日期严禁自相矛盾（如 `yinxian12` `01:36` `2026年12月29日` vs `2025-12-29`）；`bar_chart` / `comparison_table` 标记 `style: "highlight"` 的条目必须与绑定首句口播强调的标签或数字 1:1 对齐。
