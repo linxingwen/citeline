@@ -38,11 +38,74 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             print(json.dumps({"ok": True, **payload}, ensure_ascii=False, indent=2))
             return 0
 
+        if args.commentary_action == "script-eval":
+            from citeline.commentary.script_eval import (
+                DEFAULT_MAX_MONOLOGUE_CHARS,
+                DEFAULT_PASS_THRESHOLD,
+                evaluate_commentary_episode,
+            )
+
+            ep_dir = getattr(args, "episode_dir", None)
+            script_p = getattr(args, "script", None)
+            if ep_dir is None and script_p is None:
+                print(json.dumps({"ok": False, "error": "script-eval 需要提供有效的 --episode-dir 或 --script"}, ensure_ascii=False))
+                return 2
+            facts_p = getattr(args, "facts", None)
+            out_p = getattr(args, "out", None) or getattr(args, "report", None)
+            pass_threshold = float(getattr(args, "pass_threshold", None) or DEFAULT_PASS_THRESHOLD)
+            max_mono = int(getattr(args, "max_monologue_chars", None) or DEFAULT_MAX_MONOLOGUE_CHARS)
+            try:
+                report = evaluate_commentary_episode(
+                    episode_dir=ep_dir,
+                    script_path=script_p,
+                    facts_path=facts_p,
+                    pass_threshold=pass_threshold,
+                    max_monologue_chars=max_mono,
+                )
+            except (ValueError, FileNotFoundError) as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+                return 2
+            payload = json.dumps(report, ensure_ascii=False, indent=2)
+            if out_p is not None:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(payload, encoding="utf-8")
+            print(payload)
+            return 0 if report["passed"] else 1
+
         if args.commentary_action == "audio":
             if args.script is None or not args.script.is_file():
                 print(json.dumps({"ok": False, "error": "audio 需要提供有效的 --script 文稿文件"}, ensure_ascii=False))
                 return 2
             out_dir = args.out_dir or (args.script.parent / "audio")
+            script_eval_summary: dict[str, object] | None = None
+            if not getattr(args, "skip_script_eval", False):
+                try:
+                    import sys
+
+                    from citeline.commentary.script_eval import evaluate_commentary_episode
+
+                    eval_report = evaluate_commentary_episode(
+                        episode_dir=getattr(args, "episode_dir", None) or args.script.parent,
+                        script_path=args.script,
+                        facts_path=getattr(args, "facts", None),
+                    )
+                    script_eval_summary = {
+                        "total_score": eval_report["total_score"],
+                        "passed": eval_report["passed"],
+                        "blocking_count": len(eval_report["blocking_issues"]),
+                        "issue_count": len(eval_report["issues"]),
+                    }
+                    if not eval_report["passed"] or eval_report["issues"]:
+                        print(
+                            f"[script-eval] 预检得分 {eval_report['total_score']}/100 "
+                            f"(passed={eval_report['passed']}, issues={len(eval_report['issues'])})",
+                            file=sys.stderr,
+                        )
+                        if getattr(args, "strict_script_eval", False) and not eval_report["passed"]:
+                            print(json.dumps({"ok": False, "error": "script-eval 前置门禁未通过", "script_eval": eval_report}, ensure_ascii=False, indent=2))
+                            return 4
+                except Exception:
+                    pass
             try:
                 res = produce_commentary_audio(
                     script_md=args.script,
@@ -61,6 +124,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             except ApprovalGateError as exc:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
                 return 3
+            if script_eval_summary is not None and isinstance(res, dict):
+                res = {**res, "script_eval": script_eval_summary}
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
 
