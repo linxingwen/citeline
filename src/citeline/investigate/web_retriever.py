@@ -206,11 +206,13 @@ class BingHtmlSearchProvider:
         owns = self._external_client is None
         client = self._external_client or httpx.Client(
             timeout=self._timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "Mozilla/5.0"},
         )
         try:
-            resp = client.get(url)
+            from citeline.shared.url_safety import get_with_safe_redirects
+
+            resp = get_with_safe_redirects(client, url)
             resp.raise_for_status()
             matches = re.findall(
                 r'<li class="b_algo"[^>]*>.*?<h2[^>]*><a[^>]*href="(https?://[^"]+)"[^>]*>(.*?)</a>',
@@ -261,16 +263,18 @@ class GovWebRetriever:
         owns = self._external_client is None
         client = self._external_client or httpx.Client(
             timeout=self._timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "Mozilla/5.0"},
         )
         items: list[UnifiedItem] = []
         try:
+            from citeline.shared.url_safety import get_with_safe_redirects
+
             for hit in auth_hits:
                 if len(items) >= self.max_results:
                     break
                 try:
-                    resp = client.get(hit.url)
+                    resp = get_with_safe_redirects(client, hit.url)
                     resp.raise_for_status()
                     final_url = str(resp.url)
                     doc = extract_clean_document(

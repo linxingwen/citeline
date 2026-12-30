@@ -137,13 +137,15 @@ class SnapshotStore:
         return rec
 
     def _capture_via_httpx(self, item: UnifiedItem, *, timeout_s: float = 15.0) -> Optional[SnapshotRecord]:
+        from citeline.shared.url_safety import get_with_safe_redirects
+
         try:
-            resp = httpx.get(
-                item.url,
+            with httpx.Client(
                 timeout=timeout_s,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Citeline/1.0"},
-            )
+            ) as client:
+                resp = get_with_safe_redirects(client, item.url)
             if resp.status_code >= 400 or not resp.content:
                 return None
             text_sample = _decode_html_bytes(resp.content)[:40000]
@@ -226,6 +228,12 @@ class SnapshotStore:
         """Capture and save a local snapshot for a single UnifiedItem (idempotent unless force=True)."""
         if not item.url or not item.url.startswith("http"):
             return None
+        from citeline.shared.url_safety import UnsafeURLError, validate_public_http_url
+
+        try:
+            validate_public_http_url(item.url)
+        except UnsafeURLError:
+            return None
         if not force:
             existing = self.get_snapshot(item.item_id)
             if existing is not None:
@@ -236,13 +244,24 @@ class SnapshotStore:
 
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch(channel="msedge", headless=True)
-                    ctx = browser.new_context(viewport={"width": 1280, "height": 900})
-                    page = ctx.new_page()
-                    cdp = ctx.new_cdp_session(page)
-                    rec = self._capture_on_page(page, cdp, item, timeout_ms=timeout_ms)
-                    browser.close()
-                    if rec is not None:
-                        return rec
+                    ctx = None
+                    try:
+                        ctx = browser.new_context(viewport={"width": 1280, "height": 900})
+                        page = ctx.new_page()
+                        cdp = ctx.new_cdp_session(page)
+                        rec = self._capture_on_page(page, cdp, item, timeout_ms=timeout_ms)
+                        if rec is not None:
+                            return rec
+                    finally:
+                        if ctx is not None:
+                            try:
+                                ctx.close()
+                            except Exception:
+                                pass
+                        try:
+                            browser.close()
+                        except Exception:
+                            pass
             except Exception:
                 pass
         return self._capture_via_httpx(item, timeout_s=max(5.0, timeout_ms / 1000.0))
@@ -262,8 +281,15 @@ class SnapshotStore:
         paywalled_count = 0
         pending: list[UnifiedItem] = []
 
+        from citeline.shared.url_safety import UnsafeURLError, validate_public_http_url
+
         for item in items:
             if not item.url or not item.url.startswith("http"):
+                skipped += 1
+                continue
+            try:
+                validate_public_http_url(item.url)
+            except UnsafeURLError:
                 skipped += 1
                 continue
             if not force and self.get_snapshot(item.item_id) is not None:

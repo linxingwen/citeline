@@ -263,27 +263,35 @@ def capture_official_redline_card(
             headless=True,
             args=["--no-proxy-server"],
         )
-        context = browser.new_context(
-            viewport={"width": 1360, "height": 960},
-            device_scale_factor=2,
-            locale="zh-CN",
-        )
-        page = context.new_page()
+        context = None
         try:
+            context = browser.new_context(
+                viewport={"width": 1360, "height": 960},
+                device_scale_factor=2,
+                locale="zh-CN",
+            )
+            page = context.new_page()
             wait_ms = 200 if url.lower().startswith("file://") else 1500
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             page.wait_for_timeout(wait_ms)
+
+            res = page.evaluate(build_evidence_extract_js(), list(quote_substrings))
+            if not res.get("ok"):
+                return False
+
+            page.locator("#__citeline_evidence_box").screenshot(path=str(raw_shot))
         except Exception:
-            browser.close()
             return False
-
-        res = page.evaluate(build_evidence_extract_js(), list(quote_substrings))
-        if not res.get("ok"):
-            browser.close()
-            return False
-
-        page.locator("#__citeline_evidence_box").screenshot(path=str(raw_shot))
-        browser.close()
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            try:
+                browser.close()
+            except Exception:
+                pass
 
     with Image.open(raw_shot) as shot_im:
         mounted = mount_evidence_card(
@@ -337,12 +345,33 @@ def build_webpage_context_highlight_js() -> str:
       }
 
       const { el, matchedQuote } = found;
-      const esc = matchedQuote.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       try {
-        el.innerHTML = el.innerHTML.replace(
-          new RegExp(esc),
-          `<mark id="__citeline_hl" style="background: rgba(254, 240, 138, 0.90); color: #111827; border-bottom: 4px solid #dc2626; padding: 1px 4px; border-radius: 3px; font-weight: 700; box-shadow: 0 2px 10px rgba(220,38,38,0.18);">${matchedQuote}</mark>`
-        );
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let node;
+        let highlighted = false;
+        while ((node = walker.nextNode())) {
+          const text = node.nodeValue || '';
+          const idx = text.indexOf(matchedQuote);
+          if (idx !== -1) {
+            node.splitText(idx + matchedQuote.length);
+            const matchNode = node.splitText(idx);
+            const mark = document.createElement('mark');
+            mark.id = '__citeline_hl';
+            mark.setAttribute(
+              'style',
+              'background: rgba(254, 240, 138, 0.90); color: #111827; border-bottom: 4px solid #dc2626; padding: 1px 4px; border-radius: 3px; font-weight: 700; box-shadow: 0 2px 10px rgba(220,38,38,0.18);'
+            );
+            mark.textContent = matchNode.nodeValue || '';
+            matchNode.parentNode.replaceChild(mark, matchNode);
+            highlighted = true;
+            break;
+          }
+        }
+        if (!highlighted && (el.textContent || '').includes(matchedQuote)) {
+          el.setAttribute('data-citeline-hl', '1');
+          el.style.outline = '3px solid #dc2626';
+          el.style.background = 'rgba(254, 240, 138, 0.35)';
+        }
       } catch (_) {}
 
       // Softly dim sibling paragraphs in the same container to focus viewer attention without hiding context
