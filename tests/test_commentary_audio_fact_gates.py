@@ -134,7 +134,7 @@ def test_produce_commentary_audio_writes_blocking_counts_and_zero_bgm_meta(tmp_p
 
     manifest = json.loads((out_dir / "vo_manifest.json").read_text(encoding="utf-8"))
     assert manifest["micro_sfx"]["bgm_enabled"] is False
-    assert manifest["micro_sfx"]["enabled"] is False
+    assert manifest["micro_sfx"]["enabled"] is True
     assert manifest["micro_sfx"]["applied_count"] == 0
 
 
