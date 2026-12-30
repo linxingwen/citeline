@@ -55,6 +55,10 @@ class ScriptEvalReport(BaseModel):
     depth_ammo_coverage: float = Field(default=1.0)
     direct_quote_ratio: float = Field(default=0.0)
     de_template_score: float = Field(default=100.0)
+    duration_warnings: list[str] = Field(default_factory=list)
+    duration_notices: list[str] = Field(default_factory=list)
+    estimated_duration_min: float = Field(default=0.0)
+    total_spoken_chars: int = Field(default=0)
 
 
 # ---------------------------------------------------------------------------
@@ -559,6 +563,116 @@ _YEAR_ONLY_RE = re.compile(r"(20\d{2})年")
 _RAW_YEAR_SPOKEN_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}年")
 _RAW_PERCENT_SPOKEN_RE = re.compile(r"\d+(?:\.\d+)?%")
 _PUNCT_SPACE_RE = re.compile(r"[，。；！？、：“”‘’《》\"'（）()\s·\-—–｜|]")
+
+# ---------------------------------------------------------------------------
+# 《引线简报》 8–12 分钟体量口径（对标《参考信息》；与 docs/yinxian_brief_charter.md 同步）
+# 仅用于非阻断的体量告警，绝不影响事实/算术/去套话等阻断项。
+# ---------------------------------------------------------------------------
+BRIEF_TARGET_MINUTES: tuple[float, float] = (8.0, 12.0)
+BRIEF_SWEET_WPM: tuple[int, int] = (255, 275)
+BRIEF_HARD_WPM: tuple[int, int] = (240, 300)
+BRIEF_REGULAR_TOPIC_RANGE: tuple[int, int] = (7, 10)
+BRIEF_THICK_TOPIC_RANGE: tuple[int, int] = (6, 8)
+BRIEF_THICK_MIN_AVG_BODY_CHARS = 380
+BRIEF_LEGACY_STORY_MAX_CHARS = 450
+
+
+def brief_total_char_bounds() -> dict[str, int]:
+    """Total spoken-character bounds derived from minutes x WPM (hard = absolute, soft = sweet-spot edge)."""
+    lo_min, hi_min = BRIEF_TARGET_MINUTES
+    return {
+        "hard_min": int(round(lo_min * BRIEF_HARD_WPM[0])),
+        "soft_min": int(round(lo_min * BRIEF_SWEET_WPM[0])),
+        "soft_max": int(round(hi_min * BRIEF_SWEET_WPM[1])),
+        "hard_max": int(round(hi_min * BRIEF_HARD_WPM[1])),
+    }
+
+
+def brief_effective_story_max(story_max: int, topic_count: int) -> int:
+    """Smoothly relax the legacy per-topic cap (450) when fewer, thicker topics share the 12-minute budget.
+
+    Only the untouched legacy default is relaxed; an explicit custom cap (e.g. 180) is always honoured.
+    """
+    if int(story_max) != BRIEF_LEGACY_STORY_MAX_CHARS:
+        return int(story_max)
+    n_eff = max(BRIEF_THICK_TOPIC_RANGE[0], int(topic_count))
+    budget = int(brief_total_char_bounds()["hard_max"] * 0.92 / n_eff)
+    return max(int(story_max), budget)
+
+
+def _eval_brief_duration(
+    topics: list[tuple[Optional[InvestigationBrief], str, str, list[ScriptLine]]],
+    script: VideoScript,
+    profile: Optional[Any] = None,
+) -> tuple[list[str], list[str], float, int]:
+    """Non-blocking episode volume gate: 8–12 min, 7–10 topics (or 6–8 thick topics)."""
+    warnings: list[str] = []
+    notices: list[str] = []
+    total_chars = sum(
+        len(_clean_text((ln.spoken_text or ln.display_text or "")))
+        for ln in script.lines
+    )
+    wpm_lo = int(getattr(profile, "target_wpm_min", BRIEF_HARD_WPM[0]) or BRIEF_HARD_WPM[0]) if profile is not None else BRIEF_HARD_WPM[0]
+    wpm_hi = int(getattr(profile, "target_wpm_max", BRIEF_HARD_WPM[1]) or BRIEF_HARD_WPM[1]) if profile is not None else BRIEF_HARD_WPM[1]
+    sweet_mid = (BRIEF_SWEET_WPM[0] + BRIEF_SWEET_WPM[1]) / 2.0
+    est_min = round(total_chars / sweet_mid, 1) if total_chars else 0.0
+    lo_min, hi_min = BRIEF_TARGET_MINUTES
+    bounds = brief_total_char_bounds()
+    hard_min = int(round(lo_min * wpm_lo))
+    hard_max = int(round(hi_min * wpm_hi))
+
+    if total_chars < hard_min:
+        warnings.append(
+            f"全片口播仅约 {total_chars} 字（估算 {est_min:.1f} 分钟，低于 {lo_min:g} 分钟下限 {hard_min} 字），"
+            "体量偏短：请补真新闻条数或纵横对照/微观算账，严禁用套话注水"
+        )
+    elif total_chars > hard_max:
+        warnings.append(
+            f"全片口播约 {total_chars} 字（估算 {est_min:.1f} 分钟，超过 {hi_min:g} 分钟上限 {hard_max} 字），"
+            "体量超长：请删减弱增量条目或压缩单条篇幅"
+        )
+    elif total_chars < bounds["soft_min"]:
+        notices.append(
+            f"全片口播约 {total_chars} 字（估算 {est_min:.1f} 分钟），贴近 {lo_min:g} 分钟下沿，"
+            f"按甜点语速 {BRIEF_SWEET_WPM[0]}–{BRIEF_SWEET_WPM[1]} WPM 可能不足 {lo_min:g} 分钟"
+        )
+    elif total_chars > bounds["soft_max"]:
+        notices.append(
+            f"全片口播约 {total_chars} 字（估算 {est_min:.1f} 分钟），贴近 {hi_min:g} 分钟上沿，"
+            f"按甜点语速 {BRIEF_SWEET_WPM[0]}–{BRIEF_SWEET_WPM[1]} WPM 可能超出 {hi_min:g} 分钟"
+        )
+
+    content_topics = [
+        (title, t_lines)
+        for _brief, _tid, title, t_lines in topics
+        if any(not _is_greeting_or_outro(ln) for ln in t_lines)
+    ]
+    n = len(content_topics)
+    if n:
+        body_lens = [
+            len(_clean_text("".join(ln.display_text for ln in t_lines if not _is_greeting_or_outro(ln))))
+            for _title, t_lines in content_topics
+        ]
+        avg_body = sum(body_lens) / n
+        reg_lo, reg_hi = BRIEF_REGULAR_TOPIC_RANGE
+        thick_lo, thick_hi = BRIEF_THICK_TOPIC_RANGE
+        if n < thick_lo:
+            warnings.append(
+                f"全片仅 {n} 条（下限 {thick_lo} 条）：8–12 分钟版应为常规 {reg_lo}–{reg_hi} 条，"
+                f"或 {thick_lo}–{thick_hi} 条加厚纵横对照与微观算账"
+            )
+        elif n > reg_hi:
+            warnings.append(
+                f"全片达 {n} 条（上限 {reg_hi} 条）：条目过多易注水且难以保证逐句溯源，请合并或删减弱增量条目"
+            )
+        elif n < reg_lo and avg_body < BRIEF_THICK_MIN_AVG_BODY_CHARS:
+            warnings.append(
+                f"全片 {n} 条属加厚版（{thick_lo}–{thick_hi} 条），但平均正文仅 {avg_body:.0f} 字"
+                f"（应 >= {BRIEF_THICK_MIN_AVG_BODY_CHARS} 字），请补纵横对照与微观算账，或增至 {reg_lo} 条以上"
+            )
+        if reg_lo <= n <= thick_hi and avg_body >= BRIEF_THICK_MIN_AVG_BODY_CHARS * 1.6:
+            notices.append(f"平均每条正文达 {avg_body:.0f} 字，请确认为真增量而非注水")
+    return warnings, notices, est_min, total_chars
 
 
 def _grade_for_score(score: float) -> str:
@@ -2068,6 +2182,11 @@ def evaluate_episode_script(
     strict_editorial = bool(getattr(profile, "strict_editorial_eval", False)) if profile is not None else False
     story_min_chars = int(getattr(profile, "story_target_chars_min", 220) or 220) if profile is not None else 220
     story_max_chars = int(getattr(profile, "story_target_chars_max", 450) or 450) if profile is not None else 450
+    if strict_editorial:
+        _n_content_topics = sum(
+            1 for _b, _t, _ti, _tl in topics if any(not _is_greeting_or_outro(x) for x in _tl)
+        )
+        story_max_chars = brief_effective_story_max(story_max_chars, _n_content_topics)
 
     dim_hook, pt_hook = _eval_hook_transition(topics, strict_editorial=strict_editorial)
     dim_salience, pt_salience = _eval_salience_contrast(topics, strict_editorial=strict_editorial)
@@ -2483,6 +2602,19 @@ def evaluate_episode_script(
         if ed_msg not in all_issues:
             all_issues.append(ed_msg)
 
+    # Non-blocking 8–12 minute volume gate (strict editorial / 《引线简报》 only)
+    duration_warnings: list[str] = []
+    duration_notices: list[str] = []
+    est_duration_min = 0.0
+    total_spoken_chars = 0
+    if strict_editorial:
+        duration_warnings, duration_notices, est_duration_min, total_spoken_chars = _eval_brief_duration(
+            topics, script, profile
+        )
+        for dw in duration_warnings:
+            if dw not in all_issues:
+                all_issues.append(dw)
+
     return ScriptEvalReport(
         total_score=total_score,
         grade=grade,
@@ -2504,6 +2636,10 @@ def evaluate_episode_script(
         depth_ammo_coverage=depth_ammo_coverage,
         direct_quote_ratio=direct_quote_ratio,
         de_template_score=de_template_score,
+        duration_warnings=duration_warnings,
+        duration_notices=duration_notices,
+        estimated_duration_min=est_duration_min,
+        total_spoken_chars=total_spoken_chars,
     )
 
 
@@ -2562,6 +2698,19 @@ def format_eval_markdown(report: ScriptEvalReport) -> str:
         lines.extend(["", "### 编辑深度与反纯通稿提醒（对齐宪法）", ""])
         for edw in report.editorial_depth_warnings:
             lines.append(f"- {edw}")
+
+    if report.duration_warnings or report.duration_notices:
+        lines.extend(
+            [
+                "",
+                f"### 体量与时长提醒（8–12 分钟口径，估算 {report.estimated_duration_min:.1f} 分钟 / {report.total_spoken_chars} 字）",
+                "",
+            ]
+        )
+        for dw in report.duration_warnings:
+            lines.append(f"- {dw}")
+        for dn in report.duration_notices:
+            lines.append(f"- （提示）{dn}")
 
     if report.top_issues:
         lines.extend(["", "### 优先修复项", ""])
