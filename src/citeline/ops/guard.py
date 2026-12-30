@@ -96,12 +96,12 @@ class PublishGuard:
 
     def is_published(self, episode_id: str, platform: str = "bilibili") -> bool:
         rec = self._load()["records"].get(self._key(episode_id, platform))
-        return bool(isinstance(rec, dict) and rec.get("status") == "done")
+        return bool(isinstance(rec, dict) and rec.get("status") in {"done", "published"})
 
     def assert_can_publish(self, episode_id: str, platform: str = "bilibili", *, force: bool = False) -> None:
         if not force and self.is_published(episode_id, platform):
             raise RuntimeError(
-                f"防重发拦截：作品 {episode_id} 已在 {platform} 标记为 done（如需覆盖重投请显式传 --force）。"
+                f"防重发拦截：作品 {episode_id} 已在 {platform} 标记为已发布（如需覆盖重投请显式传 --force）。"
             )
 
     def mark(

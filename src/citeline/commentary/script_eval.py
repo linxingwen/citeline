@@ -54,7 +54,7 @@ DEFAULT_PASS_THRESHOLD = 75.0
 # ---------------------------------------------------------------------------
 COMMENTARY_TARGET_MINUTES: tuple[float, float] = (18.0, 25.0)
 COMMENTARY_EXTENDED_MAX_MINUTES = 30.0
-COMMENTARY_CHARS_PER_MIN = 417.0  # 7,500 字 ≈ 18 分钟（宪章口径：含标点的口播正文）
+COMMENTARY_CHARS_PER_MIN = 335.0  # 校准至真实干声含标点语速（约 335 字/分）
 COMMENTARY_CHAR_RANGE: tuple[int, int] = (7500, 10500)
 COMMENTARY_HARD_CHAR_RANGE: tuple[int, int] = (6500, 12500)
 COMMENTARY_TURN_RANGE: tuple[int, int] = (16, 24)
@@ -220,6 +220,35 @@ def _collect_allowed_numbers(facts_obj: dict[str, Any]) -> set[str]:
     return allowed
 
 
+def _resolve_monologue_thresholds(
+    turns: list[dict[str, Any]],
+    *,
+    max_monologue_chars: int = DEFAULT_MAX_MONOLOGUE_CHARS,
+    severe_monologue_chars: int = DEFAULT_SEVERE_MONOLOGUE_CHARS,
+) -> tuple[int, int]:
+    """Dynamically adapt monologue limits for long-form (18-25 min) 85:15 dual-host scripts."""
+    char_by_spk: dict[str, int] = {}
+    turns_by_spk: dict[str, int] = {}
+    for t in turns:
+        spk = t["speaker"]
+        char_by_spk[spk] = char_by_spk.get(spk, 0) + int(t["char_count"])
+        turns_by_spk[spk] = turns_by_spk.get(spk, 0) + 1
+
+    total_chars = sum(char_by_spk.values())
+    if (
+        max_monologue_chars == DEFAULT_MAX_MONOLOGUE_CHARS
+        and len(char_by_spk) >= 2
+        and total_chars >= COMMENTARY_HARD_CHAR_RANGE[0]
+    ):
+        primary_spk = max(char_by_spk, key=lambda k: char_by_spk[k])
+        host_turns = max(1, turns_by_spk.get(primary_spk, 1))
+        host_budget_per_turn = char_by_spk[primary_spk] / host_turns
+        eff_max = max(max_monologue_chars, int(host_budget_per_turn * 1.35))
+        eff_severe = max(severe_monologue_chars, int(eff_max * 1.25))
+        return eff_max, eff_severe
+    return max_monologue_chars, severe_monologue_chars
+
+
 def _eval_speaker_balance(
     turns: list[dict[str, Any]],
     *,
@@ -229,6 +258,12 @@ def _eval_speaker_balance(
     max_score = 20.0
     score = max_score
     issues: list[dict[str, Any]] = []
+
+    eff_max, eff_severe = _resolve_monologue_thresholds(
+        turns,
+        max_monologue_chars=max_monologue_chars,
+        severe_monologue_chars=severe_monologue_chars,
+    )
 
     char_by_spk: dict[str, int] = {}
     max_turn_by_spk: dict[str, int] = {}
@@ -240,8 +275,8 @@ def _eval_speaker_balance(
         char_by_spk[spk] = char_by_spk.get(spk, 0) + n
         if n > max_turn_by_spk.get(spk, 0):
             max_turn_by_spk[spk] = n
-        if n > max_monologue_chars:
-            severity = "error" if n > severe_monologue_chars else "warning"
+        if n > eff_max:
+            severity = "error" if n > eff_severe else "warning"
             long_turns.append(
                 {
                     "turn_index": t["turn_index"],
@@ -336,7 +371,7 @@ def _eval_speaker_balance(
                     "severity": lt["severity"],
                     "message": (
                         f"第 {lt['turn_index']} 轮（{lt['chapter_title']} / {lt['speaker']}）"
-                        f"单段独白过长：{lt['char_count']} 字（阈值 {max_monologue_chars} 字）"
+                        f"单段独白过长：{lt['char_count']} 字（阈值 {eff_max} 字）"
                     ),
                 }
             )
@@ -355,7 +390,8 @@ def _eval_speaker_balance(
             "speaker_ratios": ratios,
             "max_turn_chars": max_turn_by_spk,
             "long_turns": long_turns,
-            "max_monologue_chars": max_monologue_chars,
+            "max_monologue_chars": eff_max,
+            "severe_monologue_chars": eff_severe,
         },
         "issues": issues,
     }

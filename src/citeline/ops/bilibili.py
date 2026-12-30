@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +12,34 @@ from typing import Any, Optional
 
 from citeline.ops.env import DIRECT_BROWSER_ARGS, resolve_ops_state_dir
 from citeline.ops.guard import PublishGuard, preflight_bilibili_publish
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_archive_title(title: str) -> str:
+    return re.sub(r"\s+", "", str(title or "")).lower()
+
+
+def _match_bvid_from_archives(api_res: dict[str, Any], target_title: str) -> str:
+    """Resolve bvid from Bilibili creator archives response, preferring exact normalized title match."""
+    rows = (api_res.get("data") or {}).get("arc_audits") or []
+    norm_target = _normalize_archive_title(target_title)
+    if norm_target:
+        for row in rows:
+            arc = row.get("Archive") or {}
+            if _normalize_archive_title(arc.get("title") or "") == norm_target:
+                bvid = str(arc.get("bvid") or "").strip()
+                if bvid:
+                    return bvid
+    prefix = target_title[:14]
+    if prefix:
+        for row in rows:
+            arc = row.get("Archive") or {}
+            if prefix in (arc.get("title") or ""):
+                bvid = str(arc.get("bvid") or "").strip()
+                if bvid:
+                    return bvid
+    return ""
 
 BILIBILI_CREATOR_HOME = "https://member.bilibili.com/platform/home"
 BILIBILI_UPLOAD_URL = "https://member.bilibili.com/platform/upload/video/frame"
@@ -741,17 +771,15 @@ def bilibili_publish_video(
             try:
                 api_res = page.evaluate(
                     """async () => {
-                      const r = await fetch('https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=5', {credentials: 'include'});
+                      const r = await fetch('https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=20', {credentials: 'include'});
                       return await r.json();
                     }"""
                 )
-                for row in (api_res.get("data") or {}).get("arc_audits") or []:
-                    arc = row.get("Archive") or {}
-                    if title[:14] in (arc.get("title") or ""):
-                        bvid = str(arc.get("bvid") or "")
-                        break
-            except Exception:
-                pass
+                bvid = _match_bvid_from_archives(api_res, title)
+                if not bvid and submitted:
+                    logger.warning("Bilibili bvid lookup returned empty for episode=%s title=%r", episode_id, title)
+            except Exception as exc:
+                logger.warning("Bilibili bvid lookup failed for episode=%s title=%r: %s", episode_id, title, exc)
 
             status_val = "draft_saved" if (mode == "draft" and submitted) else ("published" if (mode == "publish" and submitted) else "form_filled")
             guard.mark(
