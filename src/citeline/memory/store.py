@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 DEFAULT_MEMORY_DB = Path("data/memory/channel_memory.db")
+VALID_EPISODE_STATUSES = ("published", "abandoned", "draft", "planned")
 
 
 def _utc_now_iso() -> str:
@@ -57,6 +58,7 @@ class ChannelMemoryStore:
                     title TEXT NOT NULL,
                     published_at TEXT NOT NULL,
                     bvid TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'published',
                     duration_sec REAL NOT NULL DEFAULT 0.0,
                     summary TEXT NOT NULL DEFAULT '',
                     chapters_json TEXT NOT NULL DEFAULT '[]',
@@ -167,6 +169,8 @@ class ChannelMemoryStore:
             conn.execute("ALTER TABLE episodes ADD COLUMN item_title TEXT NOT NULL DEFAULT ''")
         if "parent_episode_key" not in ep_cols:
             conn.execute("ALTER TABLE episodes ADD COLUMN parent_episode_key TEXT NOT NULL DEFAULT ''")
+        if "status" not in ep_cols:
+            conn.execute("ALTER TABLE episodes ADD COLUMN status TEXT NOT NULL DEFAULT 'published'")
         conn.execute(
             """
             CREATE UNIQUE INDEX IF NOT EXISTS idx_episodes_show_num_item
@@ -207,6 +211,15 @@ class ChannelMemoryStore:
             return "jianbao"
         return raw or "guancha"
 
+    @staticmethod
+    def normalize_episode_status(status: str) -> str:
+        norm = (status or "published").strip().lower()
+        if norm not in VALID_EPISODE_STATUSES:
+            raise ValueError(
+                f"Unsupported episode status: {status!r} (expected one of {', '.join(VALID_EPISODE_STATUSES)})"
+            )
+        return norm
+
     def upsert_episode(
         self,
         *,
@@ -219,13 +232,14 @@ class ChannelMemoryStore:
         item_title: str = "",
         parent_episode_key: str = "",
         bvid: str = "",
+        status: str | None = None,
         duration_sec: float = 0.0,
         summary: str = "",
         chapters: list[dict[str, Any]] | None = None,
         source_dir: str = "",
         clear_children: bool = True,
     ) -> dict[str, Any]:
-        """Idempotently upsert an episode or single brief item. Preserves existing non-empty bvid."""
+        """Idempotently upsert an episode or single brief item. Preserves existing non-empty bvid and status."""
         now = _utc_now_iso()
         norm_show = self.normalize_show_type(show_type)
         clean_title = title.strip()
@@ -233,18 +247,24 @@ class ChannelMemoryStore:
         clean_parent = (parent_episode_key or episode_id).strip()
         with self._connect() as conn:
             prev = conn.execute(
-                "SELECT bvid, created_at FROM episodes WHERE episode_id = ?",
+                "SELECT bvid, status, created_at FROM episodes WHERE episode_id = ?",
                 (episode_id,),
             ).fetchone()
             final_bvid = bvid.strip() or (str(prev["bvid"]) if prev else "")
+            if status is not None:
+                final_status = self.normalize_episode_status(status)
+            elif prev and str(prev["status"] or "").strip():
+                final_status = str(prev["status"]).strip().lower()
+            else:
+                final_status = "published"
             created_at = str(prev["created_at"]) if prev else now
             conn.execute(
                 """
                 INSERT INTO episodes (
                     episode_id, show_type, episode_num, item_index, item_title, parent_episode_key,
-                    title, published_at, bvid, duration_sec, summary, chapters_json, source_dir,
+                    title, published_at, bvid, status, duration_sec, summary, chapters_json, source_dir,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(episode_id) DO UPDATE SET
                     show_type = excluded.show_type,
                     episode_num = excluded.episode_num,
@@ -254,6 +274,7 @@ class ChannelMemoryStore:
                     title = excluded.title,
                     published_at = excluded.published_at,
                     bvid = excluded.bvid,
+                    status = excluded.status,
                     duration_sec = excluded.duration_sec,
                     summary = excluded.summary,
                     chapters_json = excluded.chapters_json,
@@ -270,6 +291,7 @@ class ChannelMemoryStore:
                     clean_title,
                     published_at,
                     final_bvid,
+                    final_status,
                     float(duration_sec),
                     summary.strip(),
                     json.dumps(chapters or [], ensure_ascii=False),
@@ -304,6 +326,66 @@ class ChannelMemoryStore:
             cur = conn.execute(
                 f"UPDATE episodes SET bvid = ?, updated_at = ? WHERE show_type IN ({placeholders}) AND episode_num = ?",
                 (bvid.strip(), now, *aliases, int(episode_num)),
+            )
+            return int(cur.rowcount)
+
+    def set_episode_bvid_by_parent_key(
+        self,
+        parent_episode_key: str,
+        bvid: str,
+        *,
+        status: str | None = "published",
+    ) -> int:
+        """Batch-update bvid (and optionally status) for all rows matching `parent_episode_key` or `episode_id`."""
+        clean_key = (parent_episode_key or "").strip()
+        clean_bvid = (bvid or "").strip()
+        if not clean_key or not clean_bvid:
+            return 0
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            if status is not None:
+                norm_status = self.normalize_episode_status(status)
+                cur = conn.execute(
+                    """
+                    UPDATE episodes
+                    SET bvid = ?, status = ?, updated_at = ?
+                    WHERE parent_episode_key = ? OR episode_id = ?
+                    """,
+                    (clean_bvid, norm_status, now, clean_key, clean_key),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE episodes
+                    SET bvid = ?, updated_at = ?
+                    WHERE parent_episode_key = ? OR episode_id = ?
+                    """,
+                    (clean_bvid, now, clean_key, clean_key),
+                )
+            return int(cur.rowcount)
+
+    def set_episode_status(self, episode_id: str, status: str) -> bool:
+        """Update status (e.g. 'published' / 'abandoned') for a single episode row."""
+        norm_status = self.normalize_episode_status(status)
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE episodes SET status = ?, updated_at = ? WHERE episode_id = ?",
+                (norm_status, now, episode_id.strip()),
+            )
+            return cur.rowcount > 0
+
+    def set_episode_status_by_show_num(self, show_type: str, episode_num: int, status: str) -> int:
+        """Batch-update status for all items belonging to `(show_type, episode_num)`."""
+        norm_status = self.normalize_episode_status(status)
+        now = _utc_now_iso()
+        norm_show = self.normalize_show_type(show_type)
+        aliases = ("jianbao", "brief") if norm_show == "jianbao" else (norm_show,)
+        placeholders = ",".join("?" for _ in aliases)
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE episodes SET status = ?, updated_at = ? WHERE show_type IN ({placeholders}) AND episode_num = ?",
+                (norm_status, now, *aliases, int(episode_num)),
             )
             return int(cur.rowcount)
 
@@ -928,17 +1010,29 @@ class ChannelMemoryStore:
             "unmatched_archives": unmatched,
         }
 
-    def list_episodes(self, *, show_type: str | None = None) -> list[dict[str, Any]]:
+    def list_episodes(
+        self,
+        *,
+        show_type: str | None = None,
+        status: str | None = None,
+        include_abandoned: bool = True,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if show_type:
+            clauses.append("show_type = ?")
+            params.append(show_type)
+        if status is not None:
+            clauses.append("COALESCE(status, 'published') = ?")
+            params.append(self.normalize_episode_status(status))
+        elif not include_abandoned:
+            clauses.append("COALESCE(status, 'published') != 'abandoned'")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
-            if show_type:
-                rows = conn.execute(
-                    "SELECT episode_id FROM episodes WHERE show_type = ? ORDER BY published_at DESC, episode_id DESC",
-                    (show_type,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT episode_id FROM episodes ORDER BY published_at DESC, episode_id DESC"
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT episode_id FROM episodes {where_sql} ORDER BY published_at DESC, episode_id DESC",
+                params,
+            ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             ep = self.get_episode(str(r["episode_id"]))
@@ -946,28 +1040,26 @@ class ChannelMemoryStore:
                 out.append(ep)
         return out
 
-    def list_claims(self, *, status: str = "open") -> list[dict[str, Any]]:
+    def list_claims(self, *, status: str = "open", include_abandoned: bool = False) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status != "all":
+            clauses.append("c.status = ?")
+            params.append(status)
+        if not include_abandoned:
+            clauses.append("COALESCE(e.status, 'published') != 'abandoned'")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
-            if status == "all":
-                rows = conn.execute(
-                    """
-                    SELECT c.*, e.show_type, e.episode_num, e.title AS episode_title, e.bvid, e.published_at
-                    FROM claims_predictions c
-                    JOIN episodes e ON e.episode_id = c.episode_id
-                    ORDER BY e.published_at DESC, c.claim_id ASC
-                    """
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT c.*, e.show_type, e.episode_num, e.title AS episode_title, e.bvid, e.published_at
-                    FROM claims_predictions c
-                    JOIN episodes e ON e.episode_id = c.episode_id
-                    WHERE c.status = ?
-                    ORDER BY e.published_at DESC, c.claim_id ASC
-                    """,
-                    (status,),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT c.*, e.show_type, e.episode_num, e.title AS episode_title, e.bvid, e.published_at, e.status AS episode_status
+                FROM claims_predictions c
+                JOIN episodes e ON e.episode_id = c.episode_id
+                {where_sql}
+                ORDER BY e.published_at DESC, c.claim_id ASC
+                """,
+                params,
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def fts_search_episode_ids(self, terms: list[str], *, limit: int = 20) -> dict[str, float]:
@@ -1038,10 +1130,16 @@ class ChannelMemoryStore:
                        MAX(published_at) AS published_at
                 FROM episodes
                 WHERE TRIM(COALESCE(bvid, '')) = ''
+                  AND COALESCE(status, 'published') != 'abandoned'
                 GROUP BY show_type, episode_num, ep_key
                 ORDER BY published_at DESC, ep_key ASC
                 """
             ).fetchall()
+            abandoned_count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM episodes WHERE COALESCE(status, 'published') = 'abandoned'"
+                ).fetchone()[0]
+            )
             missing_bvid: list[dict[str, Any]] = []
             for r in missing_rows:
                 show_type = str(r["show_type"])
@@ -1071,6 +1169,7 @@ class ChannelMemoryStore:
                 "db_path": str(self.db_path),
                 "episodes": int(conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]),
                 "episodes_by_show": episodes_by_show,
+                "abandoned_episodes": abandoned_count,
                 "missing_bvid_episodes_count": len(missing_bvid),
                 "missing_bvid_episodes": missing_bvid,
                 "missing_bvid_fix_commands": fix_commands,

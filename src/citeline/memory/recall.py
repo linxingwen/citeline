@@ -30,6 +30,7 @@ def recall_related_memory(
     *,
     exclude_episode_id: str = "",
     exclude_parent_key: str = "",
+    include_abandoned: bool = False,
     top_k: int = 3,
     min_score: float = 0.14,
 ) -> list[dict[str, Any]]:
@@ -42,12 +43,14 @@ def recall_related_memory(
     q_bigrams = _salient_bigrams(q_clean)
     fts_scores = store.fts_search_episode_ids(_query_terms(q_clean), limit=24)
 
-    episodes = store.list_episodes()
+    episodes = store.list_episodes(include_abandoned=include_abandoned)
     ranked: list[dict[str, Any]] = []
 
     for ep in episodes:
         ep_id = str(ep["episode_id"])
         parent_key = str(ep.get("parent_episode_key") or "")
+        if not include_abandoned and str(ep.get("status") or "published").strip().lower() == "abandoned":
+            continue
         if exclude_episode_id and ep_id == exclude_episode_id:
             continue
         if exclude_parent_key and (parent_key == exclude_parent_key or ep_id == exclude_parent_key):

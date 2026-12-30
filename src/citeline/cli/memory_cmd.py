@@ -132,6 +132,37 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 return 0 if updated_rows > 0 else 1
             print(json.dumps({"ok": False, "error": "set-bvid 需要提供 --episode-id，或同时提供 --show 与 --episode-num"}, ensure_ascii=False))
             return 2
+        if args.memory_action == "set-status":
+            raw_status = str(getattr(args, "status", "") or "").strip().lower()
+            if not raw_status:
+                print(json.dumps({"ok": False, "error": "set-status 需要提供 --status (published/abandoned/draft/planned)"}, ensure_ascii=False))
+                return 2
+            try:
+                norm_status = mstore.normalize_episode_status(raw_status)
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+                return 2
+            if getattr(args, "episode_id", None):
+                ok = mstore.set_episode_status(args.episode_id, norm_status)
+                print(json.dumps({"ok": ok, "episode_id": args.episode_id, "status": norm_status}, ensure_ascii=False))
+                return 0 if ok else 1
+            if getattr(args, "episode_num", None) is not None:
+                updated_rows = mstore.set_episode_status_by_show_num(args.show, args.episode_num, norm_status)
+                print(
+                    json.dumps(
+                        {
+                            "ok": updated_rows > 0,
+                            "show_type": mstore.normalize_show_type(args.show),
+                            "episode_num": args.episode_num,
+                            "updated_items": updated_rows,
+                            "status": norm_status,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0 if updated_rows > 0 else 1
+            print(json.dumps({"ok": False, "error": "set-status 需要提供 --episode-id，或同时提供 --show 与 --episode-num"}, ensure_ascii=False))
+            return 2
         if args.memory_action == "record-perf":
             ep_key = str(getattr(args, "episode_id", "") or "").strip()
             bvid_val = str(getattr(args, "bvid", "") or "").strip()
