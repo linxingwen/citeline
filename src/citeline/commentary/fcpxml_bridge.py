@@ -95,8 +95,12 @@ def _apply_motion_preset_xml(
     fps: int,
     *,
     is_still: bool = True,
-) -> None:
-    """Attach `<adjust-transform>` and `<adjust-blend>` keyframes for a motion preset."""
+) -> bool:
+    """Attach `<adjust-transform>` and `<adjust-blend>` keyframes for a motion preset.
+
+    Returns ``True`` if any keyframe effect was actually emitted, or ``False`` if skipped
+    (e.g. still PNGs under Resolve 18.6.6).
+    """
     opacity_in_sec = float(preset_cfg.get("opacity_in_sec") or 0.0)
     rise_y_pct = float(preset_cfg.get("rise_y_pct") or 0.0)
     rise_dur_sec = float(preset_cfg.get("rise_dur_sec") or 0.0)
@@ -108,7 +112,7 @@ def _apply_motion_preset_xml(
     # On Resolve 18.6.6, <asset duration="0s"> still PNGs treat keyframe time="0s"
     # as an uninitialized frame index (682563307) and stick <adjust-blend> at 0%.
     if is_still:
-        return
+        return False
 
     pos_kfs: list[tuple[int, str]] = []
     if abs(rise_y_pct) > 1e-4 and rise_dur_sec > 0.0:
@@ -125,15 +129,81 @@ def _apply_motion_preset_xml(
     elif abs(push_scale_end - 1.0) > 1e-4 and dur_frames > 1:
         scale_kfs = [(0, "1 1"), (dur_frames, f"{push_scale_end:.4f} {push_scale_end:.4f}")]
 
+    applied = False
     if pos_kfs or scale_kfs:
         adj_t = ET.SubElement(clip_el, "adjust-transform")
         _add_keyframe_param(adj_t, "position", pos_kfs, fps)
         _add_keyframe_param(adj_t, "scale", scale_kfs, fps)
+        applied = True
 
     if opacity_in_sec > 0.0 and dur_frames > 1:
         of = max(1, min(dur_frames - 1, int(round(opacity_in_sec * fps))))
         adj_b = ET.SubElement(clip_el, "adjust-blend", {"amount": "1"})
         _add_keyframe_param(adj_b, "amount", [(0, "0"), (of, "1")], fps)
+        applied = True
+    return applied
+
+
+def _compute_rect_progress_segments(
+    rect_count: int,
+    raw_timestamps: Any,
+    fallback_dur_sec: float,
+) -> tuple[list[tuple[float, float]] | None, float]:
+    """Parse optional word/rect timestamps into normalized ``[(seg_a, seg_b), ...]`` in ``[0, 1]``.
+
+    Returns ``(None, fallback_dur_sec)`` when timestamps are absent or unusable, so callers
+    fall back cleanly to the original equal-split sweep timing.
+    """
+    if rect_count <= 0 or not isinstance(raw_timestamps, (list, tuple)) or not raw_timestamps:
+        return None, fallback_dur_sec
+
+    pairs: list[tuple[float, float]] = []
+    if all(isinstance(item, dict) for item in raw_timestamps) and len(raw_timestamps) == rect_count:
+        for item in raw_timestamps:
+            st = item.get("start", item.get("a"))
+            en = item.get("end", item.get("b"))
+            if st is None or en is None:
+                return None, fallback_dur_sec
+            try:
+                t0 = float(st)
+                t1 = float(en)
+            except (TypeError, ValueError):
+                return None, fallback_dur_sec
+            if t1 <= t0:
+                t1 = t0 + 0.05
+            pairs.append((t0, t1))
+    elif all(isinstance(item, (int, float)) for item in raw_timestamps):
+        nums = [float(x) for x in raw_timestamps]
+        if len(nums) == rect_count + 1:
+            for i in range(rect_count):
+                t0 = nums[i]
+                t1 = max(t0 + 0.05, nums[i + 1])
+                pairs.append((t0, t1))
+        elif len(nums) == rect_count:
+            if rect_count == 1:
+                pairs.append((nums[0], nums[0] + max(0.05, fallback_dur_sec)))
+            else:
+                diffs = [nums[i + 1] - nums[i] for i in range(rect_count - 1) if nums[i + 1] > nums[i]]
+                last_step = (sum(diffs) / len(diffs)) if diffs else 0.2
+                for i in range(rect_count):
+                    t0 = nums[i]
+                    t1 = nums[i + 1] if i + 1 < rect_count else (t0 + max(0.05, last_step))
+                    if t1 <= t0:
+                        t1 = t0 + 0.05
+                    pairs.append((t0, t1))
+        else:
+            return None, fallback_dur_sec
+    else:
+        return None, fallback_dur_sec
+
+    min_t = min(p[0] for p in pairs)
+    max_t = max(p[1] for p in pairs)
+    span = max(0.05, max_t - min_t)
+    norm = [
+        (max(0.0, min(1.0, (t0 - min_t) / span)), max(0.0, min(1.0, (t1 - min_t) / span)))
+        for t0, t1 in pairs
+    ]
+    return norm, span
 
 
 def generate_highlight_sweep_mov(
@@ -143,6 +213,7 @@ def generate_highlight_sweep_mov(
     sweep_dur_sec: float | None = None,
     fps: int = DEFAULT_FPS,
     preset_cfg: dict[str, Any] | None = None,
+    word_timestamps: list[Any] | None = None,
     width: int = 1920,
     height: int = 1080,
 ) -> tuple[Path | None, int]:
@@ -171,7 +242,19 @@ def generate_highlight_sweep_mov(
     color_rgb = _hex_to_rgb(str(cfg.get("color_hex") or "#F6E05E"), (246, 224, 94))
     alpha_f = float(cfg.get("alpha", 0.38 if style == "highlighter" else 0.92))
     alpha_u8 = max(1, min(255, int(round(alpha_f * 255))))
-    eff_dur = float(sweep_dur_sec if sweep_dur_sec is not None else cfg.get("sweep_dur_sec", 0.48))
+    default_dur = float(cfg.get("sweep_dur_sec", 0.48))
+    raw_ts = (
+        word_timestamps
+        if word_timestamps is not None
+        else (meta.get("rect_timestamps") or meta.get("word_timestamps"))
+    )
+    custom_segments, ts_span_sec = _compute_rect_progress_segments(len(rects), raw_ts, default_dur)
+    if sweep_dur_sec is not None:
+        eff_dur = float(sweep_dur_sec)
+    elif custom_segments is not None:
+        eff_dur = ts_span_sec
+    else:
+        eff_dur = default_dur
     n_frames = max(2, int(round(eff_dur * fps)))
     underline_h = max(2, int(cfg.get("underline_height_px") or 5))
 
@@ -218,14 +301,17 @@ def generate_highlight_sweep_mov(
         assert proc.stdin is not None
         r_count = len(rects)
         for fi in range(n_frames):
-            # Ease-out progress from 0 -> 1 across n_frames
             t_lin = (fi + 1) / float(n_frames)
-            global_p = 1.0 - (1.0 - t_lin) ** 2
+            # Use linear normalized timeline when driven by word-level timestamps; ease-out otherwise
+            global_p = t_lin if custom_segments is not None else (1.0 - (1.0 - t_lin) ** 2)
             frame = Image.new("RGBA", (width, height), (0, 0, 0, 0))
             dr = ImageDraw.Draw(frame)
             for idx, rect in enumerate(rects):
-                seg_a = idx / float(r_count)
-                seg_b = (idx + 1) / float(r_count)
+                if custom_segments is not None:
+                    seg_a, seg_b = custom_segments[idx]
+                else:
+                    seg_a = idx / float(r_count)
+                    seg_b = (idx + 1) / float(r_count)
                 local_p = min(1.0, max(0.0, (global_p - seg_a) / max(1e-6, seg_b - seg_a)))
                 if local_p <= 0.0:
                     continue
@@ -355,6 +441,26 @@ def _is_cached_fresh(out_path: Path, src_path: Path | None = None) -> bool:
     return True
 
 
+def _resolve_micro_sfx_path(
+    episode_dir: Path,
+    sb: dict[str, Any],
+    micro_sfx_path: Path | None = None,
+) -> Path | None:
+    if micro_sfx_path is not None:
+        cand = Path(micro_sfx_path)
+        return cand if cand.is_file() else None
+    raw_sfx = str(sb.get("micro_sfx") or "").strip()
+    if raw_sfx:
+        cand = _resolve_episode_path(raw_sfx, episode_dir)
+        if cand.is_file():
+            return cand
+    for rel in ("audio/micro_sfx.wav", "micro_sfx.wav"):
+        cand = episode_dir / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
 def export_commentary_fcpxml(
     *,
     episode_dir: Path,
@@ -362,6 +468,8 @@ def export_commentary_fcpxml(
     storyboard_path: Path | None = None,
     manifest_path: Path | None = None,
     audio_path: Path | None = None,
+    micro_sfx_path: Path | None = None,
+    highlight_word_timestamps: dict[str, list[Any]] | None = None,
     fps: int | None = None,
     presets_path: Path | str | None = None,
     custom_presets_path: Path | str | None = None,
@@ -507,6 +615,7 @@ def export_commentary_fcpxml(
 
     # V2_SHOTS (lane=1) + V3_HIGHLIGHTS (lane=2)
     shot_presets_used: list[dict[str, Any]] = []
+    shot_presets_skipped_still: list[dict[str, Any]] = []
     highlight_sweep_count = 0
     prev_preset: str | None = None
 
@@ -577,7 +686,6 @@ def export_commentary_fcpxml(
             registry=registry,
         )
         prev_preset = preset_name
-        shot_presets_used.append({"shot_id": shot_id, "card_id": card_id, "motion_preset": preset_name})
 
         sh_rid = register_asset(v2_media, has_video=True, duration_frames=total_frames if is_still else dur_f)
         tag = "video" if is_still else "asset-clip"
@@ -593,7 +701,20 @@ def export_commentary_fcpxml(
                 "duration": _ft(dur_f, eff_fps),
             },
         )
-        _apply_motion_preset_xml(sh_el, preset_cfg, dur_f, eff_fps, is_still=is_still)
+        motion_applied = _apply_motion_preset_xml(sh_el, preset_cfg, dur_f, eff_fps, is_still=is_still)
+        current_preset_entry: dict[str, Any] | None = None
+        if motion_applied:
+            current_preset_entry = {"shot_id": shot_id, "card_id": card_id, "motion_preset": preset_name}
+            shot_presets_used.append(current_preset_entry)
+        elif is_still:
+            shot_presets_skipped_still.append(
+                {
+                    "shot_id": shot_id,
+                    "card_id": card_id,
+                    "motion_preset": preset_name,
+                    "reason": "still_keyframe_skipped",
+                }
+            )
 
         # V3_HIGHLIGHTS: micro sweep .mov + static hold .png
         hl_start_raw = sh.get("highlight_start_sec")
@@ -618,20 +739,33 @@ def export_commentary_fcpxml(
             if hl_ov_entry.get("enabled") is False or hl_start_val is None:
                 continue
             try:
-                rect_count = len((json.loads(hl_meta_p.read_text(encoding="utf-8"))).get("rects") or [])
+                hl_meta_data = json.loads(hl_meta_p.read_text(encoding="utf-8"))
+                rect_count = len(hl_meta_data.get("rects") or [])
             except Exception:
+                hl_meta_data = {}
                 rect_count = 1
             hl_preset_name, hl_preset_cfg = select_highlight_preset(sh, rect_count=rect_count, registry=registry)
             hl_start_f = max(start_f, min(end_f - 1, int(round(float(hl_start_val) * eff_fps))))
             hl_total_dur_f = max(1, end_f - hl_start_f)
 
+            hl_word_ts = None
+            if highlight_word_timestamps:
+                hl_word_ts = highlight_word_timestamps.get(shot_id) or highlight_word_timestamps.get(card_id)
+            if hl_word_ts is None:
+                hl_word_ts = hl_meta_data.get("rect_timestamps") or hl_meta_data.get("word_timestamps")
+
             sweep_mov_p = assets_dir / f"{clip_name}_sweep.mov"
-            sweep_dur_sec = float(
-                hl_ov_entry.get("sweep_dur_sec")
-                if hl_ov_entry.get("sweep_dur_sec") is not None
-                else hl_preset_cfg.get("sweep_dur_sec", hl_sweep_override)
-            )
-            sweep_f_expected = max(2, int(round(sweep_dur_sec * eff_fps)))
+            default_sweep_dur = float(hl_preset_cfg.get("sweep_dur_sec", hl_sweep_override))
+            if hl_ov_entry.get("sweep_dur_sec") is not None:
+                sweep_dur_sec: float | None = float(hl_ov_entry["sweep_dur_sec"])
+                sweep_f_expected = max(2, int(round(sweep_dur_sec * eff_fps)))
+            elif hl_word_ts:
+                parsed_segs, parsed_span = _compute_rect_progress_segments(rect_count, hl_word_ts, default_sweep_dur)
+                sweep_dur_sec = parsed_span if parsed_segs is not None else default_sweep_dur
+                sweep_f_expected = max(2, int(round(sweep_dur_sec * eff_fps)))
+            else:
+                sweep_dur_sec = default_sweep_dur
+                sweep_f_expected = max(2, int(round(sweep_dur_sec * eff_fps)))
             sweep_mov: Path | None = None
             sweep_f = 0
             if reuse_cached_media and _is_cached_fresh(sweep_mov_p, hl_meta_p):
@@ -644,6 +778,7 @@ def export_commentary_fcpxml(
                     sweep_dur_sec=sweep_dur_sec,
                     fps=eff_fps,
                     preset_cfg=hl_preset_cfg,
+                    word_timestamps=hl_word_ts,
                 )
 
             hold_png_p = assets_dir / f"{clip_name}_hl.png"
@@ -689,7 +824,10 @@ def export_commentary_fcpxml(
                         "duration": _ft(hold_dur_f, eff_fps),
                     },
                 )
-            shot_presets_used[-1]["highlight_preset"] = hl_preset_name
+            if current_preset_entry is not None:
+                current_preset_entry["highlight_preset"] = hl_preset_name
+            else:
+                shot_presets_used.append({"shot_id": shot_id, "card_id": card_id, "highlight_preset": hl_preset_name})
 
     # V4_AVATARS (lane=3) & V5_CHROME (lane=4) & V6_PROGRESS (lane=5)
     avatar_clip_count = 0
@@ -962,6 +1100,31 @@ def export_commentary_fcpxml(
             },
         )
 
+    # A2_MICRO_SFX (optional independent 48kHz Stereo PCM16 WAV on lane="-2")
+    sfx_src = _resolve_micro_sfx_path(ep_dir, sb, micro_sfx_path)
+    has_micro_sfx = False
+    if sfx_src is not None and sfx_src.is_file():
+        sfx_out = assets_dir / f"{sfx_src.stem}_48k_stereo.wav"
+        if reuse_cached_media and _is_cached_fresh(sfx_out, sfx_src):
+            sfx_use = sfx_out
+        else:
+            sfx_use = prepare_resolve_stereo_wav(sfx_src, sfx_out, sample_rate=48000)
+        sfx_rid = register_asset(sfx_use, has_video=False, has_audio=True, duration_frames=total_frames)
+        ET.SubElement(
+            spine_clip,
+            "asset-clip",
+            {
+                "ref": sfx_rid,
+                "lane": "-2",
+                "offset": "0s",
+                "name": "A2_MICRO_SFX",
+                "start": "0s",
+                "duration": _ft(total_frames, eff_fps),
+                "audioRole": "effects",
+            },
+        )
+        has_micro_sfx = True
+
     # Pretty-print FCPXML 1.9
     ET.indent(fcpxml, space="  ")
     xml_body = ET.tostring(fcpxml, encoding="unicode")
@@ -985,9 +1148,11 @@ def export_commentary_fcpxml(
         "avatar_clip_count": avatar_clip_count,
         "chrome_clip_count": chrome_clip_count,
         "has_progress_bar": has_progress_bar,
+        "has_micro_sfx": has_micro_sfx,
         "broadcast_sub_count": broadcast_sub_count,
         "subtitle_count": subtitle_count,
         "presets_used": shot_presets_used,
+        "presets_skipped_still": shot_presets_skipped_still,
     }
 
 

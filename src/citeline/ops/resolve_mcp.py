@@ -27,6 +27,131 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "citeline-resolve"
 SERVER_VERSION = "0.1.0"
 HEARTBEAT_MAX_AGE_SEC = 5.0
+LOCK_FILENAME = "resolve_timeline.lock"
+SHARED_ASSET_KEYWORDS = ("avatar", "host", "chapter_bar", "bg")
+
+
+def _safe_lock_stem(name: str) -> str:
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in str(name or "").strip())
+    return cleaned.strip("._") or "timeline"
+
+
+def get_timeline_lock_path(
+    *,
+    episode_dir: Path | str | None = None,
+    timeline_name: str | None = None,
+    bridge_dir: Path | None = None,
+) -> Path:
+    """Return the canonical lock file path for an episode directory or timeline name."""
+    if episode_dir is not None and str(episode_dir).strip():
+        return Path(episode_dir) / LOCK_FILENAME
+    bdir = Path(bridge_dir) if bridge_dir is not None else get_bridge_dir()
+    if timeline_name and str(timeline_name).strip():
+        return bdir / "locks" / f"{_safe_lock_stem(timeline_name)}.lock"
+    return bdir / LOCK_FILENAME
+
+
+def _read_lock_file(lock_path: Path) -> dict[str, Any] | None:
+    if not lock_path.is_file():
+        return None
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {"locked": True, "raw": ""}
+    if not raw:
+        return {"locked": True, "raw": ""}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            if parsed.get("locked") is False:
+                return None
+            return {"locked": True, **parsed}
+    except json.JSONDecodeError:
+        pass
+    if raw.upper() in ("UNLOCKED", "FALSE", "0"):
+        return None
+    return {"locked": True, "raw": raw}
+
+
+def check_timeline_lock(
+    *,
+    episode_dir: Path | str | None = None,
+    timeline_name: str | None = None,
+    bridge_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Check whether a timeline or episode directory is locked via a LOCKED file."""
+    candidates: list[Path] = []
+    if episode_dir is not None and str(episode_dir).strip():
+        ep_p = Path(episode_dir)
+        candidates.append(ep_p / LOCK_FILENAME)
+        if ep_p.name == "video" and ep_p.parent != ep_p:
+            candidates.append(ep_p.parent / LOCK_FILENAME)
+    if timeline_name and str(timeline_name).strip():
+        candidates.append(
+            get_timeline_lock_path(timeline_name=timeline_name, bridge_dir=bridge_dir)
+        )
+    for cand in candidates:
+        info = _read_lock_file(cand)
+        if info is not None:
+            return {"locked": True, "lock_path": str(cand), "info": info}
+    return {"locked": False, "lock_path": None, "info": None}
+
+
+def lock_timeline(
+    *,
+    episode_dir: Path | str | None = None,
+    timeline_name: str | None = None,
+    reason: str = "",
+    locked: bool = True,
+    bridge_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Create or remove a Resolve timeline lock file."""
+    lock_path = get_timeline_lock_path(
+        episode_dir=episode_dir,
+        timeline_name=timeline_name,
+        bridge_dir=bridge_dir,
+    )
+    if not locked:
+        removed = False
+        if lock_path.exists():
+            lock_path.unlink(missing_ok=True)
+            removed = True
+        return {
+            "ok": True,
+            "locked": False,
+            "removed": removed,
+            "lock_path": str(lock_path),
+        }
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "locked": True,
+        "status": "LOCKED",
+        "timeline": str(timeline_name or ""),
+        "episode_dir": str(Path(episode_dir).resolve()) if episode_dir else "",
+        "reason": str(reason or ""),
+        "locked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    lock_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {
+        "ok": True,
+        "locked": True,
+        "lock_path": str(lock_path),
+        "info": payload,
+    }
+
+
+def is_shared_asset_name(clip_name: str = "", current_path: str = "") -> tuple[bool, str]:
+    """Return ``(True, matched_keyword)`` if clip name or file basename matches a shared asset keyword."""
+    targets: list[str] = []
+    if clip_name and str(clip_name).strip():
+        targets.append(str(clip_name).strip().lower())
+    if current_path and str(current_path).strip():
+        targets.append(Path(str(current_path).strip()).name.lower())
+    for tgt in targets:
+        for kw in SHARED_ASSET_KEYWORDS:
+            if kw in tgt:
+                return True, kw
+    return False, ""
 
 
 def get_bridge_dir() -> Path:
@@ -234,6 +359,8 @@ TOOLS: list[dict[str, Any]] = [
                 "otio_path": {"type": "string", "description": "Path to the .otio timeline file."},
                 "timeline_name": {"type": "string", "description": "Optional timeline name override."},
                 "srt_path": {"type": "string", "description": "Optional UTF-8 .srt path to import into Media Pool."},
+                "episode_dir": {"type": "string", "description": "Optional episode directory used for LOCKED file check."},
+                "force_unlock": {"type": "boolean", "default": False, "description": "Override LOCKED timeline lock file."},
                 "import_source_clips": {"type": "boolean", "default": True},
             },
             "required": ["otio_path"],
@@ -251,8 +378,22 @@ TOOLS: list[dict[str, Any]] = [
                 "timeline_name": {"type": "string", "description": "Optional versioned timeline name (defaults to <ep>_main_16x9_v01)."},
                 "format": {"type": "string", "enum": ["fcpxml", "otio"], "default": "fcpxml", "description": "Interchange format (default: fcpxml with pixel-identical subtitles)."},
                 "force_export": {"type": "boolean", "default": False, "description": "Re-export even if already present."},
+                "force_unlock": {"type": "boolean", "default": False, "description": "Override LOCKED timeline lock file."},
             },
             "required": ["episode_dir"],
+        },
+    },
+    {
+        "name": "resolve_lock_timeline",
+        "description": "Create or remove a Resolve timeline LOCKED file to guard against accidental overwrite imports or clip replacements.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "episode_dir": {"type": "string", "description": "Optional episode directory where resolve_timeline.lock lives."},
+                "timeline_name": {"type": "string", "description": "Optional timeline name for bridge-local lock files."},
+                "reason": {"type": "string", "description": "Optional human note explaining why the timeline is locked."},
+                "locked": {"type": "boolean", "default": True, "description": "True to lock, False to unlock."},
+            },
         },
     },
     {
@@ -266,6 +407,10 @@ TOOLS: list[dict[str, Any]] = [
                 "current_path": {"type": "string", "description": "Optional current file path fallback for matching."},
                 "track_type": {"type": "string", "enum": ["video", "audio"], "default": "video"},
                 "track_index": {"type": "integer", "description": "Optional 1-based track index."},
+                "episode_dir": {"type": "string", "description": "Optional episode directory used for LOCKED file check."},
+                "timeline_name": {"type": "string", "description": "Optional timeline name used for LOCKED file check."},
+                "force_unlock": {"type": "boolean", "default": False, "description": "Override LOCKED timeline lock file."},
+                "allow_shared_replace": {"type": "boolean", "default": False, "description": "Allow replacing shared assets (avatar/host/chapter_bar/bg or multi-use clips)."},
             },
             "required": ["new_path"],
         },
@@ -369,6 +514,15 @@ def handle_tool_call(
             timeout_sec=timeout_sec,
         )
 
+    if name == "resolve_lock_timeline":
+        return lock_timeline(
+            episode_dir=args.get("episode_dir"),
+            timeline_name=args.get("timeline_name"),
+            reason=str(args.get("reason") or ""),
+            locked=bool(args.get("locked", True)),
+            bridge_dir=bridge_dir,
+        )
+
     if name == "resolve_import_otio":
         otio_path = str(args.get("otio_path", "")).strip()
         if not otio_path:
@@ -376,6 +530,25 @@ def handle_tool_call(
         resolved_otio = str(Path(otio_path).resolve())
         if not Path(resolved_otio).exists():
             return {"ok": False, "error": f"OTIO file not found: {resolved_otio}"}
+        force_unlock = bool(args.get("force_unlock", False))
+        otio_p_obj = Path(resolved_otio)
+        lock_ep = args.get("episode_dir") or (otio_p_obj.parent.parent if otio_p_obj.parent.name == "otio" else otio_p_obj.parent)
+        lock_state = check_timeline_lock(
+            episode_dir=lock_ep,
+            timeline_name=args.get("timeline_name"),
+            bridge_dir=bridge_dir,
+        )
+        if lock_state["locked"] and not force_unlock:
+            return {
+                "ok": False,
+                "blocked": True,
+                "locked": True,
+                "lock": lock_state,
+                "error": (
+                    f"Timeline is LOCKED ({lock_state['lock_path']}). "
+                    "Refusing overwrite import; pass force_unlock=True to override."
+                ),
+            }
         req_args: dict[str, Any] = {
             "otio_path": resolved_otio,
             "import_source_clips": bool(args.get("import_source_clips", True)),
@@ -412,8 +585,26 @@ def handle_tool_call(
             pipeline = pipeline_req
 
         force_export = bool(args.get("force_export", False))
+        force_unlock = bool(args.get("force_unlock", False))
         ep_stem = ep_dir.parent.name if (pipeline == "produce" and ep_dir.name == "video" and ep_dir.parent.name) else ep_dir.name
         tl_name = str(args.get("timeline_name") or f"{ep_stem}_main_16x9_v01").strip()
+
+        lock_state = check_timeline_lock(
+            episode_dir=ep_dir,
+            timeline_name=tl_name,
+            bridge_dir=bridge_dir,
+        )
+        if lock_state["locked"] and not force_unlock:
+            return {
+                "ok": False,
+                "blocked": True,
+                "locked": True,
+                "lock": lock_state,
+                "error": (
+                    f"Timeline '{tl_name}' is LOCKED ({lock_state['lock_path']}). "
+                    "Refusing overwrite import; pass force_unlock=True to override."
+                ),
+            }
 
         export_info: dict[str, Any] | None = None
         if pipeline == "produce":
@@ -507,11 +698,43 @@ def handle_tool_call(
         current_path = str(args.get("current_path") or "").strip()
         if not clip_name and not current_path:
             return {"ok": False, "error": "Either clip_name or current_path is required"}
+        force_unlock = bool(args.get("force_unlock", False))
+        lock_state = check_timeline_lock(
+            episode_dir=args.get("episode_dir"),
+            timeline_name=args.get("timeline_name"),
+            bridge_dir=bridge_dir,
+        )
+        if lock_state["locked"] and not force_unlock:
+            return {
+                "ok": False,
+                "blocked": True,
+                "locked": True,
+                "lock": lock_state,
+                "error": (
+                    f"Timeline is LOCKED ({lock_state['lock_path']}). "
+                    "Refusing replace_clip; pass force_unlock=True to override."
+                ),
+            }
+        allow_shared_replace = bool(args.get("allow_shared_replace", False))
+        is_shared, matched_kw = is_shared_asset_name(clip_name, current_path)
+        if is_shared and not allow_shared_replace:
+            return {
+                "ok": False,
+                "blocked": True,
+                "shared_asset": True,
+                "matched_keyword": matched_kw,
+                "clip_name": clip_name,
+                "error": (
+                    f"检测到共享资产关键词 '{matched_kw}'，默认拒绝直接 replace_clip。"
+                    "请另存独立素材后替换，或显式传 allow_shared_replace=True。"
+                ),
+            }
         req_args: dict[str, Any] = {
             "new_path": str(new_path),
             "clip_name": clip_name,
             "current_path": current_path,
             "track_type": str(args.get("track_type") or "video"),
+            "allow_shared_replace": allow_shared_replace,
         }
         if args.get("track_index") is not None:
             req_args["track_index"] = int(args["track_index"])

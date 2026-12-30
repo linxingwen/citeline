@@ -873,6 +873,25 @@ def prepare_resolve_stereo_wav(src_wav: Path, out_wav: Path, *, sample_rate: int
     return src_wav
 
 
+def _resolve_micro_sfx_path(
+    episode_dir: Path,
+    sb: dict[str, Any],
+    micro_sfx_path: Path | None = None,
+) -> Path | None:
+    if micro_sfx_path is not None:
+        return micro_sfx_path if micro_sfx_path.is_file() else None
+    raw_sfx = str(sb.get("micro_sfx") or "").strip()
+    if raw_sfx:
+        cand = _resolve_episode_path(raw_sfx, episode_dir)
+        if cand.is_file():
+            return cand
+    for rel in ("audio/micro_sfx.wav", "micro_sfx.wav"):
+        cand = episode_dir / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
 def export_commentary_otio(
     *,
     episode_dir: Path,
@@ -881,6 +900,7 @@ def export_commentary_otio(
     manifest_path: Path | None = None,
     audio_path: Path | None = None,
     bgm_path: Path | None = None,
+    micro_sfx_path: Path | None = None,
     fps: int | None = None,
     per_sentence_audio: bool = False,
     otio_name: str | None = None,
@@ -1343,6 +1363,36 @@ def export_commentary_otio(
         )
     )
 
+    # A2_MICRO_SFX: Optional independent micro-SFX audio track
+    sfx_p = _resolve_micro_sfx_path(ep_dir, sb, micro_sfx_path)
+    if sfx_p is not None:
+        sfx_use = prepare_resolve_stereo_wav(
+            sfx_p,
+            assets_dir / f"{sfx_p.stem}_48k_stereo.wav",
+            sample_rate=48000,
+        )
+        tracks.append(
+            _make_track(
+                "A2_MICRO_SFX",
+                "Audio",
+                [
+                    _make_clip(
+                        name=sfx_use.stem,
+                        target_url=path_to_otio_target_url(sfx_use),
+                        source_start_frame=0,
+                        source_duration_frames=total_frames,
+                        available_frames=total_frames,
+                        fps=eff_fps,
+                        citeline_meta={"role": "micro_sfx"},
+                    )
+                ],
+                metadata={
+                    "citeline": {"role": "micro_sfx"},
+                    "Resolve_OTIO": {"Audio Type": "Stereo"},
+                },
+            )
+        )
+
     # A2: Optional BGM track
     bgm_p = _resolve_bgm_path(ep_dir, sb, bgm_path)
     if bgm_p is not None:
@@ -1414,6 +1464,7 @@ def export_commentary_otio(
         "highlight_count": highlight_count,
         "avatar_clip_count": avatar_clip_count,
         "chrome_clip_count": chrome_clip_count,
+        "has_micro_sfx": sfx_p is not None,
         "subtitle_count": subtitle_count,
     }
 
