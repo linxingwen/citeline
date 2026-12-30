@@ -18,11 +18,14 @@ from __future__ import annotations
 from collections import OrderedDict
 import json
 import logging
+import math
 import re
 import subprocess
+import wave
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 
 from .approval_gate import require_approval, resolve_episode_script_path
@@ -36,6 +39,12 @@ W, H, FPS = 1920, 1080, 30
 
 # Restrained editorial push-in for fullbleed static cards (peak zoom reached at the end of each card run)
 KEN_BURNS_MAX_ZOOM = 1.035
+
+# Restrained broadcast audio-reactive avatar pulse constants (studio mode only)
+AVATAR_PULSE_MAX_SCALE = 1.018
+AVATAR_LISTENER_DIM = 0.72
+AVATAR_PULSE_EMA_ALPHA = 0.28
+AVATAR_PULSE_BUCKETS = 20
 
 DEFAULT_PALETTE = {
     "paper_bg": (22, 24, 44),       # #16182C Midnight Indigo
@@ -134,6 +143,110 @@ def _make_grid_bg(show_name: str, subtitle: str, episode_tag: str, pal: dict[str
     return img
 
 
+def _extract_avatar_audio_envelope(
+    wav_path: Path,
+    *,
+    fps: int,
+    total_frames: int,
+    start_sec: float = 0.0,
+    ema_alpha: float = AVATAR_PULSE_EMA_ALPHA,
+    noise_floor: float = 0.06,
+) -> list[float]:
+    """Extract a lightweight, EMA-smoothed normalized per-frame RMS envelope in ``[0.0, 1.0]``.
+
+    Uses stdlib ``wave`` + ``numpy`` for speed and low memory overhead. Gracefully returns zeros if
+    ``wav_path`` is missing, unreadable, or non-PCM (e.g. stubbed unit-test fixtures).
+    """
+    n_frames = max(0, int(total_frames))
+    if n_frames == 0 or fps <= 0:
+        return []
+    zeros = [0.0] * n_frames
+    try:
+        p = Path(wav_path)
+        if not p.is_file():
+            return zeros
+        with wave.open(str(p), "rb") as wf:
+            n_ch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            total_samples = wf.getnframes()
+            if n_ch <= 0 or sr <= 0 or total_samples <= 0 or sw not in (1, 2, 3, 4):
+                return zeros
+            start_sample = max(0, int(round(max(0.0, float(start_sec)) * sr)))
+            if start_sample >= total_samples:
+                return zeros
+            wf.setpos(start_sample)
+            needed_samples = min(
+                total_samples - start_sample,
+                int(math.ceil((n_frames / float(fps)) * sr)) + 1,
+            )
+            raw = wf.readframes(needed_samples)
+    except Exception:
+        return zeros
+
+    if not raw:
+        return zeros
+
+    try:
+        if sw == 1:
+            pcm = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sw == 2:
+            pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 3:
+            b = np.frombuffer(raw, dtype=np.uint8)
+            usable = (len(b) // 3) * 3
+            if usable == 0:
+                return zeros
+            triplets = b[:usable].reshape(-1, 3).astype(np.int32)
+            vals = triplets[:, 0] | (triplets[:, 1] << 8) | (triplets[:, 2] << 16)
+            vals = np.where(vals >= 0x800000, vals - 0x1000000, vals)
+            pcm = vals.astype(np.float32) / 8388608.0
+        else:
+            pcm = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+
+        usable_len = (len(pcm) // n_ch) * n_ch
+        if usable_len == 0:
+            return zeros
+        mono = pcm[:usable_len].reshape(-1, n_ch).mean(axis=1)
+        if len(mono) == 0:
+            return zeros
+
+        rms = np.zeros(n_frames, dtype=np.float32)
+        spk_per_frame = sr / float(fps)
+        n_mono = len(mono)
+        for i in range(n_frames):
+            s0 = int(round(i * spk_per_frame))
+            s1 = int(round((i + 1) * spk_per_frame))
+            if s0 >= n_mono:
+                break
+            if s1 <= s0:
+                s1 = min(n_mono, s0 + 1)
+            seg = mono[s0:min(n_mono, s1)]
+            if seg.size > 0:
+                rms[i] = float(np.sqrt(np.mean(seg * seg)))
+
+        active = rms[rms > 1e-6]
+        if active.size == 0:
+            return zeros
+        ref = float(np.percentile(active, 95)) if active.size >= 8 else float(np.max(active))
+        if ref <= 1e-6:
+            return zeros
+
+        norm = np.clip(rms / ref, 0.0, 1.0)
+        if noise_floor > 0.0:
+            norm = np.where(norm < float(noise_floor), 0.0, (norm - float(noise_floor)) / max(1e-6, 1.0 - float(noise_floor)))
+
+        alpha = max(0.01, min(1.0, float(ema_alpha)))
+        out: list[float] = []
+        smooth = 0.0
+        for v in norm.tolist():
+            smooth = alpha * float(v) + (1.0 - alpha) * smooth
+            out.append(max(0.0, min(1.0, smooth)))
+        return out
+    except Exception:
+        return zeros
+
+
 def _build_round_avatar_sprite(
     avatar_path: Path,
     *,
@@ -145,20 +258,25 @@ def _build_round_avatar_sprite(
     pal: dict[str, tuple[int, int, int]],
     compact: bool = False,
     x_offset_ratio: float = 0.0,
+    listener_dim: float | None = None,
+    enable_pulse_ring: bool = False,
+    pulse_level: float = 0.0,
+    pulse_max_scale: float = AVATAR_PULSE_MAX_SCALE,
 ) -> tuple[Image.Image, int, int]:
+    lvl = max(0.0, min(1.0, float(pulse_level))) if (active and enable_pulse_ring) else 0.0
+    scale_eff = (1.0 + (float(pulse_max_scale) - 1.0) * lvl) if (active and enable_pulse_ring) else 1.0
+    r_draw = max(1, int(round(r * scale_eff)))
+
     pad = int(r * 1.95) if active else (r + 30)
     sw = pad * 2
     sh = pad + r + (66 if compact else 84)
     cx = cy = pad
     sprite = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
 
-    if active:
-        # Clean studio shadow only — zero mystical radial glow halo
-        pass
-
     sh_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
     ImageDraw.Draw(sh_layer).ellipse(
-        [cx - r, cy - r + 5, cx + r, cy + r + 8], fill=(8, 10, 22, 110 if active else 75)
+        [cx - r_draw, cy - r_draw + 5, cx + r_draw, cy + r_draw + 8],
+        fill=(8, 10, 22, 112 if active else 78),
     )
     sprite.alpha_composite(sh_layer.filter(ImageFilter.GaussianBlur(10)))
 
@@ -171,6 +289,9 @@ def _build_round_avatar_sprite(
 
     if active:
         rgb = ImageEnhance.Contrast(ImageEnhance.Brightness(im_r.convert("RGB")).enhance(1.04)).enhance(1.02)
+    elif listener_dim is not None:
+        # Subtle editorial depth-of-field dim for non-speaking host
+        rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.72)).enhance(float(listener_dim))
     else:
         rgb = ImageEnhance.Brightness(ImageEnhance.Color(im_r.convert("RGB")).enhance(0.45)).enhance(0.54)
     im_proc = rgb.convert("RGBA")
@@ -190,36 +311,79 @@ def _build_round_avatar_sprite(
     mask = mask_hi.resize((d, d), Image.Resampling.LANCZOS)
     clipped = Image.new("RGBA", (d, d), (0, 0, 0, 0))
     clipped.paste(disc, (0, 0), mask)
-    sprite.alpha_composite(clipped, (cx - r, cy - r))
+    if r_draw != r:
+        d_draw = r_draw * 2
+        clipped = clipped.resize((d_draw, d_draw), Image.Resampling.BICUBIC)
+    sprite.alpha_composite(clipped, (cx - r_draw, cy - r_draw))
 
-    # 4x supersampled antialiased ring border (clean, crisp, zero fuzzy halos)
-    ring_pad = 12
-    rd_box = (r + ring_pad) * 2
+    # 4x supersampled antialiased ring border (+ restrained audio-reactive ring & fine radial ticks when enabled)
+    ring_pad = 24 if (active and enable_pulse_ring) else 12
+    rd_box = (r_draw + ring_pad) * 2
     ring_hi = Image.new("RGBA", (rd_box * ss, rd_box * ss), (0, 0, 0, 0))
     rhd = ImageDraw.Draw(ring_hi)
-    rc = (r + ring_pad) * ss
+    rc = (r_draw + ring_pad) * ss
     if active:
-        outer_r = (r + 3) * ss
-        rhd.ellipse(
-            [rc - outer_r, rc - outer_r, rc + outer_r, rc + outer_r],
-            outline=(*pal["accent_light"], 215),
-            width=max(2, int(round((1.5 if compact else 2.0) * ss))),
-        )
-        inner_r = (r + 1) * ss
+        if enable_pulse_ring:
+            # Blend soft indigo with editorial cyan-blue for a calm broadcast accent (zero neon glow)
+            indigo = pal["accent_light"]
+            cyan = (120, 198, 224)
+            mix_rgb = (
+                int(round(indigo[0] * (1.0 - 0.35 * lvl) + cyan[0] * (0.35 * lvl))),
+                int(round(indigo[1] * (1.0 - 0.35 * lvl) + cyan[1] * (0.35 * lvl))),
+                int(round(indigo[2] * (1.0 - 0.35 * lvl) + cyan[2] * (0.35 * lvl))),
+            )
+            gold_rgb = (232, 196, 118)
+            pulse_gap = (4.5 + 3.5 * lvl) * ss
+            outer_r = int(round(r_draw * ss + pulse_gap))
+            outer_alpha = int(round(65 + 145 * lvl))
+            outer_w = max(2, int(round(((1.5 if compact else 2.0) + 0.6 * lvl) * ss)))
+            rhd.ellipse(
+                [rc - outer_r, rc - outer_r, rc + outer_r, rc + outer_r],
+                outline=(*mix_rgb, outer_alpha),
+                width=outer_w,
+            )
+            # Fine radial VU ticks (24 ticks around the outer dial)
+            n_ticks = 24
+            tick_in = r_draw * ss + (8.0 + 1.5 * lvl) * ss
+            base_tick_len = (2.0 if compact else 3.0) * ss
+            dyn_tick_len = (5.0 if compact else 7.5) * lvl * ss
+            tick_w = max(1, int(round((1.0 if compact else 1.25) * ss)))
+            tick_alpha_base = int(round(42 + 148 * lvl))
+            for i_tick in range(n_ticks):
+                ang = (2.0 * math.pi * i_tick) / n_ticks
+                ca, sa = math.cos(ang), math.sin(ang)
+                is_cardinal = (i_tick % 6 == 0)
+                t_len = base_tick_len + dyn_tick_len * (1.18 if is_cardinal else (0.72 + 0.28 * abs(math.sin(ang * 3.0))))
+                t_out = tick_in + t_len
+                t_col = (*gold_rgb, min(225, tick_alpha_base + 24)) if (is_cardinal and lvl > 0.08) else (*mix_rgb, tick_alpha_base)
+                rhd.line(
+                    [(rc + tick_in * ca, rc + tick_in * sa), (rc + t_out * ca, rc + t_out * sa)],
+                    fill=t_col,
+                    width=tick_w,
+                )
+        else:
+            outer_r = (r_draw + 3) * ss
+            rhd.ellipse(
+                [rc - outer_r, rc - outer_r, rc + outer_r, rc + outer_r],
+                outline=(*pal["accent_light"], 215),
+                width=max(2, int(round((1.5 if compact else 2.0) * ss))),
+            )
+        inner_r = (r_draw + 1) * ss
         rhd.ellipse(
             [rc - inner_r, rc - inner_r, rc + inner_r, rc + inner_r],
             outline=(238, 240, 248, 245),
             width=max(4, int(round((3.0 if compact else 3.5) * ss))),
         )
     else:
-        in_r = (r + 1) * ss
+        in_r = (r_draw + 1) * ss
+        ring_alpha = 135 if listener_dim is not None else 165
         rhd.ellipse(
             [rc - in_r, rc - in_r, rc + in_r, rc + in_r],
-            outline=(118, 120, 158, 165),
-            width=max(3, int(round((2.0 if compact else 2.5) * ss))),
+            outline=(118, 120, 158, ring_alpha),
+            width=max(3, int(round((1.8 if compact else 2.2) * ss))),
         )
     ring_aa = ring_hi.resize((rd_box, rd_box), Image.Resampling.LANCZOS)
-    sprite.alpha_composite(ring_aa, (cx - r - ring_pad, cy - r - ring_pad))
+    sprite.alpha_composite(ring_aa, (cx - r_draw - ring_pad, cy - r_draw - ring_pad))
 
     draw = ImageDraw.Draw(sprite)
     font_name = load_cjk_font(18 if compact else 24, True)
@@ -547,11 +711,14 @@ def render_commentary_episode(
     fps: int | None = None,
     enable_subtle_ken_burns: bool = True,
     ken_burns_max_zoom: float = KEN_BURNS_MAX_ZOOM,
+    enable_avatar_audio_pulse: bool = True,
 ) -> Path:
     """Render any commentary episode from declarative storyboard.json + vo_manifest + audio.
 
     ``enable_subtle_ken_burns`` (default True) adds a restrained 1.000 -> ``ken_burns_max_zoom`` smoothstep push-in to
     fullbleed static cards only (never studio avatars, motion MP4 clips, subtitles or the chapter/progress bar).
+    ``enable_avatar_audio_pulse`` (default True) adds an audio-reactive breathing ring, fine radial ticks, subtle
+    micro-scale (1.000 -> 1.018) and listener depth dimming (0.72) on studio-mode round avatars only.
     """
     if float(ken_burns_max_zoom) < 1.0:
         raise ValueError(f"ken_burns_max_zoom must be >= 1.0, got {ken_burns_max_zoom}")
@@ -852,29 +1019,71 @@ def render_commentary_episode(
     std_shadow = _make_shadow(330, 96, 1260, 708)
     foc_shadow = _make_shadow(180, 56, 1560, 796)
 
-    def _build_base(active_spk: str, focus: bool) -> Image.Image:
+    def _build_base(active_spk: str, focus: bool, pulse_level: float = 0.0) -> Image.Image:
         b = base_bg.copy()
         b.alpha_composite(foc_shadow if focus else std_shadow)
         l_act = active_spk == left_cfg["id"]
         r_act = active_spk == right_cfg["id"]
+        use_pulse = bool(enable_avatar_audio_pulse)
+        l_dim = None if (l_act or not use_pulse) else AVATAR_LISTENER_DIM
+        r_dim = None if (r_act or not use_pulse) else AVATAR_LISTENER_DIM
         if focus:
-            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True, x_offset_ratio=left_cfg["x_offset_ratio"])
-            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True, x_offset_ratio=right_cfg["x_offset_ratio"])
+            lsp, lax, lay = _build_round_avatar_sprite(
+                left_avatar, r=68 if l_act else 62, name=left_cfg["name"], active=l_act,
+                h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=True,
+                x_offset_ratio=left_cfg["x_offset_ratio"], listener_dim=l_dim,
+                enable_pulse_ring=use_pulse and l_act, pulse_level=pulse_level,
+            )
+            rsp, rax, ray = _build_round_avatar_sprite(
+                right_avatar, r=68 if r_act else 62, name=right_cfg["name"], active=r_act,
+                h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=True,
+                x_offset_ratio=right_cfg["x_offset_ratio"], listener_dim=r_dim,
+                enable_pulse_ring=use_pulse and r_act, pulse_level=pulse_level,
+            )
             b.alpha_composite(lsp, (90 - lax, 732 - lay))
             b.alpha_composite(rsp, (1830 - rax, 732 - ray))
         else:
-            lsp, lax, lay = _build_round_avatar_sprite(left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act, h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False, x_offset_ratio=left_cfg["x_offset_ratio"])
-            rsp, rax, ray = _build_round_avatar_sprite(right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act, h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False, x_offset_ratio=right_cfg["x_offset_ratio"])
+            lsp, lax, lay = _build_round_avatar_sprite(
+                left_avatar, r=114 if l_act else 108, name=left_cfg["name"], active=l_act,
+                h_ratio=left_cfg["h_ratio"], top_pad_ratio=left_cfg["top_pad"], pal=pal, compact=False,
+                x_offset_ratio=left_cfg["x_offset_ratio"], listener_dim=l_dim,
+                enable_pulse_ring=use_pulse and l_act, pulse_level=pulse_level,
+            )
+            rsp, rax, ray = _build_round_avatar_sprite(
+                right_avatar, r=114 if r_act else 108, name=right_cfg["name"], active=r_act,
+                h_ratio=right_cfg["h_ratio"], top_pad_ratio=right_cfg["top_pad"], pal=pal, compact=False,
+                x_offset_ratio=right_cfg["x_offset_ratio"], listener_dim=r_dim,
+                enable_pulse_ring=use_pulse and r_act, pulse_level=pulse_level,
+            )
             b.alpha_composite(lsp, (165 - lax, 450 - lay))
             b.alpha_composite(rsp, (1755 - rax, 450 - ray))
         return b
 
     host_bases = {
-        (left_cfg["id"], False): _build_base(left_cfg["id"], False),
-        (right_cfg["id"], False): _build_base(right_cfg["id"], False),
-        (left_cfg["id"], True): _build_base(left_cfg["id"], True),
-        (right_cfg["id"], True): _build_base(right_cfg["id"], True),
+        (left_cfg["id"], False): _build_base(left_cfg["id"], False, 0.0),
+        (right_cfg["id"], False): _build_base(right_cfg["id"], False, 0.0),
+        (left_cfg["id"], True): _build_base(left_cfg["id"], True, 0.0),
+        (right_cfg["id"], True): _build_base(right_cfg["id"], True, 0.0),
     }
+    pulse_base_cache: dict[tuple[str, bool, int], Image.Image] = {
+        (left_cfg["id"], False, 0): host_bases[(left_cfg["id"], False)],
+        (right_cfg["id"], False, 0): host_bases[(right_cfg["id"], False)],
+        (left_cfg["id"], True, 0): host_bases[(left_cfg["id"], True)],
+        (right_cfg["id"], True, 0): host_bases[(right_cfg["id"], True)],
+    }
+
+    def _get_host_base(spk_id: str, focus: bool, pulse_bucket: int = 0) -> Image.Image:
+        norm_spk = spk_id if spk_id in (left_cfg["id"], right_cfg["id"]) else right_cfg["id"]
+        if not enable_avatar_audio_pulse:
+            return host_bases[(norm_spk, focus)]
+        bkt = max(0, min(AVATAR_PULSE_BUCKETS, int(pulse_bucket)))
+        k = (norm_spk, focus, bkt)
+        cached = pulse_base_cache.get(k)
+        if cached is not None:
+            return cached
+        built = _build_base(norm_spk, focus, bkt / float(AVATAR_PULSE_BUCKETS))
+        pulse_base_cache[k] = built
+        return built
 
     card_cache: OrderedDict[tuple[str, bool], Image.Image] = OrderedDict()
     fullbleed_static_cache: OrderedDict[str, Image.Image] = OrderedDict()
@@ -1069,6 +1278,17 @@ def render_commentary_episode(
     clip_dur = max(0.5, end_sec - start_sec)
     start_f = int(round(start_sec * eff_fps))
     total_frames = int(round(clip_dur * eff_fps))
+    avatar_env = (
+        _extract_avatar_audio_envelope(
+            eff_audio_path,
+            fps=eff_fps,
+            total_frames=total_frames,
+            start_sec=start_sec,
+        )
+        if enable_avatar_audio_pulse
+        else []
+    )
+    studio_pulse_frames = 0
     fps_scale = eff_fps / float(FPS)
     focus_frames = max(1, int(round(10 * fps_scale)))
     card_frames = max(1, int(round(7 * fps_scale)))
@@ -1321,12 +1541,17 @@ def render_commentary_episode(
                     _close_studio_clip_reader()
                     in_motion = False
 
+                pulse_level = avatar_env[rel_f] if (enable_avatar_audio_pulse and rel_f < len(avatar_env)) else 0.0
+                pulse_bucket = int(round(pulse_level * AVATAR_PULSE_BUCKETS)) if enable_avatar_audio_pulse else 0
+                if enable_avatar_audio_pulse:
+                    studio_pulse_frames += 1
+
                 if not (in_focus or in_card or in_spk or in_grow or in_motion or in_stage_fade):
-                    key = (cur_spk, cur_focus, cur_asset, sub_text, cid, int(t * 2.0))
+                    key = (cur_spk, cur_focus, cur_asset, sub_text, cid, int(t * 2.0), pulse_bucket)
                     if key == last_key:
                         proc.stdin.write(last_bytes)
                         continue
-                    stage_canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
+                    stage_canvas = _get_host_base(cur_spk, cur_focus, pulse_bucket).copy()
                     cx, cy = (180, 56) if cur_focus else (330, 96)
                     if cur_asset:
                         stage_canvas.alpha_composite(_get_card(cur_asset, cur_focus, rel_frame=ae), (cx, cy))
@@ -1346,24 +1571,24 @@ def render_commentary_episode(
                 if in_focus and in_spk:
                     alpha_b = _ease_out(min((ae + 1) / focus_frames, (se + 1) / spk_frames))
                     stage_canvas = Image.blend(
-                        host_bases.get((start_spk, start_focus), host_bases[(right_cfg["id"], start_focus)]),
-                        host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        _get_host_base(start_spk, start_focus, 0),
+                        _get_host_base(cur_spk, cur_focus, pulse_bucket),
                         alpha_b,
                     )
                 elif in_focus:
                     stage_canvas = Image.blend(
-                        host_bases.get((cur_spk, prev_focus), host_bases[(right_cfg["id"], prev_focus)]),
-                        host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        _get_host_base(cur_spk, prev_focus, pulse_bucket),
+                        _get_host_base(cur_spk, cur_focus, pulse_bucket),
                         _ease_out((ae + 1) / focus_frames),
                     )
                 elif in_spk:
                     stage_canvas = Image.blend(
-                        host_bases.get((prev_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
-                        host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]),
+                        _get_host_base(prev_spk, cur_focus, 0),
+                        _get_host_base(cur_spk, cur_focus, pulse_bucket),
                         _ease_out((se + 1) / spk_frames),
                     )
                 else:
-                    stage_canvas = host_bases.get((cur_spk, cur_focus), host_bases[(right_cfg["id"], cur_focus)]).copy()
+                    stage_canvas = _get_host_base(cur_spk, cur_focus, pulse_bucket).copy()
 
                 cx, cy = (180, 56) if cur_focus else (330, 96)
                 cw, ch = (1560, 796) if cur_focus else (1260, 708)
@@ -1450,6 +1675,8 @@ def render_commentary_episode(
                     "motion_clip_eof_holds": motion_clip_eof_holds,
                     "dynamic_highlights_applied": dynamic_highlights_applied,
                     "subtle_ken_burns_enabled": bool(enable_subtle_ken_burns),
+                    "avatar_audio_pulse_enabled": bool(enable_avatar_audio_pulse),
+                    "studio_pulse_frames": int(studio_pulse_frames),
                     "ken_burns_clip_count": sum(1 for r_kb in kb_runs if r_kb["rendered"]),
                     "ken_burns_max_zoom": float(ken_burns_max_zoom) if enable_subtle_ken_burns else None,
                     "ken_burns_clips": [
