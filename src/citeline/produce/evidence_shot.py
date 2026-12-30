@@ -116,7 +116,41 @@ _CAPTION_NOISE_RE = re.compile(
     r"【(?:财新网|新华社|央视新闻|澎湃新闻|联合早报|凤凰网)】)"
 )
 _WIRE_PREFIX_RE = re.compile(r"^\s*\d{1,2}:\d{2}\s*【[^】]{4,64}】\s*")
-_TRAILING_END_MARKER_RE = re.compile(r"[（(]\s*完\s*[）)]\s*$")
+_TRAILING_END_MARKER_RE = re.compile(
+    r"(?:(?<=[。！？.!?”’」』\n])|^)\s*[（(【]\s*完\s*[）)】]\s*(?=$|\n)|[（(【]\s*完\s*[）)】]\s*$",
+    re.MULTILINE,
+)
+_DANGLING_SECTION_TAIL_RE = re.compile(
+    r"(?<=[。！？；”’」』])\s*"
+    r"(?:[一二三四五六七八九十]+是|[（(][一二三四五六七八九十\d]+[）)]|第[一二三四五六七八九十\d]+[、，,：:\s]?|[一二三四五六七八九十]+[、：:]|\d+[.、])"
+    r"[^。！？]{0,16}(?:……|\.{3,})?\s*$"
+)
+_STANDALONE_DANGLING_LEADIN_RE = re.compile(
+    r"^\s*(?:[一二三四五六七八九十]+是|[（(][一二三四五六七八九十\d]+[）)]|第[一二三四五六七八九十\d]+[、，,：:\s]?|[一二三四五六七八九十]+[、：:]|\d+[.、])"
+    r"[^。！？]{0,10}(?:……|\.{3,})\s*$"
+)
+_TITLE_KNOWN_MEDIA_SUFFIX_RE = re.compile(
+    r"\s*(?:——|—|–|-|_|\||｜)\s*"
+    r"(?:中新网|中国新闻网|新华网|新华社|人民网|人民日报|央视网|央视新闻|中国政府网|光明网|央广网|"
+    r"中国日报|中国青年报|中青报|中新经纬|新京报|澎湃新闻|澎湃|界面新闻|界面|第一财经|一财|"
+    r"财新网|财新|联合早报|南方都市报|南都|南方周末|每日经济新闻|每经网|证券时报|证券日报|"
+    r"经济观察报|经济观察网|21世纪经济报道|红星新闻|极目新闻|上游新闻|封面新闻|九派新闻|"
+    r"观察者网|虎嗅|36氪|钛媒体|新浪新闻|新浪财经|腾讯新闻|网易新闻|搜狐新闻|凤凰网|凤凰新闻|"
+    r"财联社|华尔街见闻|北京日报|解放日报|上观新闻|潮新闻|川观新闻|大河报|扬子晚报|现代快报|"
+    r"都市快报|南方日报|羊城晚报)"
+    r"(?:\s*[·•\-_/|｜]\s*(?:快讯|要闻|深度|财经|国内|国际|社会|时政|法治|科技|评论|频道|官网|客户端|澎湃号|新闻中心|[\u4e00-\u9fff]{1,6}))*\s*$"
+)
+_TITLE_GENERIC_MEDIA_SUFFIX_RE = re.compile(
+    r"\s*(?:——|—|–|-|_|\||｜)\s*"
+    r"[\u4e00-\u9fff]{2,8}(?:新闻|日报|晚报|早报|时报|商报|都市报|周刊|财经|客户端|官网)"
+    r"(?:\s*[·•\-_/|｜]\s*(?:快讯|要闻|深度|频道|官网|客户端|[\u4e00-\u9fff]{1,6}))*\s*$"
+)
+_TABLE_NUMERIC_TOKEN_RE = re.compile(r"^[+-]?\d+(?:,\d{3})*(?:\.\d+)?%?$")
+_TABLE_HEADER_HINT_RE = re.compile(
+    r"(?:(?:分类|指标|项目|行业|地区|产品)名称|"
+    r"(?:增加值|生产总值|总额|总值|收入|产量|构成|比重|占比|同比|环比|增速|增长)\s*[（(][^）)]{1,8}[）)]|"
+    r"绝对量|单位\s*[：:])"
+)
 
 
 def is_commercial_stock_photo(caption_or_text: str, img_url: str = "") -> bool:
@@ -689,6 +723,77 @@ def _to_simplified_zh(text: str, *, enabled: bool = True) -> str:
 _DUP_LEAD_SENT_RE = re.compile(r"(?:^|(?<=[\n。！？]))([^\n。！？]{8,140}[。！？])\s*\1")
 
 
+def _strip_dangling_section_leadin(text: str) -> str:
+    """Remove dangling next-section lead-ins at truncation boundaries (e.g. '...标准。二是关于……')."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if _STANDALONE_DANGLING_LEADIN_RE.match(s):
+        return ""
+    cleaned = _DANGLING_SECTION_TAIL_RE.sub("", s).strip()
+    return cleaned if cleaned else s
+
+
+def _clean_editorial_headline(raw_title: str, *, clean_source: str = "") -> str:
+    """Strip leading Markdown/Weibo `# ` prefixes and trailing media suffixes duplicating the masthead."""
+    s = re.sub(r"\s+", " ", raw_title or "").strip()
+    if not s:
+        return ""
+    # Strip leading Markdown heading markers (`# `, `## `, `### `) or unclosed single `#` prefix
+    s = re.sub(r"^\s*#{1,6}\s+", "", s).strip()
+    if s.startswith("#") and "#" not in s[1:]:
+        s = s.lstrip("#").strip()
+
+    src_clean = (clean_source or "").strip()
+    for _ in range(3):
+        prev = s
+        if src_clean and len(src_clean) >= 2:
+            src_re = re.compile(
+                r"\s*(?:——|—|–|-|_|\||｜)\s*"
+                + re.escape(src_clean)
+                + r"(?:\s*[·•\-_/|｜]\s*(?:快讯|要闻|深度|财经|国内|国际|社会|时政|法治|科技|评论|频道|官网|客户端|澎湃号|新闻中心|[\u4e00-\u9fff]{1,6}))*\s*$"
+            )
+            cand = src_re.sub("", s).strip()
+            if cand != s and len(cand) >= 6:
+                s = cand
+        cand = _TITLE_KNOWN_MEDIA_SUFFIX_RE.sub("", s).strip()
+        if cand != s and len(cand) >= 6:
+            s = cand
+        cand = _TITLE_GENERIC_MEDIA_SUFFIX_RE.sub("", s).strip()
+        if cand != s and len(cand) >= 8:
+            s = cand
+        if s == prev:
+            break
+    return s
+
+
+def _is_flattened_table_wall(text: str) -> bool:
+    """Return True when a paragraph is a flattened raw statistics table dump rather than readable prose."""
+    s = (text or "").strip()
+    if len(s) < 35:
+        return False
+    tokens = s.split()
+    if len(tokens) < 6:
+        return False
+    num_tokens = sum(1 for tok in tokens if _TABLE_NUMERIC_TOKEN_RE.match(tok))
+    if num_tokens < 3:
+        return False
+    sent_ends = sum(s.count(ch) for ch in "。！？")
+    commas = s.count("，") + s.count("、") + s.count("；")
+    header_hits = len(_TABLE_HEADER_HINT_RE.findall(s))
+
+    # Case 1: explicit statistical table header columns + numeric cells without normal prose sentences
+    if header_hits >= 2 and num_tokens >= 3 and sent_ends <= 1:
+        return True
+    # Case 2: space-delimited multi-column numeric dump with minimal prose punctuation
+    if len(tokens) >= 8 and num_tokens >= 4 and (num_tokens / len(tokens)) >= 0.25 and sent_ends <= 1 and commas <= 2:
+        return True
+    # Case 3: very dense multi-row numeric table wall even with minor trailing notes
+    if len(tokens) >= 14 and num_tokens >= 8 and (commas + sent_ends) <= len(tokens) * 0.15:
+        return True
+    return False
+
+
 def _clean_editorial_text(text: str) -> str:
     """Remove scraped webpage UI clutter, duplicate leads, bylines, stock credits, wire prefixes, and stray CJK spaces."""
     s = _PHOTO_CREDIT_RE.sub("", text or "")
@@ -708,7 +813,8 @@ def _clean_editorial_text(text: str) -> str:
     s = re.sub(r"(?<=[，。；：、！？（《“‘])[ \t]+(?=[\u4e00-\u9fff\d])", "", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     s = re.sub(r"[ \t]{2,}", " ", s)
-    return s.strip()
+    s = _TRAILING_END_MARKER_RE.sub("", s.rstrip())
+    return _strip_dangling_section_leadin(s.strip())
 
 
 def _cn_num_token_to_digit(tok: str) -> str:
@@ -907,10 +1013,12 @@ def match_best_clean_paragraph(
     paras = _split_article_paragraphs(item.raw_text, title_hint)
     if not paras:
         return None
-    bg_idf, num_idf = compute_paragraph_idf(paras)
+    prose_paras = [p for p in paras if not _is_flattened_table_wall(p)]
+    candidates = prose_paras if prose_paras else paras
+    bg_idf, num_idf = compute_paragraph_idf(candidates)
     best_para: Optional[str] = None
     best_score = 0.0
-    for para in paras:
+    for para in candidates:
         sc = score_paragraph_relevance(
             query_text,
             para,
@@ -1043,6 +1151,8 @@ def _trim_paragraph_around_span(
         before = "……" + before
     if win_end < len(para) and not after.endswith(("。", "！", "？", "……")):
         after = after + "……"
+    if after:
+        after = _strip_dangling_section_leadin(after)
     return (before, match, after)
 
 
@@ -1065,6 +1175,8 @@ def _is_related_neighbor_paragraph(focus_text: str, cand_para: str) -> bool:
     f = (focus_text or "").strip()
     c = (cand_para or "").strip()
     if not f or not c:
+        return False
+    if _is_flattened_table_wall(c):
         return False
     # Reject short standalone subheadings lacking terminal punctuation
     if len(c) <= 26 and c[-1] not in "。！？”’」』":
@@ -1181,12 +1293,12 @@ def _short_context_excerpt(para: str, *, from_end: bool, max_chars: int = 68) ->
         default=-1,
     )
     if best_clause >= max(10, budget // 2):
-        return chosen[:best_clause].rstrip("，、；：,; ") + "……"
+        return _strip_dangling_section_leadin(chosen[:best_clause].rstrip("，、；：,; ") + "……")
 
     # 3. Never cut mid-word/mid-number (e.g. "20……" from "2026")
     while end > 10 and end < len(chosen) and re.match(r"[A-Za-z0-9.%]", chosen[end - 1]) and re.match(r"[A-Za-z0-9.%]", chosen[end]):
         end -= 1
-    return chosen[:end].rstrip("，、；：,; ") + "……"
+    return _strip_dangling_section_leadin(chosen[:end].rstrip("，、；：,; ") + "……")
 
 
 def _find_exact_span_only(text: str, needle: str) -> Optional[tuple[int, int]]:
@@ -1310,7 +1422,8 @@ def _derive_editorial_headline(
     """
     raw_title = (getattr(item, "title", None) or "").strip() if item else ""
     src_norm = _to_simplified_zh((clean_source or "").strip(), enabled=normalize_to_simplified)
-    title_norm = _to_simplified_zh(re.sub(r"\s+", " ", raw_title).strip(), enabled=normalize_to_simplified)
+    raw_title = _clean_editorial_headline(raw_title, clean_source=src_norm)
+    title_norm = _to_simplified_zh(raw_title, enabled=normalize_to_simplified)
     is_dup_agency = bool(
         title_norm
         and src_norm
@@ -1337,7 +1450,7 @@ def _derive_editorial_headline(
                         picked = first_sent[:44]
                         break
             raw_title = picked or raw_title
-    raw_title = re.sub(r"\s+", " ", raw_title).strip()
+    raw_title = _clean_editorial_headline(raw_title, clean_source=src_norm)
     return _to_simplified_zh(raw_title, enabled=normalize_to_simplified)
 
 
@@ -1444,11 +1557,11 @@ def build_evidence_card_html(
     width: 100%;
     height: fit-content;
     max-height: 560px;
-    background: rgba(255, 255, 255, 0.88);
+    background: rgba(255, 255, 255, 0.72);
     backdrop-filter: blur(6px);
     border-radius: 8px;
-    border: 1px solid rgba(15, 23, 42, 0.08);
-    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 3px 10px rgba(15, 23, 42, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14), 0 3px 10px rgba(15, 23, 42, 0.08);
     padding: 34px 48px 26px 48px;
     display: flex;
     flex-direction: column;
@@ -1691,6 +1804,7 @@ def build_clean_card_html(
                 lead_raw = focus_raw[:cut_idx].rstrip("，、；： ") + "……"
         else:
             lead_raw = focus_raw
+        lead_raw = _strip_dangling_section_leadin(lead_raw)
         ctx_limit = 85 if continuation else 135
         ctx_chars = 42 if continuation else 56
         if p_idx is not None and len(lead_raw) < ctx_limit:
@@ -1704,7 +1818,9 @@ def build_clean_card_html(
             ):
                 next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=ctx_chars)
     else:
-        lead_raw = paras[0] if paras else _clean_editorial_text(raw_body)
+        prose_paras = [p for p in paras if not _is_flattened_table_wall(p)]
+        lead_idx = paras.index(prose_paras[0]) if prose_paras else 0
+        lead_raw = prose_paras[0] if prose_paras else (paras[0] if paras else _clean_editorial_text(raw_body))
         if len(lead_raw) > 210:
             cut_idx = 210
             cut = lead_raw[:cut_idx]
@@ -1718,8 +1834,9 @@ def build_clean_card_html(
                 while cut_idx > 40 and cut_idx < len(lead_raw) and re.match(r"[A-Za-z0-9.%]", lead_raw[cut_idx - 1]) and re.match(r"[A-Za-z0-9.%]", lead_raw[cut_idx]):
                     cut_idx -= 1
                 lead_raw = lead_raw[:cut_idx].rstrip("，、；： ") + "……"
-        if not continuation and len(lead_raw) < 135 and len(paras) >= 2 and _is_related_neighbor_paragraph(lead_raw, paras[1]):
-            next_ctx = _short_context_excerpt(paras[1], from_end=False, max_chars=56)
+        lead_raw = _strip_dangling_section_leadin(lead_raw)
+        if not continuation and len(lead_raw) < 135 and lead_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[lead_idx + 1]):
+            next_ctx = _short_context_excerpt(paras[lead_idx + 1], from_end=False, max_chars=56)
 
     if not title_text and not lead_raw:
         lead_raw = (source_name or (item.source_name if item else "") or "公开报道").strip()
@@ -1775,11 +1892,11 @@ def build_clean_card_html(
     width: 100%;
     height: fit-content;
     max-height: 560px;
-    background: rgba(255, 255, 255, 0.88);
+    background: rgba(255, 255, 255, 0.72);
     backdrop-filter: blur(6px);
     border-radius: 8px;
-    border: 1px solid rgba(15, 23, 42, 0.08);
-    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 3px 10px rgba(15, 23, 42, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.55);
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14), 0 3px 10px rgba(15, 23, 42, 0.08);
     padding: 34px 48px 26px 48px;
     display: flex;
     flex-direction: column;
@@ -2002,7 +2119,7 @@ def _render_clean_card_pillow(
             cy0 = (height - card_h) // 2
             cy1 = cy0 + card_h
             draw.rounded_rectangle([(cx0, cy0 + 6), (cx1, cy1 + 6)], radius=10, fill=(15, 23, 42, 32))
-            draw.rounded_rectangle([(cx0, cy0), (cx1, cy1)], radius=8, fill=(255, 255, 255, 255), outline=(226, 232, 240, 255), width=1)
+            draw.rounded_rectangle([(cx0, cy0), (cx1, cy1)], radius=8, fill=(255, 255, 255, 184), outline=(255, 255, 255, 160), width=1)
             y = cy0 + 40
             for ln_txt in lines_wrapped:
                 draw.text((cx0 + 48, y), ln_txt, fill=(31, 41, 55, 255), font=body_font)
@@ -2324,7 +2441,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 3
+EDITORIAL_CARD_RENDER_VERSION = 4
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:
@@ -2375,13 +2492,13 @@ _DOM_AUDIT_JS = """() => {
       const val = node.nodeValue || '';
       for (let i = 0; i < val.length; i++) {
         const ch = val[i];
-        if (/\\s/.test(ch)) continue;
+        if (/[\\s，。！？；：、…“”‘’（）《》【】.!?,;:"'()\\[\\]]/.test(ch)) continue;
         const r = document.createRange();
         r.setStart(node, i);
         r.setEnd(node, i + 1);
         const rect = r.getBoundingClientRect();
         if (!rect || rect.width === 0 || rect.height === 0) continue;
-        const key = Math.round(rect.top / 6);
+        const key = Math.round(rect.top / 8);
         lines.set(key, (lines.get(key) || 0) + 1);
       }
     }
@@ -2412,9 +2529,10 @@ def _render_html_2x_png(
     card_page_2x.set_content(html_str, wait_until="load")
     dom_res: dict[str, Any] = {}
     autofit_steps = 0
+    orphan_steps = 0
     try:
         dom_res = dict(card_page_2x.evaluate(_DOM_AUDIT_JS) or {})
-        for step in range(4):
+        for step in range(5):
             if dom_res.get("overflow"):
                 card_page_2x.evaluate(
                     """(step) => {
@@ -2432,22 +2550,27 @@ def _render_html_2x_png(
                 )
                 autofit_steps += 1
                 dom_res = dict(card_page_2x.evaluate(_DOM_AUDIT_JS) or {})
-            elif dom_res.get("orphan_last_line") and autofit_steps < 2:
+            elif dom_res.get("orphan_last_line") and orphan_steps < 3:
                 card_page_2x.evaluate(
-                    """(step) => {
+                    """(ostep) => {
                       const el = document.querySelector('.clipping-text, .clean-lead');
                       if (!el) return;
-                      if (step === 0) {
-                        el.style.letterSpacing = '-0.2px';
+                      if (ostep === 0) {
+                        el.style.letterSpacing = '-0.3px';
+                      } else if (ostep === 1) {
+                        const cur = parseFloat(getComputedStyle(el).fontSize || '24');
+                        el.style.letterSpacing = '-0.6px';
+                        el.style.fontSize = Math.max(18, cur - 1) + 'px';
                       } else {
                         const cur = parseFloat(getComputedStyle(el).fontSize || '24');
-                        el.style.letterSpacing = '-0.5px';
-                        el.style.fontSize = Math.max(18, cur - 1) + 'px';
+                        el.style.letterSpacing = '-0.8px';
+                        el.style.fontSize = Math.max(18, cur - 2) + 'px';
                       }
                     }""",
-                    step,
+                    orphan_steps,
                 )
                 autofit_steps += 1
+                orphan_steps += 1
                 dom_res = dict(card_page_2x.evaluate(_DOM_AUDIT_JS) or {})
             else:
                 break
@@ -2575,9 +2698,11 @@ def _card_audit_text_for_clean(
             if len(lead_raw) + len(prev_ctx) < 160 and p_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1]):
                 next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=56)
         return " ".join(x for x in (prev_ctx, lead_raw, next_ctx) if x).strip()
-    lead_raw = paras[0] if paras else _clean_editorial_text(item.raw_text or "")
-    if len(lead_raw) < 135 and len(paras) >= 2 and _is_related_neighbor_paragraph(lead_raw, paras[1]):
-        next_ctx = _short_context_excerpt(paras[1], from_end=False, max_chars=56)
+    prose_paras = [p for p in paras if not _is_flattened_table_wall(p)]
+    lead_idx = paras.index(prose_paras[0]) if prose_paras else 0
+    lead_raw = prose_paras[0] if prose_paras else (paras[0] if paras else _clean_editorial_text(item.raw_text or ""))
+    if len(lead_raw) < 135 and lead_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[lead_idx + 1]):
+        next_ctx = _short_context_excerpt(paras[lead_idx + 1], from_end=False, max_chars=56)
     return " ".join(x for x in (lead_raw, next_ctx) if x).strip()
 
 
