@@ -20,7 +20,7 @@
 - `data/bugs_todo.md` — 日常出片发现的引擎/词典边界问题统一账本，留待集中维护窗口处理。
 
 ## 3. 任务路由表（按需读取）
-- **制作《引线简报》（快讯短视频）**：读 `.agents/skills/reference-video-production/SKILL.md`（按阶段加载其 `references/`）+ `profiles/yinxian_brief.yaml` + `docs/script_example.json`。
+- **制作《引线简报》（快讯短视频）**：读 `docs/yinxian_brief_charter.md` + `.agents/skills/reference-video-production/SKILL.md`（按阶段加载其 `references/`）+ `profiles/yinxian_brief.yaml` + `docs/script_example.json`。
 - **制作《引线观察》（深度双人评述）**：读 `.agents/skills/commentary-deep-research/SKILL.md`。
 - **B 站直连托管**：走 `citeline ops login / check / analytics / publish`（单进程去代理直连；未确认封面、分区、标签与真实 `bvid` 前严禁宣称投稿完成）。
 
