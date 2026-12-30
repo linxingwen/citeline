@@ -183,6 +183,64 @@ def detect_audio_dropout(
     }
 
 
+def detect_tail_cutoff(
+    wave: Any,
+    sr: int,
+    *,
+    frame_ms: float = 10.0,
+    hot_rms: float = 0.05,
+    drop_rms: float = 0.005,
+    min_tail_pad_ms: float = 40.0,
+) -> dict[str, Any]:
+    """Detect abrupt trailing waveform cutoffs where active speech drops sharply to silence.
+
+    Returns ``flagged=True`` when high-energy speech (RMS >= ``hot_rms``) ends with
+    less than ``min_tail_pad_ms`` of natural decay buffer and drops sharply to
+    ``<= drop_rms`` within ~30ms.
+    """
+    import numpy as np
+
+    arr = np.asarray(wave, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return {"ok": True, "flagged": False, "reason": "", "tail_pad_ms": 0.0, "last_hot_rms": 0.0, "end_rms": 0.0}
+    hop = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_fr = arr.size // hop
+    if n_fr < 6:
+        return {"ok": True, "flagged": False, "reason": "", "tail_pad_ms": 0.0, "last_hot_rms": 0.0, "end_rms": 0.0}
+    rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+    hot_idx = np.where(rms >= hot_rms)[0]
+    if hot_idx.size == 0:
+        return {"ok": True, "flagged": False, "reason": "", "tail_pad_ms": 0.0, "last_hot_rms": 0.0, "end_rms": 0.0}
+    last_hot = int(hot_idx[-1])
+    last_hot_rms = float(rms[last_hot])
+    tail_frames = max(0, n_fr - 1 - last_hot)
+    tail_pad_ms = tail_frames * frame_ms
+    end_rms = float(np.sqrt(np.mean(arr[-min(arr.size, 2 * hop) :] ** 2)))
+    # Check abrupt cliff: either hot speech ends too close to file edge OR crashes >90% within 20ms with no decay
+    flagged = False
+    reason = ""
+    drop_after_hot = False
+    if last_hot + 1 < n_fr:
+        next_slice = rms[last_hot + 1 : min(n_fr, last_hot + 3)]
+        if next_slice.size > 0 and float(np.min(next_slice)) <= drop_rms:
+            drop_after_hot = True
+    if tail_pad_ms < min_tail_pad_ms and end_rms <= drop_rms:
+        flagged = True
+        reason = f"tail_cutoff(last_hot_rms={last_hot_rms:.3f},end_rms={end_rms:.4f},pad={tail_pad_ms:.0f}ms)"
+    elif drop_after_hot and last_hot_rms >= max(hot_rms, 0.06):
+        min_next = float(np.min(rms[last_hot + 1 : min(n_fr, last_hot + 3)]))
+        flagged = True
+        reason = f"tail_cliff(last_hot_rms={last_hot_rms:.3f}->next_rms={min_next:.4f},pad={tail_pad_ms:.0f}ms)"
+    return {
+        "ok": True,
+        "flagged": flagged,
+        "reason": reason,
+        "tail_pad_ms": round(tail_pad_ms, 1),
+        "last_hot_rms": round(last_hot_rms, 4),
+        "end_rms": round(end_rms, 5),
+    }
+
+
 _CHINESE_DIGIT_MAP = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
 
 

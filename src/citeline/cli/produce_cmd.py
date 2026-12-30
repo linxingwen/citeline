@@ -651,6 +651,66 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                         "exists": exists,
                     }
                 )
+            review_reel_wav: Optional[str] = None
+            review_reel_json: Optional[str] = None
+            review_reel_dur = 0.0
+            try:
+                import soundfile as sf
+                from citeline.shared.review_reel import build_pronunciation_review_reel
+
+                audit_p = out_dir / "audio_audit.json"
+                audit_data = json.loads(audit_p.read_text(encoding="utf-8")) if audit_p.is_file() else {}
+                tl_data = json.loads(timeline_path.read_text(encoding="utf-8")) if timeline_path.is_file() else {}
+                sents_tl = tl_data.get("sentences", [])
+                wav_map_r: dict[str, dict[str, Any]] = {}
+                items_r: list[dict[str, Any]] = []
+                hr_items_r: list[dict[str, Any]] = []
+                sr_r = 24000
+                for hr in high_risk_wavs:
+                    wp_s = hr.get("wav_path") or ""
+                    wp_r = Path(wp_s) if wp_s else None
+                    if wp_r is not None and wp_r.is_file():
+                        data_r, sr_r = sf.read(str(wp_r), dtype="float32")
+                        if data_r.ndim > 1:
+                            data_r = data_r.mean(axis=1)
+                        k_r = wp_r.stem
+                        wav_map_r[k_r] = {"wave": data_r, "sr": sr_r}
+                        gid_r = int(hr.get("group", -1))
+                        seg_r = sents_tl[gid_r] if 0 <= gid_r < len(sents_tl) else {}
+                        a_r = float(seg_r.get("start", seg_r.get("a", 0.0)))
+                        b_r = float(seg_r.get("end", seg_r.get("b", a_r + len(data_r) / max(1, sr_r))))
+                        txt_r = str(seg_r.get("text") or "")
+                        items_r.append({"key": k_r, "id": k_r, "i": gid_r, "a": a_r, "b": b_r, "text": txt_r, "display": txt_r})
+                        hr_items_r.append({"key": k_r, "i": gid_r, "matched_terms": [hr.get("finding", "")]})
+                for an in audit_data.get("asr_anomalies", []) or []:
+                    wp_raw = str(an.get("wav_path") or "").strip()
+                    if not wp_raw:
+                        continue
+                    wp_a = Path(wp_raw)
+                    if wp_a.is_file():
+                        k_a = str(an.get("key") or wp_a.stem)
+                        if k_a not in wav_map_r:
+                            data_a, sr_r = sf.read(str(wp_a), dtype="float32")
+                            if data_a.ndim > 1:
+                                data_a = data_a.mean(axis=1)
+                            wav_map_r[k_a] = {"wave": data_a, "sr": sr_r}
+                            txt_a = str(an.get("text") or "")
+                            items_r.append({"key": k_a, "id": k_a, "i": an.get("i"), "a": an.get("a", 0.0), "b": an.get("b", 0.0), "text": txt_a, "display": txt_a})
+                if wav_map_r:
+                    reel_res = build_pronunciation_review_reel(
+                        out_dir=out_dir,
+                        items=items_r,
+                        wav_map=wav_map_r,
+                        sr=sr_r,
+                        high_risk_items=hr_items_r,
+                        asr_anomalies=audit_data.get("asr_anomalies", []),
+                        audio_audit_items=audit_data.get("items", []),
+                    )
+                    review_reel_wav = reel_res.get("reel_wav")
+                    review_reel_json = reel_res.get("reel_json")
+                    review_reel_dur = float(reel_res.get("duration_sec") or 0.0)
+            except Exception as _reel_exc:
+                print(f"[produce][WARN] pronunciation_review_reel 生成跳过: {_reel_exc}", file=sys.stderr, flush=True)
             print(
                 json.dumps(
                     {
@@ -662,6 +722,9 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                         "eval_score": eval_report.total_score,
                         "wpm_audit": wpm_audit,
                         "high_risk_pronunciation_wavs": high_risk_wavs,
+                        "review_reel_wav": review_reel_wav,
+                        "review_reel_json": review_reel_json,
+                        "review_reel_duration_sec": review_reel_dur,
                     },
                     ensure_ascii=False,
                 )

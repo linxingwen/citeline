@@ -84,17 +84,20 @@ def trim_natural_edges(
     wav: Any,
     sr: int,
     *,
-    trim_thresh_db: float = -50.0,
+    trim_thresh_db: float = -54.0,
     lead_pad_ms: float = 70.0,
-    tail_pad_ms: float = 110.0,
-    fade_ms: float = 22.0,
+    tail_pad_ms: float = 180.0,
+    fade_ms: float = 36.0,
     frame_ms: float = 10.0,
+    hard_tail_extra_ms: float = 60.0,
 ) -> Any:
     """Trim outer dead air while preserving natural pre-speech breath and trailing decay.
 
-    Uses a relaxed RMS threshold (default ``-50 dB``) and asymmetric padding
-    (``70ms`` lead / ``110ms`` tail) with smooth ``22ms`` edge fades so sentence endings
-    never clip abruptly before decaying and the next onset never jumps harshly.
+    Uses a relaxed RMS threshold (default ``-54 dB``) and asymmetric padding
+    (``70ms`` lead / ``180ms`` tail) with smooth ``36ms`` cosine edge fades so sentence
+    endings never clip abruptly before decaying and the next onset never jumps harshly.
+    If the raw waveform still ends hot right at the boundary, appends ``60ms`` zero
+    padding before applying the cosine fade-out.
     """
     import numpy as np
 
@@ -115,11 +118,20 @@ def trim_natural_edges(
     start = max(0, int(idx[0]) * hop - lead_pad)
     end = min(arr.size, int(idx[-1] + 1) * hop + tail_pad)
     out = arr[start:end].copy()
+    end_win = min(out.size, max(1, int(round(sr * 0.020))))
+    tail_rms = float(np.sqrt(np.mean(out[-end_win:] ** 2))) if end_win > 0 else 0.0
+    is_hot_tail = tail_rms > thresh and hard_tail_extra_ms > 0.0
     fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
     if fade_n > 1:
-        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        t = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        ramp = 0.5 * (1.0 - np.cos(np.pi * t))
         out[:fade_n] *= ramp
         out[-fade_n:] *= ramp[::-1]
+    # Append trailing zero buffer AFTER cosine fade-out so the seam stays strictly continuous at 0
+    if is_hot_tail:
+        extra_n = int(round(sr * float(hard_tail_extra_ms) / 1000.0))
+        if extra_n > 0:
+            out = np.concatenate([out, np.zeros(extra_n, dtype=np.float32)])
     return out
 
 
@@ -433,10 +445,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repetition-penalty", type=float, default=1.05)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--trim-thresh-db", type=float, default=-50.0)
+    parser.add_argument("--trim-thresh-db", type=float, default=-54.0)
     parser.add_argument("--lead-pad-ms", type=float, default=70.0)
-    parser.add_argument("--tail-pad-ms", type=float, default=110.0)
-    parser.add_argument("--fade-ms", type=float, default=22.0)
+    parser.add_argument("--tail-pad-ms", type=float, default=180.0)
+    parser.add_argument("--fade-ms", type=float, default=36.0)
     parser.add_argument("--studio-eq", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--studio-af", default=DEFAULT_FEMALE_STUDIO_AF)
     parser.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-1.7B-Base")

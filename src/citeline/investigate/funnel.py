@@ -475,7 +475,13 @@ def build_event_shortlist(
     if not cleaned:
         return []
 
-    anchor_ts = max(it.published_at for it in cleaned)
+    if ref_date is not None:
+        anchor_ts = ref_date
+    else:
+        max_allowed = datetime.now(timezone.utc) + timedelta(days=1)
+        valid_dates = [it.published_at for it in cleaned if it.published_at <= max_allowed]
+        anchor_ts = max(valid_dates) if valid_dates else max(it.published_at for it in cleaned)
+        cleaned = [it for it in cleaned if it.published_at <= max_allowed] or cleaned
     if eff_max_age_days > 0:
         cutoff = anchor_ts - timedelta(days=eff_max_age_days)
         cleaned = [it for it in cleaned if it.published_at >= cutoff]
