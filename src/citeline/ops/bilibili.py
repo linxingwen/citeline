@@ -588,6 +588,7 @@ def bilibili_publish_video(
     title: str,
     description: str = "",
     cover_path: Optional[Path] = None,
+    cover_4x3_path: Optional[Path] = None,
     tags: Optional[list[str]] = None,
     category: str = "知识",
     mode: str = "draft",
@@ -618,16 +619,23 @@ def bilibili_publish_video(
             "warnings": pre.warnings,
         }
 
+    warnings = list(pre.warnings)
+    if cover_4x3_path is not None and not cover_4x3_path.is_file():
+        warn_msg = f"4:3 封面文件不存在，将回落到默认封面同步上传：{cover_4x3_path}"
+        logger.warning(warn_msg)
+        warnings.append(warn_msg)
+
     payload_preview = {
         "episode_id": episode_id,
         "mode": mode,
         "category": category,
         "video_path": str(video_path),
         "cover_path": str(cover_path) if cover_path else None,
+        "cover_4x3_path": str(cover_4x3_path) if cover_4x3_path else None,
         "title": title,
         "description_chars": len(description),
         "tags": (tags or [])[:10],
-        "warnings": pre.warnings,
+        "warnings": warnings,
     }
     if dry_run:
         return {"platform": "bilibili", "ok": True, "status": "dry_run", **payload_preview}
@@ -658,8 +666,10 @@ def bilibili_publish_video(
             file_input.set_input_files(str(video_path.resolve()))
             page.wait_for_timeout(4500)
 
-            # 2. Upload custom cover if provided
+            # 2. Upload custom cover if provided (with optional separate 4:3 cover upload)
             cover_uploaded = False
+            cover_4x3_uploaded = False
+            cover_4x3_warning = ""
             cover_error = ""
             if cover_path is not None and cover_path.is_file():
                 try:
@@ -668,14 +678,44 @@ def bilibili_publish_video(
                     cover_trigger = page.locator(".cover-empty-pill, .cover-empty, .cover-main").first
                     cover_trigger.click(force=True, timeout=6000)
                     page.wait_for_timeout(1800)
-                    # Enable dual-ratio sync if checkbox is present so both 4:3 & 16:9 update together
-                    sync_lbl = page.locator("text=双比例同步改动").first
-                    if sync_lbl.count() > 0 and sync_lbl.is_visible():
-                        sync_lbl.click(force=True)
-                        page.wait_for_timeout(300)
+                    has_valid_4x3 = cover_4x3_path is not None and cover_4x3_path.is_file()
                     img_input = page.locator("input[type='file'][accept*='image']").first
-                    img_input.set_input_files(str(cover_path.resolve()))
-                    page.wait_for_timeout(3000)
+                    if has_valid_4x3:
+                        # Prefer separate 4:3 upload entry when available instead of syncing 16:9 onto 4:3
+                        ratio_4x3_tab = page.locator(
+                            "text=/4\\s*[:：]\\s*3|个人空间封面|列表封面/"
+                        ).first
+                        if ratio_4x3_tab.count() > 0 and ratio_4x3_tab.is_visible():
+                            img_input.set_input_files(str(cover_path.resolve()))
+                            page.wait_for_timeout(2500)
+                            ratio_4x3_tab.click(force=True)
+                            page.wait_for_timeout(600)
+                            img_input_4x3 = page.locator("input[type='file'][accept*='image']").last
+                            img_input_4x3.set_input_files(str(cover_4x3_path.resolve()))
+                            page.wait_for_timeout(2500)
+                            cover_4x3_uploaded = True
+                        else:
+                            cover_4x3_warning = (
+                                "封面弹窗未检测到 4:3 分比例独立上传入口，已优雅回落到双比例同步上传 16:9 封面。"
+                            )
+                            logger.warning(cover_4x3_warning)
+                            warnings.append(cover_4x3_warning)
+                            sync_lbl = page.locator("text=双比例同步改动").first
+                            if sync_lbl.count() > 0 and sync_lbl.is_visible():
+                                sync_lbl.click(force=True)
+                                page.wait_for_timeout(300)
+                            img_input.set_input_files(str(cover_path.resolve()))
+                            page.wait_for_timeout(3000)
+                    else:
+                        if cover_4x3_path is not None:
+                            cover_4x3_warning = f"4:3 封面文件无效，已回落到双比例同步上传：{cover_4x3_path}"
+                        # Enable dual-ratio sync if checkbox is present so both 4:3 & 16:9 update together
+                        sync_lbl = page.locator("text=双比例同步改动").first
+                        if sync_lbl.count() > 0 and sync_lbl.is_visible():
+                            sync_lbl.click(force=True)
+                            page.wait_for_timeout(300)
+                        img_input.set_input_files(str(cover_path.resolve()))
+                        page.wait_for_timeout(3000)
                     done_btn = page.locator("div.bcc-dialog__footer button:has-text('完成'), button:has-text('完成'), div:has-text('完成')").last
                     done_btn.click(force=True, timeout=6000)
                     page.wait_for_timeout(2500)
@@ -788,7 +828,7 @@ def bilibili_publish_video(
                 status=status_val,
                 mode=mode,
                 title=title,
-                note=f"bvid={bvid} cat={selected_category} cover={cover_uploaded} shot={audit_shot}",
+                note=f"bvid={bvid} cat={selected_category} cover={cover_uploaded} cover_4x3={cover_4x3_uploaded} shot={audit_shot}",
             )
             browser.close()
             return {
@@ -798,6 +838,8 @@ def bilibili_publish_video(
                 "bvid": bvid,
                 "upload_finished": upload_finished,
                 "cover_uploaded": cover_uploaded,
+                "cover_4x3_uploaded": cover_4x3_uploaded,
+                "cover_4x3_warning": cover_4x3_warning,
                 "cover_error": cover_error,
                 "selected_category": selected_category,
                 "applied_tags": applied_tags,

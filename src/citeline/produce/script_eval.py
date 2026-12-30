@@ -670,6 +670,12 @@ def _eval_brief_duration(
                 f"全片 {n} 条属加厚版（{thick_lo}–{thick_hi} 条），但平均正文仅 {avg_body:.0f} 字"
                 f"（应 >= {BRIEF_THICK_MIN_AVG_BODY_CHARS} 字），请补纵横对照与微观算账，或增至 {reg_lo} 条以上"
             )
+        if n >= reg_lo and total_chars < bounds["soft_min"] and avg_body < 280:
+            notices.append(
+                f"全片共 {n} 条，单条平均正文仅 {avg_body:.0f} 字（< 280 字），"
+                f"导致总字数 {total_chars} 字跌破 {lo_min:g} 分钟甜点下沿（{bounds['soft_min']} 字），"
+                "建议适度补足纵横对照或微观算账"
+            )
         if reg_lo <= n <= thick_hi and avg_body >= BRIEF_THICK_MIN_AVG_BODY_CHARS * 1.6:
             notices.append(f"平均每条正文达 {avg_body:.0f} 字，请确认为真增量而非注水")
     return warnings, notices, est_min, total_chars
