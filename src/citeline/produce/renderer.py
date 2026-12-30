@@ -1840,6 +1840,199 @@ def _expand_long_subtitle_manifest(manifest: dict[str, Any], *, max_plain_chars:
     return out
 
 
+def compute_chapter_render_segments(
+    frame_keys: list[tuple[int, bool]],
+    sentences: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Partition ``frame_keys`` into contiguous segments grouped by ``chapter_id``."""
+    if not frame_keys:
+        return []
+
+    def _chapter_for_state(state_key: tuple[int, bool]) -> str:
+        idx = state_key[0]
+        if 0 <= idx < len(sentences):
+            ch = str(sentences[idx].get("chapter_id") or "").strip()
+            if ch:
+                return ch
+        return "__default__"
+
+    segments: list[dict[str, Any]] = []
+    cur_ch = _chapter_for_state(frame_keys[0])
+    cur_start = 0
+    for fi in range(1, len(frame_keys)):
+        ch = _chapter_for_state(frame_keys[fi])
+        if ch != cur_ch:
+            segments.append(
+                {
+                    "index": len(segments),
+                    "chapter_id": cur_ch,
+                    "start_frame": cur_start,
+                    "end_frame": fi,
+                    "frame_count": fi - cur_start,
+                }
+            )
+            cur_ch = ch
+            cur_start = fi
+    segments.append(
+        {
+            "index": len(segments),
+            "chapter_id": cur_ch,
+            "start_frame": cur_start,
+            "end_frame": len(frame_keys),
+            "frame_count": len(frame_keys) - cur_start,
+        }
+    )
+    return segments
+
+
+def _hash_local_asset_ref(ref_val: str, *, base_dir: Optional[Path] = None) -> str:
+    """Return a short deterministic fingerprint for an image or motion-clip reference."""
+    import hashlib
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+
+    raw = str(ref_val or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("data:"):
+        return "data:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    cand: Optional[Path] = None
+    if raw.startswith("file://"):
+        parsed = urlparse(raw)
+        raw_path = url2pathname(parsed.path)
+        if parsed.netloc and parsed.netloc not in ("", "localhost"):
+            raw_path = f"//{parsed.netloc}{raw_path}"
+        cand = Path(raw_path)
+    else:
+        p = Path(raw)
+        cand = p if p.is_absolute() else ((base_dir / p) if base_dir is not None else p)
+    if cand is not None and cand.is_file():
+        h = hashlib.sha256()
+        with cand.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return f"file:{h.hexdigest()[:24]}"
+    return f"ref:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:24]}"
+
+
+def compute_chapter_segment_hash(
+    manifest: dict[str, Any],
+    frame_keys: list[tuple[int, bool]],
+    segment: dict[str, Any],
+    *,
+    fps: int = 30,
+    width: int = 1920,
+    height: int = 1080,
+    base_dir: Optional[Path] = None,
+) -> str:
+    """Compute a deterministic SHA-256 cache key for one chapter render segment."""
+    import hashlib
+
+    sentences = manifest.get("sentences") or []
+    images_map = manifest.get("images") or {}
+    motion_map = manifest.get("motion_clips") or {}
+    sf = int(segment["start_frame"])
+    ef = int(segment["end_frame"])
+
+    # Include boundary frame before sf so crossfade/page-turn transitions invalidate cleanly
+    lo = max(0, sf - 1)
+    used_sent_idxs: set[int] = set()
+    for fi in range(lo, min(len(frame_keys), ef)):
+        s_idx = frame_keys[fi][0]
+        if 0 <= s_idx < len(sentences):
+            used_sent_idxs.add(s_idx)
+
+    used_sentences = [sentences[i] for i in sorted(used_sent_idxs)]
+    used_assets: set[str] = set()
+    for s in used_sentences:
+        ak = str(s.get("asset_key") or "").strip()
+        if ak:
+            used_assets.add(ak)
+    if "__host_avatar__" in images_map:
+        used_assets.add("__host_avatar__")
+
+    asset_hashes: dict[str, str] = {}
+    for ak in sorted(used_assets):
+        if ak in images_map:
+            asset_hashes[f"img:{ak}"] = _hash_local_asset_ref(str(images_map[ak]), base_dir=base_dir)
+        if isinstance(motion_map, dict) and ak in motion_map:
+            asset_hashes[f"mot:{ak}"] = _hash_local_asset_ref(str(motion_map[ak]), base_dir=base_dir)
+
+    payload = {
+        "schema": "citeline_segment_cache_v1",
+        "chapter_id": str(segment["chapter_id"]),
+        "start_frame": sf,
+        "end_frame": ef,
+        "total_frames": len(frame_keys),
+        "fps": int(fps),
+        "width": int(width),
+        "height": int(height),
+        "duration": float(manifest.get("duration") or 0.0),
+        "visual_theme": str(manifest.get("visual_theme") or "reference_paper"),
+        "palette": manifest.get("palette") or {},
+        "show_chapter_bar": bool(manifest.get("show_chapter_bar", True)),
+        "show_name": str(manifest.get("show_name") or ""),
+        "header_subtitle": str(manifest.get("header_subtitle") or ""),
+        "badge_title": str(manifest.get("badge_title") or ""),
+        "badge_subtitle": str(manifest.get("badge_subtitle") or ""),
+        "chapters": manifest.get("chapters") or [],
+        "frame_keys": [[int(a), bool(b)] for a, b in frame_keys[sf:ef]],
+        "sentences": used_sentences,
+        "assets": asset_hashes,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _concat_segments_with_audio(
+    segment_paths: list[Path],
+    audio_path: Path,
+    out_mp4: Path,
+) -> Path:
+    """Losslessly concatenate encoded video-only segment MP4s and mux ``audio_path``."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    concat_list_path = out_mp4.with_suffix(".concat.txt")
+    lines: list[str] = []
+    for sp in segment_paths:
+        # FFmpeg concat demuxer prefers forward slashes and escaped single quotes
+        posix_str = str(sp.resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines.append(f"file '{posix_str}'")
+    concat_list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    log_path = out_mp4.with_suffix(".concat.ffmpeg.log")
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(concat_list_path),
+        "-i",
+        str(audio_path),
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        "-shortest",
+        str(out_mp4),
+    ]
+    with log_path.open("wb") as log_fh:
+        proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log_fh)
+    if proc.returncode != 0:
+        err_tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+        raise RuntimeError(f"FFmpeg concat failed (code={proc.returncode}): {err_tail}")
+    return out_mp4
+
+
 def render_video(
     manifest: dict[str, Any],
     out_mp4: Path,
@@ -1850,8 +2043,15 @@ def render_video(
     height: int = 1080,
     preview_dir: Optional[Path] = None,
     player_html_path: Optional[Path] = None,
+    segment_cache_dir: Optional[Path] = None,
+    use_segment_cache: bool = False,
 ) -> Path:
-    """Render deterministic Canvas base states via Playwright, stamp progress bar in NumPy, pipe to FFmpeg."""
+    """Render deterministic Canvas base states via Playwright, stamp progress bar in NumPy, pipe to FFmpeg.
+
+    When ``use_segment_cache=True`` or ``segment_cache_dir`` is provided, renders per-``chapter_id``
+    video-only segments keyed by SHA-256 content hash and losslessly concatenates them via
+    ``ffmpeg -f concat -c:v copy`` so single-card or single-sentence edits skip unchanged chapters.
+    """
     import numpy as np
     from PIL import Image
     from playwright.sync_api import sync_playwright
@@ -1878,51 +2078,6 @@ def render_video(
             max(0, int(total_frames * 0.85)): "preview_03_end.png",
         }
 
-    # Phase 1: Render ONLY the ~60-110 unique static base frames in Playwright (~3s total)
-    base_cache: dict[tuple[int, bool], np.ndarray] = {}
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(channel="msedge", headless=True)
-        page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
-        page.set_content(html_text, wait_until="load")
-        page.wait_for_function("() => window.__IMAGES_READY__ === true", timeout=15000)
-
-        for active_idx, show_sub in unique_keys:
-            page.evaluate("([idx, sub]) => window.renderBase(idx, sub)", [active_idx, show_sub])
-            png_bytes = page.screenshot(type="png")
-            arr = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"), dtype=np.uint8).copy()
-            base_cache[(active_idx, show_sub)] = arr
-        browser.close()
-
-    # Phase 2: Stamp the 4px orange progress bar in NumPy and pipe raw RGB24 directly to FFmpeg
-    encoder_args = _detect_video_encoder()
-    ffmpeg_cmd = [
-        "ffmpeg",
-        "-y",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        str(fps),
-        "-i",
-        "-",
-        "-i",
-        str(audio_path),
-        *encoder_args,
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-movflags",
-        "+faststart",
-        "-shortest",
-        str(out_mp4),
-    ]
-
     def _hex_to_rgb(hex_str: str, fallback: tuple[int, int, int] = (230, 138, 62)) -> np.ndarray:
         s = (hex_str or "").strip().lstrip("#")
         if len(s) == 6:
@@ -1942,7 +2097,7 @@ def render_video(
     page_turn_frames = max(4, int(round(fps * 0.40)))
     crossfade_frames = max(3, int(round(fps * 0.17)))
 
-    # Precompute transition windows: (start_frame, duration_frames, kind, from_key, to_key)
+    # Precompute transition windows: (kind, from_key, to_key, progress)
     transitions: dict[int, tuple[str, tuple[int, bool], tuple[int, bool], float]] = {}
     for fi in range(1, total_frames):
         prev_key = frame_keys[fi - 1]
@@ -1979,50 +2134,6 @@ def render_video(
         width=width,
         height=height,
     )
-    active_motion_key: Optional[str] = None
-    active_motion_decoder: Optional[_CardMotionClipDecoder] = None
-    last_motion_key: Optional[str] = None
-    last_motion_frame: Any = None
-
-    def _motion_frame_for_state(st_key: tuple[int, bool]) -> Any:
-        nonlocal active_motion_key, active_motion_decoder, last_motion_key, last_motion_frame
-        s_idx = st_key[0]
-        if not motion_clips or s_idx < 0 or s_idx >= len(sentences):
-            if active_motion_decoder is not None:
-                active_motion_decoder.close()
-                active_motion_decoder = None
-                active_motion_key = None
-            return None
-        s_obj = sentences[s_idx]
-        if str(s_obj.get("shot_type") or "") == "host_center":
-            if active_motion_decoder is not None:
-                active_motion_decoder.close()
-                active_motion_decoder = None
-                active_motion_key = None
-            return None
-        ak = str(s_obj.get("asset_key") or "")
-        clip_p = motion_clips.get(ak)
-        if clip_p is None:
-            if active_motion_decoder is not None:
-                active_motion_decoder.close()
-                active_motion_decoder = None
-                active_motion_key = None
-            return None
-        if active_motion_key != ak or active_motion_decoder is None:
-            if active_motion_decoder is not None:
-                active_motion_decoder.close()
-            active_motion_key = ak
-            active_motion_decoder = _CardMotionClipDecoder(
-                clip_p,
-                width=card_w,
-                height=card_h,
-                fps=fps,
-            )
-        frame_out = active_motion_decoder.read_frame()
-        if frame_out is not None:
-            last_motion_key = ak
-            last_motion_frame = frame_out
-        return frame_out
 
     def _state_asset_key(st_key: tuple[int, bool]) -> str:
         s_idx = st_key[0]
@@ -2038,65 +2149,232 @@ def render_video(
         out_arr[card_y : card_y + card_h, card_x : card_x + card_w] = clip_frame
         return out_arr
 
-    ffmpeg_log_path = out_mp4.with_suffix(".ffmpeg.log")
-    with ffmpeg_log_path.open("wb") as log_fh:
-        proc = subprocess.Popen(
-            ffmpeg_cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=log_fh,
-        )
-        assert proc.stdin is not None
-        try:
-            for frame_idx, state_key in enumerate(frame_keys):
-                tr = transitions.get(frame_idx)
-                if tr is not None:
-                    kind, from_k, to_k, prog = tr
-                    from_base = base_cache[from_k]
-                    if last_motion_frame is not None and _state_asset_key(from_k) == last_motion_key:
-                        from_base = _composite_card_motion(from_base, last_motion_frame)
-                    to_base = base_cache[to_k]
-                    mc_frame = _motion_frame_for_state(to_k)
-                    if mc_frame is not None:
-                        to_base = _composite_card_motion(to_base, mc_frame)
-                    if kind == "page_turn":
-                        arr = _blend_page_turn(from_base, to_base, prog, bar_y=bar_y if show_chapter_bar else height)
-                    else:
-                        sub_safe_y = min(bar_y if show_chapter_bar else height, int(round(height * (872.0 / 1080.0))))
-                        arr = _blend_crossfade(
-                            from_base,
-                            to_base,
-                            prog,
-                            bar_y=bar_y if show_chapter_bar else height,
-                            blend_y=sub_safe_y,
-                        )
-                    is_ephemeral = True
-                else:
-                    mc_frame = _motion_frame_for_state(state_key)
-                    if mc_frame is not None:
-                        arr = _composite_card_motion(base_cache[state_key], mc_frame)
+    def _capture_unique_states(keys_needed: list[tuple[int, bool]]) -> dict[tuple[int, bool], Any]:
+        cache: dict[tuple[int, bool], Any] = {}
+        if not keys_needed:
+            return cache
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="msedge", headless=True)
+            page = browser.new_page(viewport={"width": width, "height": height}, device_scale_factor=1)
+            page.set_content(html_text, wait_until="load")
+            page.wait_for_function("() => window.__IMAGES_READY__ === true", timeout=15000)
+
+            for active_idx, show_sub in keys_needed:
+                page.evaluate("([idx, sub]) => window.renderBase(idx, sub)", [active_idx, show_sub])
+                png_bytes = page.screenshot(type="png")
+                arr = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"), dtype=np.uint8).copy()
+                cache[(active_idx, show_sub)] = arr
+            browser.close()
+        return cache
+
+    def _encode_frame_range(
+        start_f: int,
+        end_f: int,
+        target_mp4: Path,
+        base_cache: dict[tuple[int, bool], Any],
+        *,
+        include_audio: bool,
+        log_path: Path,
+    ) -> None:
+        encoder_args = _detect_video_encoder()
+        ffmpeg_cmd: list[str] = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(fps),
+            "-i",
+            "-",
+        ]
+        if include_audio:
+            ffmpeg_cmd.extend(["-i", str(audio_path)])
+        ffmpeg_cmd.extend(encoder_args)
+        ffmpeg_cmd.extend(["-pix_fmt", "yuv420p"])
+        if include_audio:
+            ffmpeg_cmd.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest"])
+        else:
+            ffmpeg_cmd.extend(["-an", "-movflags", "+faststart"])
+        ffmpeg_cmd.append(str(target_mp4))
+
+        active_motion_key: Optional[str] = None
+        active_motion_decoder: Optional[_CardMotionClipDecoder] = None
+        last_motion_key: Optional[str] = None
+        last_motion_frame: Any = None
+
+        def _motion_frame_for_state(st_key: tuple[int, bool]) -> Any:
+            nonlocal active_motion_key, active_motion_decoder, last_motion_key, last_motion_frame
+            s_idx = st_key[0]
+            if not motion_clips or s_idx < 0 or s_idx >= len(sentences):
+                if active_motion_decoder is not None:
+                    active_motion_decoder.close()
+                    active_motion_decoder = None
+                    active_motion_key = None
+                return None
+            s_obj = sentences[s_idx]
+            if str(s_obj.get("shot_type") or "") == "host_center":
+                if active_motion_decoder is not None:
+                    active_motion_decoder.close()
+                    active_motion_decoder = None
+                    active_motion_key = None
+                return None
+            ak = str(s_obj.get("asset_key") or "")
+            clip_p = motion_clips.get(ak)
+            if clip_p is None:
+                if active_motion_decoder is not None:
+                    active_motion_decoder.close()
+                    active_motion_decoder = None
+                    active_motion_key = None
+                return None
+            if active_motion_key != ak or active_motion_decoder is None:
+                if active_motion_decoder is not None:
+                    active_motion_decoder.close()
+                active_motion_key = ak
+                active_motion_decoder = _CardMotionClipDecoder(
+                    clip_p,
+                    width=card_w,
+                    height=card_h,
+                    fps=fps,
+                )
+            frame_out = active_motion_decoder.read_frame()
+            if frame_out is not None:
+                last_motion_key = ak
+                last_motion_frame = frame_out
+            return frame_out
+
+        with log_path.open("wb") as log_fh:
+            proc = subprocess.Popen(
+                ffmpeg_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+            )
+            assert proc.stdin is not None
+            try:
+                for frame_idx in range(start_f, end_f):
+                    state_key = frame_keys[frame_idx]
+                    tr = transitions.get(frame_idx)
+                    if tr is not None:
+                        kind, from_k, to_k, prog = tr
+                        from_base = base_cache[from_k]
+                        if last_motion_frame is not None and _state_asset_key(from_k) == last_motion_key:
+                            from_base = _composite_card_motion(from_base, last_motion_frame)
+                        to_base = base_cache[to_k]
+                        mc_frame = _motion_frame_for_state(to_k)
+                        if mc_frame is not None:
+                            to_base = _composite_card_motion(to_base, mc_frame)
+                        if kind == "page_turn":
+                            arr = _blend_page_turn(from_base, to_base, prog, bar_y=bar_y if show_chapter_bar else height)
+                        else:
+                            sub_safe_y = min(bar_y if show_chapter_bar else height, int(round(height * (872.0 / 1080.0))))
+                            arr = _blend_crossfade(
+                                from_base,
+                                to_base,
+                                prog,
+                                bar_y=bar_y if show_chapter_bar else height,
+                                blend_y=sub_safe_y,
+                            )
                         is_ephemeral = True
                     else:
-                        arr = base_cache[state_key]
-                        is_ephemeral = False
-                ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
-                prog_px = int(round(width * ratio)) if show_chapter_bar else 0
-                if prog_px > 0:
-                    arr[bar_y : bar_y + 4, :prog_px] = orange_rgb
-                if frame_idx in preview_targets:
-                    Image.fromarray(arr).save(preview_dir / preview_targets[frame_idx])
-                proc.stdin.write(arr.tobytes())
-                if prog_px > 0 and not is_ephemeral:
-                    arr[bar_y : bar_y + 4, :prog_px] = track_rgb
-            proc.stdin.close()
-            ret = proc.wait()
-            if ret != 0:
-                err_tail = ffmpeg_log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
-                raise RuntimeError(f"FFmpeg encode failed (code={ret}): {err_tail}")
-        finally:
-            if active_motion_decoder is not None:
-                active_motion_decoder.close()
-            if proc.poll() is None:
-                proc.kill()
+                        mc_frame = _motion_frame_for_state(state_key)
+                        if mc_frame is not None:
+                            arr = _composite_card_motion(base_cache[state_key], mc_frame)
+                            is_ephemeral = True
+                        else:
+                            arr = base_cache[state_key]
+                            is_ephemeral = False
+                    ratio = min(1.0, max(0.0, (frame_idx / fps) / duration))
+                    prog_px = int(round(width * ratio)) if show_chapter_bar else 0
+                    if prog_px > 0:
+                        arr[bar_y : bar_y + 4, :prog_px] = orange_rgb
+                    if frame_idx in preview_targets and preview_dir is not None:
+                        Image.fromarray(arr).save(preview_dir / preview_targets[frame_idx])
+                    proc.stdin.write(arr.tobytes())
+                    if prog_px > 0 and not is_ephemeral:
+                        arr[bar_y : bar_y + 4, :prog_px] = track_rgb
+                proc.stdin.close()
+                ret = proc.wait()
+                if ret != 0:
+                    err_tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise RuntimeError(f"FFmpeg encode failed (code={ret}): {err_tail}")
+            finally:
+                if active_motion_decoder is not None:
+                    active_motion_decoder.close()
+                if proc.poll() is None:
+                    proc.kill()
 
+    # Segmented chapter-level hash cache + lossless ffmpeg concat mode
+    if use_segment_cache or segment_cache_dir is not None:
+        cache_dir = Path(segment_cache_dir) if segment_cache_dir is not None else (out_mp4.parent / ".segment_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        segments = compute_chapter_render_segments(frame_keys, sentences)
+        seg_paths: list[Path] = []
+        miss_segments: list[tuple[dict[str, Any], str, Path]] = []
+        needed_keys_set: set[tuple[int, bool]] = set()
+        hits = 0
+
+        for seg in segments:
+            seg_hash = compute_chapter_segment_hash(
+                manifest,
+                frame_keys,
+                seg,
+                fps=fps,
+                width=width,
+                height=height,
+                base_dir=asset_base_dir,
+            )
+            safe_ch = re.sub(r"[^A-Za-z0-9_-]+", "_", str(seg["chapter_id"]))[:32] or "ch"
+            seg_mp4 = cache_dir / f"seg_{seg['index']:02d}_{safe_ch}_{seg_hash[:16]}.mp4"
+            seg_paths.append(seg_mp4)
+            if seg_mp4.is_file() and seg_mp4.stat().st_size > 0:
+                hits += 1
+            else:
+                miss_segments.append((seg, seg_hash, seg_mp4))
+                for fi in range(seg["start_frame"], seg["end_frame"]):
+                    needed_keys_set.add(frame_keys[fi])
+                    tr = transitions.get(fi)
+                    if tr is not None:
+                        needed_keys_set.add(tr[1])
+                        needed_keys_set.add(tr[2])
+
+        if miss_segments:
+            keys_ordered = [k for k in unique_keys if k in needed_keys_set]
+            base_cache = _capture_unique_states(keys_ordered)
+            for seg, _, seg_mp4 in miss_segments:
+                _encode_frame_range(
+                    int(seg["start_frame"]),
+                    int(seg["end_frame"]),
+                    seg_mp4,
+                    base_cache,
+                    include_audio=False,
+                    log_path=seg_mp4.with_suffix(".ffmpeg.log"),
+                )
+
+        _concat_segments_with_audio(seg_paths, audio_path, out_mp4)
+        stats = {
+            "segments_total": len(segments),
+            "cache_hits": hits,
+            "cache_misses": len(miss_segments),
+            "segment_files": [str(p.name) for p in seg_paths],
+        }
+        (cache_dir / "last_render_stats.json").write_text(
+            json.dumps(stats, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return out_mp4
+
+    # Default single-pass mode (100% backward compatible)
+    base_cache = _capture_unique_states(unique_keys)
+    _encode_frame_range(
+        0,
+        total_frames,
+        out_mp4,
+        base_cache,
+        include_audio=True,
+        log_path=out_mp4.with_suffix(".ffmpeg.log"),
+    )
     return out_mp4

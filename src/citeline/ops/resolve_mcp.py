@@ -241,11 +241,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "resolve_import_citeline_episode",
-        "description": "One-shot helper: ensure a Citeline commentary episode has exported FCPXML 1.9 (default) or OTIO, open/create the Resolve project, import into 6-Bin structure, and save the project.",
+        "description": "One-shot helper: auto-detect commentary (《引线观察》) or produce (《引线简报》) episode, export FCPXML 1.9 (default) or OTIO (commentary only), open/create the Resolve project, import into 6-Bin structure, and save the project.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "episode_dir": {"type": "string", "description": "Path to the episode directory (e.g. data/commentary/ep03_spring_autumn_break)."},
+                "episode_dir": {"type": "string", "description": "Path to the episode directory (e.g. data/commentary/ep03_spring_autumn_break or data/studio_episodes/yinxian9)."},
+                "pipeline": {"type": "string", "enum": ["auto", "commentary", "produce"], "default": "auto", "description": "Episode pipeline type (auto-detected from storyboard.json vs manifest.json)."},
                 "project_name": {"type": "string", "description": "Optional Resolve project name (defaults to episode folder name)."},
                 "timeline_name": {"type": "string", "description": "Optional versioned timeline name (defaults to <ep>_main_16x9_v01)."},
                 "format": {"type": "string", "enum": ["fcpxml", "otio"], "default": "fcpxml", "description": "Interchange format (default: fcpxml with pixel-identical subtitles)."},
@@ -395,33 +396,67 @@ def handle_tool_call(
         fmt = str(args.get("format") or "fcpxml").strip().lower()
         if fmt not in ("fcpxml", "otio"):
             return {"ok": False, "error": f"Unsupported format: {fmt} (expected fcpxml or otio)"}
-        otio_dir = ep_dir / "otio"
+
+        pipeline_req = str(args.get("pipeline") or "auto").strip().lower()
+        if pipeline_req not in ("auto", "commentary", "produce"):
+            return {"ok": False, "error": f"Unsupported pipeline: {pipeline_req} (expected auto, commentary, or produce)"}
+
+        if pipeline_req == "auto":
+            if (ep_dir / "storyboard.json").is_file():
+                pipeline = "commentary"
+            elif (ep_dir / "manifest.json").is_file() or (ep_dir / "video" / "manifest.json").is_file():
+                pipeline = "produce"
+            else:
+                pipeline = "commentary"
+        else:
+            pipeline = pipeline_req
+
         force_export = bool(args.get("force_export", False))
-        tl_name = str(args.get("timeline_name") or f"{ep_dir.name}_main_16x9_v01").strip()
+        ep_stem = ep_dir.parent.name if (pipeline == "produce" and ep_dir.name == "video" and ep_dir.parent.name) else ep_dir.name
+        tl_name = str(args.get("timeline_name") or f"{ep_stem}_main_16x9_v01").strip()
 
         export_info: dict[str, Any] | None = None
-        if fmt == "fcpxml":
-            timeline_file = otio_dir / f"{ep_dir.name}.fcpxml"
-            srt_path = otio_dir / f"{ep_dir.name}.srt"
-            if force_export or not timeline_file.exists():
-                from citeline.commentary.fcpxml_bridge import export_commentary_fcpxml
+        if pipeline == "produce":
+            if fmt != "fcpxml":
+                return {"ok": False, "error": "produce episodes currently support format='fcpxml' only"}
+            from citeline.produce.fcpxml_bridge import export_produce_fcpxml, resolve_produce_video_dir
 
-                export_info = export_commentary_fcpxml(episode_dir=ep_dir, out_dir=otio_dir)
+            try:
+                video_dir = resolve_produce_video_dir(ep_dir)
+            except FileNotFoundError as exc:
+                return {"ok": False, "error": str(exc)}
+            otio_dir = video_dir / "otio"
+            timeline_file = otio_dir / f"{ep_stem}.fcpxml"
+            srt_path = otio_dir / f"{ep_stem}.srt"
+            if force_export or not timeline_file.exists():
+                export_info = export_produce_fcpxml(episode_dir=ep_dir, out_dir=otio_dir)
                 timeline_file = Path(str(export_info["fcpxml_path"])).resolve()
                 srt_path = Path(str(export_info["srt_path"])).resolve()
             import_srt = ""
         else:
-            timeline_file = otio_dir / f"{ep_dir.name}.otio"
-            srt_path = otio_dir / f"{ep_dir.name}.srt"
-            if force_export or not timeline_file.exists():
-                from citeline.commentary.otio_bridge import export_commentary_otio
+            otio_dir = ep_dir / "otio"
+            if fmt == "fcpxml":
+                timeline_file = otio_dir / f"{ep_dir.name}.fcpxml"
+                srt_path = otio_dir / f"{ep_dir.name}.srt"
+                if force_export or not timeline_file.exists():
+                    from citeline.commentary.fcpxml_bridge import export_commentary_fcpxml
 
-                export_info = export_commentary_otio(episode_dir=ep_dir, out_dir=otio_dir)
-                timeline_file = Path(str(export_info["otio_path"])).resolve()
-                srt_path = Path(str(export_info["srt_path"])).resolve()
-            import_srt = str(srt_path) if srt_path.exists() else ""
+                    export_info = export_commentary_fcpxml(episode_dir=ep_dir, out_dir=otio_dir)
+                    timeline_file = Path(str(export_info["fcpxml_path"])).resolve()
+                    srt_path = Path(str(export_info["srt_path"])).resolve()
+                import_srt = ""
+            else:
+                timeline_file = otio_dir / f"{ep_dir.name}.otio"
+                srt_path = otio_dir / f"{ep_dir.name}.srt"
+                if force_export or not timeline_file.exists():
+                    from citeline.commentary.otio_bridge import export_commentary_otio
 
-        proj_name = str(args.get("project_name") or ep_dir.name).strip()
+                    export_info = export_commentary_otio(episode_dir=ep_dir, out_dir=otio_dir)
+                    timeline_file = Path(str(export_info["otio_path"])).resolve()
+                    srt_path = Path(str(export_info["srt_path"])).resolve()
+                import_srt = str(srt_path) if srt_path.exists() else ""
+
+        proj_name = str(args.get("project_name") or ep_stem).strip()
         proj_res = send_bridge_request(
             "open_or_create_project",
             {"project_name": proj_name},
@@ -449,6 +484,7 @@ def handle_tool_call(
         save_res = send_bridge_request("save_project", {}, bridge_dir=bridge_dir, timeout_sec=timeout_sec)
         return {
             "ok": True,
+            "pipeline": pipeline,
             "format": fmt,
             "project": proj_res,
             "import": imp_res,

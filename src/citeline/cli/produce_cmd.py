@@ -19,9 +19,61 @@ def _cli_pkg():
     return _pkg
 
 
+def export_fcpxml_cmd(
+    episode_dir: Path,
+    *,
+    out_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    audio_path: Path | None = None,
+    fps: int = 30,
+    fcpxml_name: str | None = None,
+    srt_name: str | None = None,
+    include_progress_bar: bool = True,
+    include_broadcast_subtitles: bool = True,
+    reuse_cached_media: bool = True,
+) -> dict[str, Any]:
+    """Programmatic/CLI entry to export FCPXML 1.9 + UTF-8 SRT for a 《引线简报》 episode."""
+    from citeline.produce.fcpxml_bridge import export_produce_fcpxml
+
+    return export_produce_fcpxml(
+        episode_dir=episode_dir,
+        out_dir=out_dir,
+        manifest_path=manifest_path,
+        audio_path=audio_path,
+        fps=fps,
+        fcpxml_name=fcpxml_name,
+        srt_name=srt_name,
+        include_progress_bar=include_progress_bar,
+        include_broadcast_subtitles=include_broadcast_subtitles,
+        reuse_cached_media=reuse_cached_media,
+    )
+
+
 def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> int | None:
     data_dir = getattr(args, "data_dir", None) or cfg.data_dir
     store = ArchiveStore(data_dir)
+
+    if args.command == "export-fcpxml" or (
+        args.command == "produce" and getattr(args, "produce_action", None) == "export-fcpxml"
+    ):
+        ep_dir = getattr(args, "episode_dir", None) or getattr(args, "out_dir", None)
+        if ep_dir is None:
+            print(json.dumps({"error": "episode_dir_required", "message": "请指定 --episode-dir 或 --out-dir"}, ensure_ascii=False))
+            return 2
+        res = export_fcpxml_cmd(
+            Path(ep_dir),
+            out_dir=getattr(args, "fcpxml_out_dir", None) or (getattr(args, "out_dir", None) if getattr(args, "episode_dir", None) else None),
+            manifest_path=getattr(args, "manifest", None),
+            audio_path=getattr(args, "audio", None),
+            fps=int(getattr(args, "fps", 30) or 30),
+            fcpxml_name=getattr(args, "fcpxml_name", None),
+            srt_name=getattr(args, "srt_name", None),
+            include_progress_bar=not bool(getattr(args, "no_progress_bar", False)),
+            include_broadcast_subtitles=not bool(getattr(args, "no_broadcast_subtitles", False)),
+            reuse_cached_media=not bool(getattr(args, "no_cache", False)),
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "publish-pack":
         from citeline.produce.publish_pack import generate_publish_pack
