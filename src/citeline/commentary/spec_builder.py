@@ -193,27 +193,49 @@ def sync_motion_props_with_vo(
     from_s: int,
     to_s: int,
     *,
-    fps: int = 30,
+    fps: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Return a copy of ``card_entry['props']`` with ``trigger_keyword`` fields resolved to exact frames."""
+    """Return a copy of ``card_entry['props']`` with ``trigger_keyword`` fields resolved to exact frames.
+
+    Respects explicit ``fps`` > ``card_entry['fps']`` > ``props['fps']`` > ``30`` and scales
+    minimum enter/blur/highlight margins proportionally so 60fps masters never suffer 30fps hardcoding.
+    """
     props_raw = card_entry.get("props")
     if not isinstance(props_raw, dict):
         return {}
     props = json.loads(json.dumps(props_raw, ensure_ascii=False))
+    raw_fps = fps if fps is not None else card_entry.get("fps")
+    if raw_fps is None:
+        raw_fps = props.get("fps")
+    eff_fps = int(raw_fps) if raw_fps is not None else 30
+    if eff_fps <= 0:
+        raise ValueError(f"fps must be a positive integer, got {eff_fps}")
+    fps_scale = eff_fps / 30.0
+    min_dur_frames = max(1, int(round(15 * fps_scale)))
+    hl_min_frame = max(1, int(round(12 * fps_scale)))
+    hl_tail_pad = max(1, int(round(18 * fps_scale)))
+    item_min_frame = max(1, int(round(6 * fps_scale)))
+    item_tail_pad = max(1, int(round(24 * fps_scale)))
+    item_hold_min = max(1, int(round(18 * fps_scale)))
+    item_blur_gap = max(1, int(round(4 * fps_scale)))
+    node_min_step = max(1, int(round(10 * fps_scale)))
+
     bounds = _shot_time_bounds(vo_manifest, from_s, to_s)
     if bounds is None:
         return props
     shot_a, shot_b = bounds
-    dur_frames = max(15, int(round((shot_b - shot_a) * fps)))
+    dur_frames = max(min_dur_frames, int(round((shot_b - shot_a) * eff_fps)))
     props["durationInFrames"] = dur_frames
-    props["fps"] = int(fps)
+    props["fps"] = eff_fps
 
     # DocScrollHighlight trigger
     hl_kw = props.get("highlight_trigger") or card_entry.get("highlight_trigger")
     if isinstance(hl_kw, str) and hl_kw.strip():
         t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, hl_kw)
         if t_kw is not None:
-            props["highlightStartFrame"] = max(12, min(dur_frames - 18, int(round((t_kw - shot_a) * fps))))
+            props["highlightStartFrame"] = max(
+                hl_min_frame, min(dur_frames - hl_tail_pad, int(round((t_kw - shot_a) * eff_fps)))
+            )
 
     # ProgressiveLedger rows
     rows = props.get("rows")
@@ -224,11 +246,13 @@ def sync_motion_props_with_vo(
             if isinstance(kw, str) and kw.strip():
                 t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
                 if t_kw is not None:
-                    r["enterFrame"] = max(6, min(dur_frames - 24, int(round((t_kw - shot_a) * fps))))
+                    r["enterFrame"] = max(
+                        item_min_frame, min(dur_frames - item_tail_pad, int(round((t_kw - shot_a) * eff_fps)))
+                    )
             enters.append(int(r.get("enterFrame", 0)))
         for i in range(len(rows) - 1):
             if rows[i].get("trigger_keyword"):
-                rows[i]["blurFrame"] = max(enters[i] + 18, enters[i + 1] - 4)
+                rows[i]["blurFrame"] = max(enters[i] + item_hold_min, enters[i + 1] - item_blur_gap)
         if rows[-1].get("trigger_keyword"):
             rows[-1]["blurFrame"] = None
 
@@ -241,11 +265,13 @@ def sync_motion_props_with_vo(
             if isinstance(kw, str) and kw.strip():
                 t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
                 if t_kw is not None:
-                    b["enterFrame"] = max(6, min(dur_frames - 24, int(round((t_kw - shot_a) * fps))))
+                    b["enterFrame"] = max(
+                        item_min_frame, min(dur_frames - item_tail_pad, int(round((t_kw - shot_a) * eff_fps)))
+                    )
             b_enters.append(int(b.get("enterFrame", 0)))
         for i in range(len(boxes) - 1):
             if boxes[i].get("trigger_keyword"):
-                boxes[i]["blurFrame"] = max(b_enters[i] + 18, b_enters[i + 1] - 4)
+                boxes[i]["blurFrame"] = max(b_enters[i] + item_hold_min, b_enters[i + 1] - item_blur_gap)
         if boxes[-1].get("trigger_keyword"):
             boxes[-1]["blurFrame"] = None
 
@@ -258,16 +284,18 @@ def sync_motion_props_with_vo(
             if isinstance(kw, str) and kw.strip():
                 t_kw = resolve_keyword_time_sec(vo_manifest, from_s, to_s, kw)
                 if t_kw is not None:
-                    n["enterFrame"] = max(6, min(dur_frames - 24, int(round((t_kw - shot_a) * fps))))
+                    n["enterFrame"] = max(
+                        item_min_frame, min(dur_frames - item_tail_pad, int(round((t_kw - shot_a) * eff_fps)))
+                    )
             n_enters.append(int(n.get("enterFrame", 0)))
         # Ensure strictly ascending enterFrames for Remotion interpolate()
         for i in range(1, len(n_enters)):
             if n_enters[i] <= n_enters[i - 1]:
-                n_enters[i] = n_enters[i - 1] + 10
+                n_enters[i] = n_enters[i - 1] + node_min_step
                 nodes[i]["enterFrame"] = n_enters[i]
         for i in range(len(nodes) - 1):
             if nodes[i].get("trigger_keyword"):
-                nodes[i]["blurFrame"] = max(n_enters[i] + 18, n_enters[i + 1] - 4)
+                nodes[i]["blurFrame"] = max(n_enters[i] + item_hold_min, n_enters[i + 1] - item_blur_gap)
         if nodes[-1].get("trigger_keyword"):
             nodes[-1]["blurFrame"] = None
 
@@ -622,6 +650,10 @@ def build_cards_from_spec(
                 props = entry.get("props")
                 if props is not None and not isinstance(props, dict):
                     raise ValueError(f"Card '{cid}' props must be a mapping/dict, got {type(props).__name__}")
+                eff_card_fps = entry.get("fps") if entry.get("fps") is not None else cards_spec.get("fps")
+                if eff_card_fps is not None:
+                    props = dict(props) if isinstance(props, dict) else {}
+                    props.setdefault("fps", int(eff_card_fps))
                 render_remotion_clip(
                     remotion_comp,
                     target_path,
