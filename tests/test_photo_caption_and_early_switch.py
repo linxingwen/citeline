@@ -23,7 +23,7 @@ def test_build_photo_card_html_renders_escaped_lower_third_headline() -> None:
     assert 'class="photo-caption-bar"' in html_out
     assert 'class="photo-tag"' in html_out
     assert "妙瓦底再剿电诈园区" in html_out
-    assert "中缅泰联合清剿妙瓦底&lt;抓获478人&gt; &amp; &quot;解救&quot;" in html_out
+    assert '中缅泰联合清剿妙瓦底&lt;抓获<span class="nowrap">478人</span>&gt; &amp; &quot;解救&quot;' in html_out
     assert 'class="photo-credit"' not in html_out
 
 
