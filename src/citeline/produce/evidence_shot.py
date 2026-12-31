@@ -123,7 +123,7 @@ _TRAILING_END_MARKER_RE = re.compile(
 _DANGLING_SECTION_TAIL_RE = re.compile(
     r"(?<=[。！？；”’」』])\s*"
     r"(?:[一二三四五六七八九十]+是|[（(][一二三四五六七八九十\d]+[）)]|第[一二三四五六七八九十\d]+[、，,：:\s]?|[一二三四五六七八九十]+[、：:]|\d+[.、])"
-    r"[^。！？]{0,16}(?:……|\.{3,})?\s*$"
+    r"(?:[^。！？，；]{0,18}[。]?|[^。！？]{0,16}(?:……|\.{3,})?)\s*$"
 )
 _STANDALONE_DANGLING_LEADIN_RE = re.compile(
     r"^\s*(?:[一二三四五六七八九十]+是|[（(][一二三四五六七八九十\d]+[）)]|第[一二三四五六七八九十\d]+[、，,：:\s]?|[一二三四五六七八九十]+[、：:]|\d+[.、])"
@@ -419,10 +419,8 @@ def build_chapter_title_card_html(
 ) -> str:
     """Build a crisp minimal editorial-paper chapter transition card (1320x660) when no real news_photo exists."""
     pal = palette or {}
-    paper_bg = str(pal.get("paper_bg") or "#f7f3ec").strip()
-    paper_grid = str(pal.get("paper_grid") or "#e3dacb").strip()
     accent = str(pal.get("accent_color") or "#e68a3e").strip()
-    primary = str(pal.get("chapter_active_bg") or "#7c1d24").strip()
+    primary = str(pal.get("chapter_active_bg") or "#393c70").strip()
 
     safe_total = max(1, int(total_chapters))
     safe_num = max(1, min(safe_total, int(chapter_num)))
@@ -463,12 +461,8 @@ def build_chapter_title_card_html(
     width: 100%;
     height: 100%;
     border-radius: 4px;
-    border: 1px solid {html.escape(paper_grid)};
-    background-color: {html.escape(paper_bg)};
-    background-image:
-      linear-gradient(to right, {html.escape(paper_grid)} 1px, transparent 1px),
-      linear-gradient(to bottom, {html.escape(paper_grid)} 1px, transparent 1px);
-    background-size: 44px 44px;
+    border: 1px solid #e6e2dc;
+    background-color: #fcfbf8;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -516,7 +510,7 @@ def build_chapter_title_card_html(
     font-size: {title_px}px;
     font-weight: 800;
     line-height: 1.28;
-    color: #1f1b16;
+    color: #18181b;
     letter-spacing: 0.5px;
     max-width: 1080px;
     word-break: break-word;
@@ -535,7 +529,7 @@ def build_chapter_title_card_html(
   .ch-seg {{
     flex: 1;
     height: 5px;
-    background: rgba(31, 27, 22, 0.14);
+    background: rgba(24, 24, 27, 0.14);
     border-radius: 2px;
   }}
   .ch-seg.active {{
@@ -757,8 +751,14 @@ def _strip_dangling_section_leadin(text: str) -> str:
     return cleaned if cleaned else s
 
 
+_ROUNDUP_HEADLINE_MARKER_RE = re.compile(r"T早报|早报|晚报|盘前必读")
+_ROUNDUP_HEADLINE_PREFIX_RE = re.compile(
+    r"^\s*[\u4e00-\u9fffA-Za-z0-9]{0,8}(?:T早报|早报|晚报|盘前必读)\s*[｜|：:·•—–-]\s*"
+)
+
+
 def _clean_editorial_headline(raw_title: str, *, clean_source: str = "") -> str:
-    """Strip leading Markdown/Weibo `# ` prefixes and trailing media suffixes duplicating the masthead."""
+    """Strip leading Markdown/Weibo `# ` prefixes, roundup tail items, and trailing media suffixes."""
     s = re.sub(r"\s+", " ", raw_title or "").strip()
     if not s:
         return ""
@@ -766,6 +766,12 @@ def _clean_editorial_headline(raw_title: str, *, clean_source: str = "") -> str:
     s = re.sub(r"^\s*#{1,6}\s+", "", s).strip()
     if s.startswith("#") and "#" not in s[1:]:
         s = s.lstrip("#").strip()
+
+    if _ROUNDUP_HEADLINE_MARKER_RE.search(s) and "；" in s:
+        trimmed = _ROUNDUP_HEADLINE_PREFIX_RE.sub("", s).strip()
+        first_part = trimmed.split("；", 1)[0].strip()
+        if len(first_part) >= 6:
+            s = first_part
 
     src_clean = (clean_source or "").strip()
     for _ in range(3):
@@ -845,6 +851,7 @@ def _strip_scraped_markdown_noise(text: str) -> str:
         ln = _MD_HTTP_LINK_RE.sub(r"\1", ln)
         if _MD_PIPE_NAV_LINE_RE.match(ln) or _MD_BOLD_NAV_LINE_RE.match(ln):
             continue
+        ln = re.sub(r"^\s*#{1,6}\s+", "", ln)
         cleaned_lines.append(ln)
     return "\n".join(cleaned_lines)
 
@@ -907,14 +914,15 @@ def _split_article_paragraphs(raw_text: str, title: str = "") -> list[str]:
     cleaned = _clean_editorial_text(raw_text or "")
     if not cleaned:
         return []
-    norm_title = _RELAXED_STRIP_RE.sub("", title or "")
+    clean_title = re.sub(r"^\s*#{1,6}\s+", "", (title or "").strip())
+    norm_title = _RELAXED_STRIP_RE.sub("", clean_title)
     raw_lines = [ln.strip() for ln in re.split(r"[\r\n]+", cleaned) if ln.strip()]
     paras: list[str] = []
-    for idx, ln in enumerate(raw_lines):
+    for ln in raw_lines:
         if len(ln) < 8:
             continue
         norm_ln = _RELAXED_STRIP_RE.sub("", ln)
-        if idx == 0:
+        if not paras:
             is_known_title = bool(
                 norm_title
                 and (
@@ -2497,7 +2505,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 7
+EDITORIAL_CARD_RENDER_VERSION = 8
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:

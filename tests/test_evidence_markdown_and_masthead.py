@@ -38,7 +38,73 @@ def test_clean_editorial_text_strips_scraped_markdown_noise() -> None:
 
 
 def test_editorial_card_render_version_bumped() -> None:
-    assert EDITORIAL_CARD_RENDER_VERSION >= 6
+    assert EDITORIAL_CARD_RENDER_VERSION >= 8
+
+
+def test_chapter_title_card_uses_warm_white_without_grid() -> None:
+    from citeline.produce.evidence_shot import build_chapter_title_card_html
+
+    doc = build_chapter_title_card_html(
+        label="科技热点",
+        title="开源社区抵制潮",
+        chapter_num=2,
+        total_chapters=4,
+        palette={"paper_bg": "#d8d4e8", "paper_grid": "#b9b3d4"},
+    )
+    assert "#fcfbf8" in doc
+    assert "#e6e2dc" in doc
+    assert "#393c70" in doc
+    assert "#18181b" in doc
+    assert "background-image" not in doc
+    assert "linear-gradient" not in doc
+    assert "#d8d4e8" not in doc
+    assert "#b9b3d4" not in doc
+    assert "科技热点" in doc
+    assert "开源社区抵制潮" in doc
+    assert "02 / 04" in doc
+    assert doc.count('class="ch-seg') == 4
+
+
+def test_markdown_heading_stripped_and_deduped_from_body() -> None:
+    from citeline.produce.evidence_shot import _split_article_paragraphs
+
+    raw = (
+        "# 美国AI公司Anthropic遭全球开发者社区抵制\n"
+        "近期，美国人工智能公司Anthropic遭遇了一场来自全球开发者社区的抵制。\n"
+        "## 开发者回应\n"
+        "多位维护者表示已移除相关集成。"
+    )
+    cleaned = _clean_editorial_text(raw)
+    assert "# 美国AI公司" not in cleaned
+    assert "## 开发者回应" not in cleaned
+
+    paras = _split_article_paragraphs(raw, title="美国AI公司Anthropic遭全球开发者社区抵制")
+    assert paras[0].startswith("近期，美国人工智能公司Anthropic")
+    assert all(not p.startswith("#") for p in paras)
+    assert all(p != "美国AI公司Anthropic遭全球开发者社区抵制" for p in paras)
+
+
+def test_dangling_section_tail_with_period_cleaned() -> None:
+    t1 = _clean_editorial_text("制造业生产经营活动预期指数继续改善。（四）价格指数持续回落。")
+    assert t1 == "制造业生产经营活动预期指数继续改善。"
+
+    t2 = _clean_editorial_text("服务业商务活动指数保持在扩张区间。（二）建筑业景气有所回落。")
+    assert t2 == "服务业商务活动指数保持在扩张区间。"
+
+    t3 = _clean_editorial_text("总体保持平稳。（一）加强组织领导，做好各项工作。")
+    assert t3 == "总体保持平稳。（一）加强组织领导，做好各项工作。"
+
+
+def test_roundup_headline_truncated_by_semicolon() -> None:
+    from citeline.produce.evidence_shot import _clean_editorial_headline
+
+    got = _clean_editorial_headline(
+        "科技早报 | 华为2026年销售收入预计超1万亿元；京沪市场监管部门联合约谈三大外卖平台"
+    )
+    assert got == "华为2026年销售收入预计超1万亿元"
+
+    got_no_semi = _clean_editorial_headline("科技早报 | 华为2026年销售收入预计超1万亿元")
+    assert got_no_semi == "科技早报 | 华为2026年销售收入预计超1万亿元"
 
 
 def test_visual_audit_blocks_raw_markdown_leak() -> None:

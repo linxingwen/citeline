@@ -27,6 +27,16 @@ RATIO_DIMENSIONS: dict[str, tuple[int, int]] = {
 # four edges, preventing source media corner watermarks from leaking onto episode covers.
 COVER_BG_SAFE_INSET_PCT = 12
 
+# Reserve bottom-right safe zone (width%, height%) for Bilibili duration badge (e.g. "07:05")
+COVER_DURATION_SAFE_ZONE_PCT: tuple[float, float] = (0.15, 0.12)
+
+# Host sticker bottom-right placement kept strictly clear of the 15%x12% duration badge zone
+# (including the 4px white drop-shadow outline around the sticker).
+COVER_STICKER_LAYOUT: dict[str, dict[str, int]] = {
+    "16:9": {"right": 110, "bottom": 140, "height": 515},
+    "4:3": {"right": 88, "bottom": 140, "height": 415},
+}
+
 
 def _encode_image_data_uri(path: Optional[Path]) -> str:
     if path is None or not path.is_file():
@@ -125,7 +135,8 @@ def build_cover_html(
         ty1 = 505 if hl2 else 575
         ty2 = 665
         pill_left, pill_top, pill_font = 48, 80, 56
-        sticker_right, sticker_bottom, sticker_h = 30, 14, 595
+        _stk = COVER_STICKER_LAYOUT["16:9"]
+        sticker_right, sticker_bottom, sticker_h = _stk["right"], _stk["bottom"], _stk["height"]
         stroke1, stroke2 = 24, 22
         min_font = 68
         sticker_reserve = (sticker_right + int(sticker_h * 0.80) + 24) if sticker_uri else 160
@@ -137,7 +148,8 @@ def build_cover_html(
         ty1 = 472 if hl2 else 530
         ty2 = 602
         pill_left, pill_top, pill_font = 36, 68, 48
-        sticker_right, sticker_bottom, sticker_h = 18, 12, 470
+        _stk = COVER_STICKER_LAYOUT["4:3"]
+        sticker_right, sticker_bottom, sticker_h = _stk["right"], _stk["bottom"], _stk["height"]
         stroke1, stroke2 = 20, 18
         min_font = 56
         sticker_reserve = (sticker_right + int(sticker_h * 0.78) + 20) if sticker_uri else 120
