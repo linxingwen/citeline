@@ -244,6 +244,33 @@ def test_detect_tail_cutoff_catches_hot_and_weak_cliffs_with_zero_tail() -> None
     assert res_smooth["reason"] == ""
 
 
+def test_detect_tail_cutoff_ignores_multiframe_smooth_decay_with_short_zero_tail() -> None:
+    """Model a73b68b1-style decay: 0.031 -> 0.0115 -> 0.004 -> 0.0007 -> 0.0 + 40ms zero."""
+    sr = 24000
+    seg_n = int(sr * 0.010)  # 10ms frames matching detect_tail_cutoff default
+
+    def _tone(rms_target: float, frames: int = 1) -> np.ndarray:
+        n = seg_n * frames
+        t = np.arange(n, dtype=np.float32) / sr
+        return (rms_target * np.sqrt(2.0) * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+
+    wave_arr = np.concatenate(
+        [
+            _tone(0.12, frames=20),
+            _tone(0.055, frames=1),
+            _tone(0.031, frames=1),
+            _tone(0.0115, frames=1),  # intermediate decay frame must NOT be skipped
+            _tone(0.004, frames=1),
+            _tone(0.0007, frames=1),
+            np.zeros(seg_n * 4, dtype=np.float32),  # 40ms zero tail
+        ]
+    ).astype(np.float32)
+
+    res = detect_tail_cutoff(wave_arr, sr)
+    assert res["flagged"] is False
+    assert res["reason"] == ""
+
+
 def test_assess_tail_health_triggers_retry_on_cliff_behind_50ms_zeros() -> None:
     sr = 24000
     hot_cliff = _make_hot_cliff_with_zero_tail(sr=sr, zero_ms=50.0)

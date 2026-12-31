@@ -203,9 +203,10 @@ def detect_tail_cutoff(
       natural decay buffer and drops sharply to ``<= drop_rms`` within ~30ms;
     - High-energy speech (RMS >= ``max(hot_rms, 0.06)``) crashes to ``<= drop_rms`` within
       ~20ms with no decay (``tail_cliff``);
-    - A weaker final syllable (RMS >= ``weak_rms``, e.g. ``tì`` at ~0.03) drops by
-      ``>= weak_drop_ratio`` (20x) to ``<= weak_drop_rms`` within ~20ms and has less than
-      ``weak_max_decay_ms`` of trailing buffer (``weak_tail_cliff``).
+    - A weaker final syllable (RMS >= ``weak_rms``, e.g. ``tì`` at ~0.03) drops on the
+      immediate next frame (``rms[last_active + 1]``) by ``>= weak_drop_ratio`` (20x) to
+      ``<= weak_drop_rms`` with less than ``weak_max_decay_ms`` of trailing buffer
+      (``weak_tail_cliff``), avoiding false positives on smooth multi-frame decays.
     """
     import numpy as np
 
@@ -264,12 +265,12 @@ def detect_tail_cutoff(
     active_drop_ratio = 0.0
     drop_after_active = False
     if last_active >= 0 and last_active + 1 < n_fr:
-        a_next_slice = rms[last_active + 1 : min(n_fr, last_active + 3)]
-        if a_next_slice.size > 0:
-            active_min_next = float(np.min(a_next_slice))
-            active_drop_ratio = last_active_rms / max(active_min_next, 1e-6)
-            if active_min_next <= weak_drop_rms and active_drop_ratio >= weak_drop_ratio:
-                drop_after_active = True
+        # Check the IMMEDIATE next frame only so smooth multi-frame decays
+        # (e.g. 0.031 -> 0.011 -> 0.004 -> 0.0007 -> 0.0) are not skipped over.
+        active_min_next = float(rms[last_active + 1])
+        active_drop_ratio = last_active_rms / max(active_min_next, 1e-6)
+        if active_min_next <= weak_drop_rms and active_drop_ratio >= weak_drop_ratio:
+            drop_after_active = True
 
     if hot_idx.size == 0 and active_idx.size == 0:
         return {
