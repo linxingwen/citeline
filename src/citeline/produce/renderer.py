@@ -2627,7 +2627,7 @@ def _split_subtitle_text_safely(
             # allow splitting cleanly at a comma/semicolon inside the quote instead of overflowing 1 line.
             in_q_best, in_q_dist = -1, 1e9
             for qi, qch in enumerate(s):
-                if qch not in _SUB_STRONG_PAUSES and qch not in _SUB_MED_PAUSES:
+                if qch not in _SUB_STRONG_PAUSES:
                     continue
                 if qi < 4 or qi > len(s) - 5:
                     continue

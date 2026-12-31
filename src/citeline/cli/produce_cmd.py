@@ -585,6 +585,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                     tts_blend_weight=float(getattr(profile, "tts_blend_weight", 0.0) or 0.0),
                     tts_temperature=float(getattr(profile, "tts_temperature", 0.45) or 0.45),
                     tts_subtalker_temperature=float(getattr(profile, "tts_subtalker_temperature", 0.40) or 0.40),
+                    tts_x_vector_only=bool(getattr(profile, "tts_x_vector_only", False)),
+                    tts_top_p=getattr(profile, "tts_top_p", None),
                     speed=profile.tts_speed,
                     duration_factor=profile.tts_duration_factor,
                     pause_ms=profile.tts_pause_ms,
@@ -618,6 +620,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 tts_blend_weight=float(getattr(profile, "tts_blend_weight", 0.0) or 0.0),
                 temperature=float(getattr(profile, "tts_temperature", 0.45) or 0.45),
                 subtalker_temperature=float(getattr(profile, "tts_subtalker_temperature", 0.40) or 0.40),
+                tts_x_vector_only=bool(getattr(profile, "tts_x_vector_only", False)),
+                tts_top_p=getattr(profile, "tts_top_p", None),
                 speed=profile.tts_speed,
                 duration_factor=profile.tts_duration_factor,
                 pause_ms=profile.tts_pause_ms,
@@ -655,6 +659,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                         subtalker_temperature=backend_cfg_audio.subtalker_temperature,
                         ref_text=backend_cfg_audio.ref_text,
                         blend_ref_text=backend_cfg_audio.blend_ref_text,
+                        x_vector_only=backend_cfg_audio.x_vector_only,
+                        top_p=backend_cfg_audio.top_p,
                     )
                     cand_wav = cache_root / f"{key}.wav"
                     wav_p_str = str(cand_wav)
@@ -804,6 +810,8 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 tts_blend_weight=float(getattr(profile, "tts_blend_weight", 0.0) or 0.0),
                 tts_temperature=float(getattr(profile, "tts_temperature", 0.45) or 0.45),
                 tts_subtalker_temperature=float(getattr(profile, "tts_subtalker_temperature", 0.40) or 0.40),
+                tts_x_vector_only=bool(getattr(profile, "tts_x_vector_only", False)),
+                tts_top_p=getattr(profile, "tts_top_p", None),
                 speed=profile.tts_speed,
                 duration_factor=profile.tts_duration_factor,
                 pause_ms=profile.tts_pause_ms,

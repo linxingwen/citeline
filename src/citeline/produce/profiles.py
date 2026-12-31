@@ -74,6 +74,8 @@ class ShowProfile(BaseModel):
     tts_blend_weight: float = Field(default=0.0, ge=0.0, le=1.0)
     tts_temperature: float = Field(default=0.45, gt=0.0, le=1.5)
     tts_subtalker_temperature: float = Field(default=0.40, gt=0.0, le=1.5)
+    tts_x_vector_only: bool = Field(default=False)
+    tts_top_p: Optional[float] = Field(default=None, gt=0.0, le=1.0)
     tts_duration_factor: Optional[float] = Field(default=None, gt=0.5, lt=1.6)
     tts_style_instruct: Optional[str] = Field(default=None)
     asr_engine: Literal["auto", "qwen3", "whisper"] = Field(default="auto")
