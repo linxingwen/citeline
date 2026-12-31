@@ -25,6 +25,7 @@ def test_clean_editorial_text_strips_scraped_markdown_noise() -> None:
         "[![Image 2: 中国新闻网](https://www.chinanews.com.cn/logo.png)](https://www.chinanews.com.cn/)\n"
         "*   [即时](https://www.chinanews.com.cn/scroll-news/news1.html)\n"
         "*   [国际](https://www.chinanews.com.cn/world/)\n"
+        "*   各地[安徽](https://a.cn)|[北京](https://b.cn)|[重庆](https://c.cn)|[福建](https://d.cn)|[甘肃](https://e.cn)|[浙江](https://f.cn)\n"
         "现在，有开发者专门制定了一份新的许可协议MITNC。"
     )
     cleaned_cn = _clean_editorial_text(raw_cn)
@@ -32,6 +33,7 @@ def test_clean_editorial_text_strips_scraped_markdown_noise() -> None:
     assert "![" not in cleaned_cn
     assert "9975606.shtml" not in cleaned_cn
     assert "即时" not in cleaned_cn
+    assert "安徽|北京" not in cleaned_cn
     assert "现在，有开发者专门制定了一份新的许可协议MITNC。" in cleaned_cn
 
 

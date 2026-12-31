@@ -824,6 +824,8 @@ _MD_JS_LINK_RE = re.compile(r"\[[^\]]*\]\(javascript:[^)]*\)")
 _MD_HTTP_LINK_RE = re.compile(r"\[([^\]]+)\]\(https?://[^)]*\)")
 _MD_NAV_LIST_LINE_RE = re.compile(r"^\s*(?:[*+-]\s+)?(?:\[[^\]]{1,20}\]\([^)]*\)\s*){2,}$")
 _MD_SINGLE_NAV_LINE_RE = re.compile(r"^\s*[*+-]\s+\[[^\]]{1,20}\]\([^)]*\)\s*$")
+_MD_PIPE_NAV_LINE_RE = re.compile(r"^\s*(?:[*+-]\s+)?(?:各地)?(?:[^\s|｜]{1,10}\s*[_]*[|｜][_]*\s*)+[^\s|｜]{1,10}\s*[_]*$")
+_MD_BOLD_NAV_LINE_RE = re.compile(r"^\s*\*\*[^*。！？，；：]{2,20}\*\*\s*$")
 _MD_RULE_OR_HDR_NOISE_RE = re.compile(r"^\s*(?:\*\s*\*\s*\*|-{3,}|#{1,6}\s*(?:[\u4e00-\u9fffA-Za-z0-9]{1,8}(?:微信|视频号|抖音号?|客户端|微博)))\s*$")
 
 
@@ -841,6 +843,8 @@ def _strip_scraped_markdown_noise(text: str) -> str:
         if _MD_NAV_LIST_LINE_RE.match(ln) or _MD_SINGLE_NAV_LINE_RE.match(ln):
             continue
         ln = _MD_HTTP_LINK_RE.sub(r"\1", ln)
+        if _MD_PIPE_NAV_LINE_RE.match(ln) or _MD_BOLD_NAV_LINE_RE.match(ln):
+            continue
         cleaned_lines.append(ln)
     return "\n".join(cleaned_lines)
 
@@ -2493,7 +2497,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 6
+EDITORIAL_CARD_RENDER_VERSION = 7
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:
