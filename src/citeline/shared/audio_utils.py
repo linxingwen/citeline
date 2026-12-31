@@ -554,12 +554,15 @@ def detect_tail_cutoff(
     Returns ``flagged=True`` when:
     - High-energy speech (RMS >= ``hot_rms``) ends with less than ``min_tail_pad_ms`` of
       natural decay buffer and drops sharply to ``<= drop_rms`` within ~30ms;
-    - High-energy speech (RMS >= ``max(hot_rms, 0.06)``) crashes to ``<= drop_rms`` within
+    - High-energy speech (RMS >= ``max(hot_rms, 0.05)``) crashes to ``<= drop_rms`` within
       ~20ms with no decay (``tail_cliff``);
     - A weaker final syllable (RMS >= ``weak_rms``, e.g. ``tì`` at ~0.03) drops on the
       immediate next frame (``rms[last_active + 1]``) by ``>= weak_drop_ratio`` (14x) to
       ``<= weak_drop_rms`` with less than ``weak_max_decay_ms`` of trailing buffer
       (``weak_tail_cliff``), avoiding false positives on smooth multi-frame decays.
+    Artificial trailing exact-zero padding (e.g. ``120ms`` safety cushions) is stripped
+    down to at most 2 trailing frames before computing ``*_tail_pad_ms`` so added silence
+    cannot blind cliff detection.
     """
     import numpy as np
 
@@ -589,7 +592,20 @@ def detect_tail_cutoff(
             "end_rms": 0.0,
         }
     rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
-    end_rms = float(np.sqrt(np.mean(arr[-min(arr.size, 2 * hop) :] ** 2)))
+    raw_n_fr = n_fr
+    # Strip artificial exact-zero trailing cushions (keep up to 2 frames for slope/end_rms)
+    # so post-AF 120ms zero padding never masks an abrupt cut at the end of the utterance.
+    nz_fr = np.where(rms > 1e-5)[0]
+    if nz_fr.size > 0:
+        eff_n_fr = min(n_fr, int(nz_fr[-1]) + 3)
+        if eff_n_fr < n_fr:
+            rms = rms[:eff_n_fr]
+            n_fr = eff_n_fr
+            end_rms = float(np.sqrt(np.mean(arr[(eff_n_fr - 2) * hop : eff_n_fr * hop] ** 2)))
+        else:
+            end_rms = float(np.sqrt(np.mean(arr[-min(arr.size, 2 * hop) :] ** 2)))
+    else:
+        end_rms = float(np.sqrt(np.mean(arr[-min(arr.size, 2 * hop) :] ** 2)))
 
     hot_idx = np.where(rms >= hot_rms)[0]
     active_idx = np.where(rms >= weak_rms)[0]
@@ -597,6 +613,7 @@ def detect_tail_cutoff(
     last_hot = int(hot_idx[-1]) if hot_idx.size > 0 else -1
     last_hot_rms = float(rms[last_hot]) if last_hot >= 0 else 0.0
     hot_tail_pad_ms = max(0, n_fr - 1 - last_hot) * frame_ms if last_hot >= 0 else 0.0
+    raw_hot_tail_pad_ms = max(0, raw_n_fr - 1 - last_hot) * frame_ms if last_hot >= 0 else 0.0
 
     last_active = int(active_idx[-1]) if active_idx.size > 0 else -1
     last_active_rms = float(rms[last_active]) if last_active >= 0 else 0.0
@@ -656,11 +673,11 @@ def detect_tail_cutoff(
     reported_pad_ms = hot_tail_pad_ms if last_hot >= 0 else active_tail_pad_ms
     reported_ratio = max(hot_drop_ratio, active_drop_ratio)
 
-    if last_hot >= 0 and hot_tail_pad_ms <= min_tail_pad_ms and end_rms <= drop_rms:
+    if last_hot >= 0 and raw_hot_tail_pad_ms <= min_tail_pad_ms and end_rms <= drop_rms:
         flagged = True
         reported_ratio = max(hot_drop_ratio, last_hot_rms / max(end_rms, 1e-6))
         reason = f"tail_cutoff(last_hot_rms={last_hot_rms:.3f},end_rms={end_rms:.4f},pad={hot_tail_pad_ms:.0f}ms)"
-    elif last_hot >= 0 and drop_after_hot and last_hot_rms >= max(hot_rms, 0.06):
+    elif last_hot >= 0 and drop_after_hot and last_hot_rms >= max(hot_rms, 0.05):
         flagged = True
         reported_ratio = hot_drop_ratio
         reason = f"tail_cliff(last_hot_rms={last_hot_rms:.3f}->next_rms={hot_min_next:.4f},pad={hot_tail_pad_ms:.0f}ms)"

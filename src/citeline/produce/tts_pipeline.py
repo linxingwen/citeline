@@ -406,6 +406,11 @@ def synthesize_voiceover(
 
         assert ref_fmt is not None
         nch, sw, sr = ref_fmt
+        # Append gentle 0.85s trailing silence freeze buffer so the outro never ends abruptly
+        outro_pad_samples = int(round(sr * 0.85))
+        if outro_pad_samples > 0:
+            stitched_chunks.append(b"\x00" * (outro_pad_samples * (nch * sw)))
+            cursor_samples += outro_pad_samples
         _write_pcm_wav(out_audio_path, nch, sw, sr, b"".join(stitched_chunks))
         total_dur = round(cursor_samples / sr, 4)
         timeline_path.write_text(

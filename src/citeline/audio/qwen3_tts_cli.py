@@ -463,6 +463,38 @@ def _blend_prompt_item(base_item: Any, blend_item: Any, blend_weight: float) -> 
     return dataclasses.replace(base_item, ref_spk_embedding=emb)
 
 
+def _ensure_ref_wav_tail_silence(ref_wav: Path, tmp_dir: Path, *, min_tail_ms: float = 250.0) -> Path:
+    """Return a temp copy of ``ref_wav`` padded to at least ``min_tail_ms`` trailing silence.
+
+    Qwen3-TTS ICL voice cloning learns boundary cadence from the reference clip; short
+    reference tails (e.g. 30ms) increase abrupt EOS cuts. Never mutates the original file.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    y, sr = sf.read(str(ref_wav), dtype="float32")
+    if y.ndim > 1:
+        y = y.mean(axis=1)
+    hop = max(1, int(round(sr * 0.010)))
+    n_fr = y.size // hop
+    tail_ms = 0.0
+    if n_fr >= 1:
+        rms = np.sqrt(np.mean(y[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+        for val in rms[::-1]:
+            if float(val) < 0.002:
+                tail_ms += 10.0
+            else:
+                break
+    if tail_ms >= float(min_tail_ms):
+        return ref_wav
+    pad_n = int(round(sr * (float(min_tail_ms) - tail_ms) / 1000.0))
+    if pad_n <= 0:
+        return ref_wav
+    dst = tmp_dir / f"{ref_wav.stem}_pad{int(round(min_tail_ms))}.wav"
+    sf.write(str(dst), np.concatenate([y, np.zeros(pad_n, dtype=np.float32)]), sr, subtype="PCM_16")
+    return dst
+
+
 def _synth_utterances(
     args: argparse.Namespace,
     entries: list[tuple[str, str]],
@@ -501,29 +533,32 @@ def _synth_utterances(
     )
 
     try:
-        base_prompt = model.create_voice_clone_prompt(
-            ref_audio=str(ref_wav),
-            ref_text=args.ref_text.strip(),
-            x_vector_only_mode=False,
-        )[0]
-
-        eff_prompt = base_prompt
-        if args.blend_ref_wav and float(args.blend_weight) > 0.0:
-            blend_wav = Path(args.blend_ref_wav)
-            if not blend_wav.is_file():
-                raise FileNotFoundError(f"Qwen3-TTS blend reference WAV not found: {blend_wav}")
-            if not args.blend_ref_text.strip():
-                raise ValueError("Qwen3-TTS --blend-ref-wav requires --blend-ref-text.")
-            blend_item = model.create_voice_clone_prompt(
-                ref_audio=str(blend_wav),
-                ref_text=args.blend_ref_text.strip(),
+        with tempfile.TemporaryDirectory(prefix="citeline_ref_pad_") as ref_tmp_dir:
+            eff_ref_wav = _ensure_ref_wav_tail_silence(ref_wav, Path(ref_tmp_dir), min_tail_ms=250.0)
+            base_prompt = model.create_voice_clone_prompt(
+                ref_audio=str(eff_ref_wav),
+                ref_text=args.ref_text.strip(),
                 x_vector_only_mode=False,
             )[0]
-            eff_prompt = _blend_prompt_item(base_prompt, blend_item, float(args.blend_weight))
-            del blend_item, base_prompt
-            gc.collect()
-            if use_cuda:
-                torch.cuda.empty_cache()
+
+            eff_prompt = base_prompt
+            if args.blend_ref_wav and float(args.blend_weight) > 0.0:
+                blend_wav = Path(args.blend_ref_wav)
+                if not blend_wav.is_file():
+                    raise FileNotFoundError(f"Qwen3-TTS blend reference WAV not found: {blend_wav}")
+                if not args.blend_ref_text.strip():
+                    raise ValueError("Qwen3-TTS --blend-ref-wav requires --blend-ref-text.")
+                eff_blend_wav = _ensure_ref_wav_tail_silence(blend_wav, Path(ref_tmp_dir), min_tail_ms=250.0)
+                blend_item = model.create_voice_clone_prompt(
+                    ref_audio=str(eff_blend_wav),
+                    ref_text=args.blend_ref_text.strip(),
+                    x_vector_only_mode=False,
+                )[0]
+                eff_prompt = _blend_prompt_item(base_prompt, blend_item, float(args.blend_weight))
+                del blend_item, base_prompt
+                gc.collect()
+                if use_cuda:
+                    torch.cuda.empty_cache()
 
         vram_gib = 0.0
         if use_cuda:
@@ -609,12 +644,17 @@ def _synth_utterances(
                 if retry_i >= 2:
                     retry_sampling = {
                         **sampling,
-                        "top_p": max(float(args.top_p), 0.90),
-                        "subtalker_top_p": max(float(args.top_p), 0.90),
-                        "temperature": min(0.60, float(args.temperature) + 0.08),
+                        "top_p": max(float(args.top_p), 0.98),
+                        "subtalker_top_p": max(float(args.top_p), 0.98),
+                        "temperature": min(0.90, max(float(args.temperature) + 0.08, 0.80)),
+                        "subtalker_temperature": min(0.90, max(float(args.subtalker_temperature) + 0.08, 0.80)),
                     }
                 else:
-                    retry_sampling = sampling
+                    retry_sampling = {
+                        **sampling,
+                        "top_p": max(float(args.top_p), 0.95),
+                        "subtalker_top_p": max(float(args.top_p), 0.95),
+                    }
                 print(
                     f"[qwen3_tts_cli] tail-cliff retry {retry_i}/4 idx={idx} "
                     f"reason=({best_health['reason']}) seed={retry_seed} top_p={retry_sampling['top_p']:.2f}",
@@ -706,6 +746,11 @@ def _synth_utterances(
                     "spoken": spk,
                     "a": round(cursor, 3),
                     "b": round(cursor + dur, 3),
+                    "raw_tail_health": {
+                        "needs_retry": bool(raw_health.get("needs_retry")),
+                        "drop_ratio": float(raw_health.get("drop_ratio") or 0.0),
+                        "reason": str(raw_health.get("reason") or ""),
+                    },
                 }
             )
             parts.append(arr)

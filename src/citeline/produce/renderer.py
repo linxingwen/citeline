@@ -2623,7 +2623,23 @@ def _split_subtitle_text_safely(
         elif short_pclose >= 0:
             left, right = s[: short_pclose + 1].strip(), s[short_pclose + 1 :].strip()
         else:
-            return [s]
+            # Final fallback for very long quoted sentences (e.g. 40+ char direct quotes):
+            # allow splitting cleanly at a comma/semicolon inside the quote instead of overflowing 1 line.
+            in_q_best, in_q_dist = -1, 1e9
+            for qi, qch in enumerate(s):
+                if qch not in _SUB_STRONG_PAUSES and qch not in _SUB_MED_PAUSES:
+                    continue
+                if qi < 4 or qi > len(s) - 5:
+                    continue
+                if _plain_subtitle_len(s[: qi + 1]) >= _SUB_MIN_BALANCED_CHARS and _plain_subtitle_len(s[qi + 1 :]) >= _SUB_MIN_BALANCED_CHARS:
+                    qd = abs(qi - mid)
+                    if qd < in_q_dist:
+                        in_q_dist = qd
+                        in_q_best = qi
+            if in_q_best >= 0:
+                left, right = s[: in_q_best + 1].strip(), s[in_q_best + 1 :].strip()
+            else:
+                return [s]
     else:
         return [s]
 
