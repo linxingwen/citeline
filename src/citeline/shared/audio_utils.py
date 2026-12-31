@@ -546,7 +546,7 @@ def detect_tail_cutoff(
     min_tail_pad_ms: float = 40.0,
     weak_rms: float = 0.02,
     weak_drop_rms: float = 0.002,
-    weak_drop_ratio: float = 20.0,
+    weak_drop_ratio: float = 14.0,
     weak_max_decay_ms: float = 80.0,
 ) -> dict[str, Any]:
     """Detect abrupt trailing waveform cutoffs where active speech drops sharply to silence.
@@ -557,7 +557,7 @@ def detect_tail_cutoff(
     - High-energy speech (RMS >= ``max(hot_rms, 0.06)``) crashes to ``<= drop_rms`` within
       ~20ms with no decay (``tail_cliff``);
     - A weaker final syllable (RMS >= ``weak_rms``, e.g. ``tì`` at ~0.03) drops on the
-      immediate next frame (``rms[last_active + 1]``) by ``>= weak_drop_ratio`` (20x) to
+      immediate next frame (``rms[last_active + 1]``) by ``>= weak_drop_ratio`` (14x) to
       ``<= weak_drop_rms`` with less than ``weak_max_decay_ms`` of trailing buffer
       (``weak_tail_cliff``), avoiding false positives on smooth multi-frame decays.
     """
@@ -629,12 +629,13 @@ def detect_tail_cutoff(
         elif (
             last_active_rms >= 0.030
             and last_active + 2 < n_fr
-            and active_min_next <= 0.014
-            and float(rms[last_active + 2]) <= 0.001
+            and active_min_next <= 0.018
+            and float(rms[last_active + 2]) <= 0.0022
+            and (last_active_rms / max(float(rms[last_active + 2]), 1e-6)) >= 15.0
             and active_tail_pad_ms <= weak_max_decay_ms
         ):
-            # Tight 2-frame hard drop (catches line[19]: 0.043 -> 0.013 -> 0.0003)
-            # without flagging smooth decays (e.g. a73b68b1: rms[+2] = 0.004 > 0.001).
+            # Tight 2-frame hard drop (catches line[19] and yinxian14 g=19/g=64)
+            # without flagging smooth decays (e.g. a73b68b1: rms[+2] = 0.004 > 0.0022).
             drop_2frame_hard = True
             next_2frame_rms = float(rms[last_active + 2])
 
@@ -655,7 +656,7 @@ def detect_tail_cutoff(
     reported_pad_ms = hot_tail_pad_ms if last_hot >= 0 else active_tail_pad_ms
     reported_ratio = max(hot_drop_ratio, active_drop_ratio)
 
-    if last_hot >= 0 and hot_tail_pad_ms < min_tail_pad_ms and end_rms <= drop_rms:
+    if last_hot >= 0 and hot_tail_pad_ms <= min_tail_pad_ms and end_rms <= drop_rms:
         flagged = True
         reported_ratio = max(hot_drop_ratio, last_hot_rms / max(end_rms, 1e-6))
         reason = f"tail_cutoff(last_hot_rms={last_hot_rms:.3f},end_rms={end_rms:.4f},pad={hot_tail_pad_ms:.0f}ms)"
