@@ -792,6 +792,8 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
         r"|\d+(?:\.\d+)?\s*(?:岁半|岁|年|月|日|点|万元|亿元|万|亿|元|%|‰|名|所|份|例|项|条|个月|分钟|小时)?"
         r"|《[^》]{1,18}》"
         r"|“[^”]{1,14}”"
+        r"|（[^）]{1,12}）"
+        r"|\([^)]{1,12}\)"
     )
     no_split_pairs = frozenset(
         {
@@ -841,13 +843,15 @@ def _split_subtitle_clauses(text: str, *, max_chars: int = 24) -> list[str]:
                 continue
             if part[i - 1].isascii() and part[i].isascii():
                 continue
-            if part[i] in "》”’）】」』":
+            if part[i] in "》”’）】」』（(":
                 continue
             if part[i - 1] in "的了至":
                 continue
             if part[i - 1 : i + 1] in no_split_pairs:
                 continue
-            if any(part[i:].startswith(tok) for tok in break_before):
+            if part[i - 1] in "）)" and part[i] not in "，。；：、！？的了至":
+                candidates.append(i)
+            elif any(part[i:].startswith(tok) for tok in break_before):
                 candidates.append(i)
             elif any(part[:i].endswith(tok) for tok in break_after):
                 candidates.append(i)
