@@ -144,7 +144,8 @@ def test_build_chapter_title_card_html_layout_escaping_and_palette() -> None:
     assert "02 / 05" in card
     assert "深度&lt;追踪&gt;" in card
     assert "财政部发布 &amp; 解读新规" in card
-    assert "#f4efe6" in card
+    assert "#fcfbf8" in card
+    assert "#1e293b" in card
     assert "#c2410c" in card
     assert "#1e293b" in card
     assert card.count('class="ch-seg active"') == 1
