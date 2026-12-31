@@ -103,6 +103,8 @@ def synthesize_voiceover(
     tts_blend_weight: float = 0.0,
     tts_temperature: float = 0.45,
     tts_subtalker_temperature: float = 0.40,
+    tts_x_vector_only: bool = False,
+    tts_top_p: Optional[float] = None,
     speed: float = 0.84,
     duration_factor: Optional[float] = None,
     pause_ms: int = 260,
@@ -129,6 +131,8 @@ def synthesize_voiceover(
         tts_blend_weight=tts_blend_weight,
         temperature=tts_temperature,
         subtalker_temperature=tts_subtalker_temperature,
+        tts_x_vector_only=tts_x_vector_only,
+        tts_top_p=tts_top_p,
         speed=speed,
         duration_factor=duration_factor,
         pause_ms=pause_ms,
@@ -185,6 +189,8 @@ def synthesize_voiceover(
             subtalker_temperature=backend_cfg.subtalker_temperature,
             ref_text=backend_cfg.ref_text,
             blend_ref_text=backend_cfg.blend_ref_text,
+            x_vector_only=backend_cfg.x_vector_only,
+            top_p=backend_cfg.top_p,
         )
         for _, spk in entries
     ]

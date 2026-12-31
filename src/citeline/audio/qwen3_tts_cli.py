@@ -463,11 +463,19 @@ def _blend_prompt_item(base_item: Any, blend_item: Any, blend_weight: float) -> 
     return dataclasses.replace(base_item, ref_spk_embedding=emb)
 
 
-def _ensure_ref_wav_tail_silence(ref_wav: Path, tmp_dir: Path, *, min_tail_ms: float = 250.0) -> Path:
+def _ensure_ref_wav_tail_silence(
+    ref_wav: Path,
+    tmp_dir: Path,
+    *,
+    min_tail_ms: float = 250.0,
+    max_ref_sec_for_pad: float = 6.5,
+) -> Path:
     """Return a temp copy of ``ref_wav`` padded to at least ``min_tail_ms`` trailing silence.
 
     Qwen3-TTS ICL voice cloning learns boundary cadence from the reference clip; short
-    reference tails (e.g. 30ms) increase abrupt EOS cuts. Never mutates the original file.
+    reference tails (e.g. 30ms) increase abrupt EOS cuts. Never mutates the original file,
+    and skips padding long references (``> max_ref_sec_for_pad``) so we never inflate them
+    into the ~251-frame (~20.08s) ICL total-stream ceiling.
     """
     import numpy as np
     import soundfile as sf
@@ -475,6 +483,8 @@ def _ensure_ref_wav_tail_silence(ref_wav: Path, tmp_dir: Path, *, min_tail_ms: f
     y, sr = sf.read(str(ref_wav), dtype="float32")
     if y.ndim > 1:
         y = y.mean(axis=1)
+    if sr > 0 and (y.size / float(sr)) > float(max_ref_sec_for_pad):
+        return ref_wav
     hop = max(1, int(round(sr * 0.010)))
     n_fr = y.size // hop
     tail_ms = 0.0
@@ -515,8 +525,9 @@ def _synth_utterances(
     ref_wav = Path(args.voice)
     if not ref_wav.is_file():
         raise FileNotFoundError(f"Qwen3-TTS reference WAV not found: {ref_wav}")
-    if not args.ref_text.strip():
-        raise ValueError("Qwen3-TTS requires --ref-text matching the reference WAV transcript.")
+    use_xvec = bool(getattr(args, "x_vector_only", False))
+    if not use_xvec and not args.ref_text.strip():
+        raise ValueError("Qwen3-TTS requires --ref-text matching the reference WAV transcript (unless --x-vector-only is set).")
 
     use_cuda = torch.cuda.is_available()
     dtype = torch.bfloat16 if use_cuda else torch.float32
@@ -534,26 +545,40 @@ def _synth_utterances(
 
     try:
         with tempfile.TemporaryDirectory(prefix="citeline_ref_pad_") as ref_tmp_dir:
-            eff_ref_wav = _ensure_ref_wav_tail_silence(ref_wav, Path(ref_tmp_dir), min_tail_ms=250.0)
-            base_prompt = model.create_voice_clone_prompt(
-                ref_audio=str(eff_ref_wav),
-                ref_text=args.ref_text.strip(),
-                x_vector_only_mode=False,
-            )[0]
+            if use_xvec:
+                base_prompt = model.create_voice_clone_prompt(
+                    ref_audio=str(ref_wav),
+                    ref_text=None,
+                    x_vector_only_mode=True,
+                )[0]
+            else:
+                eff_ref_wav = _ensure_ref_wav_tail_silence(ref_wav, Path(ref_tmp_dir), min_tail_ms=250.0)
+                base_prompt = model.create_voice_clone_prompt(
+                    ref_audio=str(eff_ref_wav),
+                    ref_text=args.ref_text.strip(),
+                    x_vector_only_mode=False,
+                )[0]
 
             eff_prompt = base_prompt
             if args.blend_ref_wav and float(args.blend_weight) > 0.0:
                 blend_wav = Path(args.blend_ref_wav)
                 if not blend_wav.is_file():
                     raise FileNotFoundError(f"Qwen3-TTS blend reference WAV not found: {blend_wav}")
-                if not args.blend_ref_text.strip():
-                    raise ValueError("Qwen3-TTS --blend-ref-wav requires --blend-ref-text.")
-                eff_blend_wav = _ensure_ref_wav_tail_silence(blend_wav, Path(ref_tmp_dir), min_tail_ms=250.0)
-                blend_item = model.create_voice_clone_prompt(
-                    ref_audio=str(eff_blend_wav),
-                    ref_text=args.blend_ref_text.strip(),
-                    x_vector_only_mode=False,
-                )[0]
+                if use_xvec:
+                    blend_item = model.create_voice_clone_prompt(
+                        ref_audio=str(blend_wav),
+                        ref_text=None,
+                        x_vector_only_mode=True,
+                    )[0]
+                else:
+                    if not args.blend_ref_text.strip():
+                        raise ValueError("Qwen3-TTS --blend-ref-wav requires --blend-ref-text.")
+                    eff_blend_wav = _ensure_ref_wav_tail_silence(blend_wav, Path(ref_tmp_dir), min_tail_ms=250.0)
+                    blend_item = model.create_voice_clone_prompt(
+                        ref_audio=str(eff_blend_wav),
+                        ref_text=args.blend_ref_text.strip(),
+                        x_vector_only_mode=False,
+                    )[0]
                 eff_prompt = _blend_prompt_item(base_prompt, blend_item, float(args.blend_weight))
                 del blend_item, base_prompt
                 gc.collect()
@@ -778,7 +803,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Citeline Qwen3-TTS-1.7B-Base batch synthesis CLI")
     parser.add_argument("--text-file", required=True, type=Path)
     parser.add_argument("--voice", required=True, help="Reference WAV path")
-    parser.add_argument("--ref-text", required=True, help="Exact transcript of reference WAV")
+    parser.add_argument("--ref-text", default="", help="Exact transcript of reference WAV (required for ICL mode)")
+    parser.add_argument(
+        "--x-vector-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Use speaker embedding only (0 ref_code frames; avoids ICL 251-frame ceiling)",
+    )
     parser.add_argument("--blend-ref-wav", default="", help="Optional secondary reference WAV for speaker embedding blend")
     parser.add_argument("--blend-ref-text", default="", help="Transcript for --blend-ref-wav")
     parser.add_argument("--blend-weight", type=float, default=0.0, help="Blend weight toward --blend-ref-wav (0..1)")

@@ -219,3 +219,102 @@ def test_commentary_does_not_require_omnivoice_when_hosts_use_qwen3_tts(tmp_path
             align_backend="none",
         )
     assert res["duration_sec"] > 0
+
+
+def test_qwen3_x_vector_only_and_top_p_wiring_and_cache_isolation(tmp_path: Path):
+    from citeline.audio import qwen3_tts_cli
+
+    ref_wav = tmp_path / "xiaoxia_p1_ref.wav"
+    ref_wav.write_bytes(b"RIFF0000WAVE")
+
+    prof_path = tmp_path / "brief_xvec.yaml"
+    prof_path.write_text(
+        json.dumps(
+            {
+                "profile_id": "test_xvec",
+                "tts_engine": "qwen3_tts",
+                "tts_ref_wav": str(ref_wav),
+                "tts_x_vector_only": True,
+                "tts_temperature": 0.85,
+                "tts_subtalker_temperature": 0.85,
+                "tts_top_p": 0.98,
+            }
+        ),
+        encoding="utf-8",
+    )
+    prof = load_show_profile(prof_path)
+    assert prof.tts_x_vector_only is True
+    assert prof.tts_top_p == 0.98
+
+    default_prof = load_show_profile("reference")
+    assert default_prof.tts_x_vector_only is False
+    assert default_prof.tts_top_p is None
+
+    cfg = resolve_tts_backend_config(
+        engine="qwen3_tts",
+        tts_ref_wav=str(ref_wav),
+        temperature=0.85,
+        subtalker_temperature=0.85,
+        tts_x_vector_only=True,
+        tts_top_p=0.98,
+    )
+    assert cfg.x_vector_only is True
+    assert cfg.top_p == 0.98
+
+    cmd = build_tts_cli_command(
+        cfg,
+        text_file=tmp_path / "vo.txt",
+        out_wav=tmp_path / "out.wav",
+        out_tl=tmp_path / "tl.json",
+    )
+    assert "--x-vector-only" in cmd
+    assert "--top-p" in cmd
+    assert "0.98" in cmd
+
+    k_base = make_tts_cache_key(
+        engine="qwen3_tts",
+        voice_or_ref=str(ref_wav),
+        speed=1.08,
+        spoken_text="测试句子。",
+        temperature=0.85,
+        subtalker_temperature=0.85,
+    )
+    k_xvec = make_tts_cache_key(
+        engine="qwen3_tts",
+        voice_or_ref=str(ref_wav),
+        speed=1.08,
+        spoken_text="测试句子。",
+        temperature=0.85,
+        subtalker_temperature=0.85,
+        x_vector_only=True,
+    )
+    k_top_p = make_tts_cache_key(
+        engine="qwen3_tts",
+        voice_or_ref=str(ref_wav),
+        speed=1.08,
+        spoken_text="测试句子。",
+        temperature=0.85,
+        subtalker_temperature=0.85,
+        x_vector_only=True,
+        top_p=0.98,
+    )
+    assert len({k_base, k_xvec, k_top_p}) == 3
+
+    parsed = qwen3_tts_cli.build_arg_parser().parse_args(
+        [
+            "--text-file",
+            str(tmp_path / "vo.txt"),
+            "--voice",
+            str(ref_wav),
+            "--x-vector-only",
+            "--top-p",
+            "0.98",
+            "--out",
+            str(tmp_path / "out.wav"),
+            "--timeline",
+            str(tmp_path / "tl.json"),
+        ]
+    )
+    assert parsed.x_vector_only is True
+    assert parsed.ref_text == ""
+    assert parsed.top_p == 0.98

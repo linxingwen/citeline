@@ -136,3 +136,19 @@ def test_split_long_quoted_subtitle_breaks_inside_quote() -> None:
     assert len(chunks) >= 2, f"Expected long quoted subtitle to split, got {chunks}"
     assert all(len(c) <= 30 for c in chunks), f"Chunks still too wide: {chunks}"
 
+
+def test_ensure_ref_wav_tail_silence_skips_long_reference_over_6_5s(tmp_path) -> None:
+    """Long (>6.5s) reference WAVs must NOT be padded into the 251-frame ICL ceiling."""
+    sr = 24000
+    src = tmp_path / "long_ref.wav"
+    # 7.5s speech + 20ms quiet tail
+    raw = _make_rms_frame_wave([0.12] * 750 + [0.0005, 0.0002], sr=sr)
+    sf.write(str(src), raw, sr, subtype="PCM_16")
+    orig_bytes = src.read_bytes()
+
+    out_dir = tmp_path / "padded_long"
+    out_dir.mkdir()
+    result_path = qwen3_tts_cli._ensure_ref_wav_tail_silence(src, out_dir, min_tail_ms=250.0)
+    assert result_path == src
+    assert src.read_bytes() == orig_bytes
+

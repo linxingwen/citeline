@@ -44,6 +44,8 @@ class TTSBackendConfig:
     blend_weight: float = 0.0
     temperature: float = 0.45
     subtalker_temperature: float = 0.40
+    x_vector_only: bool = False
+    top_p: Optional[float] = None
     seed: Optional[int] = None
 
 
@@ -73,6 +75,8 @@ def resolve_tts_backend_config(
     tts_blend_weight: float = 0.0,
     temperature: float = 0.45,
     subtalker_temperature: float = 0.40,
+    tts_x_vector_only: bool = False,
+    tts_top_p: Optional[float] = None,
     speed: float = 0.84,
     duration_factor: Optional[float] = None,
     pause_ms: int = 250,
@@ -114,6 +118,8 @@ def resolve_tts_backend_config(
             blend_weight=float(tts_blend_weight or 0.0),
             temperature=float(temperature),
             subtalker_temperature=float(subtalker_temperature),
+            x_vector_only=bool(tts_x_vector_only),
+            top_p=float(tts_top_p) if tts_top_p is not None else None,
             seed=int(seed) if seed is not None else None,
         )
 
@@ -146,6 +152,8 @@ def make_tts_cache_key(
     subtalker_temperature: float = 0.40,
     ref_text: Optional[str] = None,
     blend_ref_text: Optional[str] = None,
+    x_vector_only: bool = False,
+    top_p: Optional[float] = None,
     seed: int = 42,
 ) -> str:
     """Compute per-utterance SHA-1 cache key.
@@ -155,7 +163,7 @@ def make_tts_cache_key(
     """
     eff_engine = (engine or "omnivoice").strip().lower()
     if eff_engine == "omnivoice":
-        payload = f"{voice_or_ref}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
+        payload_bytes = f"{voice_or_ref}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
     elif eff_engine == "qwen3_tts":
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""
         blend_tag = Path(blend_ref_wav).name if (blend_ref_wav and float(blend_weight) > 0.0) else ""
@@ -169,13 +177,17 @@ def make_tts_cache_key(
             f"qwen3_tts_v2|{voice_tag}|{ref_hash}|{blend_tag}|{blend_ref_hash}|"
             f"{float(blend_weight):.3f}|{float(temperature):.2f}|{float(subtalker_temperature):.2f}|"
             f"{float(speed):.3f}|{int(seed)}|{spoken_text.strip()}"
-        ).encode("utf-8")
+        )
+        if x_vector_only or top_p is not None:
+            top_p_tag = "" if top_p is None else f"{float(top_p):.2f}"
+            payload = f"{payload}|xvec={int(bool(x_vector_only))}|top_p={top_p_tag}"
+        payload_bytes = payload.encode("utf-8")
     else:
         voice_tag = Path(voice_or_ref).name if voice_or_ref else ""
         df = 0.90 if duration_factor is None else float(duration_factor)
         engine_ns = "indextts25_v2" if eff_engine == "indextts25" else eff_engine
-        payload = f"{engine_ns}|{voice_tag}|{df:.3f}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
-    return hashlib.sha1(payload).hexdigest()[:16]
+        payload_bytes = f"{engine_ns}|{voice_tag}|{df:.3f}|{speed:.3f}|{spoken_text.strip()}".encode("utf-8")
+    return hashlib.sha1(payload_bytes).hexdigest()[:16]
 
 
 def build_tts_cli_command(
@@ -225,6 +237,10 @@ def build_tts_cli_command(
             )
         if abs(float(cfg.speed) - 1.0) > 0.01:
             cmd.extend(["--speed", f"{float(cfg.speed):.3f}"])
+        if cfg.x_vector_only:
+            cmd.append("--x-vector-only")
+        if cfg.top_p is not None:
+            cmd.extend(["--top-p", f"{float(cfg.top_p):.2f}"])
         if cfg.seed is not None:
             cmd.extend(["--seed", str(int(cfg.seed))])
         if cfg.cache_root:
