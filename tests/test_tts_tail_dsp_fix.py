@@ -95,3 +95,44 @@ def test_detect_tail_cutoff_catches_real_yinxian14_missed_cliffs_and_keeps_smoot
     w_smooth = _make_rms_frame_wave(prefix + [0.031, 0.0115, 0.0040, 0.0007, 0.0, 0.0, 0.0, 0.0], sr=sr)
     r_smooth = detect_tail_cutoff(w_smooth, sr)
     assert r_smooth["flagged"] is False, f"smooth decay a73b68b1 must stay clean: {r_smooth}"
+
+
+def test_detect_tail_cutoff_pierces_120ms_zero_padding() -> None:
+    """Artificial 120ms trailing exact-zero cushions must never blind cliff/cutoff detection."""
+    sr = 24000
+    prefix = [0.15] * 40
+    padded_g25 = _make_rms_frame_wave(prefix + [0.0849, 0.0586, 0.0277, 0.0004] + [0.0] * 12, sr=sr)
+    res_g25 = detect_tail_cutoff(padded_g25, sr)
+    assert res_g25["flagged"] is True, f"120ms padding must not hide g=25 cliff: {res_g25}"
+
+    padded_g64 = _make_rms_frame_wave(prefix + [0.0635, 0.0501, 0.0340, 0.0147, 0.0004] + [0.0] * 12, sr=sr)
+    res_g64 = detect_tail_cutoff(padded_g64, sr)
+    assert res_g64["flagged"] is True, f"120ms padding must not hide g=64 cliff: {res_g64}"
+
+
+def test_ensure_ref_wav_tail_silence_pads_short_ref_without_mutating_source(tmp_path) -> None:
+    sr = 24000
+    src = tmp_path / "short_ref.wav"
+    # 0.4s speech + 30ms silence tail
+    raw = _make_rms_frame_wave([0.12] * 40 + [0.0005, 0.0003, 0.0001], sr=sr)
+    sf.write(str(src), raw, sr, subtype="PCM_16")
+    orig_bytes = src.read_bytes()
+
+    out_dir = tmp_path / "padded"
+    out_dir.mkdir()
+    padded_path = qwen3_tts_cli._ensure_ref_wav_tail_silence(src, out_dir, min_tail_ms=250.0)
+    assert padded_path != src
+    assert src.read_bytes() == orig_bytes
+    py, psr = sf.read(str(padded_path), dtype="float32")
+    assert psr == sr
+    assert py.size >= raw.size + int(round(sr * 0.210))
+
+
+def test_split_long_quoted_subtitle_breaks_inside_quote() -> None:
+    from citeline.produce.renderer import _split_subtitle_text_safely
+
+    long_quote = "“我们发展AI，不是为了在腾讯内部再造一家AI公司，而是为了让整个腾讯成为AI时代更具创造力的公司”"
+    chunks = _split_subtitle_text_safely(long_quote, max_plain_chars=24, max_chunks=3)
+    assert len(chunks) >= 2, f"Expected long quoted subtitle to split, got {chunks}"
+    assert all(len(c) <= 30 for c in chunks), f"Chunks still too wide: {chunks}"
+
