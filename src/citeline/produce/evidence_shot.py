@@ -833,6 +833,12 @@ _MD_NAV_LIST_LINE_RE = re.compile(r"^\s*(?:[*+-]\s+)?(?:\[[^\]]{1,20}\]\([^)]*\)
 _MD_SINGLE_NAV_LINE_RE = re.compile(r"^\s*[*+-]\s+\[[^\]]{1,20}\]\([^)]*\)\s*$")
 _MD_PIPE_NAV_LINE_RE = re.compile(r"^\s*(?:[*+-]\s+)?(?:各地)?(?:[^\s|｜]{1,10}\s*[_]*[|｜][_]*\s*)+[^\s|｜]{1,10}\s*[_]*$")
 _MD_BOLD_NAV_LINE_RE = re.compile(r"^\s*\*\*[^*。！？，；：]{2,20}\*\*\s*$")
+_MD_BREADCRUMB_LINE_RE = re.compile(
+    r"^\s*(?:当前位置\s*[：:]\s*)?首页\s*(?:→|->|>|&gt;|»)\s*[\u4e00-\u9fffA-Za-z0-9\s→>&gt;»\-]{1,36}\s*$"
+)
+_MD_DATELINE_META_RE = re.compile(
+    r"^\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s*来源[：:].*$"
+)
 _MD_RULE_OR_HDR_NOISE_RE = re.compile(r"^\s*(?:\*\s*\*\s*\*|-{3,}|#{1,6}\s*(?:[\u4e00-\u9fffA-Za-z0-9]{1,8}(?:微信|视频号|抖音号?|客户端|微博)))\s*$")
 
 
@@ -850,7 +856,7 @@ def _strip_scraped_markdown_noise(text: str) -> str:
         if _MD_NAV_LIST_LINE_RE.match(ln) or _MD_SINGLE_NAV_LINE_RE.match(ln):
             continue
         ln = _MD_HTTP_LINK_RE.sub(r"\1", ln)
-        if _MD_PIPE_NAV_LINE_RE.match(ln) or _MD_BOLD_NAV_LINE_RE.match(ln):
+        if _MD_PIPE_NAV_LINE_RE.match(ln) or _MD_BOLD_NAV_LINE_RE.match(ln) or _MD_BREADCRUMB_LINE_RE.match(ln) or _MD_DATELINE_META_RE.match(ln):
             continue
         ln = re.sub(r"^\s*#{1,6}\s+", "", ln)
         cleaned_lines.append(ln)
@@ -2506,7 +2512,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 8
+EDITORIAL_CARD_RENDER_VERSION = 9
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:
