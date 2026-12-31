@@ -16,8 +16,13 @@ from typing import Any, Optional
 import numpy as np
 
 from citeline.shared.audio_utils import (
+    DEFAULT_LOUDNORM_LRA_BRIEF,
+    ROOM_TONE_DEFAULT_DBFS,
+    apply_room_tone_floor,
     build_loudnorm_pass1_filter,
     build_loudnorm_pass2_filter,
+    carve_vocal_presence_band,
+    evaluate_lra_health,
     parse_ebur128_summary,
     parse_loudnorm_pass1_json,
 )
@@ -37,7 +42,7 @@ def synthesize_intro_chime(sample_rate: int = 24000, duration_s: float = 0.55) -
     env2 = np.exp(-t2 * 6.2) * np.minimum(1.0, t2 / 0.015) * mask2
     tone2 = (0.68 * np.sin(2.0 * np.pi * 783.99 * t2) + 0.18 * np.sin(2.0 * np.pi * 1567.98 * t2)) * env2
 
-    out = (tone1 + 0.85 * tone2) * 0.14
+    out = (tone1 + 0.85 * tone2) * 0.095
     return out.astype(np.float32)
 
 
@@ -64,9 +69,10 @@ def synthesize_page_turn_sfx(sample_rate: int = 24000, duration_s: float = 0.36)
     # Taper edges cleanly to zero
     fade = np.minimum(1.0, p / 0.06) * np.minimum(1.0, (1.0 - p) / 0.12)
     out = band * env * fade
+    out = carve_vocal_presence_band(out, sample_rate=sample_rate, low_hz=1500.0, high_hz=3500.0, dip_db=-4.5)
     peak = float(np.max(np.abs(out))) if out.size else 1.0
     if peak > 1e-6:
-        out = out / peak * 0.16
+        out = out / peak * 0.085
     return out.astype(np.float32)
 
 
@@ -97,6 +103,7 @@ def measure_ebur128_loudness(
     audio_path: Path,
     *,
     target_lufs: float = -16.0,
+    mode: str = "brief",
 ) -> Optional[dict[str, Any]]:
     """Measure exact EBU R128 loudness (I / LRA / TP) via FFmpeg `ebur128=peak=true`."""
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -120,7 +127,10 @@ def measure_ebur128_loudness(
         return None
     if res.returncode != 0:
         return None
-    return parse_ebur128_summary(res.stderr or "", target_lufs=target_lufs)
+    parsed = parse_ebur128_summary(res.stderr or "", target_lufs=target_lufs)
+    if parsed is not None:
+        parsed["lra_health"] = evaluate_lra_health(parsed.get("lra_lu"), mode=mode)
+    return parsed
 
 
 def measure_wav_loudness(
@@ -128,7 +138,7 @@ def measure_wav_loudness(
     *,
     target_lufs: float = -16.0,
     true_peak: float = -1.5,
-    lra: float = 11.0,
+    lra: float = DEFAULT_LOUDNORM_LRA_BRIEF,
 ) -> Optional[dict[str, float]]:
     """Run FFmpeg EBU R128 1-pass loudness measurement and return parsed metrics (or None if silent/unavailable)."""
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -265,12 +275,15 @@ def mix_broadcast_sfx(
     enable_intro_chime: bool = True,
     enable_page_turn: bool = True,
     enable_loudnorm: bool = False,
+    enable_room_tone: Optional[bool] = None,
+    room_tone_dbfs: float = ROOM_TONE_DEFAULT_DBFS,
     target_lufs: float = -16.0,
     true_peak: float = -1.5,
-    lra: float = 11.0,
+    lra: float = DEFAULT_LOUDNORM_LRA_BRIEF,
 ) -> Path:
     """Mix subtle intro chime and chapter page-turn SFX into a 16-bit PCM voiceover WAV."""
-    if not enable_intro_chime and not enable_page_turn:
+    eff_room_tone = (enable_intro_chime or enable_page_turn) if enable_room_tone is None else bool(enable_room_tone)
+    if not enable_intro_chime and not enable_page_turn and not eff_room_tone:
         if enable_loudnorm:
             return normalize_wav_loudness(
                 vo_wav_path,
@@ -318,6 +331,9 @@ def mix_broadcast_sfx(
             # Clamp SFX start inside the inter-chapter silence so it never bleeds over the previous chapter's tail syllable
             sfx_start = max(prev_b + 0.01, next_a - 0.14) if next_a > prev_b + 0.01 else next_a
             _overlay(page_sfx, max(0.0, sfx_start))
+
+    if eff_room_tone:
+        pcm = apply_room_tone_floor(pcm, sample_rate=sample_rate, level_dbfs=room_tone_dbfs)
 
     mixed = np.clip(pcm, -0.98, 0.98)
     out_i16 = (mixed * 32767.0).astype(np.int16)

@@ -43,6 +43,15 @@ _CN_SMALL_DIGITS = ("零", "一", "二", "三", "四", "五", "六", "七", "八
 _ASCII_CODE_RE = re.compile(r"\b(?:[A-Za-z]{2,}|\d+[A-Za-z]|[A-Za-z]\d+)(?:-[A-Za-z0-9]+)?\b")
 _LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
 _EBUR128_I_RE = re.compile(r"Integrated loudness:\s*[\r\n]+\s*I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", re.IGNORECASE)
+
+# Broadcast EBU R128 spoken-word loudness-range (LRA) targets and soft-warning thresholds
+DEFAULT_LOUDNORM_LRA_COMMENTARY = 6.0
+DEFAULT_LOUDNORM_LRA_BRIEF = 5.0
+LRA_WARN_COMMENTARY = 6.0
+LRA_WARN_BRIEF = 4.5
+ROOM_TONE_MIN_DBFS = -68.0
+ROOM_TONE_MAX_DBFS = -56.0
+ROOM_TONE_DEFAULT_DBFS = -64.0
 _EBUR128_LRA_RE = re.compile(r"Loudness range:\s*[\r\n]+\s*LRA:\s*(-?\d+(?:\.\d+)?)\s*LU", re.IGNORECASE)
 _EBUR128_TP_RE = re.compile(r"True peak:\s*[\r\n]+\s*Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", re.IGNORECASE)
 
@@ -425,7 +434,7 @@ def build_loudnorm_pass1_filter(
     *,
     target_lufs: float = -16.0,
     true_peak: float = -1.5,
-    lra: float = 11.0,
+    lra: float = DEFAULT_LOUDNORM_LRA_COMMENTARY,
 ) -> str:
     """Build FFmpeg EBU R128 pass-1 loudnorm measurement filter string."""
     return f"loudnorm=I={target_lufs:.2f}:TP={true_peak:.2f}:LRA={lra:.2f}:print_format=json"
@@ -436,7 +445,7 @@ def build_loudnorm_pass2_filter(
     *,
     target_lufs: float = -16.0,
     true_peak: float = -1.5,
-    lra: float = 11.0,
+    lra: float = DEFAULT_LOUDNORM_LRA_COMMENTARY,
 ) -> str:
     """Build FFmpeg EBU R128 pass-2 linear loudnorm filter string from pass-1 metrics."""
     return (
@@ -681,3 +690,152 @@ def detect_tail_cutoff(
         "drop_ratio": round(reported_ratio, 1),
         "end_rms": round(end_rms, 5),
     }
+
+
+def evaluate_lra_health(
+    lra: float | None,
+    *,
+    mode: str = "commentary",
+) -> dict[str, Any]:
+    """Evaluate measured EBU R128 LRA (LU) against spoken-word broadcast guidelines."""
+    norm_mode = (mode or "commentary").strip().lower()
+    if norm_mode == "brief":
+        limit = LRA_WARN_BRIEF
+    else:
+        norm_mode = "commentary"
+        limit = LRA_WARN_COMMENTARY
+    if lra is None or not math.isfinite(float(lra)):
+        return {
+            "lra": None,
+            "mode": norm_mode,
+            "limit_lu": limit,
+            "status": "UNKNOWN",
+            "warning": "",
+        }
+    val = float(lra)
+    if val > limit:
+        return {
+            "lra": round(val, 2),
+            "mode": norm_mode,
+            "limit_lu": limit,
+            "status": "WARN",
+            "warning": f"LRA {val:.2f} LU 超过 {norm_mode} 建议上限 {limit:.1f} LU",
+        }
+    return {
+        "lra": round(val, 2),
+        "mode": norm_mode,
+        "limit_lu": limit,
+        "status": "OK",
+        "warning": "",
+    }
+
+
+def carve_vocal_presence_band(
+    wave_arr: Any,
+    sample_rate: int,
+    *,
+    low_hz: float = 1500.0,
+    high_hz: float = 3500.0,
+    dip_db: float = -4.5,
+    transition_hz: float = 350.0,
+) -> Any:
+    """Apply a smooth raised-cosine FFT dip across the vocal presence band (`low_hz..high_hz`).
+
+    Designed for editorial micro-SFX (paper turns, marker sweeps) so they sit cleanly around
+    spoken dialogue without masking consonant onset clarity in the 1-4 kHz presence region.
+    """
+    import numpy as np
+
+    arr = np.asarray(wave_arr, dtype=np.float32)
+    if arr.size == 0 or dip_db >= 0.0:
+        return arr.copy()
+    sr = max(1, int(sample_rate))
+    n = arr.shape[0]
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(sr))
+    lo = max(0.0, float(low_hz))
+    hi = max(lo, float(high_hz))
+    tw = max(1.0, float(transition_hz))
+
+    # Build smooth weight in [0, 1]: 1 inside [lo, hi], raised-cosine skirts on [lo-tw, lo] and [hi, hi+tw]
+    weight = np.zeros_like(freqs, dtype=np.float32)
+    inside = (freqs >= lo) & (freqs <= hi)
+    weight[inside] = 1.0
+    left = (freqs >= max(0.0, lo - tw)) & (freqs < lo)
+    if np.any(left):
+        x = (freqs[left] - (lo - tw)) / tw
+        weight[left] = (0.5 - 0.5 * np.cos(np.pi * np.clip(x, 0.0, 1.0))).astype(np.float32)
+    right = (freqs > hi) & (freqs <= hi + tw)
+    if np.any(right):
+        x = (hi + tw - freqs[right]) / tw
+        weight[right] = (0.5 - 0.5 * np.cos(np.pi * np.clip(x, 0.0, 1.0))).astype(np.float32)
+
+    gain_db = float(dip_db) * weight
+    gain_lin = np.power(10.0, gain_db / 20.0).astype(np.float32)
+    if arr.ndim == 2:
+        gain_lin = gain_lin.reshape(-1, 1)
+    spec = np.fft.rfft(arr, axis=0)
+    out = np.fft.irfft(spec * gain_lin, n=n, axis=0)
+    return out.astype(np.float32)
+
+
+def generate_room_tone_bed(
+    num_samples: int,
+    sample_rate: int = 24000,
+    *,
+    level_dbfs: float = ROOM_TONE_DEFAULT_DBFS,
+    seed: int = 20261231,
+) -> Any:
+    """Generate a deterministic, subtle low-passed studio room-tone noise floor.
+
+    Prevents dry-voice edits from dropping to sterile digital zero (-inf dBFS) between
+    sentences while staying comfortably below speech trimming thresholds (-54..-50 dB).
+    """
+    import numpy as np
+
+    n = int(num_samples)
+    if n <= 0:
+        return np.zeros(0, dtype=np.float32)
+    sr = max(8000, int(sample_rate))
+    clamped_db = max(ROOM_TONE_MIN_DBFS, min(ROOM_TONE_MAX_DBFS, float(level_dbfs)))
+    target_rms = float(10.0 ** (clamped_db / 20.0))
+
+    rng = np.random.default_rng(int(seed))
+    white = rng.standard_normal(n).astype(np.float32)
+    # Warm low-pass (< ~450 Hz) via two cascaded moving-average passes
+    k = max(5, int(round(sr / 450.0)))
+    kernel = np.ones(k, dtype=np.float32) / float(k)
+    bed = np.convolve(white, kernel, mode="same").astype(np.float32)[:n]
+    bed = np.convolve(bed, kernel, mode="same").astype(np.float32)[:n]
+    bed -= float(np.mean(bed))
+
+    rms = float(np.sqrt(np.mean(np.square(bed)))) if bed.size else 0.0
+    if rms > 1e-9:
+        bed = bed * (target_rms / rms)
+
+    fade_n = min(n // 2, max(1, int(round(sr * 0.010))))
+    if fade_n > 1:
+        ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        bed[:fade_n] *= ramp
+        bed[-fade_n:] *= ramp[::-1]
+    return bed.astype(np.float32)
+
+
+def apply_room_tone_floor(
+    audio: Any,
+    sample_rate: int = 24000,
+    *,
+    level_dbfs: float = ROOM_TONE_DEFAULT_DBFS,
+    seed: int = 20261231,
+) -> Any:
+    """Add a subtle continuous room-tone floor to mono (N,) or multi-channel (N, C) float32 audio."""
+    import numpy as np
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return arr.copy()
+    bed = generate_room_tone_bed(arr.shape[0], sample_rate=sample_rate, level_dbfs=level_dbfs, seed=seed)
+    if arr.ndim == 2:
+        mixed = arr + bed.reshape(-1, 1)
+    else:
+        mixed = arr + bed
+    return np.clip(mixed, -0.99, 0.99).astype(np.float32)

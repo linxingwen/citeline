@@ -34,7 +34,7 @@ DEFAULT_FEMALE_STUDIO_AF = (
     "equalizer=f=2500:t=q:w=1.2:g=1.5,"
     "deesser=i=0.25,"
     "acompressor=threshold=-20dB:ratio=2.2:attack=15:release=120,"
-    "loudnorm=I=-16:TP=-1.5:LRA=9"
+    "loudnorm=I=-16:TP=-1.5:LRA=6"
 )
 
 

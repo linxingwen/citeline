@@ -23,6 +23,13 @@ from typing import Any
 import numpy as np
 import yaml
 
+from citeline.shared.audio_utils import (
+    DEFAULT_LOUDNORM_LRA_COMMENTARY,
+    ROOM_TONE_DEFAULT_DBFS,
+    apply_room_tone_floor,
+    carve_vocal_presence_band,
+    evaluate_lra_health,
+)
 from .approval_gate import require_approval
 from .subtitles import rebuild_single_line_manifest, split_semantic_clauses
 
@@ -73,6 +80,8 @@ DEFAULT_PROFILE: dict[str, Any] = {
     "audio": {
         "max_tts_chunk_len": 72,
         "intro_pad_sec": 0.35,
+        "pause_chapter_sec": 0.95,
+        "pause_rhetorical_beat_sec": 0.60,
         "pause_speaker_switch_sec": 0.42,
         "pause_paragraph_sec": 0.36,
         "pause_sentence_sec": 0.28,
@@ -86,6 +95,8 @@ DEFAULT_PROFILE: dict[str, Any] = {
         "whisper_model_size": "base",
         "whisper_onset_lead_sec": 0.12,
         "peak_ceiling_db": -1.0,
+        "room_tone_enabled": True,
+        "room_tone_dbfs": ROOM_TONE_DEFAULT_DBFS,
         "micro_sfx_enabled": True,
         "bgm_enabled": False,
         "max_resynth_retries": 2,
@@ -1511,6 +1522,13 @@ def synthesize_editorial_micro_sfx(
         lp_slow = np.convolve(noise, np.ones(k_slow, dtype=np.float32) / k_slow, mode="same")
         env = np.sin(np.pi * np.clip(p, 0.0, 1.0)) ** 1.4
         wave_arr = ((lp_fast - 0.8 * lp_slow) * env).astype(np.float32)
+        wave_arr = carve_vocal_presence_band(
+            wave_arr,
+            sample_rate=sr,
+            low_hz=1500.0,
+            high_hz=3500.0,
+            dip_db=-4.5,
+        )
     elif norm_kind == "data_pop":
         dur = 0.09
         n = max(1, int(round(sr * dur)))
@@ -1703,6 +1721,62 @@ def derive_micro_sfx_events(
     return events
 
 
+def resolve_item_pause_sec(
+    item: dict[str, Any],
+    next_item: dict[str, Any] | None,
+    aud_cfg: dict[str, Any],
+) -> tuple[float, str]:
+    """Resolve the inter-item broadcast pause duration (seconds) and its tier label.
+
+    Hierarchy (without per-paragraph ``atempo`` modulation):
+    1. Explicit ``pause_after_sec_override``
+    2. Track outro tail (``0.60s``)
+    3. Chapter boundary (``chapter_label`` change) -> ``pause_chapter_sec`` (default ``0.95s``)
+    4. Rhetorical beat (``pause_role == "rhetorical_beat"`` or ``rhetorical_beat=True``)
+    5. Speaker switch -> ``pause_speaker_switch_sec``
+    6. Paragraph break -> ``pause_paragraph_sec``
+    7. Sentence end vs intra-sentence comma pause
+    """
+    if item.get("pause_after_sec_override") is not None:
+        return max(0.0, float(item["pause_after_sec_override"])), "override"
+
+    display = str(item.get("display") or "")
+    ends_sentence = bool(display and display[-1] in "。！？”’")
+    base_pause = (
+        float(aud_cfg.get("pause_sentence_sec", 0.28))
+        if ends_sentence
+        else float(aud_cfg.get("pause_intra_sentence_sec", 0.11))
+    )
+    tier = "sentence" if ends_sentence else "intra_sentence"
+
+    if next_item is None:
+        return 0.60, "outro"
+
+    cur_ch = str(item.get("chapter_label") or "").strip()
+    nxt_ch = str(next_item.get("chapter_label") or "").strip()
+    if cur_ch and nxt_ch and nxt_ch != cur_ch:
+        return max(0.0, float(aud_cfg.get("pause_chapter_sec", 0.95))), "chapter"
+
+    is_rhetorical_beat = (
+        str(item.get("pause_role") or "").strip().lower() == "rhetorical_beat"
+        or bool(item.get("rhetorical_beat"))
+    )
+    if next_item.get("turn_idx") != item.get("turn_idx"):
+        pause = float(aud_cfg.get("pause_speaker_switch_sec", 0.42))
+        tier = "speaker_switch"
+    elif next_item.get("para_idx") != item.get("para_idx"):
+        pause = float(aud_cfg.get("pause_paragraph_sec", 0.36))
+        tier = "paragraph"
+    else:
+        pause = base_pause
+
+    if is_rhetorical_beat:
+        beat_sec = max(0.0, float(aud_cfg.get("pause_rhetorical_beat_sec", 0.60)))
+        if beat_sec >= pause:
+            return beat_sec, "rhetorical_beat"
+    return pause, tier
+
+
 def _prosody_group_scores(align_stats: dict[str, Any] | None) -> dict[str, float]:
     """Sum of blocking prosody-split gaps per ``tts_group`` (only groups that must be re-synthesized)."""
     scores: dict[str, float] = {}
@@ -1874,22 +1948,8 @@ def _assemble_tts_track(
                 entry_item["asr"] = asr_res
             audio_audit_items.append(entry_item)
 
-        if it.get("pause_after_sec_override") is not None:
-            pause = max(0.0, float(it["pause_after_sec_override"]))
-        else:
-            pause = (
-                float(aud_cfg["pause_sentence_sec"])
-                if it["display"][-1] in "。！？”’"
-                else float(aud_cfg["pause_intra_sentence_sec"])
-            )
-            if idx + 1 < len(items):
-                nxt = items[idx + 1]
-                if nxt["turn_idx"] != it["turn_idx"]:
-                    pause = float(aud_cfg["pause_speaker_switch_sec"])
-                elif nxt["para_idx"] != it["para_idx"]:
-                    pause = float(aud_cfg["pause_paragraph_sec"])
-            else:
-                pause = 0.60
+        nxt_item = items[idx + 1] if idx + 1 < len(items) else None
+        pause, _pause_tier = resolve_item_pause_sec(it, nxt_item, aud_cfg)
         stitched.append(np.zeros(int(sr * pause), dtype=np.float32))
         cursor += pause
 
@@ -1954,20 +2014,28 @@ def _assemble_tts_track(
                 kind_gains_db=sfx_kind_gains_db,
                 min_spacing_sec=sfx_min_spacing_sec,
             )
+    room_tone_enabled = bool(aud_cfg.get("room_tone_enabled", True))
+    room_tone_dbfs = float(aud_cfg.get("room_tone_dbfs", ROOM_TONE_DEFAULT_DBFS))
+    if room_tone_enabled:
+        full_audio = apply_room_tone_floor(full_audio, sr, level_dbfs=room_tone_dbfs)
     write_wav_mono(vo_full_path, sr, full_audio)
     # Apply 2-pass linear EBU R128 loudness normalization so vo_full.wav and final MP4 match -16 LUFS
+    lra_health: dict[str, Any] = evaluate_lra_health(None, mode="commentary")
     try:
-        from citeline.produce.audio_sfx import normalize_wav_loudness
+        from citeline.produce.audio_sfx import measure_ebur128_loudness, normalize_wav_loudness
 
         norm_out = normalize_wav_loudness(
             vo_full_path,
             vo_full_path,
             target_lufs=-16.0,
             true_peak=-1.5,
-            lra=7.0,
+            lra=DEFAULT_LOUDNORM_LRA_COMMENTARY,
         )
         if norm_out.is_file():
             sr, full_audio = read_wav_mono(vo_full_path)
+            measured = measure_ebur128_loudness(vo_full_path, target_lufs=-16.0, mode="commentary")
+            if isinstance(measured, dict) and isinstance(measured.get("lra_health"), dict):
+                lra_health = measured["lra_health"]
     except Exception as exc:
         logger.warning("EBU R128 loudness normalization failed for %s: %s", vo_full_path, exc)
     audit_path = out_dir / "audio_audit.json"
@@ -1997,6 +2065,17 @@ def _assemble_tts_track(
                     "items": audio_audit_items,
                     "asr_anomalies": asr_anomalies,
                     "prosody_splits": [],
+                    "room_tone": {
+                        "enabled": room_tone_enabled,
+                        "level_dbfs": room_tone_dbfs,
+                    },
+                    "pause_hierarchy": {
+                        "chapter_sec": float(aud_cfg.get("pause_chapter_sec", 0.95)),
+                        "rhetorical_beat_sec": float(aud_cfg.get("pause_rhetorical_beat_sec", 0.60)),
+                        "speaker_switch_sec": float(aud_cfg.get("pause_speaker_switch_sec", 0.42)),
+                        "paragraph_sec": float(aud_cfg.get("pause_paragraph_sec", 0.36)),
+                    },
+                    "lra_health": lra_health,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -2584,7 +2663,7 @@ def produce_commentary_audio(
     try:
         from citeline.produce.audio_sfx import measure_ebur128_loudness
 
-        loudness_audit = measure_ebur128_loudness(vo_full_path)
+        loudness_audit = measure_ebur128_loudness(vo_full_path, target_lufs=-16.0, mode="commentary")
     except Exception as exc:
         logger.warning("EBU R128 loudness measurement failed for %s: %s", vo_full_path, exc)
         loudness_audit = None
