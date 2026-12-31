@@ -13,14 +13,16 @@ CLI helpers:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import shutil
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 BRIDGE_SCRIPT_NAME = "citeline_resolve_bridge.lua"
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -28,7 +30,201 @@ SERVER_NAME = "citeline-resolve"
 SERVER_VERSION = "0.1.0"
 HEARTBEAT_MAX_AGE_SEC = 5.0
 LOCK_FILENAME = "resolve_timeline.lock"
+SESSION_LOCK_FILENAME = "resolve_session.lock"
+DEFAULT_SESSION_LOCK_TIMEOUT_SEC = 10.0
+DEFAULT_SESSION_LOCK_POLL_SEC = 0.05
+DEFAULT_SESSION_LOCK_STALE_SEC = 120.0
 SHARED_ASSET_KEYWORDS = ("avatar", "host", "chapter_bar", "bg")
+MUTATING_BRIDGE_COMMANDS = frozenset(
+    {
+        "open_or_create_project",
+        "import_otio",
+        "replace_clip",
+        "add_markers",
+        "render_mp4",
+        "save_project",
+        "export_current_otio",
+        "stop_bridge",
+    }
+)
+MUTATING_BRIDGE_TOOLS = frozenset(
+    {
+        "resolve_open_or_create_project",
+        "resolve_import_otio",
+        "resolve_import_citeline_episode",
+        "resolve_replace_clip",
+        "resolve_export_current_otio",
+        "resolve_add_markers",
+        "resolve_render_mp4",
+        "resolve_save_project",
+        "resolve_stop_bridge",
+    }
+)
+_THREAD_SESSION_LOCKS = threading.local()
+
+
+def escape_lua_string(value: str | Path) -> str:
+    """Escape a string or filesystem path for safe embedding in a Lua double-quoted literal.
+
+    Escapes backslashes, quotes, and control characters while preserving UTF-8
+    characters (such as Chinese directory/file names) verbatim.
+    """
+    text = str(value)
+    out: list[str] = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "'":
+            out.append("\\'")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\0":
+            out.append("\\0")
+        elif ord(ch) < 0x20:
+            out.append(f"\\{ord(ch):03d}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def format_lua_string_literal(value: str | Path) -> str:
+    """Return a UTF-8 safe Lua double-quoted string literal."""
+    return f'"{escape_lua_string(value)}"'
+
+
+def get_session_lock_path(bridge_dir: Path | None = None) -> Path:
+    """Return the cross-process session mutex lock path for a Resolve bridge directory."""
+    bdir = Path(bridge_dir) if bridge_dir is not None else get_bridge_dir()
+    return bdir / SESSION_LOCK_FILENAME
+
+
+def _get_held_lock_set() -> set[str]:
+    held = getattr(_THREAD_SESSION_LOCKS, "paths", None)
+    if held is None:
+        held = set()
+        _THREAD_SESSION_LOCKS.paths = held
+    return held
+
+
+def _read_session_lock_metadata(lock_path: Path) -> dict[str, Any]:
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _is_session_lock_stale(lock_path: Path, stale_seconds: float) -> bool:
+    if stale_seconds <= 0:
+        return False
+    now = time.time()
+    meta = _read_session_lock_metadata(lock_path)
+    ts_val = meta.get("created_ts")
+    if isinstance(ts_val, (int, float)):
+        return (now - float(ts_val)) >= stale_seconds
+    try:
+        mtime = lock_path.stat().st_mtime
+        return (now - mtime) >= stale_seconds
+    except OSError:
+        return False
+
+
+def _remove_owned_session_lock(lock_path: Path, owner_token: str) -> bool:
+    meta = _read_session_lock_metadata(lock_path)
+    if not meta:
+        return False
+    if meta.get("token") != owner_token or meta.get("pid") != os.getpid():
+        return False
+    try:
+        lock_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+@contextmanager
+def acquire_resolve_session_lock(
+    *,
+    bridge_dir: Path | None = None,
+    lock_path: Path | str | None = None,
+    session_label: str = "",
+    timeout_sec: float = DEFAULT_SESSION_LOCK_TIMEOUT_SEC,
+    poll_interval_sec: float = DEFAULT_SESSION_LOCK_POLL_SEC,
+    stale_seconds: float = DEFAULT_SESSION_LOCK_STALE_SEC,
+) -> Iterator[dict[str, Any]]:
+    """Acquire an atomic cross-process/thread mutex lock for mutating Resolve bridge calls.
+
+    Uses ``os.O_CREAT | os.O_EXCL | os.O_WRONLY`` for atomic acquisition, writes UTF-8 JSON
+    owner metadata (PID, session label, UTC timestamp, unique token), recovers stale locks
+    older than ``stale_seconds``, and removes the lock on exit only if still owned.
+    """
+    target = Path(lock_path) if lock_path is not None else get_session_lock_path(bridge_dir=bridge_dir)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target_key = str(target.resolve()) if target.exists() else str(target.absolute())
+    held = _get_held_lock_set()
+
+    # Re-entrant within the same thread (e.g. handle_tool_call -> send_bridge_request)
+    if target_key in held:
+        yield _read_session_lock_metadata(target) or {"lock_path": str(target), "reentrant": True}
+        return
+
+    timeout = max(0.0, float(timeout_sec))
+    poll = max(0.005, float(poll_interval_sec))
+    deadline = time.monotonic() + timeout
+    token = uuid.uuid4().hex
+    now_ts = time.time()
+    payload: dict[str, Any] = {
+        "pid": os.getpid(),
+        "session_label": str(session_label or ""),
+        "token": token,
+        "created_ts": now_ts,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts)),
+        "lock_path": str(target),
+    }
+
+    acquired = False
+    while not acquired:
+        try:
+            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if _is_session_lock_stale(target, stale_seconds):
+                try:
+                    target.unlink(missing_ok=True)
+                    continue
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                holder = _read_session_lock_metadata(target)
+                raise TimeoutError(
+                    f"Timed out after {timeout:.2f}s waiting for Resolve session lock "
+                    f"({target}); holder_pid={holder.get('pid')} "
+                    f"session_label={holder.get('session_label')!r}"
+                )
+            time.sleep(poll)
+            continue
+        try:
+            data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        acquired = True
+
+    held.add(target_key)
+    try:
+        yield payload
+    finally:
+        held.discard(target_key)
+        _remove_owned_session_lock(target, token)
 
 
 def _safe_lock_stem(name: str) -> str:
@@ -270,7 +466,7 @@ def read_heartbeat(bridge_dir: Path | None = None, max_age_sec: float = HEARTBEA
     }
 
 
-def send_bridge_request(
+def _send_bridge_request_unlocked(
     command: str,
     args: dict[str, Any] | None = None,
     *,
@@ -326,6 +522,40 @@ def send_bridge_request(
             "请确认 DaVinci Resolve 已打开并运行了 Utility -> citeline_resolve_bridge。"
         ),
     }
+
+
+def send_bridge_request(
+    command: str,
+    args: dict[str, Any] | None = None,
+    *,
+    bridge_dir: Path | None = None,
+    timeout_sec: float = 20.0,
+    poll_interval_sec: float = 0.1,
+) -> dict[str, Any]:
+    """Send a bridge IPC request, acquiring the session mutex lock for mutating commands."""
+    if command in MUTATING_BRIDGE_COMMANDS:
+        try:
+            with acquire_resolve_session_lock(
+                bridge_dir=bridge_dir,
+                session_label=f"cmd:{command}",
+                timeout_sec=max(1.0, min(float(timeout_sec), DEFAULT_SESSION_LOCK_TIMEOUT_SEC)),
+            ):
+                return _send_bridge_request_unlocked(
+                    command,
+                    args,
+                    bridge_dir=bridge_dir,
+                    timeout_sec=timeout_sec,
+                    poll_interval_sec=poll_interval_sec,
+                )
+        except TimeoutError as exc:
+            return {"ok": False, "error": str(exc), "lock_timeout": True}
+    return _send_bridge_request_unlocked(
+        command,
+        args,
+        bridge_dir=bridge_dir,
+        timeout_sec=timeout_sec,
+        poll_interval_sec=poll_interval_sec,
+    )
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -491,6 +721,36 @@ def handle_tool_call(
     timeout_sec: float = 20.0,
 ) -> dict[str, Any]:
     """Execute one MCP tool call and return a JSON-serializable result dict."""
+    if name in MUTATING_BRIDGE_TOOLS:
+        try:
+            with acquire_resolve_session_lock(
+                bridge_dir=bridge_dir,
+                session_label=f"tool:{name}",
+                timeout_sec=max(1.0, min(float(timeout_sec), DEFAULT_SESSION_LOCK_TIMEOUT_SEC)),
+            ):
+                return _handle_tool_call_unlocked(
+                    name,
+                    arguments,
+                    bridge_dir=bridge_dir,
+                    timeout_sec=timeout_sec,
+                )
+        except TimeoutError as exc:
+            return {"ok": False, "error": str(exc), "lock_timeout": True}
+    return _handle_tool_call_unlocked(
+        name,
+        arguments,
+        bridge_dir=bridge_dir,
+        timeout_sec=timeout_sec,
+    )
+
+
+def _handle_tool_call_unlocked(
+    name: str,
+    arguments: dict[str, Any] | None,
+    *,
+    bridge_dir: Path | None = None,
+    timeout_sec: float = 20.0,
+) -> dict[str, Any]:
     args = arguments or {}
 
     if name == "resolve_status":

@@ -56,7 +56,17 @@ def path_to_file_uri(path: Path | str) -> str:
     """Convert a local filesystem path (including Chinese/spaces/Windows drive) to RFC-3986 ``file:///`` URI."""
     raw = str(path).strip()
     if raw.lower().startswith("file://"):
-        return raw
+        parsed = urlparse(raw)
+        decoded = unquote(parsed.path or "")
+        if re.match(r"^/[A-Za-z]:[\\/]", decoded):
+            decoded = decoded.replace("\\", "/")
+            drive = decoded[1:3]
+            rest = decoded[3:]
+            encoded = f"/{drive}{quote(rest, safe='/-._~')}"
+        else:
+            encoded = quote(decoded.replace("\\", "/"), safe="/:-._~")
+        netloc = parsed.netloc or ""
+        return f"file://{netloc}{encoded}"
     # Handle synthetic Windows drive paths on any host cleanly as well as native paths.
     if re.match(r"^[A-Za-z]:[\\/]", raw):
         norm = raw.replace("\\", "/")
@@ -101,8 +111,8 @@ def file_uri_to_path(uri: str) -> str:
     parsed = urlparse(raw)
     decoded = unquote(parsed.path or "")
     # Windows drive URI: file:///C:/... -> urlparse().path == '/C:/...'
-    if re.match(r"^/[A-Za-z]:/", decoded):
-        decoded = decoded[1:]
+    if re.match(r"^/[A-Za-z]:[\\/]", decoded):
+        decoded = decoded[1:].replace("\\", "/")
     if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
         return f"//{parsed.netloc}{decoded}"
     return decoded
