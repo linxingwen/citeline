@@ -1726,9 +1726,17 @@ def _eval_broadcast_factuality(
                         t_issues.append(msg)
                         issues.append(msg)
 
-            # 6. Source-tier & named-media visual binding check
+            # 6. Source-tier, bare-table-row & named-media visual binding check
             src_str = (ln.source_name or "").strip()
             hq_str = (ln.highlight_quote or "").strip()
+            if hq_str:
+                from citeline.produce.evidence_shot import _is_flattened_table_wall
+
+                if _is_flattened_table_wall(hq_str):
+                    source_mismatch_hits += 1
+                    msg = f"[{title[:14]}] 红线卡绑定无表头裸统计表行（须改配 comparison_table 图卡）：「{hq_str[:28]}」"
+                    t_issues.append(msg)
+                    issues.append(msg)
             if _official_disp_re.search(disp) and _commentary_marker_re.search(hq_str):
                 source_mismatch_hits += 1
                 msg = f"[{title[:14]}] 信源层级错配（官方通报句绑定评论稿红线）：「{disp[:22]}」"
@@ -2374,6 +2382,7 @@ def evaluate_episode_script(
         "字幕中置句号残留",
         "顿号行尾劈行",
         "信源层级错配",
+        "红线卡绑定无表头裸统计表行",
         "同组混绑多信源",
         "直接引语未在对应原文命中",
         "news_photo绑定信源失联",

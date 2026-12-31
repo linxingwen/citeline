@@ -87,3 +87,39 @@ def test_pronunciation_dict_yaml_valid() -> None:
     assert all(isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip() for k, v in replacements.items())
     assert isinstance(watchwords, list) and len(watchwords) > 0
     assert all(isinstance(w, str) and w.strip() for w in watchwords)
+
+
+def _is_pipe_expr(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name) and node.id == "PIPE":
+        return True
+    if isinstance(node, ast.Attribute) and node.attr == "PIPE":
+        return True
+    return False
+
+
+def test_no_unbuffered_ffmpeg_stderr_pipe_in_src() -> None:
+    """Fail if any Popen call sets BOTH stdin=PIPE and stderr=PIPE (FFmpeg deadlock hazard)."""
+    violations: list[str] = []
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        source = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_popen = (isinstance(func, ast.Name) and func.id == "Popen") or (
+                isinstance(func, ast.Attribute) and func.attr == "Popen"
+            )
+            if not is_popen:
+                continue
+            kw_map = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+            stdin_val = kw_map.get("stdin")
+            stderr_val = kw_map.get("stderr")
+            if stdin_val is not None and stderr_val is not None and _is_pipe_expr(stdin_val) and _is_pipe_expr(stderr_val):
+                rel = py_file.relative_to(REPO_ROOT).as_posix()
+                violations.append(f"{rel}:{getattr(node, 'lineno', 0)}: Popen(stdin=PIPE, stderr=PIPE)")
+
+    assert not violations, (
+        "Found dangerous Popen(stdin=PIPE, stderr=PIPE) call(s) in src/citeline/ "
+        "(redirect stderr to a file or DEVNULL when feeding stdin frames):\n" + "\n".join(violations)
+    )

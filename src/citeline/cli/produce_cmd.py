@@ -980,43 +980,64 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         cover_4x3_path = None
         cover_bg_warning = None
         if args.cover:
-            ch0_label = (script.chapters[0].label or "").strip() if script.chapters else ""
-            ch1_label = (script.chapters[1].label or "").strip() if len(script.chapters) > 1 else ""
-            hl1 = (args.cover_line1 or "").strip() or ch0_label or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
-            hl2 = (args.cover_line2 or "").strip() or ch1_label or (
-                make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
+            expected_cover_16 = out_dir / f"cover_{out_mp4.stem}.png"
+            expected_cover_43 = out_dir / f"cover_{out_mp4.stem}_4x3.png"
+            has_explicit_cover_args = bool(
+                (args.cover_line1 or "").strip()
+                or (args.cover_line2 or "").strip()
+                or args.cover_bg
             )
-            if not (args.cover_line1 or "").strip():
-                from citeline.produce.cover import resolve_auto_cover_headlines
-
-                hl1, hl2 = resolve_auto_cover_headlines(
-                    list(script.chapters),
-                    manifest.get("sentences") or [],
-                    assets,
-                    out_dir / "evidence_cards",
-                    fallback_hl1=hl1,
-                    fallback_hl2=hl2,
+            if (
+                expected_cover_16.is_file()
+                and not getattr(args, "force_cover", False)
+                and not has_explicit_cover_args
+            ):
+                print(
+                    f"[produce][WARN] 检测到已有定稿封面 ({expected_cover_16.name})，已跳过覆写"
+                    "（如需重绘请加 --force-cover 或显式指定 --cover-line1）。",
+                    file=sys.stderr,
+                    flush=True,
                 )
-            first_bg, cover_bg_warning = select_cover_background(
-                hl1,
-                chapters=list(script.chapters),
-                sentences=manifest.get("sentences") or [],
-                assets=assets,
-                evidence_dir=out_dir / "evidence_cards",
-                explicit_bg=args.cover_bg if args.cover_bg and args.cover_bg.is_file() else None,
-            )
-            if cover_bg_warning:
-                print(f"[produce][WARN] {cover_bg_warning}", file=sys.stderr, flush=True)
-            badge_text = (args.cover_badge or "").strip() or profile.show_name or "引线简报"
-            cover_path, cover_4x3_path = generate_episode_covers(
-                out_dir / f"cover_{out_mp4.stem}.png",
-                hl1,
-                hl2,
-                bg_image_path=first_bg,
-                host_sticker_path=eff_host_avatar,
-                badge_text=badge_text,
-                glow_rgb=profile.palette.accent_glow_rgb,
-            )
+                cover_path = expected_cover_16
+                cover_4x3_path = expected_cover_43 if expected_cover_43.is_file() else None
+            else:
+                ch0_label = (script.chapters[0].label or "").strip() if script.chapters else ""
+                ch1_label = (script.chapters[1].label or "").strip() if len(script.chapters) > 1 else ""
+                hl1 = (args.cover_line1 or "").strip() or ch0_label or make_clean_short_label(briefs_and_stores[0][0], max_len=8)
+                hl2 = (args.cover_line2 or "").strip() or ch1_label or (
+                    make_clean_short_label(briefs_and_stores[1][0], max_len=8) if len(briefs_and_stores) > 1 else ""
+                )
+                if not (args.cover_line1 or "").strip():
+                    from citeline.produce.cover import resolve_auto_cover_headlines
+
+                    hl1, hl2 = resolve_auto_cover_headlines(
+                        list(script.chapters),
+                        manifest.get("sentences") or [],
+                        assets,
+                        out_dir / "evidence_cards",
+                        fallback_hl1=hl1,
+                        fallback_hl2=hl2,
+                    )
+                first_bg, cover_bg_warning = select_cover_background(
+                    hl1,
+                    chapters=list(script.chapters),
+                    sentences=manifest.get("sentences") or [],
+                    assets=assets,
+                    evidence_dir=out_dir / "evidence_cards",
+                    explicit_bg=args.cover_bg if args.cover_bg and args.cover_bg.is_file() else None,
+                )
+                if cover_bg_warning:
+                    print(f"[produce][WARN] {cover_bg_warning}", file=sys.stderr, flush=True)
+                badge_text = (args.cover_badge or "").strip() or profile.show_name or "引线简报"
+                cover_path, cover_4x3_path = generate_episode_covers(
+                    expected_cover_16,
+                    hl1,
+                    hl2,
+                    bg_image_path=first_bg,
+                    host_sticker_path=eff_host_avatar,
+                    badge_text=badge_text,
+                    glow_rgb=profile.palette.accent_glow_rgb,
+                )
 
         # Best-effort backfill of missing evidence snapshots for cited items (never blocks production)
         import os as _os

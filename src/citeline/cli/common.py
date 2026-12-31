@@ -380,6 +380,7 @@ def run_episode_command(
             argv += [flag, str(val)]
     for key, flag in (
         ("cover", "--cover"),
+        ("force_cover", "--force-cover"),
         ("polish_llm", "--polish-llm"),
         ("prefer_snapshot", "--prefer-snapshot"),
         ("force_recapture", "--force-recapture"),
