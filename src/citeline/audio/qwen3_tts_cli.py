@@ -7,8 +7,8 @@ Features:
 - 100% offline Apache-2.0 synthesis via local HF snapshot resolution.
 - Optional speaker-embedding blending (e.g. W4: 70% Serena + 30% P1) preserving
   single-studio acoustics and fast batched inference.
-- Relaxed natural breath/tail edge trimming (default ``-50 dB``, ``70ms`` lead,
-  ``110ms`` tail, ``22ms`` cosine/linear fade) to avoid clipped decay or abrupt jumps.
+- Relaxed natural breath/tail edge trimming (default ``-54 dB``, ``70ms`` lead,
+  ``240ms`` tail, ``60ms`` cosine fade) to avoid clipped decay or abrupt jumps.
 - Proportional ``max_new_tokens`` EOS guard to prevent open-ended generation hangs.
 - Optional studio EQ + EBU R128 ``-16 LUFS`` loudness normalization via FFmpeg.
 """
@@ -86,18 +86,18 @@ def trim_natural_edges(
     *,
     trim_thresh_db: float = -54.0,
     lead_pad_ms: float = 70.0,
-    tail_pad_ms: float = 180.0,
-    fade_ms: float = 36.0,
+    tail_pad_ms: float = 240.0,
+    fade_ms: float = 60.0,
     frame_ms: float = 10.0,
     hard_tail_extra_ms: float = 60.0,
 ) -> Any:
     """Trim outer dead air while preserving natural pre-speech breath and trailing decay.
 
     Uses a relaxed RMS threshold (default ``-54 dB``) and asymmetric padding
-    (``70ms`` lead / ``180ms`` tail) with smooth ``36ms`` cosine edge fades so sentence
+    (``70ms`` lead / ``240ms`` tail) with smooth ``60ms`` cosine edge fades so sentence
     endings never clip abruptly before decaying and the next onset never jumps harshly.
     If the raw waveform still ends hot right at the boundary, appends ``60ms`` zero
-    padding before applying the cosine fade-out.
+    padding after applying the cosine fade-out.
     """
     import numpy as np
 
@@ -447,8 +447,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--trim-thresh-db", type=float, default=-54.0)
     parser.add_argument("--lead-pad-ms", type=float, default=70.0)
-    parser.add_argument("--tail-pad-ms", type=float, default=180.0)
-    parser.add_argument("--fade-ms", type=float, default=36.0)
+    parser.add_argument("--tail-pad-ms", type=float, default=240.0)
+    parser.add_argument("--fade-ms", type=float, default=60.0)
     parser.add_argument("--studio-eq", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--studio-af", default=DEFAULT_FEMALE_STUDIO_AF)
     parser.add_argument("--model", default="Qwen/Qwen3-TTS-12Hz-1.7B-Base")

@@ -16,7 +16,7 @@ import sys
 import tempfile
 import wave
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from citeline.audio.tts_backend import (
     build_tts_cli_command,
@@ -88,6 +88,8 @@ def synthesize_voiceover(
     speed: float = 0.84,
     duration_factor: Optional[float] = None,
     pause_ms: int = 260,
+    chapter_pause_ms: Optional[int] = None,
+    chapter_ids: Optional[Sequence[Optional[str]]] = None,
     cache_dir: Optional[Path] = None,
     pronunciation_dict_path: Optional[str | Path] = None,
     enable_asr_audit: bool = False,
@@ -334,12 +336,18 @@ def synthesize_voiceover(
                 else:
                     ephemeral_pcm[key] = (nch, sw, sr, slice_bytes)
 
-    # Stitch all cached utterances in exact order with pause_ms silence
+    # Stitch all cached utterances in exact order with intra-chapter pause_ms and inter-chapter chapter_pause_ms
     if entries:
         stitched_chunks: list[bytes] = []
         timeline_sents: list[dict[str, Any]] = []
         ref_fmt: Optional[tuple[int, int, int]] = None
         cursor_samples = 0
+        effective_chapter_pause_ms = (
+            max(0, int(chapter_pause_ms))
+            if chapter_pause_ms is not None
+            else max(0, int(REFERENCE_PROFILE.tts_chapter_pause_ms))
+        )
+        has_chapter_ids = chapter_ids is not None and len(chapter_ids) == len(entries)
 
         for idx, (key, (disp, _)) in enumerate(zip(keys, entries)):
             pcm = ephemeral_pcm.get(key) if key in ephemeral_pcm else _read_pcm_wav(effective_cache / f"{key}.wav")
@@ -356,10 +364,20 @@ def synthesize_voiceover(
             timeline_sents.append({"i": idx, "a": round(a_sec, 4), "b": round(b_sec, 4), "text": disp})
             stitched_chunks.append(raw_bytes)
             cursor_samples += n_samples
-            if idx < len(entries) - 1 and pause_ms > 0:
-                pause_samples = int(round(sr * pause_ms / 1000.0))
-                stitched_chunks.append(b"\x00" * (pause_samples * frame_bytes))
-                cursor_samples += pause_samples
+            if idx < len(entries) - 1:
+                cur_ch = chapter_ids[idx] if has_chapter_ids else None
+                next_ch = chapter_ids[idx + 1] if has_chapter_ids else None
+                is_chapter_switch = (
+                    has_chapter_ids
+                    and cur_ch is not None
+                    and next_ch is not None
+                    and str(cur_ch) != str(next_ch)
+                )
+                gap_ms = effective_chapter_pause_ms if is_chapter_switch else pause_ms
+                if gap_ms > 0:
+                    pause_samples = int(round(sr * gap_ms / 1000.0))
+                    stitched_chunks.append(b"\x00" * (pause_samples * frame_bytes))
+                    cursor_samples += pause_samples
 
         assert ref_fmt is not None
         nch, sw, sr = ref_fmt
