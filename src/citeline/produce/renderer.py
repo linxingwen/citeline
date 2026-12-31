@@ -13,6 +13,9 @@ from typing import Any, Optional
 from citeline.produce.data_cards import make_visual_card_asset_key
 from citeline.produce.evidence_shot import (
     EvidenceCardAsset,
+    _is_bare_domain_name,
+    _is_flattened_table_wall,
+    _is_timestamp_only_boilerplate,
     build_chapter_title_card_html,
     compute_paragraph_idf,
     is_png_transparent_floating,
@@ -70,6 +73,13 @@ def _stabilize_shot_dwell_times(
             return {cleaned} if cleaned else set()
         return {cleaned[k : k + 2] for k in range(len(cleaned) - 1)}
 
+    def _run_item_ids(start_i: int, end_i: int) -> set[str]:
+        return {
+            str(out[k].get("evidence_item_id") or "").strip()
+            for k in range(start_i, end_i + 1)
+            if str(out[k].get("evidence_item_id") or "").strip()
+        }
+
     def _can_absorb_into_target(
         src_start: int,
         src_end: int,
@@ -80,25 +90,25 @@ def _stabilize_shot_dwell_times(
     ) -> bool:
         if tgt_st == "host_center" or str(tgt_ak or "").startswith(("vcard_", "ch_title_")):
             return False
+        src_iids = _run_item_ids(src_start, src_end)
+        tgt_iids = _run_item_ids(tgt_start, tgt_end)
+        # Never absorb a short run onto a card from a different evidence item / source.
+        if src_iids and tgt_iids and not (src_iids & tgt_iids):
+            return False
+        src_claims = _run_claim_ids(src_start, src_end)
+        tgt_claims = _run_claim_ids(tgt_start, tgt_end)
+        # Never pull non-photo body narration onto a photo opener unless same source AND claim.
+        src_is_photo = all(str(out[k].get("shot_type") or "") == "news_photo" for k in range(src_start, src_end + 1))
+        if tgt_st == "news_photo" and not src_is_photo:
+            if not (src_iids and tgt_iids and (src_iids & tgt_iids) and src_claims and tgt_claims and (src_claims & tgt_claims)):
+                return False
         if _is_redline_run(tgt_ak, tgt_st):
-            src_claims = _run_claim_ids(src_start, src_end)
-            tgt_claims = _run_claim_ids(tgt_start, tgt_end)
             if not (src_claims and tgt_claims and (src_claims & tgt_claims)):
                 return False
             # Class-C guard: never absorb a preceding context_clean short run forward into a
             # later redline card unless it belongs to the same evidence_item_id AND matches its quote.
             src_is_clean = any(str(out[k].get("shot_type") or "") == "context_clean" for k in range(src_start, src_end + 1))
             if src_is_clean and tgt_start > src_end:
-                src_iids = {
-                    str(out[k].get("evidence_item_id") or "").strip()
-                    for k in range(src_start, src_end + 1)
-                    if str(out[k].get("evidence_item_id") or "").strip()
-                }
-                tgt_iids = {
-                    str(out[k].get("evidence_item_id") or "").strip()
-                    for k in range(tgt_start, tgt_end + 1)
-                    if str(out[k].get("evidence_item_id") or "").strip()
-                }
                 if not (src_iids and tgt_iids and (src_iids & tgt_iids)):
                     return False
                 hq_text = "".join(str(out[k].get("highlight_quote") or "") for k in range(tgt_start, tgt_end + 1)).strip()
@@ -110,6 +120,9 @@ def _stabilize_shot_dwell_times(
                     if ov < 0.15:
                         return False
             return True
+        # For non-redline context_clean targets: avoid absorbing forward across disjoint claims.
+        if tgt_start > src_end and src_claims and tgt_claims and not (src_claims & tgt_claims):
+            return False
         return True
 
     def _clean_key_for_run(start_i: int, end_i: int) -> Optional[str]:
@@ -495,10 +508,12 @@ def build_render_manifest(
         a = assets.get(clean_key)
         if a is None:
             return False
+        txt = (getattr(a, "rendered_text", "") or getattr(a, "quote", "") or "").strip()
+        if _is_timestamp_only_boilerplate(txt) or _is_flattened_table_wall(txt):
+            return True
         iid = getattr(a, "item_id", "") or ""
         if iid and para_clean_by_prefix.get(iid[:10]):
             return False
-        txt = (getattr(a, "rendered_text", "") or getattr(a, "quote", "") or "").strip()
         if not txt:
             return False
         return len(txt) < 85 or txt.rstrip().endswith(("....", "……"))
@@ -557,14 +572,21 @@ def build_render_manifest(
         if not item_id:
             return None
         base_k = make_clean_card_key(item_id)
-        if prefer_lead and base_k in assets:
-            return base_k
+        base_is_bad = base_k in assets and _is_stub_clean_asset(base_k)
         cands = para_clean_by_prefix.get(item_id[:10], [])
-        if cands and (query_text or "").strip() and not prefer_lead:
-            bg_idf, num_idf = compute_paragraph_idf([p_txt for _, p_txt in cands]) if len(cands) >= 2 else (None, None)
+        good_cands = [
+            (k, p_txt)
+            for k, p_txt in cands
+            if not _is_timestamp_only_boilerplate(p_txt) and not _is_flattened_table_wall(p_txt)
+        ]
+        eff_cands = good_cands or cands
+        if prefer_lead and base_k in assets and not base_is_bad:
+            return base_k
+        if eff_cands and (query_text or "").strip() and not prefer_lead:
+            bg_idf, num_idf = compute_paragraph_idf([p_txt for _, p_txt in eff_cands]) if len(eff_cands) >= 2 else (None, None)
             best_k: Optional[str] = None
             best_sc = 0.0
-            for k, para_txt in cands:
+            for k, para_txt in eff_cands:
                 sc = score_paragraph_relevance(
                     query_text,
                     para_txt,
@@ -576,9 +598,22 @@ def build_render_manifest(
                     best_k = k
             if best_k is not None and best_sc >= 0.14:
                 return best_k
-        if base_k in assets:
+            if best_k is not None and best_sc >= 0.08:
+                base_txt = ""
+                if base_k in assets:
+                    base_txt = (getattr(assets[base_k], "rendered_text", "") or getattr(assets[base_k], "quote", "") or "").strip()
+                base_sc = (
+                    score_paragraph_relevance(query_text, base_txt, bigram_idf=bg_idf, num_idf=num_idf)
+                    if base_txt and not base_is_bad
+                    else -1.0
+                )
+                if base_is_bad or best_sc > base_sc * 1.5:
+                    return best_k
+        if base_k in assets and not base_is_bad:
             return base_k
-        return cands[0][0] if cands else None
+        if eff_cands:
+            return eff_cands[0][0]
+        return base_k if base_k in assets else None
 
     def _upgrade_continuation_to_masthead(ch_id: str, ln: Any, ak: str, st: str) -> tuple[str, str]:
         """Ensure the first text card of any chapter never downgrades to a headerless continuation card."""
@@ -605,6 +640,7 @@ def build_render_manifest(
         return (ak, st)
 
     seen_chapter_first_text: set[str] = set()
+    seen_chapter_first_photo_opener: set[str] = set()
 
     def _resolve_asset_and_shot(ln: Any, query_text: str = "") -> tuple[str, str]:
         raw_shot = getattr(ln, "shot_type", "editorial_clipping") if ln else "editorial_clipping"
@@ -642,12 +678,17 @@ def build_render_manifest(
             if photo_cand in assets:
                 return (photo_cand, "context_clean")
         if ln and raw_shot == "news_photo":
+            is_first_ch_photo = bool(ch_id and ch_id not in seen_chapter_first_photo_opener)
             if ln.evidence_item_id:
                 photo_cand = make_photo_asset_key(ln.evidence_item_id)
                 if photo_cand in assets:
+                    if ch_id:
+                        seen_chapter_first_photo_opener.add(ch_id)
                     return (photo_cand, "news_photo")
-            # Photo-less news_photo opener: wire up build_chapter_title_card_html when enabled or no clean masthead exists
-            if use_title_fallback_for_photo and ch_id and is_chapter_opener:
+            # Photo-less news_photo opener: always render unified v11 chapter title card
+            # for the chapter's first news_photo (even when it carries a claim_id like t1_c1).
+            if use_title_fallback_for_photo and ch_id and (is_chapter_opener or is_first_ch_photo):
+                seen_chapter_first_photo_opener.add(ch_id)
                 return (_ensure_chapter_title_card(ch_id), "news_photo")
             if ln.evidence_item_id:
                 # NEVER fall back a missing news_photo to an unrelated red-underline card or another chapter!
@@ -1142,6 +1183,26 @@ def audit_rendered_manifest(
             dirty_text_warnings.append({"asset_key": k, "reason": "trailing_end_marker", "snippet": txt[-40:]})
         if _AUDIT_RAW_MARKDOWN_RE.search(txt):
             dirty_text_warnings.append({"asset_key": k, "reason": "raw_markdown_leak", "snippet": txt[:100]})
+        if _is_timestamp_only_boilerplate(txt):
+            dirty_text_warnings.append({"asset_key": k, "reason": "timestamp_only_card", "snippet": txt[:80]})
+        if _is_flattened_table_wall(txt):
+            dirty_text_warnings.append({"asset_key": k, "reason": "flattened_table_wall", "snippet": txt[:100]})
+
+    seen_bare_domain_keys: set[str] = set()
+    for s in sentences:
+        if str(s.get("shot_type") or "") == "host_center":
+            continue
+        src_name = str(s.get("source_name") or "").strip()
+        ak = str(s.get("asset_key") or "")
+        if _is_bare_domain_name(src_name) and ak not in seen_bare_domain_keys:
+            seen_bare_domain_keys.add(ak)
+            dirty_text_warnings.append({"asset_key": ak, "reason": "bare_domain_masthead", "snippet": src_name})
+    if assets:
+        for k, a in assets.items():
+            a_src = str(getattr(a, "source_name", "") or "").strip()
+            if _is_bare_domain_name(a_src) and k not in seen_bare_domain_keys:
+                seen_bare_domain_keys.add(k)
+                dirty_text_warnings.append({"asset_key": k, "reason": "bare_domain_masthead", "snippet": a_src})
 
     # 4. DOM layout audit aggregation (overflow, missing highlight, orphan last line, empty card)
     merged_dom_audits: dict[str, dict[str, Any]] = {}

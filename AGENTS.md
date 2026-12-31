@@ -22,6 +22,7 @@
 ## 3. 任务路由表（按需读取）
 - **制作《引线简报》（快讯短视频）**：读 `docs/yinxian_brief_charter.md` + `.agents/skills/reference-video-production/SKILL.md`（按阶段加载其 `references/`）+ `profiles/yinxian_brief.yaml` + `docs/script_example.json`。
 - **制作《引线观察》（深度双人评述）**：读 `docs/yinxian_guancha_charter.md` + `.agents/skills/commentary-deep-research/SKILL.md`。
+- **引擎维护与代码改造（模式二）**：读 `.agents/skills/citeline-engineering/SKILL.md`（凡涉及 `src/citeline/` 修 bug、功能升级、工单开发或重构必读）。
 - **B 站直连托管**：走 `citeline ops login / check / analytics / publish`（单进程去代理直连；未确认封面、分区、标签与真实 `bvid` 前严禁宣称投稿完成）。
 
 ## 4. 双模式作业纪律与内闭环评审（强制）
@@ -32,11 +33,11 @@
 3. **Antigravity 内闭环独立评审**：文本、事实/算术、口播、分镜、合规与读音预检优先在本地完成多轮闭环——主智能体完稿后，派出**独立只读子智能体**以业内专业视角核查挑刺；主智能体针对性修改并在 `handoff/decisions.md` 锁定关键取舍；再派**全新上下文的独立子智能体**复核，收敛后再呈报制片人拍板（同时保留自动生成的 `handoff/` 交接单供归档与抽检）。
 4. **两道硬门禁**：
    - **审稿门禁**：`--stage script` 完成后立即暂停，严禁偷跑配音与渲染；必须同时给出 `strict_editorial_eval` 得分、内闭环评审收敛结论、`review_pack.md`、`handoff/01_script_review.md`、`visual_cards` 定义及高危读音/选源告警。
-   - **交付门禁**：获批后先跑 `--stage audio` 抽检高危读音切片与 `audio_audit.json`；`--stage all` 完成后，**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 `loudness_audit`（EBU R128 响度值）**，附 `handoff/02_video_review.md`（A 栏审画面、B 栏 30 秒人耳抽听表），并**展示 `publish_ready.md` 核心可复制发布文案（标题/分区/标签/简介/置顶评论/动态）**；`visual_audit.passed` 不为 `true` 严禁宣称完成。
+   - **交付门禁**：获批后先跑 `--stage audio` 抽检高危读音切片与 `audio_audit.json`；`--stage all` 完成后，呈报成片前须先完成“物理验尸三件套”（`ffmpeg` 全章关键帧拼图目视核对、`script.json` vs `manifest.json` 逐行 Diff、`timeline.json` 全部章间停顿实测），**必须原样贴出 `manifest.json["visual_audit"]`、`wpm_audit` 与 `loudness_audit`（EBU R128 响度值）**，附 `handoff/02_video_review.md`（A 栏审画面、B 栏 30 秒人耳抽听表），并**展示 `publish_ready.md` 核心可复制发布文案（标题/分区/标签/简介/置顶评论/动态）**；`visual_audit.passed` 不为 `true` 或物理核查任一项未过严禁宣称完成。
    - **《引线观察》对应门禁**：按其 Skill 执行 `fact_gate`、`visual_gate`、`render_audit.json`、专属交接单（`handoff/01`–`03` + `decisions.md`）与 `publish_ready.md`。
 
 ### 模式二：集中维护模式（仅当用户明确要求“修 bug / 执行工程工单 / 重构”时进入）
-1. **质量优先、按目标收敛**：读取 `data/bugs_todo.md` 或工单在独立分支开发；方案以**成片质量与架构整洁**为第一优先，不打脆弱补丁，改动聚焦当前目标，不顺手修改无关模块。
+1. **质量优先、按目标收敛**：先读 `.agents/skills/citeline-engineering/SKILL.md`，读取 `data/bugs_todo.md` 或工单在独立分支开发；遵循 `Fail Loud`（严禁跨模块契约静默降级），单卡假图/Mock 单测不算通过，改动须穿透真实主流程并同步补齐 `visual_audit` 拦截盲区。方案以**成片质量与架构整洁**为第一优先，不打脆弱补丁，改动聚焦当前目标，不顺手修改无关模块。
 2. **回归测试与独立复核**：每修复一条真实 bug 必须补写 `tests/` 回归单测，**严禁为过测放宽既有断言或门禁**；全量 `pytest -q` 通过后，先以独立只读子智能体审阅 diff（并按需生成 `04_code_audit.md` 验收单），确认后再合并回 `main`。
 3. **架构演进基线**：`evidence_shot.py` 旧版 `live_web` 实时网页裁切分支已退场，统一使用离线 `editorial_html` 证据卡；`manifest.json` 默认存相对图片路径（单文件 HTML 导出时按需内联 Base64）；`pyproject.toml` 须声明全部核心运行时依赖，确保可重建纯净 `.venv`。
 

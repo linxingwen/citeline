@@ -898,6 +898,48 @@ def _clean_editorial_headline(raw_title: str, *, clean_source: str = "") -> str:
     return s
 
 
+_MULTI_COL_NUM_RUN_RE = re.compile(
+    r"(?:[+-]?\d+(?:,\d{3})*(?:\.\d+)?%?\s+){2,}[+-]?\d+(?:,\d{3})*(?:\.\d+)?%?"
+)
+_TIMESTAMP_ONLY_BOILERPLATE_RE = re.compile(
+    r"^\s*(?:发布时间|更新时间|日期|时间|来源)?\s*[：:]?\s*"
+    r"(?:\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}日?)?\s*"
+    r"(?:\d{1,2}:\d{2}(?::\d{2})?)?\s*"
+    r"(?:星期[一二三四五六日天]|周[一二三四五六日天]|北京时间|UTC[+-]?\d*)?\s*$"
+)
+_BARE_DOMAIN_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:cn|com|net|org|gov|edu|io|co|uk|us|jp|hk|sg|info|biz|tv|news|media|ai|app)(?:\.(?:cn|uk|hk|jp|sg|au))?$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_bare_domain_name(name: str) -> bool:
+    """Return True when a masthead/source_name looks like a raw hostname (e.g. 'm.cls.cn')."""
+    s = (name or "").strip().lower()
+    if not s or " " in s or any("\u4e00" <= ch <= "\u9fff" for ch in s):
+        return False
+    return bool(_BARE_DOMAIN_RE.match(s))
+
+
+def _is_timestamp_only_boilerplate(text: str) -> bool:
+    """Return True when a paragraph/card body contains only a date/time/weekday stamp."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if len(s) <= 48 and _TIMESTAMP_ONLY_BOILERPLATE_RE.match(s):
+        return True
+    # Also catch very short date+time+weekday crumbs with zero substantive text
+    if len(s) <= 40:
+        stripped = re.sub(
+            r"\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}日?|\d{1,2}:\d{2}(?::\d{2})?|星期[一二三四五六日天]|周[一二三四五六日天]|[\s·|｜\-—,:：/()（）]+",
+            "",
+            s,
+        )
+        if not stripped:
+            return True
+    return False
+
+
 def _is_flattened_table_wall(text: str) -> bool:
     """Return True when a paragraph is a flattened raw statistics table dump rather than readable prose."""
     s = (text or "").strip()
@@ -921,6 +963,9 @@ def _is_flattened_table_wall(text: str) -> bool:
         return True
     # Case 3: very dense multi-row numeric table wall even with minor trailing notes
     if len(tokens) >= 14 and num_tokens >= 8 and (commas + sent_ends) <= len(tokens) * 0.15:
+        return True
+    # Case 4: headerless multi-column numeric cell runs (e.g. NBS table tail appended after 1 prose sentence)
+    if num_tokens >= 6 and len(_MULTI_COL_NUM_RUN_RE.findall(s)) >= 2:
         return True
     return False
 
@@ -1556,9 +1601,14 @@ def _extract_editorial_focus_and_context(
 
     if matched_p_idx is not None and matched_span is not None:
         focus_para = paras[matched_p_idx]
-        before, match, after = _trim_paragraph_around_span(
-            focus_para, matched_span[0], matched_span[1], max_chars=210
-        )
+        if _is_flattened_table_wall(focus_para):
+            before = ""
+            match = _clean_editorial_text(focus_para[matched_span[0] : matched_span[1]])
+            after = ""
+        else:
+            before, match, after = _trim_paragraph_around_span(
+                focus_para, matched_span[0], matched_span[1], max_chars=210
+            )
     else:
         before, match, after = _extract_snippet_context(raw_s, q_s, radius=85)
         matched_p_idx = 0 if len(paras) > 1 else None
@@ -1570,11 +1620,18 @@ def _extract_editorial_focus_and_context(
     prev_ctx = ""
     next_ctx = ""
     if matched_p_idx is not None and focus_len < 135:
-        if matched_p_idx > 0 and _is_related_neighbor_paragraph(focus_txt, paras[matched_p_idx - 1]):
+        if (
+            matched_p_idx > 0
+            and not _is_flattened_table_wall(paras[matched_p_idx - 1])
+            and not _is_timestamp_only_boilerplate(paras[matched_p_idx - 1])
+            and _is_related_neighbor_paragraph(focus_txt, paras[matched_p_idx - 1])
+        ):
             prev_ctx = _short_context_excerpt(paras[matched_p_idx - 1], from_end=True, max_chars=56)
         if (
             focus_len + len(prev_ctx) < 160
             and matched_p_idx + 1 < len(paras)
+            and not _is_flattened_table_wall(paras[matched_p_idx + 1])
+            and not _is_timestamp_only_boilerplate(paras[matched_p_idx + 1])
             and _is_related_neighbor_paragraph(focus_txt, paras[matched_p_idx + 1])
         ):
             next_ctx = _short_context_excerpt(paras[matched_p_idx + 1], from_end=False, max_chars=56)
@@ -1955,6 +2012,12 @@ def build_clean_card_html(
     prev_ctx = ""
     next_ctx = ""
     focus_raw = _to_simplified_zh(focus_paragraph or "", enabled=normalize_to_simplified).strip()
+    if focus_raw and (_is_flattened_table_wall(focus_raw) or _is_timestamp_only_boilerplate(focus_raw)):
+        prose_fallback = [p for p in paras if not _is_flattened_table_wall(p) and not _is_timestamp_only_boilerplate(p)]
+        if prose_fallback:
+            focus_raw = prose_fallback[0]
+        else:
+            focus_raw = ""
     if focus_raw:
         p_idx: Optional[int] = None
         norm_focus = _RELAXED_STRIP_RE.sub("", focus_raw)
@@ -1982,17 +2045,24 @@ def build_clean_card_html(
         ctx_limit = 85 if continuation else 135
         ctx_chars = 42 if continuation else 56
         if p_idx is not None and len(lead_raw) < ctx_limit:
-            if p_idx > 0 and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1]):
+            if (
+                p_idx > 0
+                and not _is_flattened_table_wall(paras[p_idx - 1])
+                and not _is_timestamp_only_boilerplate(paras[p_idx - 1])
+                and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1])
+            ):
                 prev_ctx = _short_context_excerpt(paras[p_idx - 1], from_end=True, max_chars=ctx_chars)
             if (
                 not continuation
                 and len(lead_raw) + len(prev_ctx) < 160
                 and p_idx + 1 < len(paras)
+                and not _is_flattened_table_wall(paras[p_idx + 1])
+                and not _is_timestamp_only_boilerplate(paras[p_idx + 1])
                 and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1])
             ):
                 next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=ctx_chars)
     else:
-        prose_paras = [p for p in paras if not _is_flattened_table_wall(p)]
+        prose_paras = [p for p in paras if not _is_flattened_table_wall(p) and not _is_timestamp_only_boilerplate(p)]
         lead_idx = paras.index(prose_paras[0]) if prose_paras else 0
         lead_raw = prose_paras[0] if prose_paras else (paras[0] if paras else _clean_editorial_text(raw_body))
         if len(lead_raw) > 210:
@@ -2009,7 +2079,14 @@ def build_clean_card_html(
                     cut_idx -= 1
                 lead_raw = lead_raw[:cut_idx].rstrip("，、；： ") + "……"
         lead_raw = _strip_dangling_section_leadin(lead_raw)
-        if not continuation and len(lead_raw) < 135 and lead_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[lead_idx + 1]):
+        if (
+            not continuation
+            and len(lead_raw) < 135
+            and lead_idx + 1 < len(paras)
+            and not _is_flattened_table_wall(paras[lead_idx + 1])
+            and not _is_timestamp_only_boilerplate(paras[lead_idx + 1])
+            and _is_related_neighbor_paragraph(lead_raw, paras[lead_idx + 1])
+        ):
             next_ctx = _short_context_excerpt(paras[lead_idx + 1], from_end=False, max_chars=56)
 
     if not title_text and not lead_raw:
@@ -2370,6 +2447,12 @@ _DOMAIN_SOURCE_MAP: tuple[tuple[str, str], ...] = (
     ("customs.gov.cn", "海关总署"),
     ("gov.cn", "中国政府网"),
     ("thepaper.cn", "澎湃新闻"),
+    ("cls.cn", "财联社"),
+    ("wallstreetcn.com", "华尔街见闻"),
+    ("eastmoney.com", "东方财富"),
+    ("stcn.com", "证券时报"),
+    ("cs.com.cn", "中证网"),
+    ("cnstock.com", "上海证券报"),
     ("yicai.com", "第一财经"),
     ("caixin.com", "财新"),
     ("jiemian.com", "界面新闻"),
@@ -2380,10 +2463,26 @@ _DOMAIN_SOURCE_MAP: tuple[tuple[str, str], ...] = (
     ("news.cn", "新华社"),
     ("people.com.cn", "人民网"),
     ("cctv.com", "央视新闻"),
+    ("cnr.cn", "央广网"),
+    ("gmw.cn", "光明网"),
+    ("ce.cn", "经济日报"),
     ("36kr.com", "36氪"),
     ("sina.com.cn", "新浪新闻"),
     ("qq.com", "腾讯新闻"),
     ("163.com", "网易新闻"),
+    ("mfa.gov.cn", "外交部"),
+    ("fmprc.gov.cn", "外交部"),
+    ("mofcom.gov.cn", "商务部"),
+    ("mot.gov.cn", "交通运输部"),
+    ("mem.gov.cn", "应急管理部"),
+    ("sport.gov.cn", "国家体育总局"),
+    ("mohurd.gov.cn", "住建部"),
+    ("whitehouse.gov", "白宫"),
+    ("reuters.com", "路透社"),
+    ("bloomberg.com", "彭博社"),
+    ("ft.com", "英国金融时报"),
+    ("cnbc.com", "CNBC"),
+    ("wsj.com", "华尔街日报"),
     ("worldbank.org", "World Bank"),
     ("sec.gov", "SEC EDGAR"),
     ("imf.org", "IMF"),
@@ -2402,7 +2501,7 @@ def resolve_source_name_from_url(url: str) -> str:
         host = host[4:]
     if not host:
         return ""
-    for suffix, label in _DOMAIN_SOURCE_MAP:
+    for suffix, label in sorted(_DOMAIN_SOURCE_MAP, key=lambda kv: len(kv[0]), reverse=True):
         if host == suffix or host.endswith(f".{suffix}"):
             return label
     return host
@@ -2482,6 +2581,13 @@ def clean_media_source_name(
         s = m.group(1).strip()
 
     s = s.rstrip("-_/:：| ").strip()
+    if _is_bare_domain_name(s):
+        mapped = resolve_source_name_from_url(f"https://{s}")
+        if mapped and not _is_bare_domain_name(mapped):
+            return mapped
+        mapped_url = resolve_source_name_from_url(source_url)
+        if mapped_url and not _is_bare_domain_name(mapped_url):
+            return mapped_url
     return s or "公开信源"
 
 
@@ -2856,6 +2962,9 @@ def _card_audit_text_for_clean(
     )
     paras = _split_article_paragraphs(_to_simplified_zh(item.raw_text or "", enabled=normalize_to_simplified), title)
     focus_raw = _to_simplified_zh(focus_paragraph or "", enabled=normalize_to_simplified).strip()
+    if focus_raw and (_is_flattened_table_wall(focus_raw) or _is_timestamp_only_boilerplate(focus_raw)):
+        prose_fallback = [p for p in paras if not _is_flattened_table_wall(p) and not _is_timestamp_only_boilerplate(p)]
+        focus_raw = prose_fallback[0] if prose_fallback else ""
     prev_ctx = ""
     next_ctx = ""
     if focus_raw:
@@ -2867,15 +2976,32 @@ def _card_audit_text_for_clean(
                 p_idx = idx
                 break
         if p_idx is not None and len(lead_raw) < 135:
-            if p_idx > 0 and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1]):
+            if (
+                p_idx > 0
+                and not _is_flattened_table_wall(paras[p_idx - 1])
+                and not _is_timestamp_only_boilerplate(paras[p_idx - 1])
+                and _is_related_neighbor_paragraph(lead_raw, paras[p_idx - 1])
+            ):
                 prev_ctx = _short_context_excerpt(paras[p_idx - 1], from_end=True, max_chars=56)
-            if len(lead_raw) + len(prev_ctx) < 160 and p_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1]):
+            if (
+                len(lead_raw) + len(prev_ctx) < 160
+                and p_idx + 1 < len(paras)
+                and not _is_flattened_table_wall(paras[p_idx + 1])
+                and not _is_timestamp_only_boilerplate(paras[p_idx + 1])
+                and _is_related_neighbor_paragraph(lead_raw, paras[p_idx + 1])
+            ):
                 next_ctx = _short_context_excerpt(paras[p_idx + 1], from_end=False, max_chars=56)
         return " ".join(x for x in (prev_ctx, lead_raw, next_ctx) if x).strip()
-    prose_paras = [p for p in paras if not _is_flattened_table_wall(p)]
+    prose_paras = [p for p in paras if not _is_flattened_table_wall(p) and not _is_timestamp_only_boilerplate(p)]
     lead_idx = paras.index(prose_paras[0]) if prose_paras else 0
     lead_raw = prose_paras[0] if prose_paras else (paras[0] if paras else _clean_editorial_text(item.raw_text or ""))
-    if len(lead_raw) < 135 and lead_idx + 1 < len(paras) and _is_related_neighbor_paragraph(lead_raw, paras[lead_idx + 1]):
+    if (
+        len(lead_raw) < 135
+        and lead_idx + 1 < len(paras)
+        and not _is_flattened_table_wall(paras[lead_idx + 1])
+        and not _is_timestamp_only_boilerplate(paras[lead_idx + 1])
+        and _is_related_neighbor_paragraph(lead_raw, paras[lead_idx + 1])
+    ):
         next_ctx = _short_context_excerpt(paras[lead_idx + 1], from_end=False, max_chars=56)
     return " ".join(x for x in (lead_raw, next_ctx) if x).strip()
 
@@ -3222,7 +3348,7 @@ def capture_evidence_cards(
             assets[key] = EvidenceCardAsset(
                 asset_key=key,
                 item_id=item_id,
-                source_name=item.source_name if item else "公开信源",
+                source_name=clean_media_source_name(item.source_name if item else "公开信源", source_url=item.url if item else ""),
                 source_url=item.url if item else "",
                 depth_level=depth_level,
                 quote=quote,
@@ -3247,7 +3373,7 @@ def capture_evidence_cards(
             assets[ck] = EvidenceCardAsset(
                 asset_key=ck,
                 item_id=item_id,
-                source_name=src_name,
+                source_name=clean_media_source_name(src_name, source_url=item.url if item else ""),
                 source_url=item.url if item else "",
                 depth_level=depth_level,
                 quote=matched_para or "",
@@ -3362,7 +3488,7 @@ def capture_evidence_cards(
         for k, (item_id, quote, depth_level, _) in targets.items():
             item = store.get(item_id)
             url = item.url if item else ""
-            source_name = item.source_name if item else "公开信源"
+            source_name = clean_media_source_name(item.source_name if item else "公开信源", source_url=url)
             p = out_dir / f"{k}.png"
             assets[k] = EvidenceCardAsset(
                 asset_key=k,
@@ -3380,11 +3506,12 @@ def capture_evidence_cards(
         for ck, (item_id, matched_para, depth_level) in clean_targets.items():
             item = store.get(item_id)
             c_png = out_dir / f"{ck}.png"
+            c_url = item.url if item else ""
             assets[ck] = EvidenceCardAsset(
                 asset_key=ck,
                 item_id=item_id,
-                source_name=item.source_name if item else "公开信源",
-                source_url=item.url if item else "",
+                source_name=clean_media_source_name(item.source_name if item else "公开信源", source_url=c_url),
+                source_url=c_url,
                 depth_level=depth_level,
                 quote=matched_para or "",
                 image_path=str(c_png),
@@ -3580,7 +3707,7 @@ def capture_evidence_cards(
                 assets[key] = EvidenceCardAsset(
                     asset_key=key,
                     item_id=item_id,
-                    source_name=source_name,
+                    source_name=clean_media_source_name(source_name, source_url=url),
                     source_url=url,
                     depth_level=depth_level,
                     quote=quote,
@@ -3620,7 +3747,7 @@ def capture_evidence_cards(
                 assets[ck] = EvidenceCardAsset(
                     asset_key=ck,
                     item_id=item_id,
-                    source_name=source_name,
+                    source_name=clean_media_source_name(source_name, source_url=url),
                     source_url=url,
                     depth_level=depth_level,
                     quote=matched_para or "",
