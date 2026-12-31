@@ -134,7 +134,7 @@ def _format_series_value(value: float, decimals: int) -> str:
     return f"{clean_v:g}"
 
 
-DATA_CARD_RENDER_VERSION = 5
+DATA_CARD_RENDER_VERSION = 6
 
 
 def make_visual_card_asset_key(card_id: str) -> str:
@@ -433,7 +433,65 @@ def _render_bar_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> 
     return "\n".join(parts)
 
 
-def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) -> str:
+def _parse_reference_line(
+    subtitle: str,
+    y_unit: str,
+    reference_line: Optional[Any] = None,
+) -> tuple[Optional[tuple[float, str]], bool]:
+    """Parse an optional horizontal reference line from explicit input or subtitle 荣枯线."""
+    import re
+
+    if reference_line is not None:
+        if isinstance(reference_line, dict):
+            raw_rv = reference_line.get("value")
+            if raw_rv is not None and not isinstance(raw_rv, bool):
+                try:
+                    rv = float(raw_rv)
+                    if math.isfinite(rv):
+                        rl = str(reference_line.get("label") or f"{rv:g}{html.unescape(y_unit)} 参考线").strip()
+                        return (rv, rl), True
+                except (TypeError, ValueError):
+                    pass
+        elif not isinstance(reference_line, bool):
+            try:
+                rv = float(reference_line)
+                if math.isfinite(rv):
+                    return (rv, f"{rv:g}{html.unescape(y_unit)} 参考线"), True
+            except (TypeError, ValueError):
+                pass
+        return None, False
+
+    if subtitle and "荣枯线" in subtitle:
+        m = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:%|％)?\s*(?:为|是)?\s*荣枯线", subtitle)
+        rv = float(m.group(1)) if m else 50.0
+        unit_str = html.unescape(y_unit) if y_unit else "%"
+        return (rv, f"{rv:g}{unit_str} 荣枯线"), False
+
+    return None, False
+
+
+def _is_ref_line_in_range(
+    ref_val: float,
+    min_v: float,
+    max_v: float,
+    *,
+    explicit: bool = False,
+) -> bool:
+    """Return True if ref_val is reasonably close to the plotted series range."""
+    if not math.isfinite(ref_val):
+        return False
+    span = max(max_v - min_v, 1e-6)
+    margin = max(span * 4.0, 10.0) if explicit else max(span * 2.5, 3.0)
+    return (min_v - margin) <= ref_val <= (max_v + margin)
+
+
+def _render_line_chart_svg(
+    series: list[dict[str, Any]],
+    tok: dict[str, str],
+    *,
+    subtitle: str = "",
+    reference_line: Optional[Any] = None,
+) -> str:
     w, h = 1196, 384
     if not series:
         return _empty_chart_svg(tok, w, h)
@@ -441,13 +499,26 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
     min_v = min(vals)
     max_v = max(vals)
     y_unit = _common_series_unit(series)
-    include_zero = (min_v >= 0 and max_v > 0 and min_v <= max_v * 0.45) or (min_v < 0 < max_v)
-    lo, hi, ticks = _compute_nice_y_ticks(min_v, max_v, include_zero=include_zero, target_intervals=4)
+
+    # Resolve optional horizontal reference line (explicit or subtitle 荣枯线)
+    ref_spec, ref_explicit = _parse_reference_line(subtitle, y_unit, reference_line)
+    if ref_spec is not None and not _is_ref_line_in_range(ref_spec[0], min_v, max_v, explicit=ref_explicit):
+        ref_spec = None
+
+    eff_min = min(min_v, ref_spec[0]) if ref_spec is not None else min_v
+    eff_max = max(max_v, ref_spec[0]) if ref_spec is not None else max_v
+    raw_span = max(eff_max - eff_min, 1e-6)
+    include_zero = (eff_min >= 0 and eff_max > 0 and eff_min <= eff_max * 0.45) or (eff_min < 0 < eff_max)
+    # Expand Y-axis headroom so data labels placed above peaks / below valleys never crowd borders or lines
+    headroom = raw_span * 0.24
+    padded_min = eff_min if (include_zero and eff_min >= 0) else (eff_min - headroom)
+    padded_max = eff_max + headroom
+    lo, hi, ticks = _compute_nice_y_ticks(padded_min, padded_max, include_zero=include_zero, target_intervals=4)
     span = max(1e-6, hi - lo)
     max_lbl_units = max(_visual_text_units(f"{tv:g}{y_unit}") for tv in ticks)
 
     pad_l = max(84, int(30 + max_lbl_units * 8.6))
-    pad_r, pad_t, pad_b = 56, 46, 68
+    pad_r, pad_t, pad_b = 64, 52, 76
     inner_pad_x = 68
     plot_w = w - pad_l - pad_r - inner_pad_x * 2
     plot_h = h - pad_t - pad_b
@@ -496,12 +567,78 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
         )
         parts.append(f'<polygon points="{area_pts}" fill="{tok["area_fill"]}"/>')
 
+    ref_y: Optional[float] = None
+    if ref_spec is not None:
+        ref_val, ref_label = ref_spec
+        ref_y = _y(ref_val)
+        parts.append(
+            f'<line class="ref-line" x1="{pad_l}" y1="{ref_y:.1f}" x2="{w - pad_r}" y2="{ref_y:.1f}" '
+            f'stroke="{tok["series_lead"]}" stroke-width="1.8" stroke-dasharray="7 5" stroke-opacity="0.85"/>'
+        )
+        # Place label cleanly on right if last point isn't right at ref_y; otherwise left
+        right_close = bool(coords) and abs(coords[-1][1] - ref_y) < 22.0
+        left_close = bool(coords) and abs(coords[0][1] - ref_y) < 22.0
+        if right_close and not left_close:
+            rl_x = pad_l + 8.0
+            rl_anchor = "start"
+        else:
+            rl_x = w - pad_r - 6.0
+            rl_anchor = "end"
+        rl_y = ref_y - 8.0 if ref_y - 22.0 >= pad_t - 18.0 else ref_y + 18.0
+        parts.append(
+            f'<text class="ref-line-label" x="{rl_x:.1f}" y="{rl_y:.1f}" text-anchor="{rl_anchor}" '
+            f'fill="{tok["series_lead"]}" font-size="14" font-weight="700">{html.escape(ref_label)}</text>'
+        )
+
     poly_pts = " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in coords)
     parts.append(
         f'<polyline fill="none" stroke="{tok["series_primary"]}" stroke-width="3.5" '
         f'stroke-linecap="square" stroke-linejoin="miter" points="{poly_pts}"/>'
     )
+    val_font = 19
+    above_off = 18.0
+    below_off = 28.0
+    min_lbl_y = 26.0
+    max_lbl_y = float(h - 46)
     unit_decimals = _series_unit_decimals(series)
+
+    def _pick_label_above(idx: int) -> bool:
+        """Choose True (above dot) or False (below dot) from neighbor slopes to avoid line overlap."""
+        cy = coords[idx][1]
+        prev_y = coords[idx - 1][1] if idx > 0 else None
+        next_y = coords[idx + 1][1] if idx + 1 < len(coords) else None
+        if prev_y is not None and next_y is not None:
+            # SVG Y grows downward: smaller Y means higher data value
+            if cy <= prev_y and cy <= next_y:
+                return True  # local peak -> above
+            if cy >= prev_y and cy >= next_y:
+                return False  # local valley -> below
+            # Monotonic slope: prefer side with more room away from reference line or edge
+            avg_neighbor_y = (prev_y + next_y) / 2.0
+            above = cy <= avg_neighbor_y
+        elif next_y is not None:
+            above = cy <= next_y
+        elif prev_y is not None:
+            above = cy <= prev_y
+        else:
+            above = True
+
+        # Respect plot vertical bounds
+        if above and (cy - above_off) < min_lbl_y and (cy + below_off) <= max_lbl_y:
+            return False
+        if (not above) and (cy + below_off) > max_lbl_y and (cy - above_off) >= min_lbl_y:
+            return True
+
+        # Avoid crossing horizontal reference line if possible
+        if ref_y is not None:
+            cand_y = cy - above_off if above else cy + below_off
+            if (cand_y - val_font * 0.85) <= ref_y <= (cand_y + 4.0):
+                alt_y = cy + below_off if above else cy - above_off
+                alt_ok = min_lbl_y <= alt_y <= max_lbl_y and not ((alt_y - val_font * 0.85) <= ref_y <= (alt_y + 4.0))
+                if alt_ok:
+                    return not above
+        return above
+
     for idx, (cx, cy, pt) in enumerate(coords):
         v = float(pt.get("value", 0.0))
         raw_unit = str(pt.get("unit") or "")
@@ -509,10 +646,23 @@ def _render_line_chart_svg(series: list[dict[str, Any]], tok: dict[str, str]) ->
         val_str = _format_series_value(v, unit_decimals.get(raw_unit.strip(), 0))
         lbl = html.escape(str(pt.get("label") or ""))
         dot_fill = tok["series_lead"] if idx == len(coords) - 1 else tok["series_primary"]
+        above = _pick_label_above(idx)
+        val_y = (cy - above_off) if above else (cy + below_off)
+        placement = "above" if above else "below"
+        raw_val_str = f"{val_str}{raw_unit}"
+        pill_w = max(28.0, _visual_text_units(raw_val_str) * val_font * 0.58 + 10.0)
+        pill_h = float(val_font + 5)
+        pill_x = cx - pill_w / 2.0
+        pill_y = val_y - val_font * 0.86 - 1.5
         parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="5.5" fill="{dot_fill}" stroke="{tok["bg"]}" stroke-width="2"/>')
         parts.append(
-            f'<text x="{cx:.1f}" y="{cy - 14:.1f}" text-anchor="middle" fill="{tok["title"]}" '
-            f'font-size="19" font-weight="700" style="font-variant-numeric: tabular-nums;">{val_str}{unit}</text>'
+            f'<rect class="line-val-bg" x="{pill_x:.1f}" y="{pill_y:.1f}" '
+            f'width="{pill_w:.1f}" height="{pill_h:.1f}" rx="3" '
+            f'fill="{tok["bg"]}" fill-opacity="0.90"/>'
+        )
+        parts.append(
+            f'<text class="line-val-label" data-pos="{placement}" x="{cx:.1f}" y="{val_y:.1f}" text-anchor="middle" fill="{tok["title"]}" '
+            f'font-size="{val_font}" font-weight="700" style="font-variant-numeric: tabular-nums;">{val_str}{unit}</text>'
         )
         parts.append(
             f'<text x="{cx:.1f}" y="{h - 18}" text-anchor="middle" fill="{tok["text"]}" font-size="18">{lbl}</text>'
@@ -758,7 +908,15 @@ def build_data_card_html(
     if spec.card_type == "bar_chart":
         body_inner = _render_bar_chart_svg(spec.series, tok)
     elif spec.card_type == "line_chart":
-        body_inner = _render_line_chart_svg(spec.series, tok)
+        ref_line = getattr(spec, "reference_line", None)
+        if ref_line is None and isinstance(getattr(spec, "model_extra", None), dict):
+            ref_line = spec.model_extra.get("reference_line")
+        body_inner = _render_line_chart_svg(
+            spec.series,
+            tok,
+            subtitle=spec.subtitle or "",
+            reference_line=ref_line,
+        )
     else:
         body_inner = _render_table_html(spec)
 
