@@ -812,6 +812,9 @@ _AUDIT_BYLINE_RE = re.compile(
 )
 _AUDIT_WIRE_PREFIX_RE = re.compile(r"^\s*\d{1,2}:\d{2}\s*【[^】]{4,64}】")
 _AUDIT_END_MARKER_RE = re.compile(r"[（(]\s*完\s*[）)]\s*$")
+_AUDIT_RAW_MARKDOWN_RE = re.compile(
+    r"!\[[^\]]*\]\([^)]*\)|\[\s*\]\([^)]*\)|\[[^\]]+\]\((?:https?://|javascript:)[^)]*\)"
+)
 
 
 def _infer_item_id_from_asset_key(
@@ -1137,6 +1140,8 @@ def audit_rendered_manifest(
             dirty_text_warnings.append({"asset_key": k, "reason": "wire_timestamp_prefix", "snippet": txt[:80]})
         if _AUDIT_END_MARKER_RE.search(txt.rstrip()):
             dirty_text_warnings.append({"asset_key": k, "reason": "trailing_end_marker", "snippet": txt[-40:]})
+        if _AUDIT_RAW_MARKDOWN_RE.search(txt):
+            dirty_text_warnings.append({"asset_key": k, "reason": "raw_markdown_leak", "snippet": txt[:100]})
 
     # 4. DOM layout audit aggregation (overflow, missing highlight, orphan last line, empty card)
     merged_dom_audits: dict[str, dict[str, Any]] = {}
