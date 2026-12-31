@@ -41,6 +41,13 @@ MICRO_SFX_MIN_DB = -24.0
 MICRO_SFX_MAX_DB = -20.0
 MICRO_SFX_DEFAULT_DB = -22.0
 MICRO_SFX_KINDS: tuple[str, ...] = ("page_turn", "highlight", "data_pop", "chapter_thump")
+MICRO_SFX_DEFAULT_COOLDOWN_SEC = 4.0
+MICRO_SFX_DEFAULT_KIND_OFFSETS_DB: dict[str, float] = {
+    "page_turn": -0.5,
+    "highlight": 0.0,
+    "data_pop": -1.0,
+    "chapter_thump": 1.0,
+}
 
 YEAR_DIGITS = str.maketrans("0123456789", "零一二三四五六七八九")
 
@@ -83,6 +90,8 @@ DEFAULT_PROFILE: dict[str, Any] = {
         "bgm_enabled": False,
         "max_resynth_retries": 2,
         "micro_sfx_gain_db": -22.0,
+        "micro_sfx_min_spacing_sec": MICRO_SFX_DEFAULT_COOLDOWN_SEC,
+        "micro_sfx_kind_offsets_db": dict(MICRO_SFX_DEFAULT_KIND_OFFSETS_DB),
         "micro_sfx_events": {
             "page_turn": True,
             "highlight": True,
@@ -117,8 +126,10 @@ def load_commentary_profile(profile_path: Path | None = None) -> dict[str, Any]:
 
 from citeline.shared.audio_utils import (
     DEFAULT_GLOBAL_PRON_YAML as DEFAULT_GLOBAL_PRON_DICT,
+    detect_tail_cutoff,
     load_merged_pronunciation_dict,
     load_pronunciation_dict_file as load_pronunciation_dict,
+    normalize_active_rms_for_tail_check,
 )
 
 
@@ -761,11 +772,12 @@ def _resynth_score(
     max_cps: float = 8.5,
     dead_air_sec: float = DEAD_AIR_BLOCKING_SEC,
     target_cps: float = 4.6,
-) -> tuple[int, float, int, float]:
+) -> tuple[int, float, int, int, float]:
     """Severity key of a synthesized candidate (lower is better, compared lexicographically).
 
-    ``(blocking_dead_air, blocking_gap_sec, cps_anomaly, cps_distance_to_target)``: a clean take
-    always beats a hard break; among hard breaks the shorter gap wins; only then does speech rate matter.
+    ``(blocking_dead_air, blocking_gap_sec, tail_cutoff_flagged, cps_anomaly, cps_distance_to_target)``:
+    a clean take always beats a hard break; among hard breaks the shorter gap wins; then a clean
+    trailing waveform beats a tail cliff; only then does speech rate matter.
     """
     gap = float(rec.get("max_dead_air_sec") or 0.0)
     wave_arr = rec.get("wave")
@@ -778,8 +790,19 @@ def _resynth_score(
         cps = count_spoken_chars(pron) / max(dur, 0.05)
     cps = float(cps)
     blocking = gap >= dead_air_sec
+    tail_info = rec.get("tail_cutoff")
+    tail_bad = bool(
+        rec.get("is_tail_cliff")
+        or (isinstance(tail_info, dict) and tail_info.get("flagged"))
+    )
     cps_bad = check_chunk_speech_rate(pron, dur, min_cps=min_cps, max_cps=max_cps)[0] if dur > 0 else False
-    return (int(blocking), round(gap, 3) if blocking else 0.0, int(cps_bad), round(abs(cps - target_cps), 3))
+    return (
+        int(blocking),
+        round(gap, 3) if blocking else 0.0,
+        int(tail_bad),
+        int(cps_bad),
+        round(abs(cps - target_cps), 3),
+    )
 
 
 def _new_selfheal_record(base_seed: int, max_retries: int) -> dict[str, Any]:
@@ -874,6 +897,13 @@ def _synth_speaker_batch(
         except Exception as exc:
             logger.warning("detect_audio_dropout failed for %s: %s", it.get("id"), exc)
             drop = {"flagged": False, "max_dead_air_sec": 0.0, "reason": ""}
+        try:
+            det_arr = normalize_active_rms_for_tail_check(seg_wave, sr_val)
+            tail_info = detect_tail_cutoff(det_arr, sr_val)
+        except Exception as exc:
+            logger.warning("detect_tail_cutoff failed for %s: %s", it.get("id"), exc)
+            tail_info = {"ok": True, "flagged": False, "reason": "", "drop_ratio": 0.0, "end_rms": 0.0}
+        is_tail_bad = bool(tail_info.get("flagged"))
         max_dead_air = float(drop.get("max_dead_air_sec", 0.0) or 0.0)
         is_dead_air_bad = max_dead_air >= dead_air_retry_sec
 
@@ -884,6 +914,8 @@ def _synth_speaker_batch(
             "cps": cps,
             "max_dead_air_sec": max_dead_air,
             "dropout": drop,
+            "tail_cutoff": tail_info,
+            "is_tail_cliff": is_tail_bad,
             "path": str(seg_path) if seg_path is not None else None,
             "cache_hit": cache_hit,
             "cache_key": cache_key,
@@ -898,29 +930,34 @@ def _synth_speaker_batch(
                 "seed": base_seed,
                 "phase": "synth",
                 "max_dead_air_sec": round(max_dead_air, 3),
+                "tail_cutoff_flagged": is_tail_bad,
+                "tail_cutoff_reason": str(tail_info.get("reason") or ""),
+                "tail_drop_ratio": float(tail_info.get("drop_ratio") or 0.0),
                 "cps": cps,
                 "blocking": bool(is_dead_air_bad),
                 "selected": True,
             }
         )
         out_map[it["id"]]["selfheal"] = sh_rec
-        if is_cps_bad or is_dead_air_bad:
-            full_reason = (
-                f"dead_air={max_dead_air:.2f}s>={dead_air_retry_sec:.2f}s"
-                if is_dead_air_bad and not is_cps_bad
-                else (
-                    f"{reason}; dead_air={max_dead_air:.2f}s"
-                    if is_dead_air_bad and is_cps_bad
-                    else reason
-                )
-            )
+        if is_cps_bad or is_dead_air_bad or is_tail_bad:
+            reason_parts: list[str] = []
+            if is_cps_bad:
+                reason_parts.append(reason)
+            if is_dead_air_bad:
+                reason_parts.append(f"dead_air={max_dead_air:.2f}s>={dead_air_retry_sec:.2f}s")
+            if is_tail_bad:
+                reason_parts.append(str(tail_info.get("reason") or "tail_cutoff"))
+            full_reason = "; ".join(reason_parts)
+            trigger = "dead_air" if is_dead_air_bad else ("tail_cutoff" if is_tail_bad else "cps")
             anom = {
                 "id": it["id"],
                 "speaker": speaker,
                 "cps": cps,
                 "dur_sec": round(dur, 3),
                 "max_dead_air_sec": round(max_dead_air, 3),
-                "trigger": "dead_air" if is_dead_air_bad else "cps",
+                "tail_cutoff_flagged": is_tail_bad,
+                "tail_cutoff": tail_info,
+                "trigger": trigger,
                 "reason": full_reason,
                 "pron": it["pron"],
                 "retried": False,
@@ -1102,7 +1139,7 @@ def _synth_speaker_batch(
     if allow_retry and max_retries > 0 and pending_retries:
         seed_is_effective = host_engine == "qwen3_tts"
 
-        def _score_of(rec: dict[str, Any], pron: str) -> tuple[int, float, int, float]:
+        def _score_of(rec: dict[str, Any], pron: str) -> tuple[int, float, int, int, float]:
             return _resynth_score(
                 rec,
                 pron,
@@ -1117,6 +1154,8 @@ def _synth_speaker_batch(
             seed = _resynth_seed(base_seed, attempt)
             retry_cfg = dict(host_cfg)
             retry_cfg["seed"] = seed
+            retry_top_p = min(1.0, float(host_cfg.get("top_p", 0.9)) + 0.05 * attempt)
+            retry_cfg["top_p"] = round(retry_top_p, 3)
             retry_batch = [
                 _vary_pron_for_retry(base_it, attempt, seed_is_effective=seed_is_effective)
                 for base_it in pending_retries
@@ -1156,6 +1195,8 @@ def _synth_speaker_batch(
                 orig_score = _score_of(orig, base_it["pron"])
                 cand_score = _score_of(cand, base_it["pron"])
                 adopted = cand_score < orig_score
+                cand_tail = cand.get("tail_cutoff") or {}
+                cand_tail_bad = bool(cand.get("is_tail_cliff") or cand_tail.get("flagged"))
 
                 sh["auto_retried"] = True
                 sh["retry_count"] = attempt
@@ -1163,8 +1204,12 @@ def _synth_speaker_batch(
                     {
                         "attempt": attempt,
                         "seed": seed,
+                        "top_p": retry_cfg["top_p"],
                         "phase": "synth",
                         "max_dead_air_sec": round(float(cand.get("max_dead_air_sec", 0.0)), 3),
+                        "tail_cutoff_flagged": cand_tail_bad,
+                        "tail_cutoff_reason": str(cand_tail.get("reason") or ""),
+                        "tail_drop_ratio": float(cand_tail.get("drop_ratio") or 0.0),
                         "cps": cand.get("cps"),
                         "blocking": bool(cand_score[0]),
                         "selected": adopted,
@@ -1176,6 +1221,7 @@ def _synth_speaker_batch(
                 anom["retry_count"] = attempt
                 anom["retry_cps"] = cand["cps"]
                 anom["retry_max_dead_air_sec"] = round(float(cand.get("max_dead_air_sec", 0.0)), 3)
+                anom["retry_tail_cutoff_flagged"] = cand_tail_bad
                 anom["adopted_retry"] = bool(anom.get("adopted_retry", False) or adopted)
                 if adopted:
                     for prev_att in sh["attempts"][:-1]:
@@ -1191,7 +1237,11 @@ def _synth_speaker_batch(
 
                 best_score = _score_of(out_map[cid], base_it["pron"])
                 anom["final_max_dead_air_sec"] = round(float(out_map[cid].get("max_dead_air_sec", 0.0)), 3)
-                if best_score[0] or best_score[2]:
+                anom["final_tail_cutoff_flagged"] = bool(
+                    out_map[cid].get("is_tail_cliff")
+                    or (out_map[cid].get("tail_cutoff") or {}).get("flagged")
+                )
+                if best_score[0] or best_score[2] or best_score[3]:
                     next_pending.append(base_it)
             pending_retries = next_pending
 
@@ -1403,6 +1453,26 @@ def _clamp_micro_sfx_gain_db(gain_db: float) -> float:
     return max(MICRO_SFX_MIN_DB, min(MICRO_SFX_MAX_DB, float(gain_db)))
 
 
+def resolve_micro_sfx_gain_db(
+    kind: str,
+    base_gain_db: float = MICRO_SFX_DEFAULT_DB,
+    *,
+    kind_offsets_db: dict[str, float] | None = None,
+    kind_gains_db: dict[str, float] | None = None,
+    event_gain_db: float | None = None,
+) -> float:
+    """Resolve effective dB gain for a micro-SFX cue, strictly clamped within [-24.0, -20.0] dB."""
+    if event_gain_db is not None:
+        return _clamp_micro_sfx_gain_db(float(event_gain_db))
+    norm_kind = (kind or "").strip().lower()
+    if kind_gains_db and norm_kind in kind_gains_db and kind_gains_db[norm_kind] is not None:
+        return _clamp_micro_sfx_gain_db(float(kind_gains_db[norm_kind]))
+    offset = 0.0
+    if kind_offsets_db and norm_kind in kind_offsets_db and kind_offsets_db[norm_kind] is not None:
+        offset = float(kind_offsets_db[norm_kind])
+    return _clamp_micro_sfx_gain_db(float(base_gain_db) + offset)
+
+
 def synthesize_editorial_micro_sfx(
     kind: str,
     *,
@@ -1472,11 +1542,19 @@ def apply_editorial_micro_sfx(
     enabled: bool = True,
     gain_db: float = MICRO_SFX_DEFAULT_DB,
     enabled_kinds: dict[str, bool] | None = None,
+    kind_offsets_db: dict[str, float] | None = None,
+    kind_gains_db: dict[str, float] | None = None,
+    min_spacing_sec: float = 0.0,
+    chapter_min_gap_sec: float = 0.0,
 ) -> tuple[np.ndarray, int]:
     """Mix restrained micro-SFX cues (default ON, explicit ``enabled=False`` disables) onto a voiceover track (zero body BGM).
 
     Each event dict expects ``{"time_sec": float, "kind": str}``. Returns ``(mixed_audio, applied_count)``.
     When ``enabled=False``, returns the input array unchanged with ``applied_count=0``.
+    Optional ``min_spacing_sec`` enforces density cooldown between consecutive non-chapter cues
+    (``chapter_thump`` is exempt from non-chapter cooldown and obeys ``chapter_min_gap_sec`` instead).
+    Optional ``kind_offsets_db`` / ``kind_gains_db`` apply per-kind dB tuning, strictly clamped within
+    ``[-24.0, -20.0]`` dB.
     """
     out = np.asarray(audio, dtype=np.float32)
     if out.ndim > 1:
@@ -1489,27 +1567,49 @@ def apply_editorial_micro_sfx(
     if not enabled or not events or out.size == 0:
         return out, 0
 
-    mixed = out.copy()
-    applied = 0
-    clamped_db = _clamp_micro_sfx_gain_db(gain_db)
-    cache: dict[str, np.ndarray] = {}
-
-    for ev in events:
+    valid_events: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, ev in enumerate(events):
         if not isinstance(ev, dict):
-            continue
-        kind = str(ev.get("kind") or "").strip().lower()
-        if kind not in MICRO_SFX_KINDS:
-            continue
-        if enabled_kinds is not None and not enabled_kinds.get(kind, True):
             continue
         try:
             t_sec = max(0.0, float(ev.get("time_sec", 0.0)))
         except (TypeError, ValueError):
             continue
+        valid_events.append((t_sec, idx, ev))
+    if min_spacing_sec > 0.0 or chapter_min_gap_sec > 0.0:
+        valid_events.sort(key=lambda item: (item[0], item[1]))
+
+    mixed = out.copy()
+    applied = 0
+    cache: dict[str, np.ndarray] = {}
+    last_non_chapter_t = -1e9
+    last_any_t = -1e9
+    eff_spacing = max(0.0, float(min_spacing_sec))
+    eff_chapter_gap = max(0.0, float(chapter_min_gap_sec))
+
+    for t_sec, _idx, ev in valid_events:
+        kind = str(ev.get("kind") or "").strip().lower()
+        if kind not in MICRO_SFX_KINDS:
+            continue
+        if enabled_kinds is not None and not enabled_kinds.get(kind, True):
+            continue
+        if kind == "chapter_thump":
+            if eff_chapter_gap > 0.0 and (t_sec - last_any_t) < eff_chapter_gap:
+                continue
+        else:
+            if eff_spacing > 0.0 and (t_sec - last_non_chapter_t) < eff_spacing:
+                continue
         start = int(round(t_sec * sr))
         if start >= mixed.size:
             continue
-        ev_db = _clamp_micro_sfx_gain_db(float(ev["gain_db"])) if ev.get("gain_db") is not None else clamped_db
+        raw_ev_gain = float(ev["gain_db"]) if ev.get("gain_db") is not None else None
+        ev_db = resolve_micro_sfx_gain_db(
+            kind,
+            gain_db,
+            kind_offsets_db=kind_offsets_db,
+            kind_gains_db=kind_gains_db,
+            event_gain_db=raw_ev_gain,
+        )
         cache_key = f"{kind}:{ev_db:.2f}"
         cue = cache.get(cache_key)
         if cue is None:
@@ -1519,6 +1619,9 @@ def apply_editorial_micro_sfx(
         if end > start:
             mixed[start:end] += cue[: end - start]
             applied += 1
+            last_any_t = t_sec
+            if kind != "chapter_thump":
+                last_non_chapter_t = t_sec
 
     # Soft-limit peaks above knee with C1-continuous tanh curve (zero distortion below knee, no hard clipping)
     knee = 0.90
@@ -1540,17 +1643,30 @@ def derive_micro_sfx_events(
     *,
     lead_sec: float = 0.12,
     min_gap_sec: float = 1.5,
+    min_spacing_sec: float | None = None,
+    chapter_exempt: bool = True,
+    chapter_min_gap_sec: float | None = None,
 ) -> list[dict[str, Any]]:
     """Derive deterministic, restrained micro-SFX cue points from chapter / card anchors.
 
     - chapter label change -> ``chapter_thump`` (takes priority when a card also switches)
     - card switch -> ``highlight`` (focus card), ``data_pop`` (data/chart-like id) or ``page_turn``
-    Cues sit ``lead_sec`` before the first word of the anchored sentence and are spaced >= ``min_gap_sec``.
+    Cues sit ``lead_sec`` before the first word of the anchored sentence.
+    Non-chapter cues obey ``max(min_gap_sec, min_spacing_sec)`` cooldown from the previous
+    non-chapter cue (and ``min_gap_sec`` from any cue). When ``chapter_exempt=True``,
+    ``chapter_thump`` only obeys ``chapter_min_gap_sec`` (default ``min_gap_sec``).
     """
     events: list[dict[str, Any]] = []
     prev_chapter = ""
     prev_card = ""
     last_t = -1e9
+    last_non_chapter_t = -1e9
+    eff_non_chapter_spacing = (
+        float(min_gap_sec)
+        if min_spacing_sec is None
+        else max(float(min_gap_sec), float(min_spacing_sec))
+    )
+    eff_chapter_gap = float(min_gap_sec) if chapter_min_gap_sec is None else max(0.0, float(chapter_min_gap_sec))
     for it, start in zip(items, item_starts):
         chapter = str(it.get("chapter_label") or "")
         card = str(it.get("card_id") or "")
@@ -1572,10 +1688,18 @@ def derive_micro_sfx_events(
         if not kind:
             continue
         t_cue = max(0.0, float(start) - lead_sec)
-        if t_cue - last_t < min_gap_sec:
-            continue
+        if kind == "chapter_thump" and chapter_exempt:
+            if t_cue - last_t < eff_chapter_gap:
+                continue
+        else:
+            if t_cue - last_t < float(min_gap_sec):
+                continue
+            if kind != "chapter_thump" and (t_cue - last_non_chapter_t) < eff_non_chapter_spacing:
+                continue
         events.append({"time_sec": round(t_cue, 3), "kind": kind, "anchor": anchor, "ref": ref})
         last_t = t_cue
+        if kind != "chapter_thump":
+            last_non_chapter_t = t_cue
     return events
 
 
@@ -1598,10 +1722,16 @@ def _build_selfheal_summary(
     max_resynth_retries: int,
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
+    tail_cutoff_retry_count = 0
     for it in items:
         sh = (wav_map.get(it["id"]) or {}).get("selfheal")
         if not isinstance(sh, dict) or int(sh.get("retry_count") or 0) <= 0:
             continue
+        attempts = copy.deepcopy(sh.get("attempts") or [])
+        if any(bool(a.get("tail_cutoff_flagged")) for a in attempts if int(a.get("attempt") or 0) == 0):
+            tail_cutoff_retry_count += sum(
+                1 for a in attempts if int(a.get("attempt") or 0) > 0 and str(a.get("phase") or "") == "synth"
+            )
         rows.append(
             {
                 "id": it["id"],
@@ -1611,7 +1741,7 @@ def _build_selfheal_summary(
                 "selected_attempt": int(sh.get("selected_attempt") or 0),
                 "selected_seed": sh.get("selected_seed"),
                 "exhausted": bool(sh.get("exhausted")),
-                "attempts": copy.deepcopy(sh.get("attempts") or []),
+                "attempts": attempts,
             }
         )
     return {
@@ -1619,6 +1749,7 @@ def _build_selfheal_summary(
         "max_resynth_retries": int(max_resynth_retries),
         "auto_retried": bool(rows),
         "retry_count": sum(r["retry_count"] for r in rows),
+        "tail_cutoff_retry_count": tail_cutoff_retry_count,
         "retried_item_count": len(rows),
         "exhausted_count": sum(1 for r in rows if r["exhausted"]),
         "items": rows,
@@ -1639,6 +1770,9 @@ def _assemble_tts_track(
     sfx_enabled: bool,
     sfx_gain_db: float,
     sfx_kinds_cfg: dict[str, bool] | None,
+    sfx_min_spacing_sec: float = MICRO_SFX_DEFAULT_COOLDOWN_SEC,
+    sfx_kind_offsets_db: dict[str, float] | None = None,
+    sfx_kind_gains_db: dict[str, float] | None = None,
     explicit_sfx_events: list[dict[str, Any]] | None,
     max_resynth_retries: int,
 ) -> dict[str, Any]:
@@ -1795,7 +1929,11 @@ def _assemble_tts_track(
             sfx_events = list(explicit_sfx_events)
             sfx_info["source"] = "explicit"
         else:
-            sfx_events = derive_micro_sfx_events(items, item_starts)
+            sfx_events = derive_micro_sfx_events(
+                items,
+                item_starts,
+                min_spacing_sec=sfx_min_spacing_sec,
+            )
             sfx_info["source"] = "auto_anchors"
         kinds: dict[str, int] = {}
         for ev in sfx_events:
@@ -1812,6 +1950,9 @@ def _assemble_tts_track(
                 enabled=True,
                 gain_db=sfx_gain_db,
                 enabled_kinds=sfx_kinds_cfg,
+                kind_offsets_db=sfx_kind_offsets_db,
+                kind_gains_db=sfx_kind_gains_db,
+                min_spacing_sec=sfx_min_spacing_sec,
             )
     write_wav_mono(vo_full_path, sr, full_audio)
     # Apply 2-pass linear EBU R128 loudness normalization so vo_full.wav and final MP4 match -16 LUFS
@@ -1845,6 +1986,12 @@ def _assemble_tts_track(
                     "asr_flagged_count": len(asr_anomalies),
                     "auto_retried": summary["auto_retried"],
                     "retry_count": summary["retry_count"],
+                    "tail_cutoff_retry_count": summary["tail_cutoff_retry_count"],
+                    "tail_cutoff_flagged_count": sum(
+                        1
+                        for it in items
+                        if bool((wav_map.get(it["id"]) or {}).get("is_tail_cliff"))
+                    ),
                     "max_resynth_retries": summary["max_resynth_retries"],
                     "selfheal_items": summary["items"],
                     "items": audio_audit_items,
@@ -1924,6 +2071,17 @@ def produce_commentary_audio(
         else bool(aud_cfg.get("micro_sfx_enabled", True))
     )
     sfx_gain_db = _clamp_micro_sfx_gain_db(float(aud_cfg.get("micro_sfx_gain_db", MICRO_SFX_DEFAULT_DB)))
+    sfx_min_spacing_sec = max(0.0, float(aud_cfg.get("micro_sfx_min_spacing_sec", MICRO_SFX_DEFAULT_COOLDOWN_SEC)))
+    sfx_kind_offsets_db = (
+        dict(aud_cfg["micro_sfx_kind_offsets_db"])
+        if isinstance(aud_cfg.get("micro_sfx_kind_offsets_db"), dict)
+        else dict(MICRO_SFX_DEFAULT_KIND_OFFSETS_DB)
+    )
+    sfx_kind_gains_db = (
+        dict(aud_cfg["micro_sfx_kind_gains_db"])
+        if isinstance(aud_cfg.get("micro_sfx_kind_gains_db"), dict)
+        else None
+    )
     sfx_kinds_cfg = aud_cfg.get("micro_sfx_events") if isinstance(aud_cfg.get("micro_sfx_events"), dict) else None
     lead_sec = float(aud_cfg["whisper_onset_lead_sec"])
     sfx_info: dict[str, Any] = {
@@ -2056,6 +2214,9 @@ def produce_commentary_audio(
                 sfx_enabled=sfx_enabled,
                 sfx_gain_db=sfx_gain_db,
                 sfx_kinds_cfg=sfx_kinds_cfg,
+                sfx_min_spacing_sec=sfx_min_spacing_sec,
+                sfx_kind_offsets_db=sfx_kind_offsets_db,
+                sfx_kind_gains_db=sfx_kind_gains_db,
                 explicit_sfx_events=micro_sfx_events,
                 max_resynth_retries=max_resynth,
             )
@@ -2297,6 +2458,8 @@ def produce_commentary_audio(
             "enabled": bool(sfx_info.get("enabled")) if external_audio_path is None else False,
             "bgm_enabled": False,
             "gain_db": sfx_gain_db,
+            "min_spacing_sec": sfx_min_spacing_sec,
+            "kind_offsets_db": sfx_kind_offsets_db,
             "source": sfx_info.get("source"),
             "event_count": int(sfx_info.get("event_count") or 0),
             "event_kinds": dict(sfx_info.get("event_kinds") or {}),
@@ -2323,6 +2486,7 @@ def produce_commentary_audio(
                 sync_audit = json.loads(audit_path.read_text(encoding="utf-8"))
                 sync_audit["auto_retried"] = bool(selfheal_summary["auto_retried"])
                 sync_audit["retry_count"] = int(selfheal_summary["retry_count"])
+                sync_audit["tail_cutoff_retry_count"] = int(selfheal_summary["tail_cutoff_retry_count"])
                 sync_audit["max_resynth_retries"] = int(selfheal_summary["max_resynth_retries"])
                 sync_audit["selfheal_items"] = selfheal_summary["items"]
                 for row in sync_audit.get("items") or []:

@@ -492,3 +492,192 @@ def parse_ebur128_summary(stderr_text: str, *, target_lufs: float = -16.0) -> Op
         "target_lufs": round(float(target_lufs), 2),
         "within_1lu": abs(val_i - float(target_lufs)) <= 1.0,
     }
+
+
+def normalize_active_rms_for_tail_check(
+    wave: Any,
+    sr: int,
+    *,
+    frame_ms: float = 10.0,
+    active_rms_floor: float = 0.005,
+    percentile: float = 75.0,
+    target_rms: float = 0.12,
+    max_gain: float = 6.0,
+) -> Any:
+    """Scale quiet raw TTS waveforms up to post-loudnorm RMS scale for tail-cliff inspection.
+
+    Preserves waveforms whose active-frame RMS percentile is already at or above ``target_rms``.
+    Returns a float32 1D numpy array clipped to ``[-1.0, 1.0]``.
+    """
+    import numpy as np
+
+    arr = np.asarray(wave, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return arr
+    hop = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_fr = arr.size // hop
+    if n_fr >= 3:
+        frame_rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+        active_frames = frame_rms[frame_rms > active_rms_floor]
+        if active_frames.size > 0:
+            active_rms = float(np.percentile(active_frames, percentile))
+            if 0.0 < active_rms < target_rms:
+                gain = min(float(max_gain), float(target_rms) / active_rms)
+                return np.clip(arr * gain, -1.0, 1.0).astype(np.float32)
+    return arr
+
+
+def detect_tail_cutoff(
+    wave: Any,
+    sr: int,
+    *,
+    frame_ms: float = 10.0,
+    hot_rms: float = 0.05,
+    drop_rms: float = 0.005,
+    min_tail_pad_ms: float = 40.0,
+    weak_rms: float = 0.02,
+    weak_drop_rms: float = 0.002,
+    weak_drop_ratio: float = 20.0,
+    weak_max_decay_ms: float = 80.0,
+) -> dict[str, Any]:
+    """Detect abrupt trailing waveform cutoffs where active speech drops sharply to silence.
+
+    Returns ``flagged=True`` when:
+    - High-energy speech (RMS >= ``hot_rms``) ends with less than ``min_tail_pad_ms`` of
+      natural decay buffer and drops sharply to ``<= drop_rms`` within ~30ms;
+    - High-energy speech (RMS >= ``max(hot_rms, 0.06)``) crashes to ``<= drop_rms`` within
+      ~20ms with no decay (``tail_cliff``);
+    - A weaker final syllable (RMS >= ``weak_rms``, e.g. ``tì`` at ~0.03) drops on the
+      immediate next frame (``rms[last_active + 1]``) by ``>= weak_drop_ratio`` (20x) to
+      ``<= weak_drop_rms`` with less than ``weak_max_decay_ms`` of trailing buffer
+      (``weak_tail_cliff``), avoiding false positives on smooth multi-frame decays.
+    """
+    import numpy as np
+
+    arr = np.asarray(wave, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return {
+            "ok": True,
+            "flagged": False,
+            "reason": "",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "last_active_rms": 0.0,
+            "drop_ratio": 0.0,
+            "end_rms": 0.0,
+        }
+    hop = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_fr = arr.size // hop
+    if n_fr < 6:
+        return {
+            "ok": True,
+            "flagged": False,
+            "reason": "",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "last_active_rms": 0.0,
+            "drop_ratio": 0.0,
+            "end_rms": 0.0,
+        }
+    rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+    end_rms = float(np.sqrt(np.mean(arr[-min(arr.size, 2 * hop) :] ** 2)))
+
+    hot_idx = np.where(rms >= hot_rms)[0]
+    active_idx = np.where(rms >= weak_rms)[0]
+
+    last_hot = int(hot_idx[-1]) if hot_idx.size > 0 else -1
+    last_hot_rms = float(rms[last_hot]) if last_hot >= 0 else 0.0
+    hot_tail_pad_ms = max(0, n_fr - 1 - last_hot) * frame_ms if last_hot >= 0 else 0.0
+
+    last_active = int(active_idx[-1]) if active_idx.size > 0 else -1
+    last_active_rms = float(rms[last_active]) if last_active >= 0 else 0.0
+    active_tail_pad_ms = max(0, n_fr - 1 - last_active) * frame_ms if last_active >= 0 else 0.0
+
+    # Compute drop ratio after last hot / active frame (over next 20ms window)
+    hot_min_next = 0.0
+    hot_drop_ratio = 0.0
+    drop_after_hot = False
+    if last_hot >= 0 and last_hot + 1 < n_fr:
+        next_slice = rms[last_hot + 1 : min(n_fr, last_hot + 3)]
+        if next_slice.size > 0:
+            hot_min_next = float(np.min(next_slice))
+            hot_drop_ratio = last_hot_rms / max(hot_min_next, 1e-6)
+            if hot_min_next <= drop_rms:
+                drop_after_hot = True
+
+    active_min_next = 0.0
+    active_drop_ratio = 0.0
+    drop_after_active = False
+    drop_2frame_hard = False
+    next_2frame_rms = 0.0
+    if last_active >= 0 and last_active + 1 < n_fr:
+        # Check the IMMEDIATE next frame only so smooth multi-frame decays
+        # (e.g. 0.031 -> 0.011 -> 0.004 -> 0.0007 -> 0.0) are not skipped over.
+        active_min_next = float(rms[last_active + 1])
+        active_drop_ratio = last_active_rms / max(active_min_next, 1e-6)
+        if active_min_next <= weak_drop_rms and active_drop_ratio >= weak_drop_ratio:
+            drop_after_active = True
+        elif (
+            last_active_rms >= 0.030
+            and last_active + 2 < n_fr
+            and active_min_next <= 0.014
+            and float(rms[last_active + 2]) <= 0.001
+            and active_tail_pad_ms <= weak_max_decay_ms
+        ):
+            # Tight 2-frame hard drop (catches line[19]: 0.043 -> 0.013 -> 0.0003)
+            # without flagging smooth decays (e.g. a73b68b1: rms[+2] = 0.004 > 0.001).
+            drop_2frame_hard = True
+            next_2frame_rms = float(rms[last_active + 2])
+
+    if hot_idx.size == 0 and active_idx.size == 0:
+        return {
+            "ok": True,
+            "flagged": False,
+            "reason": "",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "last_active_rms": 0.0,
+            "drop_ratio": 0.0,
+            "end_rms": round(end_rms, 5),
+        }
+
+    flagged = False
+    reason = ""
+    reported_pad_ms = hot_tail_pad_ms if last_hot >= 0 else active_tail_pad_ms
+    reported_ratio = max(hot_drop_ratio, active_drop_ratio)
+
+    if last_hot >= 0 and hot_tail_pad_ms < min_tail_pad_ms and end_rms <= drop_rms:
+        flagged = True
+        reported_ratio = max(hot_drop_ratio, last_hot_rms / max(end_rms, 1e-6))
+        reason = f"tail_cutoff(last_hot_rms={last_hot_rms:.3f},end_rms={end_rms:.4f},pad={hot_tail_pad_ms:.0f}ms)"
+    elif last_hot >= 0 and drop_after_hot and last_hot_rms >= max(hot_rms, 0.06):
+        flagged = True
+        reported_ratio = hot_drop_ratio
+        reason = f"tail_cliff(last_hot_rms={last_hot_rms:.3f}->next_rms={hot_min_next:.4f},pad={hot_tail_pad_ms:.0f}ms)"
+    elif last_active >= 0 and drop_after_active and active_tail_pad_ms < weak_max_decay_ms:
+        flagged = True
+        reported_pad_ms = active_tail_pad_ms
+        reported_ratio = active_drop_ratio
+        reason = (
+            f"weak_tail_cliff(last_active_rms={last_active_rms:.3f}->next_rms={active_min_next:.4f},"
+            f"ratio={active_drop_ratio:.1f}x,pad={active_tail_pad_ms:.0f}ms)"
+        )
+    elif last_active >= 0 and drop_2frame_hard:
+        flagged = True
+        reported_pad_ms = active_tail_pad_ms
+        reported_ratio = last_active_rms / max(next_2frame_rms, 1e-6)
+        reason = (
+            f"weak_tail_cliff(last_active_rms={last_active_rms:.3f}->mid={active_min_next:.4f}"
+            f"->next2={next_2frame_rms:.4f},ratio={reported_ratio:.1f}x,pad={active_tail_pad_ms:.0f}ms)"
+        )
+
+    return {
+        "ok": True,
+        "flagged": flagged,
+        "reason": reason,
+        "tail_pad_ms": round(reported_pad_ms, 1),
+        "last_hot_rms": round(last_hot_rms, 4),
+        "last_active_rms": round(last_active_rms, 4),
+        "drop_ratio": round(reported_ratio, 1),
+        "end_rms": round(end_rms, 5),
+    }
