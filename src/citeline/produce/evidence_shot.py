@@ -837,7 +837,7 @@ _MD_BREADCRUMB_LINE_RE = re.compile(
     r"^\s*(?:当前位置\s*[：:]\s*)?首页\s*(?:→|->|>|&gt;|»)\s*[\u4e00-\u9fffA-Za-z0-9\s→>&gt;»\-]{1,36}\s*$"
 )
 _MD_DATELINE_META_RE = re.compile(
-    r"^\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s*来源[：:].*$"
+    r"^\s*\d{4}[-年]\d{1,2}[-月]\d{1,2}日?\s+\d{1,2}:\d{2}(?::\d{2})?\s*来源[：:].*$"
 )
 _MD_RULE_OR_HDR_NOISE_RE = re.compile(r"^\s*(?:\*\s*\*\s*\*|-{3,}|#{1,6}\s*(?:[\u4e00-\u9fffA-Za-z0-9]{1,8}(?:微信|视频号|抖音号?|客户端|微博)))\s*$")
 
@@ -1477,7 +1477,9 @@ def _extract_editorial_focus_and_context(
             and _is_related_neighbor_paragraph(focus_txt, paras[matched_p_idx + 1])
         ):
             next_ctx = _short_context_excerpt(paras[matched_p_idx + 1], from_end=False, max_chars=56)
-    return (prev_ctx, before, match, after, next_ctx)
+    after_clean = _strip_dangling_section_leadin(after)
+    next_ctx_clean = _strip_dangling_section_leadin(next_ctx)
+    return (prev_ctx, before, match, after_clean, next_ctx_clean)
 
 
 def _derive_editorial_headline(
@@ -2512,7 +2514,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 9
+EDITORIAL_CARD_RENDER_VERSION = 10
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:

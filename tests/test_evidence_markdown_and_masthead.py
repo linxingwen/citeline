@@ -40,7 +40,17 @@ def test_clean_editorial_text_strips_scraped_markdown_noise() -> None:
 
 
 def test_editorial_card_render_version_bumped() -> None:
-    assert EDITORIAL_CARD_RENDER_VERSION >= 8
+    assert EDITORIAL_CARD_RENDER_VERSION >= 10
+
+
+def test_clean_editorial_text_strips_chinese_dateline_meta() -> None:
+    raw = (
+        "2026年12月30日 01:36 来源：央视新闻客户端\n"
+        "近期，美国人工智能公司Anthropic遭遇了一场来自全球开发者社区的抵制。"
+    )
+    cleaned = _clean_editorial_text(raw)
+    assert "央视新闻客户端" not in cleaned
+    assert "Anthropic遭遇了一场来自全球开发者社区的抵制" in cleaned
 
 
 def test_chapter_title_card_uses_warm_white_without_grid() -> None:

@@ -80,12 +80,12 @@ def test_trim_natural_edges_defaults_smooth_decay_and_strict_zero_tail() -> None
     assert trimmed.size == speech_n + int(round(sr * 0.240))
     assert float(trimmed[-1]) == 0.0
 
-    # 2) Hot-ending constant amplitude waveform -> smooth 60ms cosine fade-out + 60ms zero pad, strictly zero at tail
+    # 2) Hot-ending constant amplitude waveform -> short 12ms anti-click ramp + 140ms zero pad, strictly zero at tail
     hot_n = int(sr * 0.5)
     hot = np.full(hot_n, 0.25, dtype=np.float32)
     faded = trim_natural_edges(hot, sr)
-    fade_n = int(round(sr * 0.060))
-    extra_n = int(round(sr * 0.060))
+    fade_n = int(round(sr * 0.012))
+    extra_n = int(round(sr * 0.140))
     assert faded.size == hot_n + extra_n
 
     fade_region = faded[hot_n - fade_n : hot_n]
@@ -163,3 +163,21 @@ def test_synthesize_voiceover_intra_and_inter_chapter_pauses(tmp_path: Path) -> 
     sents_no_ch = json.loads(tl_no_ch.read_text(encoding="utf-8"))["sentences"]
     assert abs((sents_no_ch[1]["a"] - sents_no_ch[0]["b"]) - 0.260) < 1e-3
     assert abs((sents_no_ch[2]["a"] - sents_no_ch[1]["b"]) - 0.260) < 1e-3
+
+
+def test_trim_natural_edges_hot_tail_preserves_vowel_energy() -> None:
+    import numpy as np
+    from citeline.audio.qwen3_tts_cli import trim_natural_edges
+
+    sr = 24000
+    # 0.5s sine ending abruptly at full energy (simulates EOS mid-vowel)
+    t = np.linspace(0.0, 0.5, int(sr * 0.5), endpoint=False, dtype=np.float32)
+    raw = 0.25 * np.sin(2.0 * np.pi * 220.0 * t).astype(np.float32)
+    out = trim_natural_edges(raw, sr)
+    # Trailing zero buffer >= 120ms (default hard_tail_extra_ms=140ms)
+    extra = out[raw.size :]
+    assert extra.size >= int(sr * 0.12)
+    assert float(np.max(np.abs(extra))) == 0.0
+    # Vowel energy 20ms..50ms before raw end MUST stay intact (not crushed by 60ms fade)
+    pre_end = out[raw.size - int(sr * 0.05) : raw.size - int(sr * 0.02)]
+    assert float(np.sqrt(np.mean(pre_end ** 2))) > 0.15

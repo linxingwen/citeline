@@ -89,15 +89,15 @@ def trim_natural_edges(
     tail_pad_ms: float = 240.0,
     fade_ms: float = 60.0,
     frame_ms: float = 10.0,
-    hard_tail_extra_ms: float = 60.0,
+    hard_tail_extra_ms: float = 140.0,
 ) -> Any:
     """Trim outer dead air while preserving natural pre-speech breath and trailing decay.
 
     Uses a relaxed RMS threshold (default ``-54 dB``) and asymmetric padding
-    (``70ms`` lead / ``240ms`` tail) with smooth ``60ms`` cosine edge fades so sentence
-    endings never clip abruptly before decaying and the next onset never jumps harshly.
-    If the raw waveform still ends hot right at the boundary, appends ``60ms`` zero
-    padding after applying the cosine fade-out.
+    (``70ms`` lead / ``240ms`` tail) with smooth ``60ms`` cosine edge fades on natural tails.
+    When the raw waveform ends hot right at the boundary (``is_hot_tail``), uses a short
+    ``12ms`` anti-click ramp instead of ``60ms`` so the final vowel is never eaten, then
+    appends ``140ms`` zero padding after the ramp.
     """
     import numpy as np
 
@@ -121,13 +121,16 @@ def trim_natural_edges(
     end_win = min(out.size, max(1, int(round(sr * 0.020))))
     tail_rms = float(np.sqrt(np.mean(out[-end_win:] ** 2))) if end_win > 0 else 0.0
     is_hot_tail = tail_rms > thresh and hard_tail_extra_ms > 0.0
-    fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
-    if fade_n > 1:
-        t = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
-        ramp = 0.5 * (1.0 - np.cos(np.pi * t))
-        out[:fade_n] *= ramp
-        out[-fade_n:] *= ramp[::-1]
-    # Append trailing zero buffer AFTER cosine fade-out so the seam stays strictly continuous at 0
+    lead_fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
+    if lead_fade_n > 1:
+        t = np.linspace(0.0, 1.0, lead_fade_n, dtype=np.float32)
+        out[:lead_fade_n] *= 0.5 * (1.0 - np.cos(np.pi * t))
+    tail_fade_ms = 12.0 if is_hot_tail else float(fade_ms)
+    tail_fade_n = min(int(round(sr * max(0.0, tail_fade_ms) / 1000.0)), out.size // 4)
+    if tail_fade_n > 1:
+        t = np.linspace(0.0, 1.0, tail_fade_n, dtype=np.float32)
+        out[-tail_fade_n:] *= (0.5 * (1.0 - np.cos(np.pi * t)))[::-1]
+    # Append trailing zero buffer AFTER ramp so the seam stays strictly continuous at 0
     if is_hot_tail:
         extra_n = int(round(sr * float(hard_tail_extra_ms) / 1000.0))
         if extra_n > 0:
@@ -364,6 +367,47 @@ def _synth_utterances(
             if use_cuda:
                 torch.cuda.empty_cache()
             pos += len(bt)
+
+        # In-place hot-tail self-healing retry BEFORE trim/fade erases evidence of abrupt EOS
+        hot_thresh = 10.0 ** (float(args.trim_thresh_db) / 20.0)
+        end_win = max(1, int(round(sr * 0.020)))
+        for idx, (txt, rw) in enumerate(zip(texts, raw_wavs)):
+            arr0 = np.asarray(rw, dtype=np.float32).squeeze()
+            if arr0.size < end_win:
+                continue
+            best_w = rw
+            best_rms = float(np.sqrt(np.mean(arr0[-end_win:] ** 2)))
+            for retry_i in range(1, 3):
+                if best_rms <= hot_thresh:
+                    break
+                retry_seed = int(args.seed) + retry_i * 1009 + idx
+                print(
+                    f"[qwen3_tts_cli] hot-tail retry {retry_i}/2 idx={idx} rms={best_rms:.4f} seed={retry_seed}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                torch.manual_seed(retry_seed)
+                if use_cuda:
+                    torch.cuda.manual_seed_all(retry_seed)
+                try:
+                    w_try, sr_try = model.generate_voice_clone(
+                        text=txt,
+                        language="Chinese",
+                        voice_clone_prompt=[eff_prompt],
+                        max_new_tokens=compute_max_new_tokens(txt),
+                        **sampling,
+                    )
+                    cand = np.asarray(w_try[0], dtype=np.float32).squeeze()
+                    if cand.size >= end_win:
+                        cand_rms = float(np.sqrt(np.mean(cand[-end_win:] ** 2)))
+                        if cand_rms < best_rms:
+                            best_rms = cand_rms
+                            best_w = w_try[0]
+                            sr = sr_try
+                except Exception as exc:
+                    print(f"[qwen3_tts_cli] hot-tail retry error idx={idx}: {exc}", file=sys.stderr, flush=True)
+                    break
+            raw_wavs[idx] = best_w
     finally:
         del model
         gc.collect()
