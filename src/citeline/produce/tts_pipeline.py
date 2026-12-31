@@ -69,6 +69,24 @@ def _write_pcm_wav(path: Path, nchannels: int, sampwidth: int, framerate: int, f
         wf.writeframes(frames)
 
 
+def build_vo_group_chapter_ids(script: Any) -> list[Optional[str]]:
+    """Return one chapter_id per emitted vo_lines.txt entry, matching write_vo_lines grouping."""
+    lines = list(getattr(script, "lines", None) or [])
+    if not lines:
+        return []
+    has_explicit_groups = all(getattr(ln, "tts_group", None) is not None for ln in lines)
+    if not has_explicit_groups:
+        return [getattr(ln, "chapter_id", None) for ln in lines]
+    group_chapters: list[Optional[str]] = []
+    last_key: Optional[tuple[Optional[str], Any]] = None
+    for ln in lines:
+        key = (getattr(ln, "chapter_id", None), getattr(ln, "tts_group", None))
+        if key != last_key:
+            group_chapters.append(key[0])
+            last_key = key
+    return group_chapters
+
+
 def synthesize_voiceover(
     vo_lines_path: Path,
     out_audio_path: Path,
@@ -348,6 +366,13 @@ def synthesize_voiceover(
             else max(0, int(REFERENCE_PROFILE.tts_chapter_pause_ms))
         )
         has_chapter_ids = chapter_ids is not None and len(chapter_ids) == len(entries)
+        if chapter_ids is not None and len(chapter_ids) != len(entries):
+            print(
+                f"[produce][WARN] chapter_ids 长度({len(chapter_ids)}) 与 vo_lines 条目数({len(entries)}) 不一致，"
+                "章间停顿已回退为句间停顿；请检查 script.lines 的 tts_group 映射。",
+                file=sys.stderr,
+                flush=True,
+            )
 
         for idx, (key, (disp, _)) in enumerate(zip(keys, entries)):
             pcm = ephemeral_pcm.get(key) if key in ephemeral_pcm else _read_pcm_wav(effective_cache / f"{key}.wav")

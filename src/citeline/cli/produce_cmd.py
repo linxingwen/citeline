@@ -222,6 +222,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             synthesize_voiceover,
             write_vo_lines,
         )
+        from citeline.produce.tts_pipeline import build_vo_group_chapter_ids
 
         profile = load_show_profile(args.profile)
         brief_paths: list[Path] = args.brief
@@ -588,7 +589,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                     duration_factor=profile.tts_duration_factor,
                     pause_ms=profile.tts_pause_ms,
                     chapter_pause_ms=getattr(profile, "tts_chapter_pause_ms", 580),
-                    chapter_ids=[getattr(ln, "chapter_id", None) for ln in getattr(script, "lines", [])],
+                    chapter_ids=build_vo_group_chapter_ids(script),
                     pronunciation_dict_path=profile.pronunciation_dict_path,
                     enable_asr_audit=not getattr(args, "no_align_whisper", False),
                     asr_model_size=getattr(args, "whisper_model", "base") or "base",
@@ -807,7 +808,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 duration_factor=profile.tts_duration_factor,
                 pause_ms=profile.tts_pause_ms,
                 chapter_pause_ms=getattr(profile, "tts_chapter_pause_ms", 580),
-                chapter_ids=[getattr(ln, "chapter_id", None) for ln in getattr(script, "lines", [])],
+                chapter_ids=build_vo_group_chapter_ids(script),
                 pronunciation_dict_path=profile.pronunciation_dict_path,
                 enable_asr_audit=not getattr(args, "no_align_whisper", False),
                 asr_model_size=getattr(args, "whisper_model", "base") or "base",
