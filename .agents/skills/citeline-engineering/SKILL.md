@@ -21,6 +21,7 @@ description: >-
 - **改前对齐**：先列清根因/目标、涉及文件与符号、影响面与验证方案。跨模块重构、变更公开数据契约或新增外部依赖时，必须先向用户确认再动代码。
 - **范围收敛**：聚焦当前目标做最小完整改动；严禁顺手重构无关模块或批量重排未改动区域格式。
 - **红 → 绿 → 重构**：修 Bug 先写可稳定复现的失败单测，再做根因修复，验证通过后清理冗余。
+- **外部模型/库先查源码与官方实证**：涉及 `Qwen3-TTS`、`Qwen3-ASR`、`FFmpeg`、`Playwright` 等外部依赖故障时，先读官方文档、本地包源码与开源社区 Issue，算清底层机制（如 codec 帧率与上下文上限）再动手，严禁靠猜叠参数补丁。
 
 ### Step 2：数据契约向后兼容（Schema Compatibility）
 - 修改 `script.json`、`manifest.json`、`brief.json`、配置 YAML 或 SQLite 表结构时，新增字段必须带默认值，确保历史归档、`docs/script_example.json` 及全部只读验效样本（`yinxian7/8/9`、`ep01_consumption_tax`、`harbin_sick_pig`）仍可正常解析与回放。
@@ -34,6 +35,7 @@ description: >-
 - **离线可复现**：渲染、排版、质检保持本地离线运行，严禁偷偷引入外部网络或云端 LLM 依赖；**严禁在 `src/citeline/` 硬编码本机绝对路径**（如 `D:\ai_models\...`、`C:\Users\...`）。
 - **子进程安全**：`ffmpeg` / `Playwright` / GPU 推理子进程必须显式处理超时、非零退出码、错误日志与临时文件清理；向 `ffmpeg` 喂帧严禁使用未排空的 `stderr=subprocess.PIPE`。
 - **声画与环境基线**：守住 `1080p30` 分辨率/帧率基线、EBU R128 响度基线（`-16.0 LUFS`、`TP ≤ -1.0 dBFS`）以及 GPU 环境 `transformers==4.57.6` 锁定。
+- **Qwen3-TTS 截尾根因与验证校准**：`Qwen3-TTS-12Hz-1.7B-Base` 在 ICL 模式下存在 `[ref_code + gen_code] ≈ 251` 帧（约 `20.08s`）总流上限，长参考音（`> 6.5s`）不得再追加尾部静音，优先启用 `x_vector_only_mode=True` 并同步纳入 `make_tts_cache_key`；且因 `Qwen3-ASR-0.6B`（LLM 脑补尾字）与 `detect_tail_cutoff`（漏过软 EOS 衰减）均存在假阴性，音频修补须结合原始帧长核算与短切片实听确认。
 
 ### Step 5：分级验收与真实主流程穿透（Layered & Physical Verification）
 1. **逻辑改动**：新增回归单测 + 运行全量 `.venv\Scripts\python.exe -m pytest -q`（必须 `0 failed`）。
@@ -43,6 +45,7 @@ description: >-
    - **② `script.json` vs `manifest.json` 逐行 Diff**：排查引擎擅自篡改 `shot_type`、跨 `evidence_item_id` 吸并或低重合图文错位；
    - **③ `timeline.json` 物理时间轴实测**：逐一打印全部章间停顿毫秒数，确认实测值 `≥ tts_chapter_pause_ms`，且画面切点不抢跑截断上一句尾音。
 4. **审计盲区三件套齐修**：每当人工或抽帧抓出一条 `visual_audit` 漏放的真实废片，修复必须齐备：**修引擎根因 + 补 `visual_audit` 硬拦截规则 + 补防回归单测**。
+5. **复渲保护已定稿资产**：为验收修复而复跑 `produce --stage all --reuse-script --skip-tts` 时，若该期已有自定义/已定稿封面，**必须去掉 `--cover`**（`produce_cmd.py` 只要收到 `--cover` 就会无条件覆写 `cover_<stem>.png` 与 `_4x3.png`）。
 
 ### Step 6：独立复核与交付留痕（Audit & Handoff）
 - 全量 `pytest -q` 通过后，先由独立只读 **`code-reviewer`** 子智能体审阅 `git diff main`；高风险改动同步生成 `.venv\Scripts\python.exe -m citeline handoff audit --base main --head HEAD --out <path>`。

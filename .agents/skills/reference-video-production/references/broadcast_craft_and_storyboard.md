@@ -37,6 +37,7 @@
 ### 3. 自然口播、断句与韵律规范（禁电报体与卡顿）
 - **严禁电报体缩句**：不得为压字数砍掉主语、量词、助词或生造缩略词；单句超过 28–32 字且气口偏紧时，拆成两句自然短口播。
 - **严禁劈断固定词组与专有名词**：动宾短语、术语与专名必须保持完整，不得跨句、跨逗号或跨字幕行劈开；严禁中置句号（`。`）、顿号（`、`）行尾劈行、闭合标点（`》”’）】」』`）前切分。
+- **超长直接引语断句卫生**：≥35–40 字的完整原话直引保留原文自然逗号/分号（`，`/`；`），引擎 `_split_subtitle_text_safely` 在超长引语内部兜底分行时仅在强停顿（`_SUB_STRONG_PAUSES`）处安全切分、绝不劈开枚举顿号（`、`）；但引号外长句若缺少强停顿仍可能回退至顿号，因此非引语长句同样须写清自然逗号/分号，避免 40+ 字无逗号死句。
 - **排查 TTS 韵律卡顿结构**：朗读默念每一句 `spoken_text`，警惕连续短促单字挤压（如 `动词 + 双音节名词 + 这关/这一步`）或过密四字并列导致神经 TTS 气口错断。
 - **去 AI 评价腔与官僚套话**：严禁使用 `颇具讽刺意味的是`、`堪称魔幻`、`值得深思`、`不难看出`、`总而言之`、`综上所述`、`不可否认`、`予以保障`、`高质量发展`、`……的边界正进一步收紧` 等套语；全片 `值得注意的是` ≤1 次；官方定性前禁用隐含主观故意的动词。
 
@@ -66,11 +67,13 @@
   - 核实时间锚点与分母口径（初始预算 vs 修正预算、单次 vs 累计、同比 vs 环比）。
 
 ### 5. TTS 读音核查与多音字双红线（`Qwen3-TTS-1.7B-Base` 基线）
-主引擎已切换为离线 Apache-2.0 `Qwen3-TTS-12Hz-1.7B-Base`（`profiles/yinxian_brief.yaml` 配置 `tts_engine: qwen3_tts`、`xiaoxia_p1_ref.wav`、`tts_temperature: 0.45`、`tts_subtalker_temperature: 0.40`、`tts_pause_ms: 300`）。**正文严格零 BGM，默认启用克制的编辑部微 SFX（`-24 ~ -20 dB`）**；**单句/单块 TTS 检出硬断拍（`≥ 0.55s`）或明显句内劈词（`≥ 0.20s`）时自动换 seed 重配自愈（上限 2 次，择优保留并记录）**。`compile_tts_spoken_text(..., engine="qwen3_tts")` 会将 `10年期` 等前置转写为 `十年期`、自动剥离旧 `<字|PINYIN>` 标签（`qwen3_tts` 不使用行内拼音标签，也不再需要顿号/引号硬删补丁），并应用 `config/tts_pronunciation.yaml` 的 `replacements:` 词典。写稿与审核 `spoken_text` 时须严守**双向红线**：
+主引擎已切换为离线 Apache-2.0 `Qwen3-TTS-12Hz-1.7B-Base`（声纹、`tts_x_vector_only`、`tts_temperature`/`tts_subtalker_temperature`/`tts_top_p` 与停顿毫秒数均以 `profiles/yinxian_brief.yaml` 为唯一真相源，严禁在文案中硬背过时数值）。**正文严格零 BGM，默认启用克制的编辑部微 SFX（`-24 ~ -20 dB`）**；**单句/单块 TTS 检出硬断拍（`≥ 0.55s`）或明显句内劈词（`≥ 0.20s`）时自动换 seed 重配自愈（上限 2 次，择优保留并记录）**。`compile_tts_spoken_text(..., engine="qwen3_tts")` 会将 `10年期` 等前置转写为 `十年期`、自动剥离旧 `<字|PINYIN>` 标签（`qwen3_tts` 不使用行内拼音标签，也不再需要顿号/引号硬删补丁），并应用 `config/tts_pronunciation.yaml` 的 `replacements:` 词典。写稿与审核 `spoken_text` 时须严守**三项红线**：
 1. **正向必查（防漏错音）**：重点扫描多音字、司法/金融专词、生僻地名与英文缩写（例如 `押解` 正确读 **`yā jiè`**）。日常出片期按引擎冻结原则，遇新多音字仅在当期 `spoken_text` 绕过并记入 `data/bugs_todo.md`，集中维护窗口再补入 `config/tts_pronunciation.yaml` 的 `replacements:` / `watchwords:`。
 2. **反向红线（严禁拍脑袋错改标准音）**：`yinxian9` 教训——`少子化` 的“少”正确标准普通话读音为**三声 `shǎo`**（意为“子女数量少”），**不是**四声 `shào`。
    - **铁律**：对任何词做读音标注或词典替换前，必须同时满足两项条件：① 核实《现代汉语词典》标准词义与声调；② 确有 TTS 实测误读或 `tts_pronunciation.yaml` 既有记录。**严禁凭语感臆断声调或无依据批量改字。**
-3. **生僻英文单位字幕括注规范**：对 `GW`、`TWh`、`bps` 等非日常英文计量单位，`spoken_text` 转写为规范中文读法（如“吉瓦”），`display_text` 首次出现时建议补充中文括注（如 `123.69GW（吉瓦）`），降低观众理解门槛。
+3. **生僻英文单位与歧义短英文缩写规范**：
+   - 对 `GW`、`TWh`、`bps` 等非日常英文计量单位，`spoken_text` 转写为规范中文读法（如“吉瓦”），`display_text` 首次出现时建议补充中文括注（如 `123.69GW（吉瓦）`），降低观众理解门槛；
+   - 对紧接中文名词且易被神经 TTS 按英文单词音译吞读的短混合大小写/双字母缩写（如 `yinxian14` 中 `Hy模型` 被读成“海/嗨模型”），`display_text` 保留原写法 `Hy模型`，`spoken_text` 改为空格分隔大写字母 `H Y模型` 以确保按字母清晰拼读。
 
 ---
 
@@ -119,7 +122,7 @@
 - **图文归因一致**：口播点名的媒体/机构必须与该行 `evidence_item_id` 对应来源 100% 一致，严禁把官方通报挂在第三方评论稿标题下。
 - **静态数据图卡（《引线简报》默认关闭 Remotion 动效图卡）**：全期为数字最密集的 **1–2 条**新闻在 `brief.visual_cards` 定义 `VisualDataCardSpec`（`bar_chart` / `line_chart` / `comparison_table`）并绑定 `visual_card_id`。**仅 2 个对比数字不出大柱状图**（改用一句话/报刊卡）；Remotion 动效留给深度栏目《引线观察》。
   - **图卡日期与高亮 1:1 对齐（联动 `script_eval.py` `visual_card_warnings`）**：`subtitle` 与 `source_attribution` 中的发布日期严禁自相矛盾（如 `yinxian12` `01:36` `2026年12月29日` vs `2025-12-29`）；`bar_chart` / `comparison_table` 标记 `style: "highlight"` 的条目必须与绑定首句口播强调的标签或数字 1:1 对齐。
-  - **反拍平表格墙（Anti-Flat-Table）**：多维数据对比必须使用结构化图卡（`comparison_table`/`bar_chart`），**严禁把原始统计表格拍平成大段纯文本数字墙倾倒在 `context_clean` 文字卡上**。
+  - **反拍平表格墙（Anti-Flat-Table，覆盖 `context_clean` 与 `highlight_quote`）**：多维数据对比必须使用结构化 Booktabs 图卡（`comparison_table`/`bar_chart`），**严禁把原始无表头多列统计表行（如 `体育用品及相关产品销售、出租与贸易代理 6122 14.6 3660 20.9`）直接粘贴到 `context_clean` 正文或 `editorial_clipping.highlight_quote` 中**，避免观众看到无法解读的裸数字行。
   - `series` 唯一合法扁平格式如下（严禁嵌套 `{"name":..., "labels":[...], "values":[...]}`，否则被 `validate_visual_card_spec()` 与 `invalid_chart_warnings` 硬拦截）：
   ```json
   [

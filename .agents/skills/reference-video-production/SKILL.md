@@ -79,8 +79,8 @@ description: >-
      --data-dir data/brief_live --out-dir data/studio_episodes/<ep>/video `
      --episode-title "引线简报 YYYY年MM月DD日"
    ```
-   - 写入 SHA-256 绑定 `approval.json`，按 `profiles/yinxian_brief.yaml`（`tts_engine`、`tts_ref_wav`、`tts_ref_text`、`tts_temperature`、`tts_subtalker_temperature`、`tts_pause_ms`、`asr_engine`）与 `config/tts_pronunciation.yaml`（`replacements:` / `watchwords:`）增量合成 `vo.wav`（`tts_cache/` 单句缓存，`[2.1, 8.5]` 字/秒异常自动重试；**单句/单块 TTS 检出硬断拍（`≥ 0.55s`）或明显句内劈词（`≥ 0.20s`）时自动换 seed 重配自愈（上限 2 次，择优保留并记录）**；内置比例式 `max_new_tokens` 防卡死、`-50 dB / 70ms+110ms / 22ms fade` 宽松呼吸切边与演播室 EQ/`-16 LUFS`），并通过 `CITELINE_GPU_PYTHON` CUDA 批量运行 `Qwen3-ASR-0.6B` 产出 `audio_audit.json`（含 `tts_engine`/`asr_backend`、RMS 断拍/语速异常 `items` + 拼音 ASR 异常 `asr_anomalies`），并在标准输出返回 `wpm_audit` 与 `high_risk_pronunciation_wavs`。
-   - **高危读音切片抽听**：核对 `audio_audit.json`（同时查 `items` 与顶层 `asr_anomalies`）及 `high_risk_pronunciation_wavs`；默认不批量直读整段 `vo.wav`，将高危 `tts_cache/` 切片路径与抽听清单交由用户人耳确认（自动转写与工具读取均无法可靠验证中文纯声调差异）；极短单句切片仅在用户明确要求时定向 `read_file` 辅助排查吞字/错词。
+   - 写入 SHA-256 绑定 `approval.json`，按 `profiles/yinxian_brief.yaml`（`tts_engine`、`tts_ref_wav`、`tts_ref_text`、`tts_x_vector_only`、`tts_temperature`、`tts_subtalker_temperature`、`tts_top_p`、`tts_pause_ms`、`asr_engine`）与 `config/tts_pronunciation.yaml`（`replacements:` / `watchwords:`）增量合成 `vo.wav`（`tts_cache/` 单句缓存，`[2.1, 8.5]` 字/秒异常自动重试；**单句/单块 TTS 检出硬断拍（`≥ 0.55s`）或明显句内劈词（`≥ 0.20s`）时自动换 seed 重配自愈（上限 2 次，择优保留并记录）**；内置比例式 `max_new_tokens` 防卡死、`qwen3_tts_cli.py` 尾音预垫/宽松呼吸切边与演播室 EQ/`-16 LUFS`），并通过 `CITELINE_GPU_PYTHON` CUDA 批量运行 `Qwen3-ASR-0.6B` 产出 `audio_audit.json`（含 `tts_engine`/`asr_backend`、RMS 断拍/语速异常 `items` + 拼音 ASR 异常 `asr_anomalies`），并在标准输出返回 `wpm_audit` 与 `high_risk_pronunciation_wavs`。
+   - **高危读音切片抽听**：核对 `audio_audit.json`（同时查 `items` 与顶层 `asr_anomalies`）及 `high_risk_pronunciation_wavs`；默认不批量直读整段 `vo.wav`，将高危 `tts_cache/` 切片路径与抽听清单交由用户人耳确认（自动转写与工具读取均无法可靠验证中文纯声调差异）；极短单句切片（≤12s）仅在用户明确要求、或定向排查用户已反馈的吞字/截尾故障时允许单条 `read_file` 核听（每次 ≤3 条，严禁批量读取）。
 2. **离线出图、强制对齐与 NVENC 渲染**：
    ```powershell
    .venv\Scripts\python.exe -m citeline produce `
@@ -92,6 +92,7 @@ description: >-
    ```
    - 离线 `editorial_html` 报刊卡（含 `news_photo` 下三分之一标题条、繁转简、IDF 锚定、透明浮卡、公告 `contain` 防裁字）+ **全屏静态原件/图卡默认克制缓推微运镜（Ken Burns，高亮叠完后整体缩放，确保高亮框与正文像素零漂移）** + **正文严格零 BGM、默认启用克制编辑部微 SFX（`-24 ~ -20 dB`）** + `align_manifest_subtitles(..., backend="auto")`（同步将句内劈词 `prosody_splits` 追加写入 `audio_audit.json` 并汇入 `02_video_review.md` B 栏）+ 双遍 EBU R128 响度归一化（`target_lufs` 见 profile）+ `h264_nvenc`（回退 `libx264`）输出 1080p30 成片、4:3+16:9 双安全区封面与 `publish_pack/publish_ready.md`。
    - 仅改图/改卡不改音频时，使用热重渲：`.venv\Scripts\python.exe -m citeline rerender --out-dir data/studio_episodes/<ep>/video`。
+   - **封面保护红线**：首次出片可带 `--cover` 生成默认封面；若本期已定稿自定义封面，后续任何 `produce --stage all --reuse-script --skip-tts` 复渲**必须完全去掉 `--cover`**（`produce_cmd.py` 只要收到 `--cover` 就会无条件覆写 `cover_<stem>.png` 与 `_4x3.png`，除非有意重绘并传全 `--cover-line1`/`--cover-line2`/`--cover-bg`）。
 
 ---
 
