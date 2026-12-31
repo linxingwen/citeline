@@ -317,3 +317,80 @@ def test_post_af_tail_padding_survives_atempo_1_08(tmp_path: Path) -> None:
     assert (trailing_zeros_final / sr) * 1000.0 >= 140.0
     end_rms = float(np.sqrt(np.mean(final[-int(sr * 0.020) :] ** 2)))
     assert end_rms == 0.0
+
+
+def test_assess_tail_health_catches_quiet_raw_qwen3_cliff_and_passes_smooth() -> None:
+    """Raw Qwen3-TTS outputs at ~0.03 RMS (3.8x quieter than post-loudnorm 0.12 RMS)."""
+    sr = 24000
+    seg_n = int(sr * 0.010)
+
+    def _tone(rms_target: float, frames: int = 1) -> np.ndarray:
+        n = seg_n * frames
+        t = np.arange(n, dtype=np.float32) / sr
+        return (rms_target * np.sqrt(2.0) * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+
+    quiet_raw_cliff = np.concatenate(
+        [
+            _tone(0.032, frames=30),
+            _tone(0.024, frames=1),
+            _tone(0.0028, frames=1),
+            np.zeros(seg_n * 7, dtype=np.float32),
+        ]
+    ).astype(np.float32)
+    h_cliff = assess_tail_health(quiet_raw_cliff, sr, trim_thresh_db=-54.0)
+    assert h_cliff["is_cliff"] is True
+    assert h_cliff["needs_retry"] is True
+
+    quiet_raw_smooth = np.concatenate(
+        [
+            _tone(0.032, frames=30),
+            _tone(0.022, frames=1),
+            _tone(0.014, frames=1),
+            _tone(0.008, frames=1),
+            _tone(0.004, frames=1),
+            _tone(0.001, frames=1),
+            np.zeros(seg_n * 10, dtype=np.float32),
+        ]
+    ).astype(np.float32)
+    h_smooth = assess_tail_health(quiet_raw_smooth, sr, trim_thresh_db=-54.0)
+    assert h_smooth["is_cliff"] is False
+    assert h_smooth["needs_retry"] is False
+
+
+def test_detect_tail_cutoff_catches_2frame_hard_drop_without_flagging_smooth_decay() -> None:
+    """Catch line[19] 2-frame cliff (0.043 -> 0.012 -> 0.0003) while passing smooth decay."""
+    sr = 24000
+    seg_n = int(sr * 0.010)
+
+    def _tone(rms_target: float, frames: int = 1) -> np.ndarray:
+        n = seg_n * frames
+        t = np.arange(n, dtype=np.float32) / sr
+        return (rms_target * np.sqrt(2.0) * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+
+    hard_2frame = np.concatenate(
+        [
+            _tone(0.12, frames=20),
+            _tone(0.043, frames=1),
+            _tone(0.012, frames=1),
+            _tone(0.0003, frames=1),
+            np.zeros(seg_n * 4, dtype=np.float32),
+        ]
+    ).astype(np.float32)
+    res_hard = detect_tail_cutoff(hard_2frame, sr)
+    assert res_hard["flagged"] is True
+    assert "weak_tail_cliff" in res_hard["reason"]
+
+    smooth_decay = np.concatenate(
+        [
+            _tone(0.12, frames=20),
+            _tone(0.022, frames=1),
+            _tone(0.012, frames=1),
+            _tone(0.004, frames=1),
+            _tone(0.0009, frames=1),
+            np.zeros(seg_n * 4, dtype=np.float32),
+        ]
+    ).astype(np.float32)
+    res_smooth = detect_tail_cutoff(smooth_decay, sr)
+    assert res_smooth["flagged"] is False
+    assert res_smooth["reason"] == ""
+

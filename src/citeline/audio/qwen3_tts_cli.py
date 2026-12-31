@@ -123,7 +123,22 @@ def assess_tail_health(
     end_win = min(arr.size, max(1, int(round(sr * 0.020))))
     end_rms = float(np.sqrt(np.mean(arr[-end_win:] ** 2))) if end_win > 0 else 0.0
     is_hot_boundary = end_rms > thresh
-    tail_info = _get_detect_tail_cutoff()(arr, sr)
+
+    # Normalize quiet raw Qwen3-TTS waveforms (~0.03 RMS) to post-loudnorm scale (~0.12 RMS)
+    # before running detect_tail_cutoff so absolute RMS thresholds never miss raw cliffs.
+    det_arr = arr
+    hop = max(1, int(round(sr * 0.010)))
+    n_fr = arr.size // hop
+    if n_fr >= 3:
+        frame_rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+        active_frames = frame_rms[frame_rms > 0.005]
+        if active_frames.size > 0:
+            active_rms = float(np.percentile(active_frames, 75))
+            if 0.0 < active_rms < 0.12:
+                gain = min(6.0, 0.12 / active_rms)
+                det_arr = np.clip(arr * gain, -1.0, 1.0)
+
+    tail_info = _get_detect_tail_cutoff()(det_arr, sr)
     is_cliff = bool(tail_info.get("flagged"))
     needs_retry = bool(is_hot_boundary or is_cliff)
     reasons: list[str] = []
@@ -503,13 +518,22 @@ def _synth_utterances(
             best_w = rw
             best_health = assess_tail_health(arr0, sr, trim_thresh_db=float(args.trim_thresh_db))
             best_rank = _tail_rank_key(best_health)
-            for retry_i in range(1, 3):
+            for retry_i in range(1, 5):
                 if not best_health["needs_retry"]:
                     break
                 retry_seed = int(args.seed) + retry_i * 1009 + idx
+                if retry_i >= 2:
+                    retry_sampling = {
+                        **sampling,
+                        "top_p": max(float(args.top_p), 0.90),
+                        "subtalker_top_p": max(float(args.top_p), 0.90),
+                        "temperature": min(0.60, float(args.temperature) + 0.08),
+                    }
+                else:
+                    retry_sampling = sampling
                 print(
-                    f"[qwen3_tts_cli] tail-cliff retry {retry_i}/2 idx={idx} "
-                    f"reason=({best_health['reason']}) seed={retry_seed}",
+                    f"[qwen3_tts_cli] tail-cliff retry {retry_i}/4 idx={idx} "
+                    f"reason=({best_health['reason']}) seed={retry_seed} top_p={retry_sampling['top_p']:.2f}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -522,7 +546,7 @@ def _synth_utterances(
                         language="Chinese",
                         voice_clone_prompt=[eff_prompt],
                         max_new_tokens=compute_max_new_tokens(txt),
-                        **sampling,
+                        **retry_sampling,
                     )
                     cand = np.asarray(w_try[0], dtype=np.float32).squeeze()
                     if cand.size >= end_win:
@@ -576,10 +600,11 @@ def _synth_utterances(
                 if arr.ndim > 1:
                     arr = arr.mean(axis=1)
                 # Pad/guard AFTER FFmpeg atempo/EQ so atempo never eats the trailing safety buffer
+                post_af_health = assess_tail_health(arr, sr, trim_thresh_db=float(args.trim_thresh_db))
                 arr = finalize_post_af_tail(
                     arr,
                     sr,
-                    is_hard_tail=bool(raw_health.get("needs_retry")),
+                    is_hard_tail=bool(raw_health.get("needs_retry") or post_af_health.get("needs_retry")),
                     trim_thresh_db=float(args.trim_thresh_db),
                 )
             dur = len(arr) / float(sr)

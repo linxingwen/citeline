@@ -264,6 +264,8 @@ def detect_tail_cutoff(
     active_min_next = 0.0
     active_drop_ratio = 0.0
     drop_after_active = False
+    drop_2frame_hard = False
+    next_2frame_rms = 0.0
     if last_active >= 0 and last_active + 1 < n_fr:
         # Check the IMMEDIATE next frame only so smooth multi-frame decays
         # (e.g. 0.031 -> 0.011 -> 0.004 -> 0.0007 -> 0.0) are not skipped over.
@@ -271,6 +273,17 @@ def detect_tail_cutoff(
         active_drop_ratio = last_active_rms / max(active_min_next, 1e-6)
         if active_min_next <= weak_drop_rms and active_drop_ratio >= weak_drop_ratio:
             drop_after_active = True
+        elif (
+            last_active_rms >= 0.030
+            and last_active + 2 < n_fr
+            and active_min_next <= 0.014
+            and float(rms[last_active + 2]) <= 0.001
+            and active_tail_pad_ms <= weak_max_decay_ms
+        ):
+            # Tight 2-frame hard drop (catches line[19]: 0.043 -> 0.013 -> 0.0003)
+            # without flagging smooth decays (e.g. a73b68b1: rms[+2] = 0.004 > 0.001).
+            drop_2frame_hard = True
+            next_2frame_rms = float(rms[last_active + 2])
 
     if hot_idx.size == 0 and active_idx.size == 0:
         return {
@@ -304,6 +317,14 @@ def detect_tail_cutoff(
         reason = (
             f"weak_tail_cliff(last_active_rms={last_active_rms:.3f}->next_rms={active_min_next:.4f},"
             f"ratio={active_drop_ratio:.1f}x,pad={active_tail_pad_ms:.0f}ms)"
+        )
+    elif last_active >= 0 and drop_2frame_hard:
+        flagged = True
+        reported_pad_ms = active_tail_pad_ms
+        reported_ratio = last_active_rms / max(next_2frame_rms, 1e-6)
+        reason = (
+            f"weak_tail_cliff(last_active_rms={last_active_rms:.3f}->mid={active_min_next:.4f}"
+            f"->next2={next_2frame_rms:.4f},ratio={reported_ratio:.1f}x,pad={active_tail_pad_ms:.0f}ms)"
         )
 
     return {
