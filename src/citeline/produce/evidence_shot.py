@@ -411,6 +411,27 @@ def _classify_photo_fit_mode(image_source: str | bytes) -> Literal["contain", "c
     return "cover"
 
 
+_NUMERIC_UNIT_RE = re.compile(
+    r"(?<![&#\d.])\d+(?:,\d{3})*(?:\.\d+)?(?:"
+    r"个百分点|个基点|万亿元|千亿元|百亿元|十亿元|"
+    r"亿千瓦时|万千瓦时|千瓦时|平方公里|平方米|立方米|"
+    r"亿美元|万美元|亿欧元|万欧元|亿港元|万港元|亿人次|万人次|亿用户|万用户|"
+    r"亿元|万元|亿个|万个|亿人|万人|亿吨|万吨|亿桶|万桶|亿件|万件|亿台|万台|亿辆|万辆|亿股|万股|亿米|万米|亿度|万度|"
+    r"个工作日|个季度|个小时|个月|"
+    r"百分比|百分点|基点|人民币|美元|欧元|港元|日元|英镑|"
+    r"公里|千米|毫米|厘米|分钟|小时|秒钟|周年|"
+    r"%|％|元|亿|万|倍|年|月|日|天|周|时|分|秒|人|个|家|项|条|次|名|岁|件|台|辆|股|吨|桶|米|度|例|起|座|户|套|笔|单|位|款|种|类|成|折"
+    r")"
+)
+
+
+def _protect_numeric_units_html(escaped_text: str) -> str:
+    """Wrap numeric+unit tokens in nowrap spans so headlines never split e.g. '50' / '个基点'."""
+    if not escaped_text:
+        return escaped_text
+    return _NUMERIC_UNIT_RE.sub(r'<span class="nowrap">\g<0></span>', escaped_text)
+
+
 def build_chapter_title_card_html(
     label: str,
     title: str,
@@ -443,6 +464,14 @@ def build_chapter_title_card_html(
         f'<span class="ch-seg{" active" if i == safe_num else ""}"></span>'
         for i in range(1, safe_total + 1)
     )
+    pill_html = (
+        f'<span class="chapter-index-pill">'
+        f'<span class="idx-num">{html.escape(idx_text)}</span>'
+        f'<span class="idx-sep">·</span>'
+        f'<span>{html.escape(clean_label)}</span>'
+        f"</span>"
+    )
+    title_html = _protect_numeric_units_html(html.escape(clean_title))
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -482,24 +511,31 @@ def build_chapter_title_card_html(
   .eyebrow {{
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-start;
   }}
-  .label-pill {{
-    display: inline-block;
+  .chapter-index-pill {{
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
     background: {html.escape(primary)};
     color: #fffdf9;
     font-size: 20px;
     font-weight: 700;
-    letter-spacing: 1.5px;
-    padding: 6px 18px;
-    border-radius: 2px;
+    letter-spacing: 1px;
+    padding: 7px 16px;
+    border-radius: 4px;
+    line-height: 1.1;
   }}
-  .chapter-counter {{
+  .chapter-index-pill .idx-num {{
     font-family: Consolas, "SFMono-Regular", Menlo, monospace;
-    font-size: 24px;
-    font-weight: 700;
-    color: {html.escape(primary)};
-    letter-spacing: 2px;
+    font-weight: 800;
+    letter-spacing: 1.5px;
+  }}
+  .chapter-index-pill .idx-sep {{
+    opacity: 0.65;
+  }}
+  .nowrap {{
+    white-space: nowrap;
   }}
   .main {{
     display: flex;
@@ -541,11 +577,10 @@ def build_chapter_title_card_html(
 <body>
   <div class="chapter-card">
     <div class="eyebrow">
-      <span class="label-pill">{html.escape(clean_label)}</span>
-      <span class="chapter-counter">{html.escape(idx_text)}</span>
+      {pill_html}
     </div>
     <div class="main">
-      <h1 class="chapter-title">{html.escape(clean_title)}</h1>
+      <h1 class="chapter-title">{title_html}</h1>
       <div class="accent-rule"></div>
     </div>
     <div class="footer">
@@ -564,17 +599,24 @@ def build_photo_card_html(
     fit_mode: Optional[Literal["contain", "cover"]] = None,
     headline: str = "",
     topic_label: str = "",
+    chapter_index: int = 0,
+    chapter_total: int = 0,
+    accent_color: str = "#393c70",
 ) -> str:
     """Build a crisp 1320x660 framed news photo card (contain mat for notices/docs, cover for photos).
 
     When `headline` is provided, overlays a broadcast lower-third graphic slug bar
-    (eyebrow with topic label + source credit, bold 2-line max headline) so chapter
-    opening photos anchor the new topic immediately without leaving an uncaptioned shot.
+    anchored by a left brand accent bar matching the warm-white chapter title card.
+    When `chapter_index` and `chapter_total` are positive, renders a fixed top-left
+    Chapter Index Pill (`01 / 08 · 话题标签`) and keeps source credit separated in
+    a subtle top-right corner pill.
     """
     clean_source = clean_media_source_name(source_name)
     meta_text = f"图源：{html.escape(clean_source)}" + (f" · {html.escape(pub_time)}" if pub_time else "")
     clean_headline = (headline or "").strip()
     clean_label = (topic_label or "").strip()
+    safe_accent = html.escape(str(accent_color or "#393c70").strip() or "#393c70")
+    has_chapter_opener = int(chapter_index or 0) > 0 and int(chapter_total or 0) > 0
     eff_fit = fit_mode if fit_mode in ("contain", "cover") else _classify_photo_fit_mode(img_data_uri)
     if eff_fit == "contain":
         wrap_bg = "#f6f4ef"
@@ -591,19 +633,35 @@ def build_photo_card_html(
             "width: 100%; height: 100%; object-fit: cover; "
             "object-position: center 25%; display: block;"
         )
-    if clean_headline:
-        eyebrow_parts = []
+
+    overlay_parts: list[str] = []
+    if has_chapter_opener:
+        safe_total = max(1, int(chapter_total))
+        safe_num = max(1, min(safe_total, int(chapter_index)))
+        idx_text = f"{safe_num:02d} / {safe_total:02d}"
+        pill_inner = f'<span class="idx-num">{html.escape(idx_text)}</span>'
         if clean_label:
-            eyebrow_parts.append(f'<span class="photo-tag">{html.escape(clean_label)}</span>')
-        eyebrow_parts.append(f'<span>{meta_text}</span>')
-        overlay_html = (
+            pill_inner += f'<span class="idx-sep">·</span><span>{html.escape(clean_label)}</span>'
+        overlay_parts.append(f'<div class="chapter-index-pill">{pill_inner}</div>')
+
+    if clean_headline or has_chapter_opener:
+        overlay_parts.append(f'<div class="photo-credit-top">{meta_text}</div>')
+
+    if clean_headline:
+        eyebrow_html = ""
+        if not has_chapter_opener and clean_label:
+            eyebrow_html = f'<div class="photo-eyebrow"><span class="photo-tag">{html.escape(clean_label)}</span></div>'
+        headline_html = _protect_numeric_units_html(html.escape(clean_headline))
+        overlay_parts.append(
             '<div class="photo-caption-bar">'
-            f'<div class="photo-eyebrow">{"".join(eyebrow_parts)}</div>'
-            f'<div class="photo-headline">{html.escape(clean_headline)}</div>'
+            f"{eyebrow_html}"
+            f'<div class="photo-headline">{headline_html}</div>'
             "</div>"
         )
-    else:
-        overlay_html = f'<div class="photo-credit">{meta_text}</div>'
+    elif not has_chapter_opener:
+        overlay_parts.append(f'<div class="photo-credit">{meta_text}</div>')
+
+    overlay_html = "\n    ".join(overlay_parts)
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -629,6 +687,45 @@ def build_photo_card_html(
   .photo-wrap img {{
     {img_css}
   }}
+  .chapter-index-pill {{
+    position: absolute;
+    top: 18px;
+    left: 18px;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    background: {safe_accent};
+    color: #fffdf9;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    padding: 7px 16px;
+    border-radius: 4px;
+    line-height: 1.1;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28);
+  }}
+  .chapter-index-pill .idx-num {{
+    font-family: Consolas, "SFMono-Regular", Menlo, monospace;
+    font-weight: 800;
+    letter-spacing: 1.5px;
+  }}
+  .chapter-index-pill .idx-sep {{
+    opacity: 0.65;
+  }}
+  .photo-credit-top {{
+    position: absolute;
+    top: 18px;
+    right: 18px;
+    z-index: 3;
+    background: rgba(17, 24, 39, 0.68);
+    color: #f8fafc;
+    font-size: 16px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 4px;
+    letter-spacing: 0.3px;
+  }}
   .photo-credit {{
     position: absolute;
     right: 16px;
@@ -645,7 +742,8 @@ def build_photo_card_html(
     left: 0;
     right: 0;
     bottom: 0;
-    padding: 64px 30px 22px;
+    border-left: 6px solid {safe_accent};
+    padding: 64px 30px 22px 26px;
     background: linear-gradient(
       to top,
       rgba(12, 16, 26, 0.90) 0%,
@@ -667,7 +765,7 @@ def build_photo_card_html(
   }}
   .photo-tag {{
     display: inline-block;
-    background: rgba(126, 121, 201, 0.92);
+    background: {safe_accent};
     color: #ffffff;
     font-size: 16px;
     font-weight: 700;
@@ -685,6 +783,9 @@ def build_photo_card_html(
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }}
+  .nowrap {{
+    white-space: nowrap;
   }}
 </style>
 </head>
@@ -2514,7 +2615,7 @@ def _resolve_card_render_mode(
     return "editorial_html"
 
 
-EDITORIAL_CARD_RENDER_VERSION = 10
+EDITORIAL_CARD_RENDER_VERSION = 11
 
 
 def compute_editorial_card_hash(html_str: str, *, transparent: bool = False) -> str:
@@ -2971,10 +3072,12 @@ def capture_evidence_cards(
                 base_item_depths.setdefault(cit.item_id, claim.depth_level.value)
 
     news_photo_item_ids: set[str] = set()
-    photo_meta_by_item: dict[str, tuple[str, str]] = {}
+    photo_meta_by_item: dict[str, tuple[str, str, int, int]] = {}
+    chapters_list = list(getattr(script, "chapters", None) or [])
+    ch_total = len(chapters_list)
     chapters_by_id = {
-        str(getattr(ch, "chapter_id", "") or ""): ch
-        for ch in (getattr(script, "chapters", None) or [])
+        str(getattr(ch, "chapter_id", "") or ""): (ch, idx)
+        for idx, ch in enumerate(chapters_list, start=1)
     }
     scoped_script = script
     if script is not None and getattr(script, "lines", None):
@@ -3008,11 +3111,12 @@ def capture_evidence_cards(
             if getattr(ln, "shot_type", None) == "news_photo":
                 news_photo_item_ids.add(it_id)
                 if it_id not in photo_meta_by_item:
-                    ch_obj = chapters_by_id.get(str(getattr(ln, "chapter_id", "") or ""))
-                    if ch_obj is not None:
+                    ch_entry = chapters_by_id.get(str(getattr(ln, "chapter_id", "") or ""))
+                    if ch_entry is not None:
+                        ch_obj, ch_idx = ch_entry
                         ch_title = str(getattr(ch_obj, "title", "") or getattr(ch_obj, "label", "") or "").strip()
                         ch_label = str(getattr(ch_obj, "label", "") or "").strip()
-                        photo_meta_by_item[it_id] = (ch_title, ch_label)
+                        photo_meta_by_item[it_id] = (ch_title, ch_label, ch_idx, ch_total)
             hq = getattr(ln, "highlight_quote", None)
             if not hq:
                 continue
@@ -3360,7 +3464,7 @@ def capture_evidence_cards(
                 if _rendered_keys is not None:
                     _rendered_keys.add(p_key)
                 pub_str = item.published_at.strftime("%Y-%m-%d") if item.published_at else ""
-                p_headline, p_label = photo_meta_by_item.get(item_id, ("", ""))
+                p_headline, p_label, p_ch_idx, p_ch_total = photo_meta_by_item.get(item_id, ("", "", 0, 0))
                 data_uri = _resolve_archive_photo_data_uri(item)
                 if data_uri:
                     _save_clean_photo_from_data_uri(data_uri, out_dir / f"{p_key}_clean.png")
@@ -3370,6 +3474,8 @@ def capture_evidence_cards(
                         pub_str,
                         headline=p_headline,
                         topic_label=p_label,
+                        chapter_index=p_ch_idx,
+                        chapter_total=p_ch_total,
                     )
                     _render_html_2x_png(card_page, photo_html, p_png)
                     resolved_photos_pw.add(item_id)
@@ -3411,6 +3517,8 @@ def capture_evidence_cards(
                                     pub_str,
                                     headline=p_headline,
                                     topic_label=p_label,
+                                    chapter_index=p_ch_idx,
+                                    chapter_total=p_ch_total,
                                 )
                                 _render_html_2x_png(card_page, photo_html, p_png)
                                 resolved_photos_pw.add(item_id)
