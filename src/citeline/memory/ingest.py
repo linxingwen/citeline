@@ -15,6 +15,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from citeline.shared.visual_profile import (
+    empty_visual_profile as _empty_visual_profile,
+    extract_visual_profile_from_spec,
+    normalize_cards_list as _normalize_cards_list,
+)
 from .store import ChannelMemoryStore
 
 _DEFAULT_PRON_YAML = Path(__file__).resolve().parents[3] / "config" / "tts_pronunciation.yaml"
@@ -324,17 +329,6 @@ def _extract_claims_from_script(
     return claims
 
 
-def _empty_visual_profile() -> dict[str, Any]:
-    return {
-        "opening_style": "",
-        "hero_motif": "",
-        "remotion_mix": {},
-        "card_type_mix": {},
-        "custom_svg_count": 0,
-        "real_media_count": 0,
-    }
-
-
 def _has_visual_profile_signal(vp: dict[str, Any] | None) -> bool:
     if not isinstance(vp, dict) or not vp:
         return False
@@ -349,21 +343,6 @@ def _has_visual_profile_signal(vp: dict[str, Any] | None) -> bool:
             "real_media_count",
         )
     )
-
-
-def _normalize_cards_list(raw_cards: Any) -> list[dict[str, Any]]:
-    """Normalize cards collection from dict or list form into a flat list of card dicts."""
-    if isinstance(raw_cards, list):
-        return [c for c in raw_cards if isinstance(c, dict)]
-    if isinstance(raw_cards, dict):
-        items: list[dict[str, Any]] = []
-        for k, v in raw_cards.items():
-            if isinstance(v, dict):
-                item = dict(v)
-                item.setdefault("id", str(k))
-                items.append(item)
-        return items
-    return []
 
 
 def _extract_cards_from_storyboard(sb: dict[str, Any]) -> list[dict[str, Any]]:
@@ -428,48 +407,9 @@ def extract_visual_profile(episode_dir: Path) -> dict[str, Any]:
         except Exception:
             cards = []
 
-    vt = spec.get("visual_treatment") if isinstance(spec.get("visual_treatment"), dict) else {}
-    hero_motif = str(vt.get("hero_motif") or spec.get("hero_motif") or "").strip()
-    explicit_opening = str(vt.get("opening_style") or spec.get("opening_style") or "").strip()
-
-    card_type_mix: Counter[str] = Counter()
-    remotion_mix: Counter[str] = Counter()
-    custom_svg_count = 0
-    real_media_count = 0
-    first_opening = ""
-
-    svg_types = {"html_svg", "custom_svg"}
-    real_media_types = {"news_photo", "real_photo", "photo", "map"}
-
-    for card in cards:
-        raw_type = str(card.get("type") or card.get("card_type") or card.get("kind") or "").strip()
-        comp = str(
-            card.get("composition")
-            or card.get("remotion_composition")
-            or card.get("component")
-            or card.get("comp")
-            or ""
-        ).strip()
-        ctype = raw_type or ("motion_clip" if comp else "")
-        if ctype:
-            card_type_mix[ctype] += 1
-        if ctype in svg_types:
-            custom_svg_count += 1
-        if ctype in real_media_types:
-            real_media_count += 1
-        if ctype == "motion_clip" or comp:
-            remotion_key = comp or "motion_clip"
-            remotion_mix[remotion_key] += 1
-        if not first_opening and ctype:
-            first_opening = f"motion_clip:{comp}" if (ctype == "motion_clip" and comp) else ctype
-
-    profile["opening_style"] = explicit_opening or first_opening
-    profile["hero_motif"] = hero_motif
-    profile["remotion_mix"] = dict(remotion_mix)
-    profile["card_type_mix"] = dict(card_type_mix)
-    profile["custom_svg_count"] = custom_svg_count
-    profile["real_media_count"] = real_media_count
-    return profile
+    if not spec and not cards:
+        return _empty_visual_profile()
+    return extract_visual_profile_from_spec(spec, cards=cards)
 
 
 def ingest_commentary_episode(

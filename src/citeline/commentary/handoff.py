@@ -287,33 +287,9 @@ def lint_commentary_script_ai_slop(script_text: str) -> dict[str, Any]:
 
 def _build_visual_profile_from_cards_spec(spec: dict[str, Any]) -> dict[str, Any]:
     """Derive a lightweight `visual_profile` dict from a parsed `cards_spec.yaml`."""
-    vt = spec.get("visual_treatment") if isinstance(spec.get("visual_treatment"), dict) else {}
-    cards = [c for c in (spec.get("cards") or []) if isinstance(c, dict)]
-    card_type_mix: dict[str, int] = {}
-    remotion_mix: dict[str, int] = {}
-    custom_svg_count = 0
-    real_media_count = 0
-    first_opening = ""
-    for idx, c in enumerate(cards):
-        ctype = str(c.get("type") or "unknown").strip().lower()
-        card_type_mix[ctype] = card_type_mix.get(ctype, 0) + 1
-        comp = str(c.get("remotion_composition") or "").strip()
-        if comp:
-            remotion_mix[comp] = remotion_mix.get(comp, 0) + 1
-        if ctype == "html_svg":
-            custom_svg_count += 1
-        if ctype in ("real_photo", "photo", "map_anchor", "cutout_annotated"):
-            real_media_count += 1
-        if idx == 0:
-            first_opening = f"motion_clip:{comp}" if (ctype == "motion_clip" and comp) else ctype
-    return {
-        "opening_style": str(vt.get("opening_style") or first_opening or "").strip(),
-        "hero_motif": str(vt.get("hero_motif") or "").strip(),
-        "remotion_mix": remotion_mix,
-        "card_type_mix": card_type_mix,
-        "custom_svg_count": custom_svg_count,
-        "real_media_count": real_media_count,
-    }
+    from citeline.shared.visual_profile import extract_visual_profile_from_spec
+
+    return extract_visual_profile_from_spec(spec)
 
 
 def _format_visual_variety_section(audit: dict[str, Any]) -> str:
