@@ -203,6 +203,68 @@ def finalize_post_af_tail(
     return out
 
 
+def pad_before_studio_af(wav: Any, sr: int, *, pad_ms: float = 300.0) -> Any:
+    """Append trailing zero silence BEFORE FFmpeg ``atempo``/EQ/loudnorm.
+
+    WSOLA time-stretching (40–60ms window) and IIR filters drain into this guard
+    cushion instead of consuming the speaker's final syllable or breath decay.
+    """
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return arr
+    extra_n = int(round(sr * max(0.0, float(pad_ms)) / 1000.0))
+    if extra_n <= 0:
+        return arr
+    return np.concatenate([arr, np.zeros(extra_n, dtype=np.float32)])
+
+
+def trim_post_af_padding(
+    wav: Any,
+    sr: int,
+    *,
+    min_tail_silence_ms: float = 120.0,
+    trim_thresh_db: float = -54.0,
+    fade_ms: float = 8.0,
+    frame_ms: float = 10.0,
+) -> Any:
+    """Trim excess post-AF silence while guaranteeing a clean trailing cushion.
+
+    Preserves all speech frames above ``trim_thresh_db``, keeps at least
+    ``min_tail_silence_ms`` (default ``120ms``) of natural decay/silence after the
+    last active frame, and applies a short ``fade_ms`` anti-click ramp ONLY on the
+    final silence edge so speech vowels are never attenuated.
+    """
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return arr
+    hop = max(1, int(round(sr * frame_ms / 1000.0)))
+    n_fr = arr.size // hop
+    if n_fr < 2:
+        return arr
+    thresh = 10.0 ** (float(trim_thresh_db) / 20.0)
+    rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
+    idx = np.where(rms > thresh)[0]
+    if idx.size == 0:
+        return arr
+    speech_end = int(idx[-1] + 1) * hop
+    pad_n = int(round(sr * max(0.0, float(min_tail_silence_ms)) / 1000.0))
+    target_end = speech_end + pad_n
+    if arr.size >= target_end:
+        out = arr[:target_end].copy()
+    else:
+        out = np.concatenate([arr, np.zeros(target_end - arr.size, dtype=np.float32)])
+    # Apply tiny anti-click ramp strictly at the trailing silence edge
+    fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), max(0, pad_n), out.size // 4)
+    if fade_n > 1:
+        t = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+        out[-fade_n:] *= (0.5 * (1.0 - np.cos(np.pi * t)))[::-1]
+    return out
+
+
 def trim_natural_edges(
     wav: Any,
     sr: int,
@@ -218,12 +280,11 @@ def trim_natural_edges(
     """Trim outer dead air while preserving natural pre-speech breath and trailing decay.
 
     Uses a relaxed RMS threshold (default ``-54 dB``) and asymmetric padding
-    (``70ms`` lead / ``240ms`` tail) with smooth ``60ms`` cosine edge fades on natural tails.
-    When the raw waveform ends hot right at the boundary OR exhibits a tail cliff
-    (``is_hot_tail``), uses a short ``12ms`` anti-click ramp instead of ``60ms`` so the
-    final vowel is never eaten, then appends ``140ms`` zero padding after the ramp when
-    ``append_hard_tail=True`` (set ``False`` if running FFmpeg ``atempo`` next, then call
-    ``finalize_post_af_tail`` after AF so ``atempo`` cannot eat the safety buffer).
+    (``70ms`` lead / ``240ms`` tail) with smooth ``60ms`` cosine edge fades ONLY when
+    the trailing silence cushion is wide enough (``>= fade_ms + 20ms``). When trailing
+    silence is shorter, clamps the fade strictly inside the quiet tail (``<= 12ms``) so
+    the final vowel is never eaten. When ``append_hard_tail=True``, ensures at least
+    ``120ms`` trailing silence (``140ms`` for hot/cliff tails).
     """
     import numpy as np
 
@@ -248,15 +309,34 @@ def trim_natural_edges(
     is_hot_boundary = bool(tail_health["is_hot_boundary"])
     is_cliff = bool(tail_health["is_cliff"])
     is_hot_tail = bool((is_hot_boundary or is_cliff) and hard_tail_extra_ms > 0.0)
+
+    # Measure actual quiet cushion (< 0.005 RMS) at the tail of `out` so fade_ms never eats vowels
+    out_n_fr = out.size // hop
+    actual_tail_silence_ms = 0.0
+    if out_n_fr >= 1:
+        out_rms = np.sqrt(np.mean(out[: out_n_fr * hop].reshape(out_n_fr, hop) ** 2, axis=1))
+        for val in out_rms[::-1]:
+            if float(val) < 0.005:
+                actual_tail_silence_ms += float(frame_ms)
+            else:
+                break
+
     lead_fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
     if lead_fade_n > 1:
         t = np.linspace(0.0, 1.0, lead_fade_n, dtype=np.float32)
         out[:lead_fade_n] *= 0.5 * (1.0 - np.cos(np.pi * t))
-    tail_fade_ms = 12.0 if is_hot_tail else float(fade_ms)
+
+    if is_hot_tail:
+        tail_fade_ms = 12.0
+    elif actual_tail_silence_ms >= float(fade_ms) + 20.0:
+        tail_fade_ms = float(fade_ms)
+    else:
+        tail_fade_ms = min(12.0, max(6.0, actual_tail_silence_ms))
     tail_fade_n = min(int(round(sr * max(0.0, tail_fade_ms) / 1000.0)), out.size // 4)
     if tail_fade_n > 1:
         t = np.linspace(0.0, 1.0, tail_fade_n, dtype=np.float32)
         out[-tail_fade_n:] *= (0.5 * (1.0 - np.cos(np.pi * t)))[::-1]
+
     # Append trailing zero buffer AFTER ramp so the seam stays strictly continuous at 0.
     # For a cliff tail whose raw recording already provided the requested tail_pad_ms of
     # silence, keep the requested length intact (do not inflate beyond tail_pad_ms).
@@ -272,6 +352,10 @@ def trim_natural_edges(
                 extra_n = max(0, target_n - cur_trail)
             else:
                 extra_n = 0
+        if extra_n > 0:
+            out = np.concatenate([out, np.zeros(extra_n, dtype=np.float32)])
+    elif append_hard_tail and actual_tail_silence_ms < 120.0:
+        extra_n = int(round(sr * (120.0 - actual_tail_silence_ms) / 1000.0))
         if extra_n > 0:
             out = np.concatenate([out, np.zeros(extra_n, dtype=np.float32)])
     return out
@@ -594,11 +678,19 @@ def _synth_utterances(
             )
             if eff_af and arr.size > 0:
                 seg_wav = tmp_root / f"seg_{idx:04d}.wav"
-                sf.write(str(seg_wav), arr, sr, subtype="PCM_16")
+                # Cushion 300ms zero silence BEFORE atempo/EQ/loudnorm so WSOLA never eats tail syllables
+                padded_arr = pad_before_studio_af(arr, sr, pad_ms=300.0)
+                sf.write(str(seg_wav), padded_arr, sr, subtype="PCM_16")
                 _apply_studio_af(seg_wav, eff_af, sr=sr)
                 arr, _ = sf.read(str(seg_wav), dtype="float32")
                 if arr.ndim > 1:
                     arr = arr.mean(axis=1)
+                arr = trim_post_af_padding(
+                    arr,
+                    sr,
+                    min_tail_silence_ms=120.0,
+                    trim_thresh_db=float(args.trim_thresh_db),
+                )
                 # Pad/guard AFTER FFmpeg atempo/EQ so atempo never eats the trailing safety buffer
                 post_af_health = assess_tail_health(arr, sr, trim_thresh_db=float(args.trim_thresh_db))
                 arr = finalize_post_af_tail(
