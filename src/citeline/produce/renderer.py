@@ -2431,8 +2431,11 @@ class _CardMotionClipDecoder:
 _SUB_PUNCT_RE = re.compile(r"[，。；：、！？“”‘’\"'《》（）()「」『』\s]")
 _SUB_OPEN_QUOTES = set("“「『《‘（(")
 _SUB_CLOSE_QUOTES = set("”」』》’）)")
+_SUB_PAREN_OPEN = set("（(")
+_SUB_PAREN_CLOSE = set("）)")
 _SUB_STRONG_PAUSES = set("，；：。！？")
 _SUB_MED_PAUSES = set("、 ")
+_SUB_MIN_BALANCED_CHARS = 6
 
 
 def _plain_subtitle_len(text: str) -> int:
@@ -2445,9 +2448,10 @@ def _split_subtitle_text_safely(
     max_plain_chars: int = 24,
     max_chunks: int = 3,
 ) -> list[str]:
-    """Split long subtitle text into mobile-friendly chunks (<=max_plain_chars) without breaking unclosed quotes."""
+    """Split long subtitle text into mobile-friendly chunks (<=max_plain_chars) without breaking unclosed quotes or parenthetical abbreviations."""
     s = (txt or "").strip()
-    if not s or _plain_subtitle_len(s) <= max_plain_chars or max_chunks <= 1:
+    plain_total = _plain_subtitle_len(s)
+    if not s or plain_total <= max_plain_chars or max_chunks <= 1:
         return [s] if s else []
 
     track_ascii_dq = (s.count('"') % 2 == 0) and ('"' in s)
@@ -2455,22 +2459,59 @@ def _split_subtitle_text_safely(
     depth = 0
     in_ascii_dq = False
 
+    # (balanced_idx, balanced_dist) require both sides >= 6 plain chars;
+    # (short_idx, short_dist) allow 4-5 char fallback only for very long unbreakable lines.
     best_t1, best_d1 = -1, 1e9
     best_t2, best_d2 = -1, 1e9
     best_qopen, best_dq = -1, 1e9
+    best_pclose, best_dp = -1, 1e9
+
+    short_t1, short_d1 = -1, 1e9
+    short_t2, short_d2 = -1, 1e9
+    short_qopen, short_dq = -1, 1e9
+    short_pclose, short_dp = -1, 1e9
 
     for i, ch in enumerate(s):
         if ch in _SUB_OPEN_QUOTES:
-            if depth == 0 and not in_ascii_dq and 4 <= i <= len(s) - 4:
-                if _plain_subtitle_len(s[:i]) >= 4 and _plain_subtitle_len(s[i:]) >= 4:
-                    d = abs(i - mid)
+            # Never start a new subtitle chunk with an opening parenthesis like （PCE）/(PMI)/（AI）
+            if ch not in _SUB_PAREN_OPEN and depth == 0 and not in_ascii_dq and 4 <= i <= len(s) - 4:
+                l_len = _plain_subtitle_len(s[:i])
+                r_len = _plain_subtitle_len(s[i:])
+                d = abs(i - mid)
+                if l_len >= _SUB_MIN_BALANCED_CHARS and r_len >= _SUB_MIN_BALANCED_CHARS:
                     if d < best_dq:
                         best_dq = d
                         best_qopen = i
+                elif l_len >= 4 and r_len >= 4:
+                    if d < short_dq:
+                        short_dq = d
+                        short_qopen = i
             depth += 1
             continue
         if ch in _SUB_CLOSE_QUOTES:
             depth = max(0, depth - 1)
+            # After closing a parenthetical term like （PCE）, allow splitting after ）/)
+            if (
+                ch in _SUB_PAREN_CLOSE
+                and depth == 0
+                and not in_ascii_dq
+                and 4 <= i <= len(s) - 5
+                and s[i + 1] not in _SUB_STRONG_PAUSES
+                and s[i + 1] not in _SUB_MED_PAUSES
+                and s[i + 1] not in _SUB_CLOSE_QUOTES
+                and s[i + 1] != '"'
+            ):
+                l_len = _plain_subtitle_len(s[: i + 1])
+                r_len = _plain_subtitle_len(s[i + 1 :])
+                d = abs(i - mid)
+                if l_len >= _SUB_MIN_BALANCED_CHARS and r_len >= _SUB_MIN_BALANCED_CHARS:
+                    if d < best_dp:
+                        best_dp = d
+                        best_pclose = i
+                elif l_len >= 4 and r_len >= 4:
+                    if d < short_dp:
+                        short_dp = d
+                        short_pclose = i
             continue
         if track_ascii_dq and ch == '"':
             in_ascii_dq = not in_ascii_dq
@@ -2483,15 +2524,24 @@ def _split_subtitle_text_safely(
         r_len = _plain_subtitle_len(s[i + 1 :])
         if l_len < 4 or r_len < 4:
             continue
+        balanced = l_len >= _SUB_MIN_BALANCED_CHARS and r_len >= _SUB_MIN_BALANCED_CHARS
         d = abs(i - mid)
         if ch in _SUB_STRONG_PAUSES:
-            if d < best_d1:
-                best_d1 = d
-                best_t1 = i
+            if balanced:
+                if d < best_d1:
+                    best_d1 = d
+                    best_t1 = i
+            elif d < short_d1:
+                short_d1 = d
+                short_t1 = i
         elif ch in _SUB_MED_PAUSES:
-            if d < best_d2:
-                best_d2 = d
-                best_t2 = i
+            if balanced:
+                if d < best_d2:
+                    best_d2 = d
+                    best_t2 = i
+            elif d < short_d2:
+                short_d2 = d
+                short_t2 = i
 
     if best_t1 >= 0:
         left, right = s[: best_t1 + 1].strip(), s[best_t1 + 1 :].strip()
@@ -2499,6 +2549,20 @@ def _split_subtitle_text_safely(
         left, right = s[: best_t2 + 1].strip(), s[best_t2 + 1 :].strip()
     elif best_qopen >= 0:
         left, right = s[:best_qopen].strip(), s[best_qopen:].strip()
+    elif best_pclose >= 0:
+        left, right = s[: best_pclose + 1].strip(), s[best_pclose + 1 :].strip()
+    elif plain_total > max_plain_chars + 4:
+        # Only fall back to 4-5 char sides when the line significantly exceeds max_plain_chars
+        if short_t1 >= 0:
+            left, right = s[: short_t1 + 1].strip(), s[short_t1 + 1 :].strip()
+        elif short_t2 >= 0:
+            left, right = s[: short_t2 + 1].strip(), s[short_t2 + 1 :].strip()
+        elif short_qopen >= 0:
+            left, right = s[:short_qopen].strip(), s[short_qopen:].strip()
+        elif short_pclose >= 0:
+            left, right = s[: short_pclose + 1].strip(), s[short_pclose + 1 :].strip()
+        else:
+            return [s]
     else:
         return [s]
 
