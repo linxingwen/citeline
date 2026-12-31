@@ -453,13 +453,13 @@ def test_editorial_focus_strips_flattened_table_wall_around_quote_and_note() -> 
     assert "4545" not in audit_note
     assert "数值舍入误差" in audit_note
 
-    # Case 2: single table row quote must be isolated instead of dumping adjacent rows
+    # Case 2: single headerless bare table row quote must be isolated AND flagged as flattened table wall
     row_q = "体育用品及相关产品销售、出租与贸易代理 6122 14.6 3660 20.9"
     prev_c, bef, m, aft, next_c = _extract_editorial_focus_and_context(raw_text, row_q, item.title)
     assert bef == ""
     assert aft == ""
     audit_row = _card_audit_text_for_quote(item, row_q)
-    assert not _is_flattened_table_wall(audit_row)
+    assert _is_flattened_table_wall(audit_row)
     assert "16479" not in audit_row
     assert "3660" in audit_row
 

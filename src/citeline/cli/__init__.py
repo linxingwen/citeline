@@ -161,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prod.add_argument("--episode-title", default=None, help="Optional title override for multi-topic episodes")
     p_prod.add_argument("--profile", default="reference", help="Show profile name ('reference', 'deep_dive') or custom YAML/JSON path")
     p_prod.add_argument("--cover", action="store_true", help="Also generate 16:9 + 4:3 broadcast cover PNGs")
+    p_prod.add_argument("--force-cover", action="store_true", help="Overwrite existing cover PNGs even if custom covers already exist")
     p_prod.add_argument("--cover-line1", default=None, help="Optional manual override for cover headline line 1")
     p_prod.add_argument("--cover-line2", default=None, help="Optional manual override for cover headline line 2")
     p_prod.add_argument("--cover-badge", default=None, help="Optional tilted issue badge text (e.g. 引线简报第5期)")

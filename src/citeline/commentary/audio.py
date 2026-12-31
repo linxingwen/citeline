@@ -763,6 +763,8 @@ def _compute_item_cache_key(it: dict[str, Any], host_cfg: dict[str, Any]) -> str
             else 0.40
         ),
         ref_text=str(host_cfg.get("ref_text") or "").strip(),
+        x_vector_only=bool(host_cfg.get("x_vector_only", False)),
+        top_p=float(host_cfg["top_p"]) if host_cfg.get("top_p") is not None else None,
         blend_ref_text=str(host_cfg.get("blend_ref_text") or "").strip(),
         seed=int(host_cfg.get("seed", 42)),
     )
@@ -1033,6 +1035,8 @@ def _synth_speaker_batch(
                 tts_blend_weight=float(host_cfg.get("blend_weight") or 0.0),
                 temperature=float(host_cfg["temperature"]) if host_cfg.get("temperature") is not None else 0.45,
                 subtalker_temperature=float(host_cfg["subtalker_temperature"]) if host_cfg.get("subtalker_temperature") is not None else 0.40,
+                tts_x_vector_only=bool(host_cfg.get("x_vector_only", False)),
+                tts_top_p=float(host_cfg["top_p"]) if host_cfg.get("top_p") is not None else None,
                 speed=eff_speed,
                 pause_ms=int(host_cfg.get("pause_ms", 280)),
                 seed=base_seed,
@@ -1095,7 +1099,7 @@ def _synth_speaker_batch(
             b = float(ent.get("end", ent.get("b", a)))
             i0 = max(0, int(round(a * sr)))
             i1 = min(len(full_wave), int(round(b * sr)))
-            # qwen3_tts_cli.py already trims with relaxed breath/tail margins (-50dB, 70ms/110ms, 22ms fade).
+            # qwen3_tts_cli.py already pads before studio AF and trims with relaxed breath/tail margins.
             # Skip aggressive legacy re-trimming so natural trailing decay and pre-speech breath are preserved.
             if host_engine == "qwen3_tts":
                 seg = full_wave[i0:i1].astype(np.float32, copy=True)
@@ -1165,7 +1169,7 @@ def _synth_speaker_batch(
             seed = _resynth_seed(base_seed, attempt)
             retry_cfg = dict(host_cfg)
             retry_cfg["seed"] = seed
-            retry_top_p = min(1.0, float(host_cfg.get("top_p", 0.9)) + 0.05 * attempt)
+            retry_top_p = min(1.0, float(host_cfg.get("top_p") if host_cfg.get("top_p") is not None else 0.9) + 0.05 * attempt)
             retry_cfg["top_p"] = round(retry_top_p, 3)
             retry_batch = [
                 _vary_pron_for_retry(base_it, attempt, seed_is_effective=seed_is_effective)

@@ -146,27 +146,28 @@ def _compute_cover_text_layout(
         hl1_size = 152 if n1 <= 7 else (138 if n1 == 8 else (124 if n1 <= 10 else 104))
         hl2_size = 140 if n2 <= 7 else (128 if n2 == 8 else (114 if n2 <= 10 else 96))
         tx = 205
-        duo_right, duo_bottom, duo_h, duo_max_w = 24, 14, 495, 710
-        host_right, host_bottom, host_h = 34, 14, 560
-        cohost_right, cohost_bottom, cohost_h = 310, 14, 440
+        duo_right, duo_bottom, duo_h, duo_max_w = 76, 132, 400, 600
+        host_right, host_bottom, host_h = 84, 132, 430
+        cohost_right, cohost_bottom, cohost_h = 340, 132, 360
         pill_left, pill_top, pill_font = 48, 80, 56
         stroke1, stroke2 = 24, 22
-        # Hard vertical safe ceiling above the bottom-right duo avatar sticker (y >= 571)
-        safe_bottom = height - duo_bottom - duo_h - 18  # 553 px
-        ty1 = 408 if hl2 else 510
+        # Hard vertical safe ceiling above the bottom-right duo avatar sticker (y >= 548),
+        # while bottom=132 keeps the sticker strictly clear of Bilibili's ~12% duration badge.
+        safe_bottom = height - duo_bottom - duo_h - 18  # 530 px
+        ty1 = 395 if hl2 else 500
         ty2 = min(546, safe_bottom)
     else:
         fx, fy, fw, fh = 84, 82, 1272, 916
         hl1_size = 122 if n1 <= 7 else (110 if n1 == 8 else (98 if n1 <= 10 else 84))
         hl2_size = 112 if n2 <= 7 else (100 if n2 == 8 else (88 if n2 <= 10 else 76))
         tx = 138
-        duo_right, duo_bottom, duo_h, duo_max_w = 18, 12, 415, 590
-        host_right, host_bottom, host_h = 20, 12, 445
-        cohost_right, cohost_bottom, cohost_h = 235, 12, 355
+        duo_right, duo_bottom, duo_h, duo_max_w = 56, 132, 335, 500
+        host_right, host_bottom, host_h = 62, 132, 360
+        cohost_right, cohost_bottom, cohost_h = 250, 132, 310
         pill_left, pill_top, pill_font = 36, 68, 48
         stroke1, stroke2 = 20, 18
-        # Duo sticker occupies y >= 653 on 4:3; keep default ty2=602 safely above it
-        safe_bottom = height - duo_bottom - duo_h - 13  # 640 px
+        # Duo sticker occupies y >= 613 on 4:3; keep default ty2=602 safely above it
+        safe_bottom = height - duo_bottom - duo_h - 11  # 602 px
         ty1 = 472 if hl2 else 530
         ty2 = min(602, safe_bottom)
 

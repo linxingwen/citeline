@@ -943,15 +943,22 @@ def _is_timestamp_only_boilerplate(text: str) -> bool:
 def _is_flattened_table_wall(text: str) -> bool:
     """Return True when a paragraph is a flattened raw statistics table dump rather than readable prose."""
     s = (text or "").strip()
-    if len(s) < 35:
+    if len(s) < 20:
         return False
     tokens = s.split()
-    if len(tokens) < 6:
-        return False
     num_tokens = sum(1 for tok in tokens if _TABLE_NUMERIC_TOKEN_RE.match(tok))
-    if num_tokens < 3:
-        return False
     sent_ends = sum(s.count(ch) for ch in "。！？")
+    # Case 0: single-line headerless multi-column stat row (e.g. "体育用品及相关产品销售、出租与贸易代理 6122 14.6 3660 20.9")
+    if (
+        len(tokens) >= 4
+        and num_tokens >= 3
+        and (num_tokens / len(tokens)) >= 0.50
+        and sent_ends == 0
+        and "，" not in s
+    ):
+        return True
+    if len(s) < 35 or len(tokens) < 6 or num_tokens < 3:
+        return False
     commas = s.count("，") + s.count("、") + s.count("；")
     header_hits = len(_TABLE_HEADER_HINT_RE.findall(s))
 

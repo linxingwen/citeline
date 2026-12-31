@@ -115,7 +115,8 @@ def split_semantic_clauses(full_sent: str, max_len: int = 29) -> list[str]:
             continue
 
         mid = len(chunk) // 2
-        candidates: list[int] = []
+        safe_candidates: list[int] = []
+        dunhao_candidates: list[int] = []
 
         for kw in SAFE_SPLIT_BEFORE:
             for m in re.finditer(re.escape(kw), chunk):
@@ -123,15 +124,16 @@ def split_semantic_clauses(full_sent: str, max_len: int = 29) -> list[str]:
                 if 7 <= pos <= len(chunk) - 7:
                     prefix = chunk[:pos]
                     if prefix.count("《") == prefix.count("》") and prefix.count("“") == prefix.count("”"):
-                        candidates.append(pos)
+                        safe_candidates.append(pos)
 
         for m in re.finditer("、", chunk):
             pos = m.end()
             if 8 <= pos <= len(chunk) - 8:
                 prefix = chunk[:pos]
                 if prefix.count("《") == prefix.count("》") and prefix.count("“") == prefix.count("”"):
-                    candidates.append(pos)
+                    dunhao_candidates.append(pos)
 
+        candidates = safe_candidates if safe_candidates else dunhao_candidates
         if candidates:
             # Prefer candidates that don't strand bare 和/但/而 at the start of the right half
             def _cand_score(idx: int) -> float:
