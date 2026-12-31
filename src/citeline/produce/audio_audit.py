@@ -191,52 +191,128 @@ def detect_tail_cutoff(
     hot_rms: float = 0.05,
     drop_rms: float = 0.005,
     min_tail_pad_ms: float = 40.0,
+    weak_rms: float = 0.02,
+    weak_drop_rms: float = 0.002,
+    weak_drop_ratio: float = 20.0,
+    weak_max_decay_ms: float = 80.0,
 ) -> dict[str, Any]:
     """Detect abrupt trailing waveform cutoffs where active speech drops sharply to silence.
 
-    Returns ``flagged=True`` when high-energy speech (RMS >= ``hot_rms``) ends with
-    less than ``min_tail_pad_ms`` of natural decay buffer and drops sharply to
-    ``<= drop_rms`` within ~30ms.
+    Returns ``flagged=True`` when:
+    - High-energy speech (RMS >= ``hot_rms``) ends with less than ``min_tail_pad_ms`` of
+      natural decay buffer and drops sharply to ``<= drop_rms`` within ~30ms;
+    - High-energy speech (RMS >= ``max(hot_rms, 0.06)``) crashes to ``<= drop_rms`` within
+      ~20ms with no decay (``tail_cliff``);
+    - A weaker final syllable (RMS >= ``weak_rms``, e.g. ``tì`` at ~0.03) drops by
+      ``>= weak_drop_ratio`` (20x) to ``<= weak_drop_rms`` within ~20ms and has less than
+      ``weak_max_decay_ms`` of trailing buffer (``weak_tail_cliff``).
     """
     import numpy as np
 
     arr = np.asarray(wave, dtype=np.float32).squeeze()
     if arr.size == 0 or sr <= 0:
-        return {"ok": True, "flagged": False, "reason": "", "tail_pad_ms": 0.0, "last_hot_rms": 0.0, "end_rms": 0.0}
+        return {
+            "ok": True,
+            "flagged": False,
+            "reason": "",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "last_active_rms": 0.0,
+            "drop_ratio": 0.0,
+            "end_rms": 0.0,
+        }
     hop = max(1, int(round(sr * frame_ms / 1000.0)))
     n_fr = arr.size // hop
     if n_fr < 6:
-        return {"ok": True, "flagged": False, "reason": "", "tail_pad_ms": 0.0, "last_hot_rms": 0.0, "end_rms": 0.0}
+        return {
+            "ok": True,
+            "flagged": False,
+            "reason": "",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "last_active_rms": 0.0,
+            "drop_ratio": 0.0,
+            "end_rms": 0.0,
+        }
     rms = np.sqrt(np.mean(arr[: n_fr * hop].reshape(n_fr, hop) ** 2, axis=1))
-    hot_idx = np.where(rms >= hot_rms)[0]
-    if hot_idx.size == 0:
-        return {"ok": True, "flagged": False, "reason": "", "tail_pad_ms": 0.0, "last_hot_rms": 0.0, "end_rms": 0.0}
-    last_hot = int(hot_idx[-1])
-    last_hot_rms = float(rms[last_hot])
-    tail_frames = max(0, n_fr - 1 - last_hot)
-    tail_pad_ms = tail_frames * frame_ms
     end_rms = float(np.sqrt(np.mean(arr[-min(arr.size, 2 * hop) :] ** 2)))
-    # Check abrupt cliff: either hot speech ends too close to file edge OR crashes >90% within 20ms with no decay
+
+    hot_idx = np.where(rms >= hot_rms)[0]
+    active_idx = np.where(rms >= weak_rms)[0]
+
+    last_hot = int(hot_idx[-1]) if hot_idx.size > 0 else -1
+    last_hot_rms = float(rms[last_hot]) if last_hot >= 0 else 0.0
+    hot_tail_pad_ms = max(0, n_fr - 1 - last_hot) * frame_ms if last_hot >= 0 else 0.0
+
+    last_active = int(active_idx[-1]) if active_idx.size > 0 else -1
+    last_active_rms = float(rms[last_active]) if last_active >= 0 else 0.0
+    active_tail_pad_ms = max(0, n_fr - 1 - last_active) * frame_ms if last_active >= 0 else 0.0
+
+    # Compute drop ratio after last hot / active frame (over next 20ms window)
+    hot_min_next = 0.0
+    hot_drop_ratio = 0.0
+    drop_after_hot = False
+    if last_hot >= 0 and last_hot + 1 < n_fr:
+        next_slice = rms[last_hot + 1 : min(n_fr, last_hot + 3)]
+        if next_slice.size > 0:
+            hot_min_next = float(np.min(next_slice))
+            hot_drop_ratio = last_hot_rms / max(hot_min_next, 1e-6)
+            if hot_min_next <= drop_rms:
+                drop_after_hot = True
+
+    active_min_next = 0.0
+    active_drop_ratio = 0.0
+    drop_after_active = False
+    if last_active >= 0 and last_active + 1 < n_fr:
+        a_next_slice = rms[last_active + 1 : min(n_fr, last_active + 3)]
+        if a_next_slice.size > 0:
+            active_min_next = float(np.min(a_next_slice))
+            active_drop_ratio = last_active_rms / max(active_min_next, 1e-6)
+            if active_min_next <= weak_drop_rms and active_drop_ratio >= weak_drop_ratio:
+                drop_after_active = True
+
+    if hot_idx.size == 0 and active_idx.size == 0:
+        return {
+            "ok": True,
+            "flagged": False,
+            "reason": "",
+            "tail_pad_ms": 0.0,
+            "last_hot_rms": 0.0,
+            "last_active_rms": 0.0,
+            "drop_ratio": 0.0,
+            "end_rms": round(end_rms, 5),
+        }
+
     flagged = False
     reason = ""
-    drop_after_hot = False
-    if last_hot + 1 < n_fr:
-        next_slice = rms[last_hot + 1 : min(n_fr, last_hot + 3)]
-        if next_slice.size > 0 and float(np.min(next_slice)) <= drop_rms:
-            drop_after_hot = True
-    if tail_pad_ms < min_tail_pad_ms and end_rms <= drop_rms:
+    reported_pad_ms = hot_tail_pad_ms if last_hot >= 0 else active_tail_pad_ms
+    reported_ratio = max(hot_drop_ratio, active_drop_ratio)
+
+    if last_hot >= 0 and hot_tail_pad_ms < min_tail_pad_ms and end_rms <= drop_rms:
         flagged = True
-        reason = f"tail_cutoff(last_hot_rms={last_hot_rms:.3f},end_rms={end_rms:.4f},pad={tail_pad_ms:.0f}ms)"
-    elif drop_after_hot and last_hot_rms >= max(hot_rms, 0.06):
-        min_next = float(np.min(rms[last_hot + 1 : min(n_fr, last_hot + 3)]))
+        reported_ratio = max(hot_drop_ratio, last_hot_rms / max(end_rms, 1e-6))
+        reason = f"tail_cutoff(last_hot_rms={last_hot_rms:.3f},end_rms={end_rms:.4f},pad={hot_tail_pad_ms:.0f}ms)"
+    elif last_hot >= 0 and drop_after_hot and last_hot_rms >= max(hot_rms, 0.06):
         flagged = True
-        reason = f"tail_cliff(last_hot_rms={last_hot_rms:.3f}->next_rms={min_next:.4f},pad={tail_pad_ms:.0f}ms)"
+        reported_ratio = hot_drop_ratio
+        reason = f"tail_cliff(last_hot_rms={last_hot_rms:.3f}->next_rms={hot_min_next:.4f},pad={hot_tail_pad_ms:.0f}ms)"
+    elif last_active >= 0 and drop_after_active and active_tail_pad_ms < weak_max_decay_ms:
+        flagged = True
+        reported_pad_ms = active_tail_pad_ms
+        reported_ratio = active_drop_ratio
+        reason = (
+            f"weak_tail_cliff(last_active_rms={last_active_rms:.3f}->next_rms={active_min_next:.4f},"
+            f"ratio={active_drop_ratio:.1f}x,pad={active_tail_pad_ms:.0f}ms)"
+        )
+
     return {
         "ok": True,
         "flagged": flagged,
         "reason": reason,
-        "tail_pad_ms": round(tail_pad_ms, 1),
+        "tail_pad_ms": round(reported_pad_ms, 1),
         "last_hot_rms": round(last_hot_rms, 4),
+        "last_active_rms": round(last_active_rms, 4),
+        "drop_ratio": round(reported_ratio, 1),
         "end_rms": round(end_rms, 5),
     }
 

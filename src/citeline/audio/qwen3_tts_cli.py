@@ -80,6 +80,114 @@ def compute_max_new_tokens(text: str, *, min_tokens: int = 128, max_tokens: int 
     return min(max_tokens, max(min_tokens, n_chars * 6 + 64))
 
 
+def _get_detect_tail_cutoff():
+    """Import ``detect_tail_cutoff`` from ``citeline.produce.audio_audit`` (SSOT)."""
+    try:
+        from citeline.produce.audio_audit import detect_tail_cutoff
+
+        return detect_tail_cutoff
+    except ImportError:
+        src_root = str(Path(__file__).resolve().parents[2])
+        if src_root not in sys.path:
+            sys.path.insert(0, src_root)
+        from citeline.produce.audio_audit import detect_tail_cutoff
+
+        return detect_tail_cutoff
+
+
+def assess_tail_health(
+    wav: Any,
+    sr: int,
+    *,
+    trim_thresh_db: float = -54.0,
+) -> dict[str, Any]:
+    """Evaluate raw TTS tail health across both the last 20ms boundary and cliff profiles.
+
+    Unlike a naive last-20ms RMS check, this also catches abrupt mid-syllable EOS cliffs
+    followed by ~40-50ms of exact zero silence (both hot >=0.05 and weak >=0.02 tails).
+    """
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return {
+            "needs_retry": False,
+            "is_hot_boundary": False,
+            "is_cliff": False,
+            "end_rms": 0.0,
+            "drop_ratio": 0.0,
+            "reason": "",
+            "tail_info": {"ok": True, "flagged": False, "reason": "", "drop_ratio": 0.0, "end_rms": 0.0},
+        }
+    thresh = 10.0 ** (float(trim_thresh_db) / 20.0)
+    end_win = min(arr.size, max(1, int(round(sr * 0.020))))
+    end_rms = float(np.sqrt(np.mean(arr[-end_win:] ** 2))) if end_win > 0 else 0.0
+    is_hot_boundary = end_rms > thresh
+    tail_info = _get_detect_tail_cutoff()(arr, sr)
+    is_cliff = bool(tail_info.get("flagged"))
+    needs_retry = bool(is_hot_boundary or is_cliff)
+    reasons: list[str] = []
+    if is_hot_boundary:
+        reasons.append(f"hot_end_rms={end_rms:.4f}")
+    if is_cliff and tail_info.get("reason"):
+        reasons.append(str(tail_info["reason"]))
+    return {
+        "needs_retry": needs_retry,
+        "is_hot_boundary": is_hot_boundary,
+        "is_cliff": is_cliff,
+        "end_rms": round(end_rms, 5),
+        "drop_ratio": float(tail_info.get("drop_ratio") or 0.0),
+        "reason": "; ".join(reasons),
+        "tail_info": tail_info,
+    }
+
+
+def _tail_rank_key(health: dict[str, Any]) -> tuple[int, float, float]:
+    """Rank tail candidates (lower is better): clean first, then lowest cliff ratio, then lowest end RMS."""
+    return (
+        1 if health.get("needs_retry") else 0,
+        float(health.get("drop_ratio") or 0.0),
+        float(health.get("end_rms") or 0.0),
+    )
+
+
+def finalize_post_af_tail(
+    wav: Any,
+    sr: int,
+    *,
+    is_hard_tail: bool = False,
+    trim_thresh_db: float = -54.0,
+    fade_ms: float = 12.0,
+    hard_tail_extra_ms: float = 140.0,
+) -> Any:
+    """Apply final anti-click ramp and trailing zero buffer AFTER FFmpeg ``atempo``/EQ.
+
+    Running zero-padding after ``atempo`` ensures time-stretching never eats the safety
+    buffer or smears a hot/cliff tail back into the segment boundary.
+    """
+    import numpy as np
+
+    arr = np.asarray(wav, dtype=np.float32).squeeze()
+    if arr.size == 0 or sr <= 0:
+        return arr
+    out = arr.copy()
+    thresh = 10.0 ** (float(trim_thresh_db) / 20.0)
+    end_win = min(out.size, max(1, int(round(sr * 0.020))))
+    end_rms = float(np.sqrt(np.mean(out[-end_win:] ** 2))) if end_win > 0 else 0.0
+    need_guard = bool(is_hard_tail or (end_rms > thresh))
+    if not need_guard:
+        return out
+    if end_rms > thresh:
+        fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
+        if fade_n > 1:
+            t = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            out[-fade_n:] *= (0.5 * (1.0 - np.cos(np.pi * t)))[::-1]
+    extra_n = int(round(sr * max(0.0, float(hard_tail_extra_ms)) / 1000.0))
+    if extra_n > 0:
+        out = np.concatenate([out, np.zeros(extra_n, dtype=np.float32)])
+    return out
+
+
 def trim_natural_edges(
     wav: Any,
     sr: int,
@@ -90,14 +198,17 @@ def trim_natural_edges(
     fade_ms: float = 60.0,
     frame_ms: float = 10.0,
     hard_tail_extra_ms: float = 140.0,
+    append_hard_tail: bool = True,
 ) -> Any:
     """Trim outer dead air while preserving natural pre-speech breath and trailing decay.
 
     Uses a relaxed RMS threshold (default ``-54 dB``) and asymmetric padding
     (``70ms`` lead / ``240ms`` tail) with smooth ``60ms`` cosine edge fades on natural tails.
-    When the raw waveform ends hot right at the boundary (``is_hot_tail``), uses a short
-    ``12ms`` anti-click ramp instead of ``60ms`` so the final vowel is never eaten, then
-    appends ``140ms`` zero padding after the ramp.
+    When the raw waveform ends hot right at the boundary OR exhibits a tail cliff
+    (``is_hot_tail``), uses a short ``12ms`` anti-click ramp instead of ``60ms`` so the
+    final vowel is never eaten, then appends ``140ms`` zero padding after the ramp when
+    ``append_hard_tail=True`` (set ``False`` if running FFmpeg ``atempo`` next, then call
+    ``finalize_post_af_tail`` after AF so ``atempo`` cannot eat the safety buffer).
     """
     import numpy as np
 
@@ -118,9 +229,10 @@ def trim_natural_edges(
     start = max(0, int(idx[0]) * hop - lead_pad)
     end = min(arr.size, int(idx[-1] + 1) * hop + tail_pad)
     out = arr[start:end].copy()
-    end_win = min(out.size, max(1, int(round(sr * 0.020))))
-    tail_rms = float(np.sqrt(np.mean(out[-end_win:] ** 2))) if end_win > 0 else 0.0
-    is_hot_tail = tail_rms > thresh and hard_tail_extra_ms > 0.0
+    tail_health = assess_tail_health(out, sr, trim_thresh_db=trim_thresh_db)
+    is_hot_boundary = bool(tail_health["is_hot_boundary"])
+    is_cliff = bool(tail_health["is_cliff"])
+    is_hot_tail = bool((is_hot_boundary or is_cliff) and hard_tail_extra_ms > 0.0)
     lead_fade_n = min(int(round(sr * max(0.0, float(fade_ms)) / 1000.0)), out.size // 4)
     if lead_fade_n > 1:
         t = np.linspace(0.0, 1.0, lead_fade_n, dtype=np.float32)
@@ -130,9 +242,21 @@ def trim_natural_edges(
     if tail_fade_n > 1:
         t = np.linspace(0.0, 1.0, tail_fade_n, dtype=np.float32)
         out[-tail_fade_n:] *= (0.5 * (1.0 - np.cos(np.pi * t)))[::-1]
-    # Append trailing zero buffer AFTER ramp so the seam stays strictly continuous at 0
-    if is_hot_tail:
-        extra_n = int(round(sr * float(hard_tail_extra_ms) / 1000.0))
+    # Append trailing zero buffer AFTER ramp so the seam stays strictly continuous at 0.
+    # For a cliff tail whose raw recording already provided the requested tail_pad_ms of
+    # silence, keep the requested length intact (do not inflate beyond tail_pad_ms).
+    if is_hot_tail and append_hard_tail:
+        if is_hot_boundary:
+            extra_n = int(round(sr * float(hard_tail_extra_ms) / 1000.0))
+        else:
+            raw_avail_tail_samples = max(0, arr.size - int(idx[-1] + 1) * hop)
+            if raw_avail_tail_samples < tail_pad:
+                nz = np.nonzero(np.abs(out) > 1e-6)[0]
+                cur_trail = (out.size - int(nz[-1]) - 1) if nz.size > 0 else out.size
+                target_n = int(round(sr * float(hard_tail_extra_ms) / 1000.0))
+                extra_n = max(0, target_n - cur_trail)
+            else:
+                extra_n = 0
         if extra_n > 0:
             out = np.concatenate([out, np.zeros(extra_n, dtype=np.float32)])
     return out
@@ -368,21 +492,24 @@ def _synth_utterances(
                 torch.cuda.empty_cache()
             pos += len(bt)
 
-        # In-place hot-tail self-healing retry BEFORE trim/fade erases evidence of abrupt EOS
-        hot_thresh = 10.0 ** (float(args.trim_thresh_db) / 20.0)
+        # In-place tail-cutoff/cliff self-healing retry BEFORE trim/fade erases evidence of abrupt EOS
+        raw_healths: list[dict[str, Any]] = []
         end_win = max(1, int(round(sr * 0.020)))
         for idx, (txt, rw) in enumerate(zip(texts, raw_wavs)):
             arr0 = np.asarray(rw, dtype=np.float32).squeeze()
             if arr0.size < end_win:
+                raw_healths.append({"needs_retry": False, "end_rms": 0.0, "drop_ratio": 0.0, "reason": ""})
                 continue
             best_w = rw
-            best_rms = float(np.sqrt(np.mean(arr0[-end_win:] ** 2)))
+            best_health = assess_tail_health(arr0, sr, trim_thresh_db=float(args.trim_thresh_db))
+            best_rank = _tail_rank_key(best_health)
             for retry_i in range(1, 3):
-                if best_rms <= hot_thresh:
+                if not best_health["needs_retry"]:
                     break
                 retry_seed = int(args.seed) + retry_i * 1009 + idx
                 print(
-                    f"[qwen3_tts_cli] hot-tail retry {retry_i}/2 idx={idx} rms={best_rms:.4f} seed={retry_seed}",
+                    f"[qwen3_tts_cli] tail-cliff retry {retry_i}/2 idx={idx} "
+                    f"reason=({best_health['reason']}) seed={retry_seed}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -399,15 +526,18 @@ def _synth_utterances(
                     )
                     cand = np.asarray(w_try[0], dtype=np.float32).squeeze()
                     if cand.size >= end_win:
-                        cand_rms = float(np.sqrt(np.mean(cand[-end_win:] ** 2)))
-                        if cand_rms < best_rms:
-                            best_rms = cand_rms
+                        cand_health = assess_tail_health(cand, sr_try, trim_thresh_db=float(args.trim_thresh_db))
+                        cand_rank = _tail_rank_key(cand_health)
+                        if cand_rank < best_rank:
+                            best_rank = cand_rank
+                            best_health = cand_health
                             best_w = w_try[0]
                             sr = sr_try
                 except Exception as exc:
-                    print(f"[qwen3_tts_cli] hot-tail retry error idx={idx}: {exc}", file=sys.stderr, flush=True)
+                    print(f"[qwen3_tts_cli] tail-cliff retry error idx={idx}: {exc}", file=sys.stderr, flush=True)
                     break
             raw_wavs[idx] = best_w
+            raw_healths.append(best_health)
     finally:
         del model
         gc.collect()
@@ -420,9 +550,15 @@ def _synth_utterances(
     pause_arr = np.zeros(int(round(sr * pause_sec)), dtype=np.float32) if pause_sec > 0 else None
     cursor = 0.0
 
+    eff_af = build_effective_af(
+        args.studio_af or DEFAULT_FEMALE_STUDIO_AF,
+        speed=float(args.speed),
+        use_studio_eq=bool(args.studio_eq),
+    )
+
     with tempfile.TemporaryDirectory(prefix="citeline_qwen3_eq_") as tmp_dir:
         tmp_root = Path(tmp_dir)
-        for idx, ((disp, spk), raw_w) in enumerate(zip(entries, raw_wavs)):
+        for idx, ((disp, spk), raw_w, raw_health) in enumerate(zip(entries, raw_wavs, raw_healths)):
             arr = trim_natural_edges(
                 raw_w,
                 sr,
@@ -430,11 +566,7 @@ def _synth_utterances(
                 lead_pad_ms=float(args.lead_pad_ms),
                 tail_pad_ms=float(args.tail_pad_ms),
                 fade_ms=float(args.fade_ms),
-            )
-            eff_af = build_effective_af(
-                args.studio_af or DEFAULT_FEMALE_STUDIO_AF,
-                speed=float(args.speed),
-                use_studio_eq=bool(args.studio_eq),
+                append_hard_tail=not bool(eff_af),
             )
             if eff_af and arr.size > 0:
                 seg_wav = tmp_root / f"seg_{idx:04d}.wav"
@@ -443,6 +575,13 @@ def _synth_utterances(
                 arr, _ = sf.read(str(seg_wav), dtype="float32")
                 if arr.ndim > 1:
                     arr = arr.mean(axis=1)
+                # Pad/guard AFTER FFmpeg atempo/EQ so atempo never eats the trailing safety buffer
+                arr = finalize_post_af_tail(
+                    arr,
+                    sr,
+                    is_hard_tail=bool(raw_health.get("needs_retry")),
+                    trim_thresh_db=float(args.trim_thresh_db),
+                )
             dur = len(arr) / float(sr)
             sentences.append(
                 {

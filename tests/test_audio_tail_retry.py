@@ -9,7 +9,15 @@ from pathlib import Path
 
 import numpy as np
 
-from citeline.produce.audio_audit import audit_tts_audio
+from citeline.audio.qwen3_tts_cli import (
+    _apply_studio_af,
+    _tail_rank_key,
+    assess_tail_health,
+    build_effective_af,
+    finalize_post_af_tail,
+    trim_natural_edges,
+)
+from citeline.produce.audio_audit import audit_tts_audio, detect_tail_cutoff
 from citeline.produce.tts_pipeline import synthesize_voiceover
 
 
@@ -178,3 +186,107 @@ def test_qwen3_tts_records_persistent_tail_cutoff_in_audio_audit_items(tmp_path:
     assert item["flagged"] is True
     assert item["tail_cutoff"]["flagged"] is True
     assert "tail_cutoff" in item["reason"]
+
+
+def _make_hot_cliff_with_zero_tail(sr: int = 24000, amp: float = 0.19, zero_ms: float = 50.0) -> np.ndarray:
+    """Reproduce yinxian13 line[24]/[50]/[51]: abrupt mid-syllable drop followed by ~45-50ms exact zero."""
+    t = np.arange(int(sr * 0.8), dtype=np.float32) / sr
+    speech = amp * np.sin(2.0 * np.pi * 240.0 * t)
+    # 5ms sudden drop mimicking aborted EOS, then exact zeros
+    drop_n = int(sr * 0.005)
+    drop = np.full(drop_n, 0.0001, dtype=np.float32)
+    zeros = np.zeros(int(sr * zero_ms / 1000.0), dtype=np.float32)
+    return np.concatenate([speech, drop, zeros]).astype(np.float32)
+
+
+def _make_weak_cliff_with_zero_tail(sr: int = 24000, zero_ms: float = 40.0) -> np.ndarray:
+    """Reproduce yinxian13 line[19] ('tì'): ~0.031 RMS final syllable crashing to ~0.0004 + 40ms zero."""
+    t_body = np.arange(int(sr * 0.6), dtype=np.float32) / sr
+    body = 0.14 * np.sin(2.0 * np.pi * 240.0 * t_body)
+    # Brief smooth transition down to weak final syllable (~0.031 RMS)
+    t_mid = np.arange(int(sr * 0.06), dtype=np.float32) / sr
+    env_mid = np.linspace(0.14, 0.044, t_mid.size, dtype=np.float32)
+    mid = env_mid * np.sin(2.0 * np.pi * 240.0 * t_mid)
+    t_weak = np.arange(int(sr * 0.04), dtype=np.float32) / sr
+    weak = 0.044 * np.sin(2.0 * np.pi * 260.0 * t_weak)  # RMS ~ 0.031
+    drop = np.full(int(sr * 0.005), 0.0004, dtype=np.float32)
+    zeros = np.zeros(int(sr * zero_ms / 1000.0), dtype=np.float32)
+    return np.concatenate([body, mid, weak, drop, zeros]).astype(np.float32)
+
+
+def _make_smooth_cosine_decay_clip(sr: int = 24000, zero_ms: float = 120.0) -> np.ndarray:
+    """Natural smooth cosine decay (0.13 -> 0.05 -> 0.01 -> 0.001) followed by silence."""
+    t = np.arange(int(sr * 0.8), dtype=np.float32) / sr
+    speech = 0.18 * np.sin(2.0 * np.pi * 240.0 * t)
+    fade_n = int(sr * 0.10)
+    speech[-fade_n:] *= 0.5 * (1.0 + np.cos(np.pi * np.linspace(0.0, 1.0, fade_n, dtype=np.float32)))
+    zeros = np.zeros(int(sr * zero_ms / 1000.0), dtype=np.float32)
+    return np.concatenate([speech, zeros]).astype(np.float32)
+
+
+def test_detect_tail_cutoff_catches_hot_and_weak_cliffs_with_zero_tail() -> None:
+    sr = 24000
+    hot_cliff = _make_hot_cliff_with_zero_tail(sr=sr, zero_ms=50.0)
+    res_hot = detect_tail_cutoff(hot_cliff, sr)
+    assert res_hot["flagged"] is True
+    assert "tail_cliff" in res_hot["reason"]
+    assert res_hot["drop_ratio"] >= 20.0
+
+    weak_cliff = _make_weak_cliff_with_zero_tail(sr=sr, zero_ms=40.0)
+    res_weak = detect_tail_cutoff(weak_cliff, sr)
+    assert res_weak["flagged"] is True
+    assert "weak_tail_cliff" in res_weak["reason"]
+    assert res_weak["drop_ratio"] >= 20.0
+
+    smooth = _make_smooth_cosine_decay_clip(sr=sr, zero_ms=120.0)
+    res_smooth = detect_tail_cutoff(smooth, sr)
+    assert res_smooth["flagged"] is False
+    assert res_smooth["reason"] == ""
+
+
+def test_assess_tail_health_triggers_retry_on_cliff_behind_50ms_zeros() -> None:
+    sr = 24000
+    hot_cliff = _make_hot_cliff_with_zero_tail(sr=sr, zero_ms=50.0)
+    h_hot = assess_tail_health(hot_cliff, sr, trim_thresh_db=-54.0)
+    # Last 20ms is exact zero — old last-20ms guard was blind to this!
+    assert h_hot["end_rms"] == 0.0
+    assert h_hot["is_hot_boundary"] is False
+    assert h_hot["is_cliff"] is True
+    assert h_hot["needs_retry"] is True
+
+    weak_cliff = _make_weak_cliff_with_zero_tail(sr=sr, zero_ms=40.0)
+    h_weak = assess_tail_health(weak_cliff, sr, trim_thresh_db=-54.0)
+    assert h_weak["is_cliff"] is True
+    assert h_weak["needs_retry"] is True
+
+    smooth = _make_smooth_cosine_decay_clip(sr=sr, zero_ms=120.0)
+    h_smooth = assess_tail_health(smooth, sr, trim_thresh_db=-54.0)
+    assert h_smooth["needs_retry"] is False
+    assert _tail_rank_key(h_smooth) < _tail_rank_key(h_weak) < _tail_rank_key(h_hot)
+
+
+def test_post_af_tail_padding_survives_atempo_1_08(tmp_path: Path) -> None:
+    sr = 24000
+    raw = _make_hot_cliff_with_zero_tail(sr=sr, zero_ms=50.0)
+    health = assess_tail_health(raw, sr, trim_thresh_db=-54.0)
+    assert health["needs_retry"] is True
+
+    # Default trim_natural_edges still appends >= 140ms trailing zero buffer for cliff tails
+    trimmed_direct = trim_natural_edges(raw, sr, trim_thresh_db=-54.0, append_hard_tail=True)
+    trailing_zeros_direct = len(trimmed_direct) - int(np.max(np.nonzero(np.abs(trimmed_direct) > 1e-6))) - 1
+    assert (trailing_zeros_direct / sr) * 1000.0 >= 140.0
+
+    # When running FFmpeg atempo=1.080, padding AFTER AF preserves the full >= 140ms zero buffer
+    trimmed_pre_af = trim_natural_edges(raw, sr, trim_thresh_db=-54.0, append_hard_tail=False)
+    seg_wav = _write_pcm_wav(tmp_path / "seg_atempo.wav", trimmed_pre_af, sr=sr)
+    eff_af = build_effective_af("", speed=1.08, use_studio_eq=False)
+    assert "atempo=1.080" in eff_af
+    _apply_studio_af(seg_wav, eff_af, sr=sr)
+
+    with wave.open(str(seg_wav), "rb") as wf:
+        post_af = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+    final = finalize_post_af_tail(post_af, sr, is_hard_tail=bool(health["needs_retry"]), hard_tail_extra_ms=140.0)
+    trailing_zeros_final = len(final) - int(np.max(np.nonzero(np.abs(final) > 1e-6))) - 1
+    assert (trailing_zeros_final / sr) * 1000.0 >= 140.0
+    end_rms = float(np.sqrt(np.mean(final[-int(sr * 0.020) :] ** 2)))
+    assert end_rms == 0.0
