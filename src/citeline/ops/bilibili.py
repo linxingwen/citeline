@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import re
@@ -47,8 +49,120 @@ BILIBILI_MANAGE_URL = "https://member.bilibili.com/platform/upload-manager/artic
 BILIBILI_NAV_API = "https://api.bilibili.com/x/web-interface/nav"
 BILIBILI_ARCHIVES_API = "https://member.bilibili.com/x/web/archives?status=is_pubing,pubed,not_pubed&pn=1&ps=30"
 BILIBILI_DIAGNOSE_COMPARE_API = "https://member.bilibili.com/x/web/data/archive_diagnose/compare?size=30"
+BILIBILI_COVER_UP_API = "https://member.bilibili.com/x/vu/web/cover/up"
+BILIBILI_INDEX_STAT_API = "https://member.bilibili.com/x/web/index/stat"
+BILIBILI_PANDECT_VIEW_API = "https://member.bilibili.com/x/web/data/pandect?type=1"
+BILIBILI_DATA_BASE_API = "https://member.bilibili.com/x/web/data/base"
 BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
 BILIBILI_REPLY_API = "https://api.bilibili.com/x/v2/reply"
+
+
+def _encode_cover_data_uri(image_path: Path, *, max_bytes: int = 4_500_000) -> str:
+    """Encode a cover image as a Bilibili-compatible data URI, auto-compressing oversized images to JPEG."""
+    path = Path(image_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"封面文件不存在：{path}")
+    raw = path.read_bytes()
+    if not raw:
+        raise ValueError(f"封面文件为空：{path}")
+    suffix = path.suffix.lower()
+    if suffix == ".png" and len(raw) <= max_bytes:
+        return f"data:image/png;base64,{base64.b64encode(raw).decode('ascii')}"
+    if suffix in (".jpg", ".jpeg") and len(raw) <= max_bytes:
+        return f"data:image/jpeg;base64,{base64.b64encode(raw).decode('ascii')}"
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as img:
+        rgb = img.convert("RGB")
+        for quality in (90, 82, 74):
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=quality, optimize=True)
+            encoded_bytes = buf.getvalue()
+            if len(encoded_bytes) <= max_bytes or quality == 74:
+                return f"data:image/jpeg;base64,{base64.b64encode(encoded_bytes).decode('ascii')}"
+    raise RuntimeError(f"封面压缩失败：{path}")
+
+
+def _extract_bili_jct(cookies: list[dict[str, Any]]) -> str:
+    """Extract the `bili_jct` CSRF token from a Playwright cookie list."""
+    for cookie in cookies or []:
+        if not isinstance(cookie, dict):
+            continue
+        if str(cookie.get("name") or "").strip() == "bili_jct":
+            val = str(cookie.get("value") or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _normalize_cover_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("//"):
+        return f"https:{url}"
+    return url
+
+
+def upload_bilibili_cover_api(
+    request_ctx: Any,
+    image_path: Path,
+    *,
+    csrf: str,
+    timeout_ms: int = 20000,
+) -> str:
+    """Upload a cover image directly via Bilibili's `/x/vu/web/cover/up` API and return its CDN URL."""
+    clean_csrf = str(csrf or "").strip()
+    if not clean_csrf:
+        raise RuntimeError("缺少 bili_jct (CSRF) Cookie，无法调用封面上传接口。")
+    data_uri = _encode_cover_data_uri(image_path)
+    ts_ms = int(time.time() * 1000)
+    resp = request_ctx.post(
+        f"{BILIBILI_COVER_UP_API}?t={ts_ms}",
+        form={"cover": data_uri, "csrf": clean_csrf},
+        headers={"Referer": BILIBILI_UPLOAD_URL},
+        timeout=timeout_ms,
+    )
+    if not getattr(resp, "ok", False):
+        status = getattr(resp, "status", "unknown")
+        raise RuntimeError(f"封面上传 HTTP 失败（status={status}）：{image_path}")
+    payload = resp.json()
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if code != 0:
+        msg = payload.get("message", "") if isinstance(payload, dict) else str(payload)
+        raise RuntimeError(f"封面上传接口返回异常（code={code}, message={msg!r}）：{image_path}")
+    url = _normalize_cover_url(((payload.get("data") or {}).get("url")) if isinstance(payload, dict) else "")
+    if not url:
+        raise RuntimeError(f"封面上传接口未返回有效 URL：{payload!r}")
+    return url
+
+
+def inject_covers_into_submit_payload(
+    raw_post_data: str,
+    *,
+    cover_url: str = "",
+    cover_4x3_url: str = "",
+) -> tuple[str, bool]:
+    """Inject uploaded `cover` (16:9) and `cover43` (4:3) URLs into a Bilibili submit/draft JSON payload."""
+    if not raw_post_data or (not cover_url and not cover_4x3_url):
+        return raw_post_data, False
+    try:
+        body = json.loads(raw_post_data)
+    except (TypeError, ValueError):
+        return raw_post_data, False
+    if not isinstance(body, dict):
+        return raw_post_data, False
+    modified = False
+    if cover_url:
+        body["cover"] = cover_url
+        modified = True
+    if cover_4x3_url:
+        body["cover43"] = cover_4x3_url
+        modified = True
+    if not modified:
+        return raw_post_data, False
+    return json.dumps(body, ensure_ascii=False), True
 
 
 def _bp_to_ratio(raw: Any) -> Optional[float]:
@@ -94,18 +208,122 @@ def parse_archive_attribution_map(payload: dict[str, Any]) -> dict[str, dict[str
                         pass
 
         entry: dict[str, Any] = {
-            "duration": int(row.get("duration") or 0),
+            "duration": _safe_int(row.get("duration")),
             "ctr": ctr,
+            "ctr_med": None if "tm_rate_med" in not_ready else _bp_to_ratio(stat.get("tm_rate_med")),
+            "ctr_fan": None if "tm_fan_rate" in not_ready else _bp_to_ratio(stat.get("tm_fan_rate")),
+            "ctr_viewer": None if "tm_viewer_rate" in not_ready else _bp_to_ratio(stat.get("tm_viewer_rate")),
             "retention": retention,
             "avg_watch_sec": avg_watch_sec,
             "crash_rate": None if "crash_rate" in not_ready else _bp_to_ratio(stat.get("crash_rate")),
+            "crash_rate_med": None if "crash_rate_med" in not_ready else _bp_to_ratio(stat.get("crash_rate_med")),
             "interact_rate": None if "interact_rate" in not_ready else _bp_to_ratio(stat.get("interact_rate")),
+            "interact_rate_med": (
+                None if "interact_rate_med" in not_ready else _bp_to_ratio(stat.get("interact_rate_med"))
+            ),
             "play_trans_fan_rate": (
                 None if "play_trans_fan_rate" in not_ready else _bp_to_ratio(stat.get("play_trans_fan_rate"))
             ),
+            "play_trans_fan_rate_med": (
+                None if "play_trans_fan_rate_med" in not_ready else _bp_to_ratio(stat.get("play_trans_fan_rate_med"))
+            ),
+            "new_fans": (
+                None
+                if "total_new_attention_cnt" in not_ready or stat.get("total_new_attention_cnt") is None
+                else _safe_int(stat.get("total_new_attention_cnt"))
+            ),
+            "unfollow": (
+                None
+                if "unfollow" in not_ready or stat.get("unfollow") is None
+                else _safe_int(stat.get("unfollow"))
+            ),
+            "tm_star": None if "tm_star" in not_ready else stat.get("tm_star"),
         }
         out[bvid] = entry
     return out
+
+
+def _safe_int(raw: Any, default: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def parse_account_stat(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse overall creator stats & daily deltas from `member.bilibili.com/x/web/index/stat`."""
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+    if not data:
+        return {}
+
+    def _pick(*keys: str) -> int:
+        for k in keys:
+            if k in data and data[k] is not None:
+                return _safe_int(data[k])
+        return 0
+
+    return {
+        "total_click": _pick("total_click"),
+        "total_fans": _pick("total_fans"),
+        "total_like": _pick("total_like"),
+        "total_coin": _pick("total_coin"),
+        "total_fav": _pick("total_fav"),
+        "total_share": _pick("total_share"),
+        "total_reply": _pick("total_reply"),
+        "total_dm": _pick("total_dm"),
+        "total_elec": _pick("total_elec"),
+        "inc_click": _pick("incr_click", "inc_click"),
+        "inc_fans": _pick("incr_fans", "inc_fans"),
+        "inc_like": _pick("inc_like", "incr_like"),
+        "inc_coin": _pick("inc_coin", "incr_coin"),
+        "inc_fav": _pick("inc_fav", "incr_fav"),
+        "inc_share": _pick("inc_share", "incr_share"),
+        "inc_reply": _pick("incr_reply", "incr_reply"),
+        "inc_dm": _pick("incr_dm", "incr_dm"),
+        "inc_elec": _pick("inc_elec", "incr_elec"),
+    }
+
+
+def parse_pandect_trend(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parse 30-day view trend from `member.bilibili.com/x/web/data/pandect?type=1`."""
+    rows = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), list) else []
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        date_key = row.get("date_key")
+        if date_key is None or isinstance(date_key, bool):
+            continue
+        try:
+            ts = int(date_key)
+            date_str = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OSError):
+            continue
+        out.append({"date": date_str, "date_key": ts, "total_inc": _safe_int(row.get("total_inc"))})
+    out.sort(key=lambda item: item["date_key"])
+    return out
+
+
+def parse_audience_top_regions(payload: dict[str, Any], *, limit: int = 8) -> list[dict[str, Any]]:
+    """Extract top viewer/fan regions from `member.bilibili.com/x/web/data/base`."""
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+    viewer_area = data.get("viewer_area") if isinstance(data.get("viewer_area"), dict) else {}
+    merged: dict[str, int] = {}
+    for bucket_name in ("viewer", "fan"):
+        bucket = viewer_area.get(bucket_name)
+        if not isinstance(bucket, dict):
+            continue
+        for region, count in bucket.items():
+            name = str(region or "").strip()
+            if not name:
+                continue
+            val = _safe_int(count)
+            if val > 0:
+                merged[name] = max(merged.get(name, 0), val)
+    ranked = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
+    return [{"region": name, "count": cnt} for name, cnt in ranked[: max(1, int(limit))]]
 
 
 def bilibili_state_path(data_dir: Optional[Path] = None) -> Path:
@@ -142,6 +360,20 @@ def merge_analytics_snapshot(
     return data
 
 
+def _fmt_pct_with_med(val: Any, med: Any) -> str:
+    if val is None:
+        return "-"
+    v_str = f"{float(val) * 100:.2f}%"
+    if med is None:
+        return v_str
+    return f"{v_str}({float(med) * 100:.2f}%)"
+
+
+def _fmt_signed(val: Any) -> str:
+    n = _safe_int(val)
+    return f"+{n}" if n > 0 else str(n)
+
+
 def write_daily_analytics_brief(history_path: Path, out_md: Path) -> Path:
     """Render a concise Markdown brief from the latest Bilibili creator snapshot for Agent retrospection."""
     data = json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file() else {"days": {}}
@@ -152,6 +384,9 @@ def write_daily_analytics_brief(history_path: Path, out_md: Path) -> Path:
     latest_day = days[-1]
     snap = data["days"][latest_day]
     acc = snap.get("account") or {}
+    acc_stat = snap.get("account_stat") if isinstance(snap.get("account_stat"), dict) else {}
+    trend_30d = snap.get("trend_30d") if isinstance(snap.get("trend_30d"), list) else []
+    top_regions = snap.get("audience_top_regions") if isinstance(snap.get("audience_top_regions"), list) else []
     archives = snap.get("archives") or []
     lines = [
         f"# B站创作者后台数据简报（{latest_day}）",
@@ -159,21 +394,107 @@ def write_daily_analytics_brief(history_path: Path, out_md: Path) -> Path:
         f"- **账号**：{acc.get('uname') or '未知'}（UID: `{acc.get('mid') or '-'}`）",
         f"- **状态**：`{snap.get('status', 'unknown')}` ｜ 采集时间：`{snap.get('pulled_at', '')}`",
         "",
+    ]
+
+    if acc_stat:
+        lines.extend([
+            "## 账号总盘与当日增量",
+            "",
+            "| 粉丝 | 总播放 | 点赞 | 投币 | 收藏 | 评论 | 弹幕 | 分享 |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|",
+            (
+                f"| {acc_stat.get('total_fans', 0)} ({_fmt_signed(acc_stat.get('inc_fans', 0))}) "
+                f"| {acc_stat.get('total_click', 0)} ({_fmt_signed(acc_stat.get('inc_click', 0))}) "
+                f"| {acc_stat.get('total_like', 0)} ({_fmt_signed(acc_stat.get('inc_like', 0))}) "
+                f"| {acc_stat.get('total_coin', 0)} ({_fmt_signed(acc_stat.get('inc_coin', 0))}) "
+                f"| {acc_stat.get('total_fav', 0)} ({_fmt_signed(acc_stat.get('inc_fav', 0))}) "
+                f"| {acc_stat.get('total_reply', 0)} ({_fmt_signed(acc_stat.get('inc_reply', 0))}) "
+                f"| {acc_stat.get('total_dm', 0)} ({_fmt_signed(acc_stat.get('inc_dm', 0))}) "
+                f"| {acc_stat.get('total_share', 0)} ({_fmt_signed(acc_stat.get('inc_share', 0))}) |"
+            ),
+            "",
+        ])
+
+    if trend_30d:
+        total_30d = sum(_safe_int(item.get("total_inc")) for item in trend_30d if isinstance(item, dict))
+        recent_7d = trend_30d[-7:]
+        avg_7d = (
+            sum(_safe_int(item.get("total_inc")) for item in recent_7d if isinstance(item, dict)) / len(recent_7d)
+            if recent_7d
+            else 0.0
+        )
+        peak = max(
+            (item for item in trend_30d if isinstance(item, dict)),
+            key=lambda item: _safe_int(item.get("total_inc")),
+            default={"date": "-", "total_inc": 0},
+        )
+        lines.extend([
+            "## 近 30 天播放趋势",
+            "",
+            f"- **30 天累计播放增量**：`{total_30d}`",
+            f"- **近 7 天日均播放**：`{avg_7d:.1f}`",
+            f"- **峰值日**：`{peak.get('date', '-')}`（`{_safe_int(peak.get('total_inc'))}` 播放）",
+            "",
+        ])
+
+    lines.extend([
         "## 近期稿件表现",
         "",
-        "| 标题 | 播放 | CTR | 完播率 | 均播时长 | 点赞 | 投币 | 收藏 | 弹幕 | 评论 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+        "| 标题 | 播放 | CTR | 完播率 | 均播时长 | 点赞 | 投币 | 收藏 | 弹幕 | 评论 | CTR基准 | 跳出率(基准) | 净增粉 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ])
     for a in archives[:15]:
         title = str(a.get("title") or "").replace("|", "｜")[:36]
         ctr_str = f"{float(a['ctr']) * 100:.2f}%" if a.get("ctr") is not None else "-"
+        ctr_med_str = f"{float(a['ctr_med']) * 100:.2f}%" if a.get("ctr_med") is not None else "-"
         ret_str = f"{float(a['retention']) * 100:.2f}%" if a.get("retention") is not None else "-"
+        crash_str = _fmt_pct_with_med(a.get("crash_rate"), a.get("crash_rate_med"))
         avg_str = f"{float(a['avg_watch_sec']):.0f}s" if a.get("avg_watch_sec") is not None else "-"
+        if a.get("new_fans") is not None:
+            if a.get("unfollow") is None:
+                fans_str = f"{_fmt_signed(_safe_int(a.get('new_fans')))}(取关未出)"
+            else:
+                net_fans = _safe_int(a.get("new_fans")) - _safe_int(a.get("unfollow"))
+                fans_str = _fmt_signed(net_fans)
+        else:
+            fans_str = "-"
         lines.append(
             f"| {title} | {a.get('view', 0)} | {ctr_str} | {ret_str} | {avg_str} | "
             f"{a.get('like', 0)} | {a.get('coin', 0)} | "
-            f"{a.get('favorite', 0)} | {a.get('danmaku', 0)} | {a.get('reply', 0)} |"
+            f"{a.get('favorite', 0)} | {a.get('danmaku', 0)} | {a.get('reply', 0)} | "
+            f"{ctr_med_str} | {crash_str} | {fans_str} |"
         )
+
+    diag_bullets: list[str] = []
+    ctr_beats: list[str] = []
+    ctr_lags: list[str] = []
+    crash_risks: list[str] = []
+    for a in archives[:15]:
+        short_t = str(a.get("title") or "")[:24]
+        ctr = a.get("ctr")
+        ctr_med = a.get("ctr_med")
+        if ctr is not None and ctr_med is not None:
+            if float(ctr) > float(ctr_med):
+                ctr_beats.append(f"《{short_t}》（{float(ctr)*100:.2f}% vs 基准 {float(ctr_med)*100:.2f}%）")
+            elif float(ctr) < float(ctr_med):
+                ctr_lags.append(f"《{short_t}》（{float(ctr)*100:.2f}% vs 基准 {float(ctr_med)*100:.2f}%）")
+        cr = a.get("crash_rate")
+        cr_med = a.get("crash_rate_med")
+        if cr is not None and cr_med is not None and float(cr) > float(cr_med):
+            crash_risks.append(f"《{short_t}》（{float(cr)*100:.2f}% > 基准 {float(cr_med)*100:.2f}%）")
+    if ctr_beats:
+        diag_bullets.append(f"- **CTR 高于基准**：{'；'.join(ctr_beats[:4])}")
+    if ctr_lags:
+        diag_bullets.append(f"- **CTR 低于基准（优先复盘封面/标题）**：{'；'.join(ctr_lags[:4])}")
+    if crash_risks:
+        diag_bullets.append(f"- **跳出率高于基准（优先复盘前 10 秒开场）**：{'；'.join(crash_risks[:4])}")
+    if top_regions:
+        reg_str = "、".join(f"{r.get('region', '')}({r.get('count', 0)})" for r in top_regions[:8] if isinstance(r, dict))
+        if reg_str:
+            diag_bullets.append(f"- **核心受众地域 Top {min(8, len(top_regions))}**：{reg_str}")
+    if diag_bullets:
+        lines.extend(["", "## 自动运营诊断要点", "", *diag_bullets])
+
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_md
 
@@ -369,8 +690,8 @@ def bilibili_pull_analytics(*, data_dir: Optional[Path] = None) -> dict[str, Any
             resp_diag = context.request.get(BILIBILI_DIAGNOSE_COMPARE_API, timeout=15000)
             if resp_diag.ok:
                 attribution_map = parse_archive_attribution_map(resp_diag.json())
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Bilibili diagnose_compare fetch failed: %s", exc)
 
         for arc in archives:
             bvid = str(arc.get("bvid") or "").strip()
@@ -378,12 +699,40 @@ def bilibili_pull_analytics(*, data_dir: Optional[Path] = None) -> dict[str, Any
             if attr:
                 arc.update(attr)
 
+        # Fetch account-level totals, 30-day trend, and audience regions (optional enrichments)
+        account_stat: dict[str, Any] = {}
+        try:
+            resp_stat = context.request.get(BILIBILI_INDEX_STAT_API, timeout=15000)
+            if resp_stat.ok:
+                account_stat = parse_account_stat(resp_stat.json())
+        except Exception as exc:
+            logger.warning("Bilibili index/stat fetch failed: %s", exc)
+
+        trend_30d: list[dict[str, Any]] = []
+        try:
+            resp_trend = context.request.get(BILIBILI_PANDECT_VIEW_API, timeout=15000)
+            if resp_trend.ok:
+                trend_30d = parse_pandect_trend(resp_trend.json())
+        except Exception as exc:
+            logger.warning("Bilibili data/pandect fetch failed: %s", exc)
+
+        audience_top_regions: list[dict[str, Any]] = []
+        try:
+            resp_base = context.request.get(BILIBILI_DATA_BASE_API, timeout=15000)
+            if resp_base.ok:
+                audience_top_regions = parse_audience_top_regions(resp_base.json())
+        except Exception as exc:
+            logger.warning("Bilibili data/base fetch failed: %s", exc)
+
         browser.close()
 
     snapshot = {
         "platform": "bilibili",
         "status": "ok",
         "account": {"uname": chk.get("uname", ""), "mid": chk.get("mid", "")},
+        "account_stat": account_stat,
+        "trend_30d": trend_30d,
+        "audience_top_regions": audience_top_regions,
         "archive_count": len(archives),
         "archives": archives,
     }
@@ -666,63 +1015,57 @@ def bilibili_publish_video(
             file_input.set_input_files(str(video_path.resolve()))
             page.wait_for_timeout(4500)
 
-            # 2. Upload custom cover if provided (with optional separate 4:3 cover upload)
+            # 2. Upload custom cover(s) directly via Creator Center API (bypassing brittle DOM cropper modal)
             cover_uploaded = False
             cover_4x3_uploaded = False
+            cover_url = ""
+            cover_4x3_url = ""
+            cover_injected = False
+            cover_4x3_injected = False
             cover_4x3_warning = ""
             cover_error = ""
+            csrf_token = _extract_bili_jct(context.cookies())
             if cover_path is not None and cover_path.is_file():
                 try:
-                    page.evaluate("window.scrollTo(0, 260)")
-                    page.wait_for_timeout(400)
-                    cover_trigger = page.locator(".cover-empty-pill, .cover-empty, .cover-main").first
-                    cover_trigger.click(force=True, timeout=6000)
-                    page.wait_for_timeout(1800)
-                    has_valid_4x3 = cover_4x3_path is not None and cover_4x3_path.is_file()
-                    img_input = page.locator("input[type='file'][accept*='image']").first
-                    if has_valid_4x3:
-                        # Prefer separate 4:3 upload entry when available instead of syncing 16:9 onto 4:3
-                        ratio_4x3_tab = page.locator(
-                            "text=/4\\s*[:：]\\s*3|个人空间封面|列表封面/"
-                        ).first
-                        if ratio_4x3_tab.count() > 0 and ratio_4x3_tab.is_visible():
-                            img_input.set_input_files(str(cover_path.resolve()))
-                            page.wait_for_timeout(2500)
-                            ratio_4x3_tab.click(force=True)
-                            page.wait_for_timeout(600)
-                            img_input_4x3 = page.locator("input[type='file'][accept*='image']").last
-                            img_input_4x3.set_input_files(str(cover_4x3_path.resolve()))
-                            page.wait_for_timeout(2500)
-                            cover_4x3_uploaded = True
-                        else:
-                            cover_4x3_warning = (
-                                "封面弹窗未检测到 4:3 分比例独立上传入口，已优雅回落到双比例同步上传 16:9 封面。"
-                            )
-                            logger.warning(cover_4x3_warning)
-                            warnings.append(cover_4x3_warning)
-                            sync_lbl = page.locator("text=双比例同步改动").first
-                            if sync_lbl.count() > 0 and sync_lbl.is_visible():
-                                sync_lbl.click(force=True)
-                                page.wait_for_timeout(300)
-                            img_input.set_input_files(str(cover_path.resolve()))
-                            page.wait_for_timeout(3000)
-                    else:
-                        if cover_4x3_path is not None:
-                            cover_4x3_warning = f"4:3 封面文件无效，已回落到双比例同步上传：{cover_4x3_path}"
-                        # Enable dual-ratio sync if checkbox is present so both 4:3 & 16:9 update together
-                        sync_lbl = page.locator("text=双比例同步改动").first
-                        if sync_lbl.count() > 0 and sync_lbl.is_visible():
-                            sync_lbl.click(force=True)
-                            page.wait_for_timeout(300)
-                        img_input.set_input_files(str(cover_path.resolve()))
-                        page.wait_for_timeout(3000)
-                    done_btn = page.locator("div.bcc-dialog__footer button:has-text('完成'), button:has-text('完成'), div:has-text('完成')").last
-                    done_btn.click(force=True, timeout=6000)
-                    page.wait_for_timeout(2500)
+                    cover_url = upload_bilibili_cover_api(
+                        context.request,
+                        cover_path.resolve(),
+                        csrf=csrf_token,
+                    )
                     cover_uploaded = True
                 except Exception as exc:
-                    cover_uploaded = False
                     cover_error = str(exc)
+                    logger.error("Bilibili 16:9 cover upload failed (Fail Loud): %s", cover_error)
+                    return {
+                        "platform": "bilibili",
+                        "ok": False,
+                        "status": "cover_upload_failed",
+                        "cover_uploaded": False,
+                        "cover_4x3_uploaded": False,
+                        "cover_url": "",
+                        "cover_4x3_url": "",
+                        "cover_injected": False,
+                        "cover_error": cover_error,
+                        "error": f"16:9 封面接口上传失败，已中止投稿：{cover_error}",
+                        **payload_preview,
+                    }
+
+            if cover_4x3_path is not None and cover_4x3_path.is_file():
+                try:
+                    cover_4x3_url = upload_bilibili_cover_api(
+                        context.request,
+                        cover_4x3_path.resolve(),
+                        csrf=csrf_token,
+                    )
+                    cover_4x3_uploaded = True
+                except Exception as exc:
+                    cover_4x3_warning = (
+                        f"4:3 封面接口上传失败，已跳过 4:3 封面注入：{exc}"
+                    )
+                    logger.warning(cover_4x3_warning)
+                    warnings.append(cover_4x3_warning)
+            elif cover_4x3_path is not None:
+                cover_4x3_warning = f"4:3 封面文件无效，已跳过 4:3 封面注入：{cover_4x3_path}"
 
             # 3. Fill title
             title_input = page.locator("input[placeholder*='标题']").first
@@ -792,7 +1135,28 @@ def bilibili_publish_video(
             pre_submit_shot = shot_dir / f"bilibili_{episode_id}_{mode}_form_{int(time.time())}.png"
             page.screenshot(path=str(pre_submit_shot), full_page=True)
 
-            # 8. Actually click submit ("立即投稿") or save draft ("存草稿")
+            # 8. Intercept submit/draft request to inject uploaded cover URLs, then click submit/draft
+            if cover_url or cover_4x3_url:
+                def _intercept_submit(route: Any) -> None:
+                    nonlocal cover_injected, cover_4x3_injected
+                    req = route.request
+                    url = str(getattr(req, "url", "") or "")
+                    method = str(getattr(req, "method", "") or "").upper()
+                    if method == "POST" and ("/x/vu/web/add" in url or "/x/vu/web/draft/add" in url):
+                        new_body, changed = inject_covers_into_submit_payload(
+                            req.post_data or "",
+                            cover_url=cover_url,
+                            cover_4x3_url=cover_4x3_url,
+                        )
+                        if changed:
+                            cover_injected = bool(cover_url)
+                            cover_4x3_injected = bool(cover_4x3_url)
+                            route.continue_(post_data=new_body)
+                            return
+                    route.continue_()
+
+                page.route("**/x/vu/web/**", _intercept_submit)
+
             submitted = False
             if mode == "publish":
                 submit_btn = page.locator("span.submit-add, button:has-text('立即投稿')").first
@@ -802,6 +1166,16 @@ def bilibili_publish_video(
                 submit_btn.click()
                 page.wait_for_timeout(5000)
                 submitted = True
+
+            # Fail Loud when an uploaded cover was never injected into the submit/draft payload
+            if cover_uploaded and submitted and not cover_injected:
+                warn_inj = "16:9 封面已上传至图床，但未拦截到投稿请求体注入，请立即人工核验封面！"
+                logger.error(warn_inj)
+                warnings.append(warn_inj)
+            if cover_4x3_uploaded and submitted and not cover_4x3_injected:
+                warn_inj_43 = "4:3 封面已上传至图床，但未拦截到投稿请求体注入，请人工核验 4:3 封面。"
+                logger.warning(warn_inj_43)
+                warnings.append(warn_inj_43)
 
             audit_shot = shot_dir / f"bilibili_{episode_id}_{mode}_{int(time.time())}.png"
             page.screenshot(path=str(audit_shot))
@@ -821,31 +1195,45 @@ def bilibili_publish_video(
             except Exception as exc:
                 logger.warning("Bilibili bvid lookup failed for episode=%s title=%r: %s", episode_id, title, exc)
 
-            status_val = "draft_saved" if (mode == "draft" and submitted) else ("published" if (mode == "publish" and submitted) else "form_filled")
-            guard.mark(
-                episode_id,
-                "bilibili",
-                status=status_val,
-                mode=mode,
-                title=title,
-                note=f"bvid={bvid} cat={selected_category} cover={cover_uploaded} cover_4x3={cover_4x3_uploaded} shot={audit_shot}",
-            )
-            browser.close()
+            cover_injection_missing = bool(cover_uploaded and submitted and not cover_injected)
+            if cover_injection_missing and mode == "publish":
+                status_val = "cover_not_injected"
+                ok_val = False
+            else:
+                status_val = (
+                    "draft_saved"
+                    if (mode == "draft" and submitted)
+                    else ("published" if (mode == "publish" and submitted) else "form_filled")
+                )
+                ok_val = submitted
+            if status_val != "cover_not_injected":
+                guard.mark(
+                    episode_id,
+                    "bilibili",
+                    status=status_val,
+                    mode=mode,
+                    title=title,
+                    note=f"bvid={bvid} cat={selected_category} cover={cover_uploaded} cover_4x3={cover_4x3_uploaded} injected={cover_injected} shot={audit_shot}",
+                )
             return {
                 "platform": "bilibili",
-                "ok": submitted,
+                "ok": ok_val,
                 "status": status_val,
                 "bvid": bvid,
                 "upload_finished": upload_finished,
                 "cover_uploaded": cover_uploaded,
                 "cover_4x3_uploaded": cover_4x3_uploaded,
+                "cover_url": cover_url,
+                "cover_4x3_url": cover_4x3_url,
+                "cover_injected": cover_injected,
+                "cover_4x3_injected": cover_4x3_injected,
                 "cover_4x3_warning": cover_4x3_warning,
                 "cover_error": cover_error,
                 "selected_category": selected_category,
                 "applied_tags": applied_tags,
                 "pre_submit_screenshot": str(pre_submit_shot),
                 "audit_screenshot": str(audit_shot),
-                **payload_preview,
+                **{**payload_preview, "warnings": warnings},
             }
         except Exception as exc:
             err_shot = shot_dir / f"bilibili_{episode_id}_error_{int(time.time())}.png"
@@ -853,7 +1241,6 @@ def bilibili_publish_video(
                 page.screenshot(path=str(err_shot))
             except Exception:
                 pass
-            browser.close()
             return {
                 "platform": "bilibili",
                 "ok": False,
@@ -861,3 +1248,5 @@ def bilibili_publish_video(
                 "error": str(exc),
                 "error_screenshot": str(err_shot),
             }
+        finally:
+            browser.close()

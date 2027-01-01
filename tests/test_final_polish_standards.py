@@ -120,16 +120,36 @@ def _build_mock_bilibili_page(*, has_4x3_entry: bool) -> tuple[MagicMock, list[s
     return page, uploaded_files
 
 
-@pytest.mark.parametrize("has_4x3_entry", [True, False])
-def test_bilibili_publish_cover_4x3_modal_branch_and_fallback(tmp_path: Path, has_4x3_entry: bool) -> None:
+@pytest.mark.parametrize("cover43_api_ok", [True, False])
+def test_bilibili_publish_cover_4x3_modal_branch_and_fallback(tmp_path: Path, cover43_api_ok: bool) -> None:
+    """Verify API cover upload replaces DOM cropper modal, injects `cover`/`cover43`, and falls back gracefully on 4:3 error."""
+    import json as _json
+
     mp4, cov16, cov43 = _make_fake_media(tmp_path)
     state_dir = tmp_path / "ops"
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / "bilibili_storage_state.json").write_text("{}", encoding="utf-8")
 
-    fake_page, uploaded_files = _build_mock_bilibili_page(has_4x3_entry=has_4x3_entry)
+    fake_page, _ = _build_mock_bilibili_page(has_4x3_entry=cover43_api_ok)
+    registered_routes: dict[str, object] = {}
+    fake_page.route.side_effect = lambda pattern, handler: registered_routes.__setitem__(pattern, handler)
+
+    post_call_idx = {"n": 0}
+    continued_payloads: list[str] = []
+
+    def _fake_post(url: str, **kwargs):  # noqa: ARG001
+        idx = post_call_idx["n"]
+        post_call_idx["n"] += 1
+        if idx == 0:
+            return MagicMock(ok=True, status=200, json=lambda: {"code": 0, "data": {"url": "//i0.hdslb.com/cov16.png"}})
+        if cover43_api_ok:
+            return MagicMock(ok=True, status=200, json=lambda: {"code": 0, "data": {"url": "//i0.hdslb.com/cov43.png"}})
+        return MagicMock(ok=True, status=200, json=lambda: {"code": -400, "message": "4:3 rejected"})
+
     fake_context = MagicMock()
     fake_context.new_page.return_value = fake_page
+    fake_context.cookies.return_value = [{"name": "bili_jct", "value": "csrf_tok"}]
+    fake_context.request.post.side_effect = _fake_post
     fake_browser = MagicMock()
     fake_browser.new_context.return_value = fake_context
     fake_pw = MagicMock()
@@ -138,30 +158,58 @@ def test_bilibili_publish_cover_4x3_modal_branch_and_fallback(tmp_path: Path, ha
     fake_cm.__enter__.return_value = fake_pw
     fake_cm.__exit__.return_value = False
 
+    def _fake_click(**kwargs) -> None:  # noqa: ARG001
+        handler = registered_routes.get("**/x/vu/web/**")
+        if callable(handler):
+            fake_route = MagicMock()
+            fake_route.request.url = "https://member.bilibili.com/x/vu/web/draft/add"
+            fake_route.request.method = "POST"
+            fake_route.request.post_data = _json.dumps({"title": "测试", "cover": ""})
+            fake_route.continue_.side_effect = lambda **kw: continued_payloads.append(kw.get("post_data", ""))
+            handler(fake_route)
+
+    orig_locator = fake_page.locator.side_effect
+
+    def _patched_locator(sel: str):
+        loc = orig_locator(sel)
+        if "submit-draft" in sel:
+            loc.click = _fake_click
+        return loc
+
+    fake_page.locator.side_effect = _patched_locator
+
     with (
         patch("citeline.ops.bilibili.bilibili_check_session", return_value={"ok": True, "uname": "tester"}),
         patch("playwright.sync_api.sync_playwright", return_value=fake_cm),
     ):
         res = bilibili_publish_video(
-            episode_id=f"polish_modal_{int(has_4x3_entry)}",
+            episode_id=f"polish_modal_{int(cover43_api_ok)}",
             video_path=mp4,
             cover_path=cov16,
             cover_4x3_path=cov43,
-            title="测试标题：封面弹窗分比例上传",
+            title="测试标题：接口直传封面与提交注入",
             mode="draft",
             data_dir=tmp_path,
         )
 
     assert res["ok"] is True
     assert res["cover_uploaded"] is True
-    if has_4x3_entry:
+    assert res["cover_url"] == "https://i0.hdslb.com/cov16.png"
+    assert res["cover_injected"] is True
+    assert len(continued_payloads) == 1
+    injected = _json.loads(continued_payloads[0])
+    assert injected["cover"] == "https://i0.hdslb.com/cov16.png"
+    if cover43_api_ok:
         assert res["cover_4x3_uploaded"] is True
-        assert str(cov43.resolve()) in uploaded_files
+        assert res["cover_4x3_url"] == "https://i0.hdslb.com/cov43.png"
+        assert res["cover_4x3_injected"] is True
+        assert injected["cover43"] == "https://i0.hdslb.com/cov43.png"
         assert res["cover_4x3_warning"] == ""
     else:
         assert res["cover_4x3_uploaded"] is False
-        assert str(cov43.resolve()) not in uploaded_files
-        assert "回落" in res["cover_4x3_warning"]
+        assert res["cover_4x3_injected"] is False
+        assert "cover43" not in injected
+        assert "4:3" in res["cover_4x3_warning"]
 
 
 # 2. Playwright route guard for commentary/evidence.py and produce/evidence_shot.py

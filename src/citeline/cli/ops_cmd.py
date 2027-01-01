@@ -14,6 +14,43 @@ def _cli_pkg():
     return _pkg
 
 
+def _discover_episode_covers(
+    out_dir: Path,
+    explicit_16x9: Path | None = None,
+    explicit_4x3: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve 16:9 and 4:3 covers distinctly so a newer `*_4x3.png` is never mistaken for 16:9."""
+    cover_16x9: Path | None = None
+    if explicit_16x9 is not None:
+        cover_16x9 = explicit_16x9
+    elif (out_dir / "cover_16x9.png").is_file():
+        cover_16x9 = out_dir / "cover_16x9.png"
+    else:
+        cands_16x9 = [
+            p
+            for p in out_dir.glob("cover_*.png")
+            if p.is_file() and not p.stem.lower().endswith("_4x3")
+        ]
+        if cands_16x9:
+            cands_16x9.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            cover_16x9 = cands_16x9[0]
+
+    cover_4x3: Path | None = None
+    if explicit_4x3 is not None:
+        cover_4x3 = explicit_4x3
+    elif cover_16x9 is not None and (cover_16x9.parent / f"{cover_16x9.stem}_4x3.png").is_file():
+        cover_4x3 = cover_16x9.parent / f"{cover_16x9.stem}_4x3.png"
+    elif explicit_16x9 is None and (out_dir / "cover_4x3.png").is_file():
+        cover_4x3 = out_dir / "cover_4x3.png"
+    elif explicit_16x9 is None:
+        cands_4x3 = [p for p in out_dir.glob("cover_*_4x3.png") if p.is_file()]
+        if cands_4x3:
+            cands_4x3.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            cover_4x3 = cands_4x3[0]
+
+    return cover_16x9, cover_4x3
+
+
 def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> int | None:
     if args.command == "ops":
         from citeline.ops.bilibili import (
@@ -57,8 +94,11 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             if not mp4s:
                 print(json.dumps({"ok": False, "error": f"目录中未找到 .mp4 成片: {out_dir}"}, ensure_ascii=False))
                 return 2
-            cover_16x9 = out_dir / "cover_16x9.png"
-            covers = [cover_16x9] if cover_16x9.is_file() else sorted(out_dir.glob("cover_*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+            cover_path, cover_4x3_path = _discover_episode_covers(
+                out_dir,
+                explicit_16x9=getattr(args, "cover", None),
+                explicit_4x3=getattr(args, "cover_4x3", None),
+            )
             desc_candidates = [
                 out_dir / "publish_pack" / "bilibili_description.txt",
                 out_dir / "bilibili_description.txt",
@@ -83,8 +123,10 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
                 video_path=mp4s[0],
                 title=title_val,
                 description=desc_text,
-                cover_path=covers[0] if covers else None,
+                cover_path=cover_path,
+                cover_4x3_path=cover_4x3_path,
                 tags=tag_list,
+                category=getattr(args, "category", "知识") or "知识",
                 mode=args.mode,
                 dry_run=args.dry_run,
                 force=args.force,
