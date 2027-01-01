@@ -58,6 +58,7 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
             bilibili_login,
             bilibili_publish_video,
             bilibili_pull_analytics,
+            bilibili_pull_video_detail,
             record_published_bvid_to_memory,
         )
 
@@ -67,7 +68,11 @@ def dispatch(args: argparse.Namespace, cfg: CitelineConfig, env_file: Path) -> i
         elif args.ops_action == "check":
             res = bilibili_check_session(data_dir=ops_base)
         elif args.ops_action == "analytics":
-            res = bilibili_pull_analytics(data_dir=ops_base)
+            target_bvid = str(getattr(args, "bvid", "") or "").strip()
+            if target_bvid:
+                res = bilibili_pull_video_detail(target_bvid, data_dir=ops_base)
+            else:
+                res = bilibili_pull_analytics(data_dir=ops_base)
             if res.get("status") == "ok" and isinstance(res.get("archives"), list):
                 mem_db = getattr(args, "memory_db", None) or (ops_base / "memory" / "channel_memory.db")
                 if Path(mem_db).is_file():

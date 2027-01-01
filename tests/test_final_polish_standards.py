@@ -102,6 +102,9 @@ def _build_mock_bilibili_page(*, has_4x3_entry: bool) -> tuple[MagicMock, list[s
         def click(self, **kwargs) -> None:  # noqa: ARG002
             return None
 
+        def scroll_into_view_if_needed(self) -> None:
+            return None
+
         def fill(self, value: str) -> None:  # noqa: ARG002
             return None
 
@@ -159,12 +162,15 @@ def test_bilibili_publish_cover_4x3_modal_branch_and_fallback(tmp_path: Path, co
     fake_cm.__exit__.return_value = False
 
     def _fake_click(**kwargs) -> None:  # noqa: ARG001
-        handler = registered_routes.get("**/x/vu/web/**")
+        handler = next(
+            (h for pat, h in registered_routes.items() if hasattr(pat, "search") and pat.search("/x/vupre/web/draft/add")),
+            None,
+        )
         if callable(handler):
             fake_route = MagicMock()
-            fake_route.request.url = "https://member.bilibili.com/x/vu/web/draft/add"
+            fake_route.request.url = "https://member.bilibili.com/x/vupre/web/draft/add"
             fake_route.request.method = "POST"
-            fake_route.request.post_data = _json.dumps({"title": "测试", "cover": ""})
+            fake_route.request.post_data = _json.dumps({"title": "测试", "cover": "", "cover43": "", "ai_cover": 1})
             fake_route.continue_.side_effect = lambda **kw: continued_payloads.append(kw.get("post_data", ""))
             handler(fake_route)
 
@@ -199,6 +205,7 @@ def test_bilibili_publish_cover_4x3_modal_branch_and_fallback(tmp_path: Path, co
     assert len(continued_payloads) == 1
     injected = _json.loads(continued_payloads[0])
     assert injected["cover"] == "https://i0.hdslb.com/cov16.png"
+    assert injected["ai_cover"] == 0
     if cover43_api_ok:
         assert res["cover_4x3_uploaded"] is True
         assert res["cover_4x3_url"] == "https://i0.hdslb.com/cov43.png"
@@ -208,7 +215,7 @@ def test_bilibili_publish_cover_4x3_modal_branch_and_fallback(tmp_path: Path, co
     else:
         assert res["cover_4x3_uploaded"] is False
         assert res["cover_4x3_injected"] is False
-        assert "cover43" not in injected
+        assert not injected.get("cover43")
         assert "4:3" in res["cover_4x3_warning"]
 
 

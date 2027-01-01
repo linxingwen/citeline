@@ -53,6 +53,9 @@ BILIBILI_COVER_UP_API = "https://member.bilibili.com/x/vu/web/cover/up"
 BILIBILI_INDEX_STAT_API = "https://member.bilibili.com/x/web/index/stat"
 BILIBILI_PANDECT_VIEW_API = "https://member.bilibili.com/x/web/data/pandect?type=1"
 BILIBILI_DATA_BASE_API = "https://member.bilibili.com/x/web/data/base"
+BILIBILI_ARCHIVE_VIEW_V3_API = "https://member.bilibili.com/x/web/data/v3/archive/view"
+BILIBILI_RETENTION_GRAPH_V2_API = "https://member.bilibili.com/x/web/data/v2/archive/analyze/graph"
+BILIBILI_PLAY_ANALYZE_API = "https://member.bilibili.com/x/web/data/archive_diagnose/play_analyze"
 BILIBILI_VIEW_API = "https://api.bilibili.com/x/web-interface/view"
 BILIBILI_REPLY_API = "https://api.bilibili.com/x/v2/reply"
 
@@ -160,6 +163,8 @@ def inject_covers_into_submit_payload(
     if cover_4x3_url:
         body["cover43"] = cover_4x3_url
         modified = True
+    if modified and "ai_cover" in body:
+        body["ai_cover"] = 0
     if not modified:
         return raw_post_data, False
     return json.dumps(body, ensure_ascii=False), True
@@ -324,6 +329,165 @@ def parse_audience_top_regions(payload: dict[str, Any], *, limit: int = 8) -> li
                 merged[name] = max(merged.get(name, 0), val)
     ranked = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
     return [{"region": name, "count": cnt} for name, cnt in ranked[: max(1, int(limit))]]
+
+
+def parse_retention_curve(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse retention curve & peer benchmark from `/x/web/data/v2/archive/analyze/graph`."""
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+    if not data:
+        return {}
+
+    peer_map: dict[int, Optional[float]] = {}
+    for row in data.get("peer_viewer_quit") or []:
+        if not isinstance(row, dict):
+            continue
+        sec = _safe_int(row.get("duration_key"), -1)
+        if sec >= 0:
+            peer_map[sec] = _bp_to_ratio(row.get("num"))
+
+    points: list[dict[str, Any]] = []
+    for row in data.get("viewer_quit") or []:
+        if not isinstance(row, dict):
+            continue
+        sec = _safe_int(row.get("duration_key"), -1)
+        ret = _bp_to_ratio(row.get("num"))
+        if sec < 0 or ret is None:
+            continue
+        peer_ret = peer_map.get(sec)
+        delta = round(ret - peer_ret, 4) if peer_ret is not None else None
+        points.append({"sec": sec, "retention": ret, "peer_retention": peer_ret, "delta": delta})
+    points.sort(key=lambda item: item["sec"])
+
+    steepest_drop: dict[str, Any] = {}
+    max_drop = 0.0
+    for prev, curr in zip(points, points[1:]):
+        drop = prev["retention"] - curr["retention"]
+        if drop > max_drop:
+            max_drop = drop
+            steepest_drop = {
+                "from_sec": prev["sec"],
+                "to_sec": curr["sec"],
+                "from_retention": prev["retention"],
+                "to_retention": curr["retention"],
+                "drop_pp": round(drop * 100.0, 2),
+            }
+
+    sec_map = {p["sec"]: p for p in points}
+    quit_info = data.get("quit_info") if isinstance(data.get("quit_info"), dict) else {}
+    return {
+        "points": points,
+        "ret_30s": sec_map[30]["retention"] if 30 in sec_map else None,
+        "peer_ret_30s": sec_map[30]["peer_retention"] if 30 in sec_map else None,
+        "ret_60s": sec_map[60]["retention"] if 60 in sec_map else None,
+        "peer_ret_60s": sec_map[60]["peer_retention"] if 60 in sec_map else None,
+        "steepest_drop": steepest_drop,
+        "avg_play_progress_sec": (
+            _safe_int(quit_info.get("avg_play_progress")) if quit_info.get("avg_play_progress") is not None else None
+        ),
+        "pass_peer": _bp_to_ratio(quit_info.get("pass_peer")),
+        "full_play_ratio": _bp_to_ratio(quit_info.get("full_play_ratio")),
+        "full_play_ratio_medium": _bp_to_ratio(quit_info.get("full_play_ratio_medium")),
+        "duration": _safe_int(quit_info.get("duration")),
+    }
+
+
+def parse_play_analyze(view_payload: dict[str, Any], analyze_payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract cid, restriction state, fan/viewer reach, and official diagnosis tip for a single video."""
+    vdata = (
+        view_payload.get("data")
+        if isinstance(view_payload, dict) and isinstance(view_payload.get("data"), dict)
+        else {}
+    )
+    adata = (
+        analyze_payload.get("data")
+        if isinstance(analyze_payload, dict) and isinstance(analyze_payload.get("data"), dict)
+        else {}
+    )
+    videos = vdata.get("videos") if isinstance(vdata.get("videos"), list) else []
+    cid = _safe_int(videos[0].get("cid")) if videos and isinstance(videos[0], dict) else 0
+    va = adata.get("viewer_assistant") if isinstance(adata.get("viewer_assistant"), dict) else {}
+    aa = adata.get("arc_audience") if isinstance(adata.get("arc_audience"), dict) else {}
+    return {
+        "cid": cid,
+        "limit_state": bool(vdata.get("limit_state")),
+        "limit_reason": str(vdata.get("limit_reason") or "").strip(),
+        "play_fan_rate": _bp_to_ratio(va.get("play_fan_rate")),
+        "play_viewer_rate": _bp_to_ratio(va.get("play_viewer_rate")),
+        "audience_tip": str(aa.get("tip") or "").strip(),
+    }
+
+
+def _fetch_video_deep_metrics(request_ctx: Any, bvid: str) -> dict[str, Any]:
+    """Fetch v2/v3 retention curve and official play diagnosis for a single `bvid`."""
+    clean_bvid = str(bvid or "").strip()
+    if not clean_bvid:
+        return {}
+    view_payload: dict[str, Any] = {}
+    analyze_payload: dict[str, Any] = {}
+    retention: dict[str, Any] = {}
+    try:
+        r_view = request_ctx.get(BILIBILI_ARCHIVE_VIEW_V3_API, params={"bvid": clean_bvid}, timeout=15000)
+        if getattr(r_view, "ok", False):
+            view_payload = r_view.json()
+    except Exception as exc:
+        logger.warning("Bilibili v3/archive/view fetch failed (%s): %s", clean_bvid, exc)
+    try:
+        r_pa = request_ctx.get(BILIBILI_PLAY_ANALYZE_API, params={"bvid": clean_bvid}, timeout=15000)
+        if getattr(r_pa, "ok", False):
+            analyze_payload = r_pa.json()
+    except Exception as exc:
+        logger.warning("Bilibili archive_diagnose/play_analyze fetch failed (%s): %s", clean_bvid, exc)
+
+    has_view = isinstance(view_payload, dict) and isinstance(view_payload.get("data"), dict) and bool(view_payload.get("data"))
+    has_analyze = (
+        isinstance(analyze_payload, dict)
+        and isinstance(analyze_payload.get("data"), dict)
+        and bool(analyze_payload.get("data"))
+    )
+    summary = parse_play_analyze(view_payload, analyze_payload)
+    cid = _safe_int(summary.get("cid"))
+    if cid > 0:
+        try:
+            r_graph = request_ctx.get(BILIBILI_RETENTION_GRAPH_V2_API, params={"cid": cid}, timeout=15000)
+            if getattr(r_graph, "ok", False):
+                retention = parse_retention_curve(r_graph.json())
+        except Exception as exc:
+            logger.warning("Bilibili v2/analyze/graph fetch failed (%s, cid=%s): %s", clean_bvid, cid, exc)
+    if not has_view and not has_analyze and not retention:
+        return {}
+    return {**summary, "retention_curve": retention}
+
+
+def bilibili_pull_video_detail(bvid: str, *, data_dir: Optional[Path] = None) -> dict[str, Any]:
+    """Headless direct-connect pull of retention curve & official play diagnosis for one video."""
+    clean_bvid = str(bvid or "").strip()
+    if not clean_bvid:
+        return {"platform": "bilibili", "ok": False, "status": "invalid_input", "error": "empty_bvid"}
+    chk = bilibili_check_session(data_dir=data_dir)
+    if not chk.get("ok"):
+        return chk
+
+    from playwright.sync_api import sync_playwright
+
+    state_path = bilibili_state_path(data_dir)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            channel="msedge",
+            headless=True,
+            args=list(DIRECT_BROWSER_ARGS),
+        )
+        try:
+            context = browser.new_context(storage_state=str(state_path))
+            deep = _fetch_video_deep_metrics(context.request, clean_bvid)
+        finally:
+            browser.close()
+    return {
+        "platform": "bilibili",
+        "ok": bool(deep),
+        "status": "ok" if deep else "empty",
+        "bvid": clean_bvid,
+        **deep,
+    }
 
 
 def bilibili_state_path(data_dir: Optional[Path] = None) -> Path:
@@ -495,6 +659,28 @@ def write_daily_analytics_brief(history_path: Path, out_md: Path) -> Path:
     if diag_bullets:
         lines.extend(["", "## 自动运营诊断要点", "", *diag_bullets])
 
+    deep_rows: list[str] = []
+    for a in archives[:10]:
+        dm = a.get("deep_metrics") if isinstance(a.get("deep_metrics"), dict) else None
+        if not dm:
+            continue
+        rc = dm.get("retention_curve") if isinstance(dm.get("retention_curve"), dict) else {}
+        short_t = str(a.get("title") or "")[:24]
+        r30 = _fmt_pct_with_med(rc.get("ret_30s"), rc.get("peer_ret_30s"))
+        r60 = _fmt_pct_with_med(rc.get("ret_60s"), rc.get("peer_ret_60s"))
+        drop = rc.get("steepest_drop") if isinstance(rc.get("steepest_drop"), dict) else {}
+        drop_str = f"{drop['from_sec']}s→{drop['to_sec']}s(-{drop['drop_pp']}pp)" if drop.get("from_sec") is not None else "-"
+        viewer_str = f"{float(dm['play_viewer_rate']) * 100:.1f}%" if dm.get("play_viewer_rate") is not None else "-"
+        limit_str = "受限" if dm.get("limit_state") else "正常"
+        tip = str(dm.get("audience_tip") or "").replace("|", "｜").strip()
+        deep_rows.append(
+            f"- **《{short_t}》**（`{a.get('bvid', '')}`）："
+            f"30s留存 {r30} ｜ 60s留存 {r60} ｜ 最大流失区间 `{drop_str}` ｜ 非粉占比 `{viewer_str}` ｜ 状态 `{limit_str}`"
+            + (f"\n  - 官方诊断：{tip}" if tip else "")
+        )
+    if deep_rows:
+        lines.extend(["", "## 单稿件留存曲线与官方诊断", "", *deep_rows])
+
     out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out_md
 
@@ -615,52 +801,17 @@ def bilibili_pull_analytics(*, data_dir: Optional[Path] = None) -> dict[str, Any
             headless=True,
             args=list(DIRECT_BROWSER_ARGS),
         )
-        context = browser.new_context(storage_state=str(state_path))
-        page = context.new_page()
-
-        def _on_response(resp: Any) -> None:
-            url = str(getattr(resp, "url", "") or "")
-            if "/x/web/archives" not in url:
-                return
-            try:
-                body = resp.json()
-                arc_list = ((body.get("data") or {}).get("arc_audits") or [])
-                for row in arc_list:
-                    arc = row.get("Archive") or {}
-                    stat = row.get("stat") or {}
-                    if not arc.get("title"):
-                        continue
-                    archives.append(
-                        {
-                            "bvid": arc.get("bvid", ""),
-                            "title": arc.get("title", ""),
-                            "state_desc": arc.get("state_desc", ""),
-                            "ptime": arc.get("ptime", 0),
-                            "view": int(stat.get("view", 0) or 0),
-                            "like": int(stat.get("like", 0) or 0),
-                            "coin": int(stat.get("coin", 0) or 0),
-                            "favorite": int(stat.get("favorite", 0) or 0),
-                            "danmaku": int(stat.get("danmaku", 0) or 0),
-                            "reply": int(stat.get("reply", 0) or 0),
-                            "share": int(stat.get("share", 0) or 0),
-                        }
-                    )
-            except Exception:
-                pass
-
-        page.on("response", _on_response)
         try:
-            page.goto(BILIBILI_MANAGE_URL, wait_until="networkidle", timeout=25000)
-            page.wait_for_timeout(2000)
-        except Exception:
-            pass
+            context = browser.new_context(storage_state=str(state_path))
+            page = context.new_page()
 
-        # Direct API fallback if page interception missed /x/web/archives
-        if not archives:
-            try:
-                resp_arc = context.request.get(BILIBILI_ARCHIVES_API, timeout=15000)
-                if resp_arc.ok:
-                    arc_list = ((resp_arc.json().get("data") or {}).get("arc_audits") or [])
+            def _on_response(resp: Any) -> None:
+                url = str(getattr(resp, "url", "") or "")
+                if "/x/web/archives" not in url:
+                    return
+                try:
+                    body = resp.json()
+                    arc_list = ((body.get("data") or {}).get("arc_audits") or [])
                     for row in arc_list:
                         arc = row.get("Archive") or {}
                         stat = row.get("stat") or {}
@@ -681,50 +832,100 @@ def bilibili_pull_analytics(*, data_dir: Optional[Path] = None) -> dict[str, Any
                                 "share": int(stat.get("share", 0) or 0),
                             }
                         )
+                except Exception:
+                    pass
+
+            page.on("response", _on_response)
+            try:
+                page.goto(BILIBILI_MANAGE_URL, wait_until="networkidle", timeout=25000)
+                page.wait_for_timeout(2000)
             except Exception:
                 pass
 
-        # Enrich with per-video attribution metrics (CTR, completion rate, avg watch duration)
-        attribution_map: dict[str, dict[str, Any]] = {}
-        try:
-            resp_diag = context.request.get(BILIBILI_DIAGNOSE_COMPARE_API, timeout=15000)
-            if resp_diag.ok:
-                attribution_map = parse_archive_attribution_map(resp_diag.json())
-        except Exception as exc:
-            logger.warning("Bilibili diagnose_compare fetch failed: %s", exc)
+            # Direct API fallback if page interception missed /x/web/archives
+            if not archives:
+                try:
+                    resp_arc = context.request.get(BILIBILI_ARCHIVES_API, timeout=15000)
+                    if resp_arc.ok:
+                        arc_list = ((resp_arc.json().get("data") or {}).get("arc_audits") or [])
+                        for row in arc_list:
+                            arc = row.get("Archive") or {}
+                            stat = row.get("stat") or {}
+                            if not arc.get("title"):
+                                continue
+                            archives.append(
+                                {
+                                    "bvid": arc.get("bvid", ""),
+                                    "title": arc.get("title", ""),
+                                    "state_desc": arc.get("state_desc", ""),
+                                    "ptime": arc.get("ptime", 0),
+                                    "view": int(stat.get("view", 0) or 0),
+                                    "like": int(stat.get("like", 0) or 0),
+                                    "coin": int(stat.get("coin", 0) or 0),
+                                    "favorite": int(stat.get("favorite", 0) or 0),
+                                    "danmaku": int(stat.get("danmaku", 0) or 0),
+                                    "reply": int(stat.get("reply", 0) or 0),
+                                    "share": int(stat.get("share", 0) or 0),
+                                }
+                            )
+                except Exception:
+                    pass
 
-        for arc in archives:
-            bvid = str(arc.get("bvid") or "").strip()
-            attr = attribution_map.get(bvid)
-            if attr:
-                arc.update(attr)
+            # Enrich with per-video attribution metrics (CTR, completion rate, avg watch duration)
+            attribution_map: dict[str, dict[str, Any]] = {}
+            try:
+                resp_diag = context.request.get(BILIBILI_DIAGNOSE_COMPARE_API, timeout=15000)
+                if resp_diag.ok:
+                    attribution_map = parse_archive_attribution_map(resp_diag.json())
+            except Exception as exc:
+                logger.warning("Bilibili diagnose_compare fetch failed: %s", exc)
 
-        # Fetch account-level totals, 30-day trend, and audience regions (optional enrichments)
-        account_stat: dict[str, Any] = {}
-        try:
-            resp_stat = context.request.get(BILIBILI_INDEX_STAT_API, timeout=15000)
-            if resp_stat.ok:
-                account_stat = parse_account_stat(resp_stat.json())
-        except Exception as exc:
-            logger.warning("Bilibili index/stat fetch failed: %s", exc)
+            for arc in archives:
+                bvid = str(arc.get("bvid") or "").strip()
+                attr = attribution_map.get(bvid)
+                if attr:
+                    arc.update(attr)
 
-        trend_30d: list[dict[str, Any]] = []
-        try:
-            resp_trend = context.request.get(BILIBILI_PANDECT_VIEW_API, timeout=15000)
-            if resp_trend.ok:
-                trend_30d = parse_pandect_trend(resp_trend.json())
-        except Exception as exc:
-            logger.warning("Bilibili data/pandect fetch failed: %s", exc)
+            # Fetch account-level totals, 30-day trend, and audience regions (optional enrichments)
+            account_stat: dict[str, Any] = {}
+            try:
+                resp_stat = context.request.get(BILIBILI_INDEX_STAT_API, timeout=15000)
+                if resp_stat.ok:
+                    account_stat = parse_account_stat(resp_stat.json())
+            except Exception as exc:
+                logger.warning("Bilibili index/stat fetch failed: %s", exc)
 
-        audience_top_regions: list[dict[str, Any]] = []
-        try:
-            resp_base = context.request.get(BILIBILI_DATA_BASE_API, timeout=15000)
-            if resp_base.ok:
-                audience_top_regions = parse_audience_top_regions(resp_base.json())
-        except Exception as exc:
-            logger.warning("Bilibili data/base fetch failed: %s", exc)
+            trend_30d: list[dict[str, Any]] = []
+            try:
+                resp_trend = context.request.get(BILIBILI_PANDECT_VIEW_API, timeout=15000)
+                if resp_trend.ok:
+                    trend_30d = parse_pandect_trend(resp_trend.json())
+            except Exception as exc:
+                logger.warning("Bilibili data/pandect fetch failed: %s", exc)
 
-        browser.close()
+            audience_top_regions: list[dict[str, Any]] = []
+            try:
+                resp_base = context.request.get(BILIBILI_DATA_BASE_API, timeout=15000)
+                if resp_base.ok:
+                    audience_top_regions = parse_audience_top_regions(resp_base.json())
+            except Exception as exc:
+                logger.warning("Bilibili data/base fetch failed: %s", exc)
+
+            # Fetch deep retention curves & official diagnoses for up to 3 recent published archives with views > 0
+            deep_fetched = 0
+            for arc in archives:
+                if deep_fetched >= 3:
+                    break
+                bvid = str(arc.get("bvid") or "").strip()
+                if not bvid or _safe_int(arc.get("view")) <= 0:
+                    continue
+                deep = _fetch_video_deep_metrics(context.request, bvid)
+                if deep:
+                    arc["deep_metrics"] = deep
+                    deep_fetched += 1
+
+        finally:
+            browser.close()
 
     snapshot = {
         "platform": "bilibili",
@@ -1136,13 +1337,16 @@ def bilibili_publish_video(
             page.screenshot(path=str(pre_submit_shot), full_page=True)
 
             # 8. Intercept submit/draft request to inject uploaded cover URLs, then click submit/draft
+            # Real Bilibili Creator Center uses `/x/vupre/web/draft/add` for drafts and `/x/vu/web/add/v3` (or `/x/vupre/web/add`) for publishes.
             if cover_url or cover_4x3_url:
                 def _intercept_submit(route: Any) -> None:
                     nonlocal cover_injected, cover_4x3_injected
                     req = route.request
                     url = str(getattr(req, "url", "") or "")
                     method = str(getattr(req, "method", "") or "").upper()
-                    if method == "POST" and ("/x/vu/web/add" in url or "/x/vu/web/draft/add" in url):
+                    if method == "POST" and any(
+                        token in url for token in ("/x/vu/web/add", "/x/vu/web/draft/add", "/x/vupre/web/draft/add", "/x/vupre/web/add")
+                    ):
                         new_body, changed = inject_covers_into_submit_payload(
                             req.post_data or "",
                             cover_url=cover_url,
@@ -1155,7 +1359,7 @@ def bilibili_publish_video(
                             return
                     route.continue_()
 
-                page.route("**/x/vu/web/**", _intercept_submit)
+                page.route(re.compile(r"/x/(?:vu|vupre)/web/"), _intercept_submit)
 
             submitted = False
             if mode == "publish":
@@ -1163,8 +1367,10 @@ def bilibili_publish_video(
             else:
                 submit_btn = page.locator("span.submit-draft, button:has-text('存草稿')").first
             if submit_btn.is_visible(timeout=5000):
-                submit_btn.click()
-                page.wait_for_timeout(5000)
+                submit_btn.scroll_into_view_if_needed()
+                page.wait_for_timeout(300)
+                submit_btn.click(force=True)
+                page.wait_for_timeout(6000)
                 submitted = True
 
             # Fail Loud when an uploaded cover was never injected into the submit/draft payload

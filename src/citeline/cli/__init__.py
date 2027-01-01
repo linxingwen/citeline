@@ -242,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ops.add_argument("--data-dir", type=Path, default=None, help="Base data directory (state stored in <data-dir>/ops_state)")
     p_ops.add_argument("--out-dir", type=Path, default=None, help="Video output directory for publish action")
     p_ops.add_argument("--episode-id", default=None, help="Unique episode ID for anti-double-publish lock")
+    p_ops.add_argument("--bvid", default=None, help="Optional single-video bvid for analytics detail pull")
     p_ops.add_argument("--title", default=None, help="Bilibili video title (<= 80 chars)")
     p_ops.add_argument("--tags", default="", help="Comma-separated Bilibili tags (max 10)")
     p_ops.add_argument("--cover", type=Path, default=None, help="Explicit 16:9 cover PNG/JPG path")
