@@ -24,7 +24,7 @@
 - **制作《引线简报》（快讯短视频）**：读 `docs/yinxian_brief_charter.md` + `.agents/skills/reference-video-production/SKILL.md`（按阶段加载其 `references/`）+ `profiles/yinxian_brief.yaml` + `docs/script_example.json`。
 - **制作《引线观察》（深度双人评述）**：读 `docs/yinxian_guancha_charter.md` + `.agents/skills/commentary-deep-research/SKILL.md`。
 - **引擎维护与代码改造（模式二）**：读 `.agents/skills/citeline-engineering/SKILL.md`（凡涉及 `src/citeline/` 修 bug、功能升级、工单开发或重构必读）。
-- **B 站直连托管**：走 `citeline ops login / check / analytics / publish`（单进程去代理直连；未确认封面、分区、标签与真实 `bvid` 前严禁宣称投稿完成）。
+- **B 站直连运营与投稿**：读 `.agents/skills/bilibili-ops/SKILL.md`，走 `citeline ops login / check / analytics / publish`（单进程去代理直连；不做自动置顶评论/动态；未确认封面、分区、标签与真实 `bvid` 前严禁宣称投稿完成）。
 
 ## 4. 双模式作业纪律与内闭环评审（强制）
 

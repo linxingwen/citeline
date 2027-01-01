@@ -28,3 +28,4 @@ description: "Citeline Python media/AI pipeline invariants, Qwen3-TTS/FFmpeg aud
 ## 4. 便携性与排障底线
 - **零本机绝对路径**：`src/citeline/` 非 docstring 字符串字面量严禁出现本机绝对路径（由 `tests/test_architecture_guards.py` 硬拦截），路径统一走 `.env` 或配置。
 - **先查一手源码/官方文档**：排查外部模型、推理框架或第三方库故障时，先核查其官方文档、本地源码或开源社区 Issue，严禁靠猜叠脆弱补丁。
+- **外部 Web/API 自动化防假绿**：Playwright `browser.close()` 必须收口于 `try ... finally:`；多接口聚合须先显式校验 `data` 非空再返回结果（严禁全失败时返回默认 truthy 字典误报 `ok=True`）；涉及外部平台提交/拦截改动须用真实抓包或 `--mode draft` 实机验收，不得仅凭 Mock 单测宣称可用。
