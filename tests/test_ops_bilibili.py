@@ -19,6 +19,8 @@ from citeline.ops.bilibili import (
     parse_archive_attribution_map,
     parse_audience_top_regions,
     parse_pandect_trend,
+    parse_play_analyze,
+    parse_retention_curve,
     upload_bilibili_cover_api,
     write_daily_analytics_brief,
 )
@@ -365,3 +367,87 @@ def test_bilibili_publish_cover_not_injected_fails_loud_in_publish_mode(tmp_path
     assert res["cover_injected"] is False
     assert any("未拦截到投稿请求体注入" in w for w in res["warnings"])
     fake_browser.close.assert_called_once()
+
+
+def test_parse_retention_curve_and_play_analyze_brief(tmp_path: Path) -> None:
+    rc = parse_retention_curve({
+        "data": {
+            "viewer_quit": [
+                {"duration_key": 30, "num": 6611},
+                {"duration_key": 60, "num": 6017},
+                {"duration_key": 90, "num": 5000},
+            ],
+            "peer_viewer_quit": [
+                {"duration_key": 30, "num": 5000},
+                {"duration_key": 60, "num": 4190},
+                {"duration_key": 90, "num": 3730},
+            ],
+            "quit_info": {
+                "avg_play_progress": 420,
+                "pass_peer": 7711,
+                "full_play_ratio": 3114,
+                "full_play_ratio_medium": 1424,
+                "duration": 1350,
+            },
+        }
+    })
+    assert rc["ret_30s"] == pytest.approx(0.6611)
+    assert rc["peer_ret_30s"] == pytest.approx(0.5)
+    assert rc["ret_60s"] == pytest.approx(0.6017)
+    assert rc["steepest_drop"]["from_sec"] == 60
+    assert rc["steepest_drop"]["to_sec"] == 90
+    assert rc["steepest_drop"]["drop_pp"] == pytest.approx(10.17)
+    assert rc["pass_peer"] == pytest.approx(0.7711)
+
+    pa = parse_play_analyze(
+        {"data": {"limit_state": False, "limit_reason": "", "videos": [{"cid": 44473257729}]}},
+        {
+            "data": {
+                "viewer_assistant": {"play_fan_rate": 45, "play_viewer_rate": 9955},
+                "arc_audience": {"tip": "播放量在近五稿中排第1"},
+            }
+        },
+    )
+    assert pa["cid"] == 44473257729
+    assert pa["limit_state"] is False
+    assert pa["play_viewer_rate"] == pytest.approx(0.9955)
+    assert "排第1" in pa["audience_tip"]
+
+    hist = tmp_path / "analytics_history.json"
+    merge_analytics_snapshot(
+        hist,
+        {
+            "platform": "bilibili",
+            "status": "ok",
+            "account": {"uname": "测试号", "mid": 1},
+            "archives": [
+                {
+                    "bvid": "BV1DEEP",
+                    "title": "深度诊断稿件",
+                    "view": 3146,
+                    "deep_metrics": {**pa, "retention_curve": rc},
+                }
+            ],
+        },
+        date_key="2027-01-01",
+    )
+    md = write_daily_analytics_brief(hist, tmp_path / "daily_brief.md").read_text(encoding="utf-8")
+    assert "## 单稿件留存曲线与官方诊断" in md
+    assert "66.11%(50.00%)" in md
+    assert "60s→90s(-10.17pp)" in md
+    assert "播放量在近五稿中排第1" in md
+
+    # Empty/null edge cases
+    assert parse_retention_curve({}) == {}
+    null_prog = parse_retention_curve({"data": {"quit_info": {"avg_play_progress": None}}})
+    assert null_prog["avg_play_progress_sec"] is None
+    assert null_prog["ret_30s"] is None
+
+    # All endpoints failing/empty must return {} (no fake-green ok=True)
+    from citeline.ops.bilibili import _fetch_video_deep_metrics
+
+    class _EmptyCtx:
+        def get(self, url: str, **kwargs: object) -> SimpleNamespace:  # noqa: ARG002
+            return SimpleNamespace(ok=True, json=lambda: {"code": 0, "data": {}})
+
+    assert _fetch_video_deep_metrics(_EmptyCtx(), "BV1FAIL") == {}
